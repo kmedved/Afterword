@@ -5,12 +5,8 @@ import Testing
 /// Regression tests for bugs found in the December 2026 top-to-bottom audit.
 @Suite("Audit Regressions: Dates, Merges, Watch Intake, Queue, and Exports")
 struct RegressionAuditTests {
-    private func makeTempDir() throws -> URL {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AfterwordAuditTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
+    private let folder = TemporaryFolder()
+    private var root: URL { folder.url }
 
     private struct DateBox: Codable, Equatable {
         let date: Date
@@ -123,8 +119,6 @@ struct RegressionAuditTests {
 
     @Test("mergeRemoteManifest keeps a newer local rename and reports a live recording leaving the library")
     func mergeRemoteManifestIsAtomic() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root)
         let id = UUID()
         let base = manifest(id: id)
@@ -146,18 +140,12 @@ struct RegressionAuditTests {
         let bytes = Data("watch-audio".utf8)
         let source = root.appendingPathComponent("incoming.aac")
         try bytes.write(to: source)
-        let manifest = RecordingManifest(
-            id: UUID(), createdAt: Date(timeIntervalSince1970: 1_796_060_000), sourceDevice: .appleWatch,
-            audioFilename: "audio.aac", durationMs: 1_000, audioByteCount: Int64(bytes.count),
-            audioSHA256: AudioDigest.sha256Hex(data: bytes)
-        )
+        let manifest = RecordingManifest.sample(of: bytes, from: .appleWatch)
         return (manifest, source)
     }
 
     @Test("Watch audio for a recording already in Trash is stored (still trashed), not acknowledged and dropped")
     func watchAudioForTrashedRecordingIsKept() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root.appendingPathComponent("Store"))
         let inbox = try WatchInboxHandler(repository: repo, ledgerFileURL: root.appendingPathComponent("ledger.json"))
         let (manifest, source) = try makeWatchFixture(root: root)
@@ -179,8 +167,6 @@ struct RegressionAuditTests {
 
     @Test("Watch audio for a permanently deleted recording is acknowledged without being stored")
     func watchAudioForTombstoneIsAcknowledgedOnly() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root.appendingPathComponent("Store"))
         let inbox = try WatchInboxHandler(repository: repo, ledgerFileURL: root.appendingPathComponent("ledger.json"))
         let (manifest, source) = try makeWatchFixture(root: root)
@@ -196,8 +182,6 @@ struct RegressionAuditTests {
 
     @Test("A corrupt Watch ingest ledger or outbox index is backed up instead of failing initialization")
     func corruptWatchStateIsBackedUp() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let ledger = root.appendingPathComponent("ledger.json")
         try Data("{not json".utf8).write(to: ledger)
         let inbox = try WatchInboxHandler(repository: FileRecordingRepository(rootURL: root), ledgerFileURL: ledger)
@@ -218,11 +202,7 @@ struct RegressionAuditTests {
 
     private func recording(id: UUID = UUID(), offset: TimeInterval, transcripts: [Transcript] = []) -> StoredRecording {
         StoredRecording(
-            manifest: RecordingManifest(
-                id: id, createdAt: Date(timeIntervalSince1970: 1_796_060_000 + offset), sourceDevice: .iPhone,
-                audioFilename: "audio.aac", durationMs: 1_000, audioByteCount: 3,
-                audioSHA256: AudioDigest.sha256Hex(data: Data([1, 2, 3])), localeIdentifier: "de_DE"
-            ),
+            manifest: .sample(of: Data([1, 2, 3]), id: id, at: Date(timeIntervalSince1970: 1_796_060_000 + offset), locale: "de_DE"),
             audioURL: URL(fileURLWithPath: "/tmp/\(id.uuidString)/audio.aac"),
             transcriptsByEngine: Dictionary(uniqueKeysWithValues: transcripts.map { ($0.engine, $0) })
         )
@@ -230,8 +210,6 @@ struct RegressionAuditTests {
 
     @Test("A failed queue write leaves no phantom in-flight attempt and keeps the manual retry queued")
     func failedWriteRollsBack() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("Queue", isDirectory: true)
         let stateURL = stateDir.appendingPathComponent("queue.json")
         let planner = try TranscriptionQueuePlanner(stateFileURL: stateURL)
@@ -256,8 +234,6 @@ struct RegressionAuditTests {
 
     @Test("A corrupt queue file is backed up and the planner starts empty")
     func corruptQueueFileRecovers() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let stateURL = root.appendingPathComponent("queue.json")
         try Data("garbage".utf8).write(to: stateURL)
         let planner = try TranscriptionQueuePlanner(stateFileURL: stateURL)
@@ -328,26 +304,26 @@ struct RegressionAuditTests {
         #expect(upgrade?.localeIdentifier == nil)
     }
 
-    // MARK: - Exports and parsing
+    // MARK: - Exports
 
-    @Test("WebVTT escapes markup characters and round-trips through the parser")
-    func webVTTEscapingRoundTrips() throws {
+    @Test("WebVTT escapes markup characters in text and speaker names")
+    func webVTTEscapesMarkup() {
         let transcript = Transcript(
             recordingId: UUID(), engine: "parakeet", localeIdentifier: "en_US", completedAt: Date(),
             segments: [TranscriptSegment(startMs: 0, endMs: 1_500, text: "I <3 R&D --> next", speaker: "Speaker 1")],
             speakerNames: ["Speaker 1": "Ann <PM>"]
         )
-        let vtt = transcript.vttText
-        #expect(!vtt.contains("<3"))
-        #expect(vtt.contains("I &lt;3 R&amp;D --&gt; next"))
-        let parsed = try SubtitleTranscriptParser.parseVTT(vtt)
-        #expect(parsed.count == 1)
-        #expect(parsed.first?.text == "I <3 R&D --> next")
-        #expect(parsed.first?.speaker == "Ann <PM>")
+        #expect(transcript.vttText == """
+        WEBVTT
+
+        00:00:00.000 --> 00:00:01.500
+        <v Ann &lt;PM&gt;>I &lt;3 R&amp;D --&gt; next</v>
+
+        """)
     }
 
     @Test("SRT numbers cues sequentially, ends with a newline, and keeps blank lines out of cues")
-    func srtNumberingAndBlankLines() throws {
+    func srtNumberingAndBlankLines() {
         let transcript = Transcript(
             recordingId: UUID(), engine: "parakeet", localeIdentifier: "en_US", completedAt: Date(),
             segments: [
@@ -356,21 +332,17 @@ struct RegressionAuditTests {
                 TranscriptSegment(startMs: 2_000, endMs: 3_000, text: "Second\n\nline")
             ]
         )
-        let srt = transcript.srtText
-        #expect(srt.hasPrefix("1\n"))
-        #expect(srt.contains("\n\n2\n"))
-        #expect(!srt.contains("\n\n3\n"))
-        #expect(srt.hasSuffix("\n"))
-        let parsed = try SubtitleTranscriptParser.parseSRT(srt)
-        #expect(parsed.map(\.text) == ["First", "Second line"])
-    }
+        #expect(transcript.srtText == """
+        1
+        00:00:00,000 --> 00:00:01,000
+        First
 
-    @Test("WebVTT parser treats NOTE only as a whole word and accepts tab-separated cue settings")
-    func webVTTParserKeywordsAndTabs() throws {
-        let vtt = "WEBVTT\n\nNOTEBOOK-1\n00:00:01.000 --> 00:00:02.000\talign:start\nHello\n\nNOTE a comment\n\n00:00:03.000 --> 00:00:04.000\n<i>World</i>\n"
-        let parsed = try SubtitleTranscriptParser.parseVTT(vtt)
-        #expect(parsed.map(\.text) == ["Hello", "World"])
-        #expect(parsed.first?.endMs == 2_000)
+        2
+        00:00:02,000 --> 00:00:03,000
+        Second
+        line
+
+        """)
     }
 
     @Test("Fresh re-diarization drops stale labels and breaks ties by speaker number, not text")
@@ -440,8 +412,6 @@ struct RegressionAuditTests {
 
     @Test("A corrupt same-size copy on the iPhone is repaired from the Watch delivery before any receipt")
     func watchIntakeRepairsCorruptDestination() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root.appendingPathComponent("Store"))
         let inbox = try WatchInboxHandler(repository: repo, ledgerFileURL: root.appendingPathComponent("ledger.json"))
         let (manifest, source) = try makeWatchFixture(root: root)
@@ -506,8 +476,6 @@ struct RegressionAuditTests {
 
     @Test("A failed queue write leaves the in-memory queue exactly as persisted")
     func queueMutationsRollBack() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("Queue", isDirectory: true)
         let planner = try TranscriptionQueuePlanner(stateFileURL: stateDir.appendingPathComponent("queue.json"))
         let rec = recording(offset: 0)
@@ -563,8 +531,6 @@ struct RegressionAuditTests {
 
     @Test("A recording in Trash that is permanently deleted remotely counts as removed")
     func trashedToTombstoneIsRemoval() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root)
         let stamp = Date(timeIntervalSince1970: 1_796_060_500)
         let trashed = manifest().withTrashedAt(stamp, modifiedAt: stamp)
@@ -578,8 +544,6 @@ struct RegressionAuditTests {
 
     @Test("A ledger entry without any library recording re-commits the delivery instead of acknowledging a deletion")
     func ledgerWithoutRecordingRecommits() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let ledgerURL = root.appendingPathComponent("ledger.json")
         let (manifest, source) = try makeWatchFixture(root: root)
 
@@ -600,8 +564,6 @@ struct RegressionAuditTests {
 
     @Test("A missing outbox index is rebuilt from item manifests, and legacy items get one backfilled")
     func outboxRebuildsMissingIndexAndBackfills() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let outboxDir = root.appendingPathComponent("Outbox", isDirectory: true)
         let (manifest, source) = try makeWatchFixture(root: root)
         do {
@@ -640,8 +602,6 @@ struct RegressionAuditTests {
 
     @Test("Merging a fetched transcript keeps a stronger local model and a local speaker reset")
     func mergeRemoteTranscriptIsQualityAndResetAware() async throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
         let repo = FileRecordingRepository(rootURL: root)
         let base = manifest()
         try await repo.saveManifestOnly(base)

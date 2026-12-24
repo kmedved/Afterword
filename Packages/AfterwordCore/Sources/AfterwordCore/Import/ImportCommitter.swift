@@ -34,8 +34,6 @@ public struct ImportCommitReport: Codable, Sendable, Equatable {
 
     public var succeeded: Bool { failures.isEmpty }
 
-    public init() {}
-
     public func renderText() -> String {
         var lines = [
             "Created: \(created) (resumed \(resumed))",
@@ -80,20 +78,6 @@ public struct ImportCommitter {
     public var pendingReviews: PendingReviewPolicy = .refuse
     public var now: Date = Date()
     public var crashPoint: CrashPoint?
-
-    public init(
-        plan: ImportPlan,
-        repository: FileRecordingRepository,
-        ledger: ImportLedger,
-        readers: [any ImportSourceReader],
-        stagingDirectory: URL
-    ) {
-        self.plan = plan
-        self.repository = repository
-        self.ledger = ledger
-        self.readers = readers
-        self.stagingDirectory = stagingDirectory
-    }
 
     public func commit() async throws -> ImportCommitReport {
         guard plan.version == ImportPlan.currentVersion else { throw ImportCommitError.planVersion(plan.version) }

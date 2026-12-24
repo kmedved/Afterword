@@ -110,7 +110,7 @@ nonisolated final class BpeTokenizer: Sendable {
         return chars
     }()
 
-    private let vocab: [String: UInt32]
+    private let addedTokenStarts: Set<UInt8>
     private let merges: [UInt64: MergeResult]
     private let byteTokenIDs: [UInt32?]
     private let addedTokens: [(content: String, id: UInt32)]
@@ -118,14 +118,13 @@ nonisolated final class BpeTokenizer: Sendable {
     let sepID: UInt32
 
     private init(
-        vocab: [String: UInt32],
         merges: [UInt64: MergeResult],
         byteTokenIDs: [UInt32?],
         addedTokens: [(content: String, id: UInt32)],
         clsID: UInt32,
         sepID: UInt32
     ) {
-        self.vocab = vocab
+        self.addedTokenStarts = Set(addedTokens.compactMap(\.content.utf8.first))
         self.merges = merges
         self.byteTokenIDs = byteTokenIDs
         self.addedTokens = addedTokens
@@ -208,17 +207,12 @@ nonisolated final class BpeTokenizer: Sendable {
             .sorted { $0.content.utf8.count > $1.content.utf8.count }
 
         return BpeTokenizer(
-            vocab: vocab,
             merges: merges,
             byteTokenIDs: byteTokenIDs,
             addedTokens: addedTokens,
             clsID: clsID,
             sepID: sepID
         )
-    }
-
-    func tokenID(for token: String) -> UInt32? {
-        vocab[token]
     }
 
     func prefixID(_ token: String) throws -> Int32 {
@@ -232,6 +226,11 @@ nonisolated final class BpeTokenizer: Sendable {
     func encodeWord(_ word: String) -> [UInt32] {
         let normalized = word.precomposedStringWithCanonicalMapping
         var ids: [UInt32] = []
+        // Every added token opens with one of a few marks ("<|", "[", "|||"), which a spoken word doesn't have.
+        guard normalized.utf8.contains(where: addedTokenStarts.contains) else {
+            encodeText(normalized, into: &ids)
+            return ids
+        }
         var rest = normalized[...]
 
         while !rest.isEmpty {

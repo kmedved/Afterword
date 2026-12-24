@@ -3,8 +3,6 @@ import AppKit
 import Carbon.HIToolbox
 import Foundation
 
-// CONTRACT (v2.1 Mac push-to-talk). Owner: System agent. API is frozen.
-
 /// A system-wide keyboard shortcut via Carbon `RegisterEventHotKey` (works without Accessibility).
 @MainActor
 final class MacGlobalShortcut {

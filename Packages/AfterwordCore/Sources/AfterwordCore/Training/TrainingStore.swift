@@ -52,7 +52,6 @@ public final class TrainingStore: @unchecked Sendable {
         public var removedLines = 0
         public var removedAudio = 0
         public var collectedAudio = 0
-        public var cappedBytes: Int64 = 0
     }
 
     public let root: URL
@@ -65,9 +64,10 @@ public final class TrainingStore: @unchecked Sendable {
 
     // MARK: Device
 
-    public func device() -> TrainingDeviceInfo? {
-        withLock(orElse: nil) { readDevice() }
-    }
+    // `device`, `hubEndpoint` and `uploadStatus` read without the lock: each file is replaced by a
+    // rename, never half written, and the keyboard asks at the Dictate press, on the main thread,
+    // while a sweep may hold the lock for a third of a second.
+    public func device() -> TrainingDeviceInfo? { readDevice() }
 
     /// Creates the folder and `device.json` (a new device id) on first enrollment, or updates it.
     @discardableResult
@@ -179,14 +179,12 @@ public final class TrainingStore: @unchecked Sendable {
 
     /// The hub's endpoint, only when it names this device exactly.
     public func hubEndpoint() -> TrainingHubEndpoint? {
-        withLock(orElse: nil) {
-            guard let info = readDevice(), let endpoint: TrainingHubEndpoint = readJSON(root.appendingPathComponent(Self.hubEndpointFileName)),
-                  endpoint.isUsable, endpoint.deviceID == info.deviceID else { return nil }
-            return endpoint
-        }
+        guard let info = readDevice(), let endpoint: TrainingHubEndpoint = readJSON(root.appendingPathComponent(Self.hubEndpointFileName)),
+              endpoint.isUsable, endpoint.deviceID == info.deviceID else { return nil }
+        return endpoint
     }
 
-    /// Saves a hub endpoint (`hub.json`, mode `0600`, created `0600` before rename) for this device only.
+    /// Saves a hub endpoint (`hub.json`, its token readable by the owner only) for this device only.
     @discardableResult
     public func saveHubEndpoint(_ endpoint: TrainingHubEndpoint) -> Bool {
         withLock(orElse: false) {
@@ -194,28 +192,7 @@ public final class TrainingStore: @unchecked Sendable {
                   endpoint.deviceID == info.deviceID,
                   let data = try? Self.encoder.encode(endpoint) else { return false }
             let url = root.appendingPathComponent(Self.hubEndpointFileName)
-            let tmp = root.appendingPathComponent(".\(Self.hubEndpointFileName).\(UUID().uuidString).tmp")
-            let fd = Darwin.open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-            guard fd >= 0 else { return false }
-            let written = data.withUnsafeBytes { raw -> Bool in
-                guard let base = raw.baseAddress else { return false }
-                var offset = 0
-                while offset < data.count {
-                    let n = Darwin.write(fd, base.advanced(by: offset), data.count - offset)
-                    if n < 0 {
-                        if errno == EINTR { continue }
-                        return false
-                    }
-                    if n == 0 { return false }
-                    offset += n
-                }
-                return true
-            }
-            let closed = Darwin.close(fd) == 0
-            guard written, closed, Darwin.rename(tmp.path, url.path) == 0 else {
-                Darwin.unlink(tmp.path)
-                return false
-            }
+            guard (try? data.writePrivately(to: url)) != nil else { return false }
             protect(url)
             return true
         }
@@ -231,9 +208,7 @@ public final class TrainingStore: @unchecked Sendable {
     }
 
     public func uploadStatus() -> TrainingHubUploadStatus {
-        withLock(orElse: TrainingHubUploadStatus()) {
-            readJSON(root.appendingPathComponent(Self.uploadStatusFileName)) ?? TrainingHubUploadStatus()
-        }
+        readJSON(root.appendingPathComponent(Self.uploadStatusFileName)) ?? TrainingHubUploadStatus()
     }
 
     @discardableResult
@@ -259,11 +234,17 @@ public final class TrainingStore: @unchecked Sendable {
     /// Holds a finished Warm Session clip (moved, never copied) and its record until the keyboard
     /// says whether the text went into a field capture allows. Only while capturing; otherwise,
     /// or on any failure, `audio` stays the caller's. Returns whether it was staged.
+    ///
+    /// `published` gives the keyboard the text and says whether it could; it runs only when the clip
+    /// can be staged, and nothing is unless it worked. The keyboard asks for the clip as soon as it
+    /// has the text, so both happen under the store's lock, which makes it wait for the clip.
     @discardableResult
-    public func stageWarmDictation(_ record: TrainingDictationRecord, audio: URL, jobID: String) -> Bool {
+    public func stageWarmDictation(
+        _ record: TrainingDictationRecord, audio: URL, jobID: String, once published: () -> Bool = { true }
+    ) -> Bool {
         guard TrainingCapture.isValidID(jobID), let data = try? Self.encoder.encode(record) else { return false }
         return withLock(orElse: false) {
-            guard readDevice()?.isCapturing == true, TrainingCapture.isValidID(record.id) else { return false }
+            guard readDevice()?.isCapturing == true, TrainingCapture.isValidID(record.id), published() else { return false }
             let folder = root.appendingPathComponent(Self.warmFolderName, isDirectory: true)
             let wav = folder.appendingPathComponent("\(jobID).wav")
             guard ensureDirectory(folder), (try? fileManager.moveItem(at: audio, to: wav)) != nil else { return false }
@@ -352,8 +333,8 @@ public final class TrainingStore: @unchecked Sendable {
             let floor = max(TrainingCapture.cutoff(now: now, retentionDays: days).timeIntervalSince1970, receipt?.purgeBefore ?? -.infinity)
             guard record.capturedAt > floor else { return false }
             let day = dayFolder(for: record.capturedAt)
-            let kept: [TrainingDictationRecord] = readLines(day.appendingPathComponent(Self.dictationsFileName))
-            guard kept.contains(where: { $0.id == record.id && $0.generation == info.generation }) else { return false }
+            guard stamps(day.appendingPathComponent(Self.dictationsFileName))
+                .contains(where: { $0.id == record.id && $0.generation == info.generation }) else { return false }
             return append([record], to: day.appendingPathComponent(Self.outcomesFileName))
         }
     }
@@ -362,54 +343,27 @@ public final class TrainingStore: @unchecked Sendable {
     /// Records captured before the last Delete Everything (a batch still buffered then) are dropped.
     @discardableResult
     public func appendTyping(_ records: [TrainingTypingRecord]) -> Bool {
-        guard !records.isEmpty else { return true }
-        return withLock(orElse: false) {
-            guard let info = readDevice(), info.isCapturing, info.includeTyping else { return false }
-            let deleted = lastDeleteEverything()
-            var byDay: [String: [TrainingTypingRecord]] = [:]
-            for var record in records where TrainingCapture.isValidID(record.id) && record.capturedAt > deleted {
-                record.generation = info.generation
-                byDay[TrainingCapture.dayFolderName(for: Date(timeIntervalSince1970: record.capturedAt)), default: []].append(record)
-            }
-            var ok = true
-            for (name, lines) in byDay {
-                let day = root.appendingPathComponent(name, isDirectory: true)
-                ok = ensureDirectory(day) && append(lines, to: day.appendingPathComponent(Self.typingFileName)) && ok
-            }
-            return ok
-        }
+        appendStamped(records, to: Self.typingFileName)
     }
 
-    /// Keeps stretches of keystrokes, stamped with the current generation, when typing capture
-    /// is on. Like `appendTyping`, anything captured before the last Delete Everything is dropped.
+    /// Keeps stretches of keystrokes, as `appendTyping` keeps typing records.
     @discardableResult
     public func appendKeystrokes(_ records: [TrainingKeystrokeRecord]) -> Bool {
+        appendStamped(records, to: Self.keystrokesFileName)
+    }
+
+    private func appendStamped<T: TrainingStampedRecord>(_ records: [T], to fileName: String) -> Bool {
         guard !records.isEmpty else { return true }
         return withLock(orElse: false) {
             guard let info = readDevice(), info.isCapturing, info.includeTyping else { return false }
             let deleted = lastDeleteEverything()
-            var byDay: [String: [TrainingKeystrokeRecord]] = [:]
-            for var record in records where TrainingCapture.isValidID(record.id) && record.capturedAt > deleted {
+            let kept = records.filter { TrainingCapture.isValidID($0.id) && $0.capturedAt > deleted }.map { record in
+                var record = record
                 record.generation = info.generation
-                byDay[TrainingCapture.dayFolderName(for: Date(timeIntervalSince1970: record.capturedAt)), default: []].append(record)
+                return record
             }
-            var ok = true
-            for (name, lines) in byDay {
-                let day = root.appendingPathComponent(name, isDirectory: true)
-                ok = ensureDirectory(day) && append(lines, to: day.appendingPathComponent(Self.keystrokesFileName)) && ok
-            }
-            return ok
-        }
-    }
-
-    /// Every stretch of keystrokes of the current generation inside the window.
-    public func liveKeystrokes(now: Date = Date(), retentionDays override: Int? = nil, purgeBefore extraPurge: Double? = nil) -> [TrainingKeystrokeRecord] {
-        withLock(orElse: []) {
-            let (floor, _) = windowFloor(now: now, override: override, extraPurge: extraPurge)
-            let generation = readDevice()?.generation
-            return dayFolders().flatMap { day -> [TrainingKeystrokeRecord] in
-                let records: [TrainingKeystrokeRecord] = readLines(day.appendingPathComponent(Self.keystrokesFileName))
-                return records.filter { record in record.capturedAt > floor && (generation.map { record.generation == $0 } ?? true) }
+            return Dictionary(grouping: kept) { dayFolder(for: $0.capturedAt) }.reduce(true) { ok, day in
+                ensureDirectory(day.key) && append(day.value, to: day.key.appendingPathComponent(fileName)) && ok
             }
         }
     }
@@ -427,8 +381,11 @@ public final class TrainingStore: @unchecked Sendable {
                          to: root.appendingPathComponent(Self.tombstonesFileName)) else { return false }
             var found = false
             for day in dayFolders() {
-                let removed = removeRecords(in: day) { $0 == id }
-                found = found || removed > 0
+                let removed = filterLines(day.appendingPathComponent(Self.dictationsFileName)) { $0.id != id }
+                _ = filterLines(day.appendingPathComponent(Self.outcomesFileName)) { $0.id != id }
+                _ = removeAudio(in: day) { $0 == id }
+                removeDerived(in: day) { $0 == id }
+                found = found || !removed.isEmpty
             }
             return found
         }
@@ -503,18 +460,21 @@ public final class TrainingStore: @unchecked Sendable {
                     continue
                 }
                 let threshold = max(cutoff, purge.map { $0.nextUp } ?? cutoff)
-                result.removedLines += removeLines(in: day, olderGenerationThan: generation) { $0 < threshold }
-                result.collectedAudio += removeAudio(in: day) { collected.contains($0) }
-                let dictations = Set((readLines(day.appendingPathComponent(Self.dictationsFileName)) as [TrainingDictationRecord]).map(\.id))
+                // Only the day the threshold falls in can hold an expired line.
+                if start < threshold || needsRewrite(day, generation: generation) {
+                    result.removedLines += removeLines(in: day) { $0.capturedAt < threshold || $0.generation.map { $0 < generation } ?? false }
+                }
+                if !collected.isEmpty { result.collectedAudio += removeAudio(in: day) { collected.contains($0) } }
+                let derived = day.appendingPathComponent(Self.derivedFolderName, isDirectory: true)
+                guard !audioFiles(in: day).isEmpty || fileManager.fileExists(atPath: derived.path) else { continue }
+                let dictations = Set(stamps(day.appendingPathComponent(Self.dictationsFileName)).map(\.id))
                 result.removedAudio += removeAudio(in: day) { !dictations.contains($0) }
                 removeDerived(in: day) { !dictations.contains($0) }
             }
 
-            removeOld(in: root.appendingPathComponent(Self.warmFolderName, isDirectory: true), before: now.timeIntervalSince1970 - Self.warmKeepSeconds)
-            removeOld(in: root.appendingPathComponent(Self.uploadFolderName, isDirectory: true), before: now.timeIntervalSince1970 - Self.uploadKeepSeconds)
-            if let storageCapBytes {
-                result.cappedBytes = enforceCap(storageCapBytes)
-            }
+            root.appendingPathComponent(Self.warmFolderName, isDirectory: true).removeContents(changedBefore: now.addingTimeInterval(-Self.warmKeepSeconds))
+            root.appendingPathComponent(Self.uploadFolderName, isDirectory: true).removeContents(changedBefore: now.addingTimeInterval(-Self.uploadKeepSeconds))
+            if let storageCapBytes { enforceCap(storageCapBytes) }
             let tombstoneCutoff = now.timeIntervalSince1970 - Double(TrainingCapture.tombstoneRetentionDays) * 86_400
             let tombstonesURL = root.appendingPathComponent(Self.tombstonesFileName)
             let tombstones: [TrainingTombstone] = readLines(tombstonesURL)
@@ -589,6 +549,16 @@ public final class TrainingStore: @unchecked Sendable {
         }
     }
 
+    /// The ids of one day's dictations or typing records of the current generation inside the window.
+    func liveIDs(_ kind: TrainingSourceRef.Kind, day capturedAt: Double, now: Date, retentionDays: Int, purgeBefore: Double?) -> Set<String> {
+        withLock(orElse: []) {
+            let (floor, _) = windowFloor(now: now, override: retentionDays, extraPurge: purgeBefore)
+            let generation = readDevice()?.generation
+            return Set(stamps(dayFolder(for: capturedAt).appendingPathComponent(kind == .typing ? Self.typingFileName : Self.dictationsFileName))
+                .filter { $0.capturedAt > floor && (generation == nil || $0.generation == generation) }.map(\.id))
+        }
+    }
+
     /// `derived/<id>.<suffix>` of a kept dictation, if written.
     public func readDerived<T: Decodable>(_ type: T.Type, id: String, capturedAt: Double, suffix: String) -> T? {
         guard TrainingCapture.isValidID(id) else { return nil }
@@ -619,7 +589,9 @@ public final class TrainingStore: @unchecked Sendable {
                 return false
             }
             let dir = dayFolder(for: capturedAt).appendingPathComponent(Self.derivedFolderName, isDirectory: true)
-            return ensureDirectory(dir) && write(data, to: dir.appendingPathComponent("\(id).\(suffix)"))
+            let url = dir.appendingPathComponent("\(id).\(suffix)")
+            // The nightly works out every kept dictation again; nearly all come out as they were.
+            return mapped(url) == data || (ensureDirectory(dir) && write(data, to: url))
         }
     }
 
@@ -641,8 +613,8 @@ public final class TrainingStore: @unchecked Sendable {
     private func isKeptLocked(id: String, capturedAt: Double, generation: Int, now: Date, override: Int?, extraPurge: Double?) -> Bool {
         let (floor, _) = windowFloor(now: now, override: override, extraPurge: extraPurge)
         guard capturedAt > floor, readDevice().map({ $0.generation == generation }) ?? true else { return false }
-        let kept: [TrainingDictationRecord] = readLines(dayFolder(for: capturedAt).appendingPathComponent(Self.dictationsFileName))
-        return kept.contains { $0.id == id && $0.generation == generation && $0.capturedAt > floor }
+        return stamps(dayFolder(for: capturedAt).appendingPathComponent(Self.dictationsFileName))
+            .contains { $0.id == id && $0.generation == generation && $0.capturedAt > floor }
     }
 
     // MARK: Summary
@@ -654,7 +626,7 @@ public final class TrainingStore: @unchecked Sendable {
             var oldest: Double?
             let info = readDevice()
             for day in dayFolders() {
-                let dictations: [TrainingDictationRecord] = readLines(day.appendingPathComponent(Self.dictationsFileName))
+                let dictations = stamps(day.appendingPathComponent(Self.dictationsFileName))
                 summary.dictations += dictations.count
                 for record in dictations {
                     if newest.map({ record.capturedAt > $0.at }) ?? true { newest = (record.capturedAt, record.id) }
@@ -692,13 +664,13 @@ public final class TrainingStore: @unchecked Sendable {
         } else if !fileManager.fileExists(atPath: root.path) {
             return fallback
         }
-        excludeFromBackup(root)
-        let descriptor = open(root.appendingPathComponent(Self.lockFileName).path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
-        guard descriptor >= 0 else { return body() }
-        defer { close(descriptor) }
-        while flock(descriptor, LOCK_EX) != 0, errno == EINTR {}
-        defer { _ = flock(descriptor, LOCK_UN) }
-        return body()
+        root.excludeFromBackup()
+        return Self.withFileLock(root.appendingPathComponent(Self.lockFileName), body)
+    }
+
+    /// Runs `body` holding an exclusive `flock` on `url` (unlocked if it can't be opened).
+    static func withFileLock<T>(_ url: URL, _ body: () -> T) -> T {
+        withExtendedLifetime(ExclusiveFileLock.claim(url, waiting: true), body)
     }
 
     /// The retention window in days this store keeps captures for (the device's choice, capped by
@@ -776,139 +748,61 @@ public final class TrainingStore: @unchecked Sendable {
         ((try? fileManager.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? -.infinity
     }
 
-    /// Deletes the files in `folder` last changed before `cutoff`.
-    private func removeOld(in folder: URL, before cutoff: Double) {
-        for name in (try? fileManager.contentsOfDirectory(atPath: folder.path)) ?? [] {
-            let url = folder.appendingPathComponent(name)
-            if modified(url) < cutoff { try? fileManager.removeItem(at: url) }
-        }
-    }
-
     private func audioFiles(in day: URL) -> [URL] {
         let dir = day.appendingPathComponent(Self.audioFolderName, isDirectory: true)
         let names = (try? fileManager.contentsOfDirectory(atPath: dir.path)) ?? []
         return names.filter { $0.hasSuffix(".wav") }.sorted().map { dir.appendingPathComponent($0) }
     }
 
-    /// Removes the dictations (and their outcomes, audio and derived files) whose id matches.
-    private func removeRecords(in day: URL, matching: (String) -> Bool) -> Int {
-        let dictationsURL = day.appendingPathComponent(Self.dictationsFileName)
-        let dictations: [TrainingDictationRecord] = readLines(dictationsURL)
-        let doomed = Set(dictations.map(\.id).filter(matching))
-        let outcomesURL = day.appendingPathComponent(Self.outcomesFileName)
-        let outcomes: [TrainingOutcomeRecord] = readLines(outcomesURL)
-        let doomedOutcomes = outcomes.filter { matching($0.id) }
-        if !doomed.isEmpty {
-            _ = rewrite(dictations.filter { !doomed.contains($0.id) }, to: dictationsURL)
+    /// Removes every line `doomed` picks, with the outcomes, audio and derived files of the
+    /// dictations among them.
+    private func removeLines(in day: URL, doomed: (LineStamp) -> Bool) -> Int {
+        let dictations = Set(filterLines(day.appendingPathComponent(Self.dictationsFileName)) { !doomed($0) })
+        if !dictations.isEmpty {
+            _ = removeAudio(in: day) { dictations.contains($0) }
+            removeDerived(in: day) { dictations.contains($0) }
         }
-        if !doomedOutcomes.isEmpty {
-            _ = rewrite(outcomes.filter { !matching($0.id) }, to: outcomesURL)
-        }
-        _ = removeAudio(in: day) { matching($0) }
-        removeDerived(in: day, ids: doomed.union(doomedOutcomes.map(\.id)))
-        return doomed.count
+        return dictations.count
+            + filterLines(day.appendingPathComponent(Self.outcomesFileName)) { !doomed($0) && !dictations.contains($0.id) }.count
+            + filterLines(day.appendingPathComponent(Self.typingFileName)) { !doomed($0) }.count
+            + filterLines(day.appendingPathComponent(Self.keystrokesFileName)) { !doomed($0) }.count
     }
 
-    /// Removes every line (and the audio of every dictation) captured before the threshold or
-    /// stamped with a generation older than the store's.
-    private func removeLines(in day: URL, olderGenerationThan generation: Int, capturedBefore expired: (Double) -> Bool) -> Int {
-        var removed = 0
-        let dictationsURL = day.appendingPathComponent(Self.dictationsFileName)
-        let dictations: [TrainingDictationRecord] = readLines(dictationsURL)
-        let doomed = Set(dictations.filter { expired($0.capturedAt) || $0.generation < generation }.map(\.id))
-        if !doomed.isEmpty {
-            removed += doomed.count
-            _ = rewrite(dictations.filter { !doomed.contains($0.id) }, to: dictationsURL)
-            _ = removeAudio(in: day) { doomed.contains($0) }
-            removeDerived(in: day, ids: doomed)
+    /// Whether a day holds lines of an older generation (its first ones, then) or a torn last line.
+    private func needsRewrite(_ day: URL, generation: Int) -> Bool {
+        [Self.dictationsFileName, Self.outcomesFileName, Self.typingFileName, Self.keystrokesFileName].contains { name in
+            guard let data = mapped(day.appendingPathComponent(name)) else { return false }
+            guard data.last == 0x0A, let line = Self.lines(data).first(where: { _ in true }) else { return true }
+            return (try? JSONDecoder().decode(LineStamp.self, from: line))?.generation.map { $0 < generation } ?? false
         }
-        let outcomesURL = day.appendingPathComponent(Self.outcomesFileName)
-        let outcomes: [TrainingOutcomeRecord] = readLines(outcomesURL)
-        let keptOutcomes = outcomes.filter { !expired($0.capturedAt) && !doomed.contains($0.id) }
-        if keptOutcomes.count != outcomes.count {
-            removed += outcomes.count - keptOutcomes.count
-            _ = rewrite(keptOutcomes, to: outcomesURL)
-        }
-        let typingURL = day.appendingPathComponent(Self.typingFileName)
-        let typing: [TrainingTypingRecord] = readLines(typingURL)
-        let keptTyping = typing.filter { !expired($0.capturedAt) && $0.generation >= generation }
-        if keptTyping.count != typing.count {
-            removed += typing.count - keptTyping.count
-            _ = rewrite(keptTyping, to: typingURL)
-        }
-        removed += removeStampedLines(in: day.appendingPathComponent(Self.keystrokesFileName)) {
-            expired($0.capturedAt) || $0.generation < generation
-        }
-        return removed
     }
 
-    /// The fields every kept line carries, read without decoding the rest of a long line.
-    private struct LineStamp: Decodable {
+    /// The fields every kept line carries (an outcome has no generation), read without decoding
+    /// the rest of a long line.
+    struct LineStamp: Decodable {
+        var id: String
         var capturedAt: Double
-        var generation: Int
+        var generation: Int?
     }
 
-    /// Drops the lines `doomed` picks (and unreadable or torn ones), keeping the rest byte for
-    /// byte. Streams the file a chunk at a time, and rewrites it (through a temporary file, then
-    /// a rename) only when something goes: the keyboard sweeps too, under a tight memory limit.
-    private func removeStampedLines(in url: URL, doomed: (LineStamp) -> Bool) -> Int {
+    /// Every complete line's stamp.
+    func stamps(_ url: URL) -> [LineStamp] { readLines(url) }
+
+    /// Rewrites `url` without the lines `keep` refuses (and unreadable or torn ones), the rest
+    /// byte for byte, and returns the ids removed. Mapped, not loaded: the keyboard sweeps too,
+    /// under a tight memory limit. A file it can't rewrite keeps every line.
+    private func filterLines(_ url: URL, keep: (LineStamp) -> Bool) -> [String] {
+        guard let data = mapped(url) else { return [] }
         let decoder = JSONDecoder()
-        func keeps(_ line: Data) -> Bool {
-            guard let stamp = try? decoder.decode(LineStamp.self, from: line) else { return false }
-            return !doomed(stamp)
+        var kept = Data(), removed: [String] = []
+        for line in Self.lines(data) {
+            let stamp = try? decoder.decode(LineStamp.self, from: line)
+            if let stamp, keep(stamp) { kept.append(line); kept.append(0x0A) } else { removed.append(stamp?.id ?? "") }
         }
-        var removed = 0
-        guard forEachLine(in: url, { line, _ in if !keeps(line) { removed += 1 } }), removed > 0 else { return 0 }
-        let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).sweep")
-        try? fileManager.removeItem(at: temporary)
-        guard fileManager.createFile(atPath: temporary.path, contents: nil),
-              let handle = try? FileHandle(forWritingTo: temporary) else { return 0 }
-        protect(temporary)
-        var kept = 0
-        var failed = false
-        _ = forEachLine(in: url) { line, _ in
-            guard !failed, keeps(line) else { return }
-            do {
-                try handle.write(contentsOf: line)
-                try handle.write(contentsOf: Data([0x0A]))
-                kept += 1
-            } catch {
-                failed = true
-            }
-        }
-        try? handle.close()
-        guard !failed else {
-            try? fileManager.removeItem(at: temporary)
-            return 0
-        }
-        if kept == 0 {
-            try? fileManager.removeItem(at: temporary)
-            try? fileManager.removeItem(at: url)
-        } else if rename(temporary.path, url.path) != 0 {
-            try? fileManager.removeItem(at: temporary)
-            return 0
-        }
-        return removed
-    }
-
-    /// Calls `body` with each line of `url` (without its newline; `terminated` false for a torn
-    /// last line), reading 256 KB at a time. False when the file can't be read.
-    @discardableResult
-    private func forEachLine(in url: URL, _ body: (Data, _ terminated: Bool) -> Void) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
-        defer { try? handle.close() }
-        var buffer = Data()
-        while let chunk = try? handle.read(upToCount: 256 * 1_024), !chunk.isEmpty {
-            buffer.append(chunk)
-            var start = buffer.startIndex
-            while let newline = buffer[start...].firstIndex(of: 0x0A) {
-                if newline > start { body(Data(buffer[start..<newline]), true) }
-                start = buffer.index(after: newline)
-            }
-            buffer = Data(buffer[start...])
-        }
-        if !buffer.isEmpty { body(buffer, false) }
-        return true
+        if data.last != 0x0A { removed.append("") }
+        guard !removed.isEmpty else { return [] }
+        if kept.isEmpty { return (try? fileManager.removeItem(at: url)) != nil ? removed : [] }
+        return write(kept, to: url) ? removed : []
     }
 
     private func removeAudio(in day: URL, ids: (String) -> Bool) -> Int {
@@ -917,11 +811,6 @@ public final class TrainingStore: @unchecked Sendable {
             if (try? fileManager.removeItem(at: file)) != nil { removed += 1 }
         }
         return removed
-    }
-
-    private func removeDerived(in day: URL, ids: Set<String>) {
-        guard !ids.isEmpty else { return }
-        removeDerived(in: day) { ids.contains($0) }
     }
 
     /// Removes `derived/<id>.*` files whose id matches (and any file that isn't named for one).
@@ -934,14 +823,12 @@ public final class TrainingStore: @unchecked Sendable {
     }
 
     /// Deletes the oldest audio (by capture time), then the oldest days, until the folder fits.
-    private func enforceCap(_ cap: Int64) -> Int64 {
+    private func enforceCap(_ cap: Int64) {
         var total = directorySize(root)
-        guard total > cap else { return 0 }
-        let start = total
+        guard total > cap else { return }
         for day in dayFolders() {
             let captured = Dictionary(
-                (readLines(day.appendingPathComponent(Self.dictationsFileName)) as [TrainingDictationRecord]).map { ($0.id, $0.capturedAt) },
-                uniquingKeysWith: min
+                stamps(day.appendingPathComponent(Self.dictationsFileName)).map { ($0.id, $0.capturedAt) }, uniquingKeysWith: min
             )
             let oldestFirst = audioFiles(in: day).sorted {
                 captured[$0.deletingPathExtension().lastPathComponent, default: 0] < captured[$1.deletingPathExtension().lastPathComponent, default: 0]
@@ -955,40 +842,48 @@ public final class TrainingStore: @unchecked Sendable {
             let size = directorySize(day)
             if (try? fileManager.removeItem(at: day)) != nil { total -= size }
         }
-        return start - total
     }
 
     // MARK: File I/O
 
-    static let encoder: JSONEncoder = {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return encoder
-    }()
+    static let encoder = JSONEncoder([.sortedKeys, .withoutEscapingSlashes])
 
     private func readJSON<T: Decodable>(_ url: URL) -> T? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(T.self, from: data)
     }
 
-    /// Decodes every complete line; a torn last line (no `\n`) or a line that doesn't decode is skipped.
-    func readLines<T: Decodable>(_ url: URL) -> [T] {
-        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return [] }
-        let decoder = JSONDecoder()
-        var lines = data.split(separator: 0x0A, omittingEmptySubsequences: false)
-        if data.last != 0x0A { lines.removeLast() }
-        return lines.compactMap { $0.isEmpty ? nil : try? decoder.decode(T.self, from: Data($0)) }
+    private func mapped(_ url: URL) -> Data? {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe), !data.isEmpty else { return nil }
+        return data
     }
 
-    /// Newlines in `url`, counted a chunk at a time (a day of keystrokes can be large).
-    private func lineCount(_ url: URL) -> Int {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return 0 }
-        defer { try? handle.close() }
-        var count = 0
-        while let chunk = try? handle.read(upToCount: 256 * 1_024), !chunk.isEmpty {
-            count += chunk.reduce(0) { $0 + ($1 == 0x0A ? 1 : 0) }
+    /// The complete, non-empty lines of a JSONL file, without their newlines.
+    static func lines(_ data: Data) -> some Sequence<Data> {
+        sequence(state: data.startIndex) { start -> Data? in
+            while start < data.endIndex {
+                let from = start
+                let end = data.withUnsafeBytes { raw -> Int? in
+                    let base = raw.baseAddress!, offset = from - data.startIndex
+                    return memchr(base + offset, 0x0A, raw.count - offset).map { data.startIndex + (UnsafeRawPointer($0) - base) }
+                }
+                guard let end else { return nil }
+                start = end + 1
+                if end > from { return data[from..<end] }
+            }
+            return nil
         }
-        return count
+    }
+
+    /// Decodes every complete line; a torn last line (no `\n`) or a line that doesn't decode is skipped.
+    func readLines<T: Decodable>(_ url: URL) -> [T] {
+        guard let data = mapped(url) else { return [] }
+        let decoder = JSONDecoder()
+        return Self.lines(data).compactMap { try? decoder.decode(T.self, from: $0) }
+    }
+
+    private func lineCount(_ url: URL) -> Int {
+        mapped(url).map { Self.lines($0).reduce(0) { count, _ in count + 1 } } ?? 0
     }
 
     private func encodeLines<T: Encodable>(_ values: [T]) -> Data? {
@@ -1055,13 +950,6 @@ public final class TrainingStore: @unchecked Sendable {
         #if os(iOS)
         try? fileManager.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: url.path)
         #endif
-    }
-
-    private func excludeFromBackup(_ url: URL) {
-        var url = url
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? url.setResourceValues(values)
     }
 
     private func fileSize(_ url: URL) -> Int64 {

@@ -1,0 +1,188 @@
+import Foundation
+
+/// What an optional cleanup stage (Foundation Models, MLX, opt-in cloud) sees.
+public struct DictationCleanupRequest: Sendable, Equatable {
+    public var text: String
+    public var style: DictationStyle
+    public var appBundleID: String?
+    public var vocabulary: DictationVocabulary
+    /// Non-empty when Select-to-Rewrite Edit Mode is active (never populated from secure fields).
+    public var selectedText: String?
+    public var textBefore: String?
+    public var textAfter: String?
+    public var customMode: DictationCustomMode?
+    public var isSecureTarget: Bool
+
+    public init(
+        text: String,
+        style: DictationStyle,
+        appBundleID: String?,
+        vocabulary: DictationVocabulary,
+        selectedText: String? = nil,
+        textBefore: String? = nil,
+        textAfter: String? = nil,
+        customMode: DictationCustomMode? = nil,
+        isSecureTarget: Bool = false
+    ) {
+        self.text = text
+        self.style = style
+        self.appBundleID = appBundleID
+        self.vocabulary = vocabulary
+        self.selectedText = selectedText
+        self.textBefore = textBefore
+        self.textAfter = textAfter
+        self.customMode = customMode
+        self.isSecureTarget = isSecureTarget
+    }
+}
+
+/// The async cleanup slot between the formatter and insertion.
+public protocol DictationCleanupStage: Sendable {
+    func cleanup(_ request: DictationCleanupRequest) async throws -> String
+}
+
+/// How the cleanup slot went.
+public enum DictationCleanupOutcome: String, Codable, Equatable, Sendable {
+    /// No cleanup stage configured, or this dictation doesn't need one.
+    case skipped
+    case applied
+    /// It missed the deadline; the formatter's text was used.
+    case timedOut
+    /// It threw (offline, refusal, …); the formatter's text was used.
+    case failed
+    /// The chosen on-device model can't run on this iPhone; the formatter's text was used.
+    case unavailable
+}
+
+public struct DictationCleanupResult: Sendable {
+    /// What goes in: the formatter's text unless the cleanup applied.
+    public var text: String
+    public var outcome: DictationCleanupOutcome
+    public var milliseconds = 0
+    /// Why it didn't apply ("deadline", "http_401", "over_trimmed"), for logs and training records; never any
+    /// dictated text.
+    public var reason: String?
+    /// What the stage threw.
+    public var error: (any Error)?
+    /// Whether the on-device model had yet to answer in this process, for the keyboard's log.
+    public var wasCold: Bool?
+}
+
+/// One dictation's cleanup, the same on the Mac, in the keyboard and in the iPhone's warm session: which ones skip
+/// it, the deadline, the guard, then the dictionary's spellings and the style put back. Anything that goes wrong
+/// keeps the formatter's text.
+public struct DictationCleanup: Sendable {
+    public var request: DictationCleanupRequest
+    public var options: DictationFormatter.Options
+    public var projectSymbols: [String]
+    public var isSearchOrURLField: Bool
+    /// Off (tests), a clean one- or two-word reply isn't skipped and `DictationCleanupGuard` isn't asked.
+    public var appliesGuards: Bool
+    public var isCommonWord: (@Sendable (String) -> Bool)?
+
+    /// `request.text` is the formatter's text.
+    public init(
+        _ request: DictationCleanupRequest,
+        options: DictationFormatter.Options = .standard,
+        projectSymbols: [String] = [],
+        isSearchOrURLField: Bool = false,
+        appliesGuards: Bool = true,
+        isCommonWord: (@Sendable (String) -> Bool)? = nil
+    ) {
+        self.request = request
+        self.options = options
+        self.projectSymbols = projectSymbols
+        self.isSearchOrURLField = isSearchOrURLField
+        self.appliesGuards = appliesGuards
+        self.isCommonWord = isCommonWord
+    }
+
+    /// The formatter's text, and why it stays.
+    public func keepingText(
+        _ outcome: DictationCleanupOutcome, _ reason: String?, milliseconds: Int = 0, wasCold: Bool? = nil
+    ) -> DictationCleanupResult {
+        DictationCleanupResult(text: request.text, outcome: outcome, milliseconds: milliseconds, reason: reason, wasCold: wasCold)
+    }
+
+    /// The result when no model should see this text (`DictationCleanupSkipPolicy`), else nil. `run` asks too; ask
+    /// first where a memory or model check would otherwise answer.
+    public var skipped: DictationCleanupResult? {
+        let isRewrite = request.selectedText != nil
+        let skips = appliesGuards
+            ? DictationCleanupSkipPolicy.shouldSkipLLM(
+                text: request.text,
+                style: request.style,
+                isSecure: request.isSecureTarget,
+                isSearchOrURLField: isSearchOrURLField,
+                hasSelectionForEdit: isRewrite
+            )
+            : request.style == .verbatim && !isRewrite
+        guard skips || request.text.allSatisfy(\.isWhitespace) else { return nil }
+        let reason = isSearchOrURLField ? "search_or_url_field" : request.style == .verbatim ? "verbatim" : "short_clean"
+        return keepingText(.skipped, reason)
+    }
+
+    /// Runs `stage`. One that overruns `deadline` is cancelled and never awaited, so a stage that ignores
+    /// cancellation can't hold up the text.
+    public func run(_ stage: any DictationCleanupStage, deadline: Duration) async -> DictationCleanupResult {
+        if let skipped { return skipped }
+        let start = ContinuousClock.now
+        let race = await DictationCleanupDeadlineGate.race(deadline: deadline) { [request] in try await stage.cleanup(request) }
+        let milliseconds = start.duration(to: .now).milliseconds
+        switch race {
+        case .value(.success(let reply)):
+            return checked(reply, milliseconds: milliseconds)
+        case .value(.failure(let error)):
+            var result = keepingText(.failed, CloudTextError.label(for: error), milliseconds: milliseconds)
+            result.error = error
+            return result
+        case .deadline:
+            return keepingText(.timedOut, "deadline", milliseconds: milliseconds)
+        case .hidden:
+            return keepingText(.skipped, "hidden", milliseconds: milliseconds)
+        }
+    }
+
+    /// `reply` with the dictionary's spellings and the style restored, or the formatter's text when the guard
+    /// rejects it. A Select-to-Rewrite goes in as written.
+    public func checked(_ reply: String, milliseconds: Int) -> DictationCleanupResult {
+        let reply = Self.withoutWrappers(reply)
+        guard !reply.isEmpty else { return keepingText(.failed, "empty", milliseconds: milliseconds) }
+        var result = DictationCleanupResult(text: reply, outcome: .applied, milliseconds: milliseconds)
+        guard request.selectedText == nil else { return result }
+        if appliesGuards {
+            let verdict = DictationCleanupGuard.accepts(
+                original: request.text,
+                candidate: reply,
+                style: request.style,
+                glossaryTerms: request.vocabulary.cleanedTerms,
+                isCommonWord: isCommonWord
+            )
+            guard verdict.accepted else {
+                return keepingText(.failed, verdict.reason ?? "rejected", milliseconds: milliseconds)
+            }
+        }
+        // A model may re-case or "correct" dictionary words, or put a full stop back on a casual text.
+        let spelled = request.vocabulary.restoringSpellings(
+            in: reply, options: options, projectSymbols: projectSymbols, isCommonWord: isCommonWord
+        )
+        let styled = DictationFormatter.enforcePostCleanupStyle(
+            spelled, original: request.text, style: request.style, options: options
+        )
+        result.text = styled.isEmpty ? request.text : styled
+        return result
+    }
+
+    /// `reply` without the code fence or the prompt's own tags a model sometimes wraps it in.
+    static func withoutWrappers(_ reply: String) -> String {
+        var text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        if text.hasPrefix("```"), text.hasSuffix("```"), lines.count >= 3 {
+            text = lines.dropFirst().dropLast().joined(separator: "\n")
+        }
+        for tag in ["<transcript>", "</transcript>", "<rewritten>", "</rewritten>"] {
+            text = text.replacingOccurrences(of: tag, with: "")
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

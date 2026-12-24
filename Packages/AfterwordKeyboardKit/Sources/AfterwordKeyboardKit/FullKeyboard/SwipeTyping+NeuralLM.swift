@@ -1,5 +1,4 @@
 import Foundation
-import AfterwordCore
 
 /// Settings › Labs › Smart context autocorrect in Swipe typing: re-ranks a swipe stroke's
 /// `SwipeDecoder` candidates using the already-loaded `TypingLMSnapshot` worked out at the word
@@ -29,15 +28,11 @@ enum SwipeNeuralBlend {
     /// Non-blocking neural LM telemetry captured only while opt-in typing logs record
     /// (`engine.typingLog != nil`). Never alters ranking or the committed word.
     struct Diagnostic: Equatable, Sendable {
-        var snapshotPresent: Bool
         /// True when at least one candidate with single-token odds participated in ranking.
         var scored: Bool
-        var prefetchMS: Double?
         /// Unfiltered `.hextm`-only ordered readings (after rare-name cost), for deriving
         /// `bigram_pick` after `swipeReadings` and `swipeRetries` filtering.
         var bigramReadings: [String]
-        /// Single-token `ln P(word | context)` keyed by lowercased candidate text.
-        var logProbs: [String: Double]
     }
 
     /// Whole-word single-token `ln P(word | context)` guarded by the exact rarity check from
@@ -101,16 +96,7 @@ enum SwipeNeuralBlend {
             .map(\.element)
 
         guard let snapshot, !baseRanked.isEmpty, weight > 0 else {
-            let diagnostic = recordDiagnostic
-                ? Diagnostic(
-                    snapshotPresent: snapshot != nil,
-                    scored: false,
-                    prefetchMS: snapshot?.prefetchMS,
-                    bigramReadings: baseRanked.map(\.text),
-                    logProbs: [:]
-                )
-                : nil
-            return (baseRanked, diagnostic)
+            return (baseRanked, recordDiagnostic ? Diagnostic(scored: false, bigramReadings: baseRanked.map(\.text)) : nil)
         }
 
         let protectTopCustomOwnWord = baseRanked[0].isOwnWord
@@ -118,7 +104,6 @@ enum SwipeNeuralBlend {
         let customFloorCost = baseRanked[0].cost
 
         var scoredAny = false
-        var logProbs: [String: Double] = recordDiagnostic ? Dictionary(minimumCapacity: baseRanked.count) : [:]
         var blended: [SwipeDecoder.Candidate] = []
         blended.reserveCapacity(baseRanked.count)
 
@@ -127,7 +112,6 @@ enum SwipeNeuralBlend {
             let lower = item.text.lowercased()
             if let lp = logProb(of: item.text, model: model, spelling: spelling(lower), in: snapshot) {
                 scoredAny = true
-                if recordDiagnostic { logProbs[lower] = lp }
                 let neuralCost = min(TypingLMBlend.cap, max(0, -lp))
                 let rawDelta = neuralCost - item.lm
                 let clampedDelta = min(maxPenalty, max(-maxBoost, rawDelta))
@@ -149,16 +133,7 @@ enum SwipeNeuralBlend {
             .sorted { $0.element.cost != $1.element.cost ? $0.element.cost < $1.element.cost : $0.offset < $1.offset }
             .map(\.element)
 
-        let diagnostic = recordDiagnostic
-            ? Diagnostic(
-                snapshotPresent: true,
-                scored: scoredAny,
-                prefetchMS: snapshot.prefetchMS,
-                bigramReadings: baseRanked.map(\.text),
-                logProbs: logProbs
-            )
-            : nil
-        return (reranked, diagnostic)
+        return (reranked, recordDiagnostic ? Diagnostic(scored: scoredAny, bigramReadings: baseRanked.map(\.text)) : nil)
     }
 
     /// Builds up to `RetroactiveWordRepair.State.maxCandidates` runner-up geometric candidates

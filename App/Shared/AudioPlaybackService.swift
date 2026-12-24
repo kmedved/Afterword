@@ -1,27 +1,26 @@
 #if !os(watchOS)
 import AfterwordCore
 import AVFAudio
-import Combine
-import Foundation
+import SwiftUI
 
 /// App-scoped audio playback service supporting accurate seeking, transcript-segment tracking,
 /// and safe AVAudioSession coordination on iOS.
 @MainActor
-final class AudioPlaybackService: NSObject, ObservableObject, AVAudioPlayerDelegate {
-    @Published private(set) var loadedRecordingID: UUID?
-    @Published private(set) var isPlaying = false
-    @Published private(set) var currentTimeSeconds: TimeInterval = 0
-    @Published private(set) var durationSeconds: TimeInterval = 0
-    @Published private(set) var playbackRate: Float = 1.0
-    @Published private(set) var lastError: String?
+@Observable
+final class AudioPlaybackService: NSObject, AVAudioPlayerDelegate {
+    private(set) var loadedRecordingID: UUID?
+    private(set) var isPlaying = false
+    /// Moves ten times a second while playing: only small views of their own should read it.
+    private(set) var currentTimeSeconds: TimeInterval = 0
+    private(set) var durationSeconds: TimeInterval = 0
+    private(set) var playbackRate: Float = 1.0
+    private(set) var lastError: String?
 
     private var player: AVAudioPlayer?
     private var loadedURL: URL?
     private var pollTask: Task<Void, Never>?
     private var wasPlayingBeforeInterruption = false
     private let log: AppLog
-    nonisolated(unsafe) private var interruptionObserver: NSObjectProtocol?
-    nonisolated(unsafe) private var routeChangeObserver: NSObjectProtocol?
 
     /// Returns false while another component (e.g. an active recording) owns the shared `AVAudioSession`,
     /// so pausing or stopping playback never deactivates it underneath that component.
@@ -37,25 +36,11 @@ final class AudioPlaybackService: NSObject, ObservableObject, AVAudioPlayerDeleg
         installAudioSessionObservers()
     }
 
-    deinit {
-        pollTask?.cancel()
-        if let interruptionObserver {
-            NotificationCenter.default.removeObserver(interruptionObserver)
-        }
-        if let routeChangeObserver {
-            NotificationCenter.default.removeObserver(routeChangeObserver)
-        }
-    }
-
-    var currentMilliseconds: Int {
-        Int((currentTimeSeconds * 1_000.0).rounded())
-    }
-
     func activeSegmentIndex(in transcript: Transcript?, for recordingID: UUID) -> Int? {
         guard loadedRecordingID == recordingID, let transcript, !transcript.segments.isEmpty else {
             return nil
         }
-        let ms = currentMilliseconds
+        let ms = Int((currentTimeSeconds * 1_000.0).rounded())
         if let exact = transcript.segments.first(where: { ms >= $0.startMs && ms <= $0.endMs }) {
             return exact.index
         }
@@ -237,9 +222,10 @@ final class AudioPlaybackService: NSObject, ObservableObject, AVAudioPlayerDeleg
 
     // MARK: - Audio Session
 
+    /// Never removed: the service lives as long as the app.
     private func installAudioSessionObservers() {
         #if os(iOS)
-        interruptionObserver = NotificationCenter.default.addObserver(
+        _ = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: nil,
             queue: .main
@@ -250,7 +236,7 @@ final class AudioPlaybackService: NSObject, ObservableObject, AVAudioPlayerDeleg
                 self?.handleInterruption(rawType: rawType, rawOptions: rawOptions)
             }
         }
-        routeChangeObserver = NotificationCenter.default.addObserver(
+        _ = NotificationCenter.default.addObserver(
             forName: AVAudioSession.routeChangeNotification,
             object: nil,
             queue: .main
@@ -312,7 +298,7 @@ final class AudioPlaybackService: NSObject, ObservableObject, AVAudioPlayerDeleg
             while !Task.isCancelled {
                 guard let self, let player = self.player, self.isPlaying else { break }
                 self.currentTimeSeconds = self.clampTime(player.currentTime)
-                try? await Task.sleep(for: .milliseconds(50))
+                try? await Task.sleep(for: .milliseconds(100))
             }
         }
     }
@@ -327,6 +313,20 @@ final class AudioPlaybackService: NSObject, ObservableObject, AVAudioPlayerDeleg
         let upper = durationSeconds > 0 ? durationSeconds : (player?.duration ?? 0)
         guard upper > 0 else { return max(0, seconds) }
         return min(max(0, seconds), upper)
+    }
+}
+
+/// Keeps `activeIndex` on the transcript segment being played. An empty view of its own, so the position's ten updates
+/// a second end here instead of redrawing the transcript.
+struct ActiveSegmentTracker: View {
+    let playback: AudioPlaybackService
+    let transcript: Transcript?
+    let recordingID: UUID
+    @Binding var activeIndex: Int?
+
+    var body: some View {
+        let index = playback.activeSegmentIndex(in: transcript, for: recordingID)
+        Color.clear.onChange(of: index, initial: true) { activeIndex = index }
     }
 }
 #endif

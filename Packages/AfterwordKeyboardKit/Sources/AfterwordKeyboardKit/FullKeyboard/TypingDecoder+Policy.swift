@@ -1,5 +1,4 @@
 import Foundation
-import AfterwordCore
 
 extension TypingDecoder {
     /// Geometric centres, not Gaussian means: a learned offset must not turn a precise
@@ -39,7 +38,7 @@ extension TypingDecoder {
         _ margin: Double, typed: String, reading: String, previous: String?, literalLM: Double,
         costs: [[Double]], taps: [CGPoint], keys: Keys
     ) -> Double {
-        guard model.language == "en", typed.count >= 3, reading.count == typed.count,
+        guard typed.count >= 3, reading.count == typed.count,
               let previous, model.hasPair(previous, reading),
               let candidateLM = model.cost(of: reading, after: previous), literalLM - candidateLM >= 3,
               let literal = model.encode(typed), let candidate = model.encode(reading),

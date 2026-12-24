@@ -1,13 +1,12 @@
 #if os(iOS) || os(macOS)
 import Accelerate
-import AVFoundation
 import Foundation
 
 /// Cohere Nano's audio side (adapted from anomalyco/hex's `CohereNanoFrontend`, MIT): reads a
 /// recording as 16 kHz mono, gates silence, splits long audio at quiet points into 35 s windows,
 /// and computes the log-mel features `CohereAsrFeatureExtractor` does, with Accelerate. No network
 /// code and no Core ML compilation, so the keyboard extension runs it too. A recording streams
-/// from its file one window at a time (`AudioReader`, `forEachChunk`), never read whole. Compiled
+/// from its file one window at a time (`Audio16kReader`, `forEachChunk`), never read whole. Compiled
 /// on macOS too so `swift test` covers it; only iOS runs it.
 enum CohereNanoFrontend {
     static let sampleRate: Double = 16_000
@@ -39,125 +38,6 @@ enum CohereNanoFrontend {
         }
         return win
     }()
-
-    /// Reads a recording `AVAudioFile` can open as 16 kHz mono `Float` samples, a block (at most
-    /// about 16,000 samples at 16 kHz or above) at a time, so a long recording is never held whole.
-    final class AudioReader {
-        private static let inputChunkFrames: AVAudioFrameCount = 16_384
-
-        private let file: AVAudioFile
-        private let totalSourceFrames: AVAudioFramePosition
-        private let inputBuffer: AVAudioPCMBuffer
-        /// Nil when the file is already 16 kHz mono `Float32`: its blocks are read as they are.
-        private let converter: AVAudioConverter?
-        private let outputBuffer: AVAudioPCMBuffer?
-        private var reachedEOF = false
-        private var finished = false
-
-        init(url: URL) throws {
-            file = try AVAudioFile(forReading: url)
-            totalSourceFrames = file.length
-            let sourceFormat = file.processingFormat
-            guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: Self.inputChunkFrames) else {
-                throw CohereNanoRunnerError.invalidAudio
-            }
-            self.inputBuffer = inputBuffer
-            if sourceFormat.sampleRate == sampleRate,
-               sourceFormat.channelCount == 1,
-               sourceFormat.commonFormat == .pcmFormatFloat32,
-               !sourceFormat.isInterleaved {
-                converter = nil
-                outputBuffer = nil
-            } else {
-                let ratio = sampleRate / max(sourceFormat.sampleRate, 1)
-                let outputChunkFrames = max(AVAudioFrameCount(4096), AVAudioFrameCount(ceil(Double(Self.inputChunkFrames) * ratio)) + 64)
-                guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false),
-                      let converter = AVAudioConverter(from: sourceFormat, to: targetFormat),
-                      let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outputChunkFrames) else {
-                    throw CohereNanoRunnerError.invalidAudio
-                }
-                self.converter = converter
-                self.outputBuffer = outputBuffer
-            }
-            finished = totalSourceFrames <= 0
-        }
-
-        /// Appends the next block of samples to `samples` and returns how many; 0 at the end.
-        func readBlock(into samples: inout [Float]) throws -> Int {
-            while !finished {
-                let produced = try converter == nil ? readDirect(into: &samples) : readConverted(into: &samples)
-                if produced > 0 { return produced }
-            }
-            return 0
-        }
-
-        private func readDirect(into samples: inout [Float]) throws -> Int {
-            let remaining = totalSourceFrames - file.framePosition
-            guard remaining > 0 else {
-                finished = true
-                return 0
-            }
-            inputBuffer.frameLength = 0
-            try file.read(into: inputBuffer, frameCount: AVAudioFrameCount(min(Int64(Self.inputChunkFrames), remaining)))
-            let count = Int(inputBuffer.frameLength)
-            guard count > 0, let channel = inputBuffer.floatChannelData?[0] else {
-                finished = true
-                return 0
-            }
-            samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: count))
-            return count
-        }
-
-        private func readConverted(into samples: inout [Float]) throws -> Int {
-            guard let converter, let outputBuffer else {
-                finished = true
-                return 0
-            }
-            outputBuffer.frameLength = 0
-            var readError: Error?
-            var convertError: NSError?
-            let status = converter.convert(to: outputBuffer, error: &convertError) { _, outStatus in
-                if self.reachedEOF {
-                    outStatus.pointee = .endOfStream
-                    return nil
-                }
-                let remaining = self.totalSourceFrames - self.file.framePosition
-                if remaining <= 0 {
-                    self.reachedEOF = true
-                    outStatus.pointee = .endOfStream
-                    return nil
-                }
-                do {
-                    self.inputBuffer.frameLength = 0
-                    try self.file.read(into: self.inputBuffer, frameCount: AVAudioFrameCount(min(Int64(Self.inputChunkFrames), remaining)))
-                    if self.inputBuffer.frameLength == 0 {
-                        self.reachedEOF = true
-                        outStatus.pointee = .endOfStream
-                        return nil
-                    }
-                    outStatus.pointee = .haveData
-                    return self.inputBuffer
-                } catch {
-                    readError = error
-                    self.reachedEOF = true
-                    outStatus.pointee = .endOfStream
-                    return nil
-                }
-            }
-            if let readError { throw readError }
-            if let convertError { throw convertError }
-            if status == .error { throw CohereNanoRunnerError.invalidAudio }
-
-            let produced = Int(outputBuffer.frameLength)
-            if produced > 0, let channel = outputBuffer.floatChannelData?[0] {
-                samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: produced))
-            }
-            if status == .endOfStream || (status == .inputRanDry && reachedEOF) {
-                finished = true
-            }
-            return produced
-        }
-    }
 
     static func isSilent(_ samples: ArraySlice<Float>, rmsThreshold: Float = silenceRMSThreshold) -> Bool {
         guard samples.count >= hopLength else { return true }
@@ -232,6 +112,18 @@ enum CohereNanoFrontend {
             try body(window[..<end])
             window.removeSubrange(..<end)
         }
+    }
+
+    /// The chunks of the recording at `url`, streamed from its file.
+    static func forEachChunk(of url: URL, body: (ArraySlice<Float>) throws -> Void) throws {
+        let reader = try Audio16kReader(url)
+        try forEachChunk(read: { window in
+            try autoreleasepool {
+                guard let samples = try reader.next() else { return 0 }
+                window.append(contentsOf: samples)
+                return samples.count
+            }
+        }, body: body)
     }
 
     /// Where the next chunk of `samples` (more than `maxSamples` of them) ends: the middle of the

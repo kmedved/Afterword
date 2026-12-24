@@ -22,21 +22,15 @@ public enum KeyboardCaptureFiles {
 
     /// Keeps `url` from every sweep until `unprotect(_:)` (or `discard(_:)`).
     public static func protect(_ url: URL) {
-        lock.lock()
-        defer { lock.unlock() }
-        protected.insert(key(url))
+        _ = lock.withLock { protected.insert(key(url)) }
     }
 
     public static func unprotect(_ url: URL) {
-        lock.lock()
-        defer { lock.unlock() }
-        protected.remove(key(url))
+        _ = lock.withLock { protected.remove(key(url)) }
     }
 
     public static func isProtected(_ url: URL) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return protected.contains(key(url))
+        lock.withLock { protected.contains(key(url)) }
     }
 
     /// Deletes a capture file that is done with, and stops protecting it.

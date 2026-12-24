@@ -1,21 +1,29 @@
 import Foundation
 
+/// A saved choice that reads a value this build doesn't know (a newer build wrote it) as `whenUnknown`, instead of
+/// failing the whole file.
+public protocol OpenEnded: RawRepresentable, Codable where RawValue == String {
+    static var whenUnknown: Self { get }
+}
+
+extension OpenEnded {
+    public init(from decoder: Decoder) throws {
+        self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .whenUnknown
+    }
+}
+
 /// The app (or file) a recording's audio originally came from. Manifest v3, optional: recordings captured by
 /// Afterword before v3 carry no origin and count as `.afterword`.
 ///
-/// Decoding is tolerant: an unknown future value decodes as `.file` instead of failing the whole manifest, so a
-/// newer hub can add sources without breaking older iPhone or Watch builds.
-public enum RecordingOriginApp: String, Codable, Sendable, CaseIterable, Hashable, Comparable {
+/// A newer hub can add sources without breaking older iPhone or Watch builds: they read `.file`.
+public enum RecordingOriginApp: String, OpenEnded, Sendable, CaseIterable, Hashable, Comparable {
     case afterword
     case justPressRecord
     case voiceMemos
     case macWhisper
     case file
 
-    public init(from decoder: Decoder) throws {
-        let raw = try decoder.singleValueContainer().decode(String.self)
-        self = RecordingOriginApp(rawValue: raw) ?? .file
-    }
+    public static let whenUnknown = file
 
     public var displayName: String {
         switch self {
@@ -56,16 +64,13 @@ public enum RecordingOriginApp: String, Codable, Sendable, CaseIterable, Hashabl
 
 /// The device whose microphone made the original capture, when known (`unknown` for imported files).
 /// Deliberately separate from `SourceDevice`, which older builds decode strictly and must not grow new cases.
-public enum CaptureDevice: String, Codable, Sendable, CaseIterable, Hashable {
+public enum CaptureDevice: String, OpenEnded, Sendable, CaseIterable, Hashable {
     case appleWatch
     case iPhone
     case mac
     case unknown
 
-    public init(from decoder: Decoder) throws {
-        let raw = try decoder.singleValueContainer().decode(String.self)
-        self = CaptureDevice(rawValue: raw) ?? .unknown
-    }
+    public static let whenUnknown = unknown
 
     public init(_ device: SourceDevice) {
         switch device {
@@ -76,12 +81,7 @@ public enum CaptureDevice: String, Codable, Sendable, CaseIterable, Hashable {
     }
 
     public var displayName: String {
-        switch self {
-        case .appleWatch: return "Apple Watch"
-        case .iPhone: return "iPhone"
-        case .mac: return "Mac"
-        case .unknown: return "device unknown"
-        }
+        SourceDevice(rawValue: rawValue)?.displayName ?? "device unknown"
     }
 }
 
@@ -89,11 +89,6 @@ public enum CaptureDevice: String, Codable, Sendable, CaseIterable, Hashable {
 public struct AttributedTitle: Codable, Sendable, Equatable, Hashable, Comparable {
     public let source: RecordingOriginApp
     public let title: String
-
-    public init(source: RecordingOriginApp, title: String) {
-        self.source = source
-        self.title = title
-    }
 
     public static func < (lhs: AttributedTitle, rhs: AttributedTitle) -> Bool {
         if lhs.source != rhs.source { return lhs.source < rhs.source }
@@ -152,8 +147,7 @@ public struct RecordingOrigin: Codable, Sendable, Equatable, Hashable {
     /// grow-only lists are unioned. `merge(a, b)` and `merge(b, a)` differ only when the identities conflict,
     /// which can't happen for one recording ID (identity is written once, at import).
     public static func merge(_ primary: RecordingOrigin?, _ secondary: RecordingOrigin?) -> RecordingOrigin? {
-        guard let primary else { return secondary }
-        guard let secondary else { return primary }
+        guard let primary, let secondary else { return primary ?? secondary }
         return RecordingOrigin(
             app: primary.app,
             via: primary.via ?? secondary.via,
@@ -169,18 +163,7 @@ public struct RecordingOrigin: Codable, Sendable, Equatable, Hashable {
     }
 
     public func adding(alsoIn more: [RecordingOriginApp], alternateTitles moreTitles: [AttributedTitle]) -> RecordingOrigin {
-        RecordingOrigin(
-            app: app,
-            via: via,
-            sourceID: sourceID,
-            originalFilename: originalFilename,
-            originalSHA256: originalSHA256,
-            importBatchID: importBatchID,
-            importedAt: importedAt,
-            captureDevice: captureDevice,
-            alsoIn: (alsoIn ?? []) + more,
-            alternateTitles: (alternateTitles ?? []) + moreTitles
-        )
+        Self.merge(self, RecordingOrigin(app: app, alsoIn: more, alternateTitles: moreTitles))!
     }
 
     /// True for recordings created by a bulk import batch (not single ⌘I / Share Sheet imports).
@@ -190,7 +173,7 @@ public struct RecordingOrigin: Codable, Sendable, Equatable, Hashable {
 }
 
 /// How a recording's original capture time was determined.
-public enum RecordedAtSource: String, Codable, Sendable, CaseIterable, Hashable {
+public enum RecordedAtSource: String, OpenEnded, Sendable, CaseIterable, Hashable {
     /// The MP4/QuickTime `mvhd` creation time (UTC).
     case mvhd
     /// Just Press Record's `YYYY-MM-DD/HH-MM-SS` archive path (device-local time).
@@ -204,32 +187,18 @@ public enum RecordedAtSource: String, Codable, Sendable, CaseIterable, Hashable 
     /// The moment Afterword itself captured the audio.
     case capture
 
-    public init(from decoder: Decoder) throws {
-        let raw = try decoder.singleValueContainer().decode(String.self)
-        self = RecordedAtSource(rawValue: raw) ?? .fileDate
-    }
+    public static let whenUnknown = fileDate
 }
 
-public enum RecordedAtConfidence: String, Codable, Sendable, CaseIterable, Hashable, Comparable {
+public enum RecordedAtConfidence: String, OpenEnded, Sendable, CaseIterable, Hashable, Comparable {
     case low
     case medium
     case high
 
-    public init(from decoder: Decoder) throws {
-        let raw = try decoder.singleValueContainer().decode(String.self)
-        self = RecordedAtConfidence(rawValue: raw) ?? .low
-    }
-
-    private var rank: Int {
-        switch self {
-        case .low: return 0
-        case .medium: return 1
-        case .high: return 2
-        }
-    }
+    public static let whenUnknown = low
 
     public static func < (lhs: RecordedAtConfidence, rhs: RecordedAtConfidence) -> Bool {
-        lhs.rank < rhs.rank
+        (lhs == .low && rhs != .low) || (lhs == .medium && rhs == .high)
     }
 }
 
@@ -273,17 +242,14 @@ public struct RecordedAtEvidence: Codable, Sendable, Equatable, Hashable {
 
 /// Where an imported transcript came from. Imported transcripts live under namespaced engine IDs
 /// (`imported.<source>.<engine>`), so they never satisfy a native engine slot and never block automatic work.
-public enum TranscriptQualityTier: String, Codable, Sendable, CaseIterable, Hashable {
+public enum TranscriptQualityTier: String, OpenEnded, Sendable, CaseIterable, Hashable {
     /// Produced by Afterword's own engines.
     case gold
     /// Produced by another app (MacWhisper, Just Press Record); useful, but not a reference.
     case silver
     case bronze
 
-    public init(from decoder: Decoder) throws {
-        let raw = try decoder.singleValueContainer().decode(String.self)
-        self = TranscriptQualityTier(rawValue: raw) ?? .bronze
-    }
+    public static let whenUnknown = bronze
 }
 
 public struct TranscriptProvenance: Codable, Sendable, Equatable, Hashable {

@@ -79,13 +79,8 @@ final class TypingReplayBenchTests: XCTestCase {
             throw XCTSkip("run scripts/typing-replay.py on the hub: it reads the vault and sets TEST_RUNNER_AFTERWORD_TYPING_REPLAY")
         }
         let episodes = try JSONDecoder().decode(Episodes.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-        let modelScratch = FileManager.default.temporaryDirectory
-            .appendingPathComponent("typing-replay-\(UUID().uuidString)", isDirectory: true)
-        let typingLM = try await Self.typingModel(zip: env["HEX_TYPING_LM_ZIP"], scratch: modelScratch)
-        defer {
-            typingLM?.unload()
-            try? FileManager.default.removeItem(at: modelScratch)
-        }
+        let typingLM = try await typingModel(zip: env["HEX_TYPING_LM_ZIP"])
+        defer { typingLM?.unload() }
 
         var results: [[WordResult]] = []
         var layoutChecks = (matched: 0, total: 0)
@@ -102,15 +97,11 @@ final class TypingReplayBenchTests: XCTestCase {
 
     /// The release's typing model, installed in a scratch folder, when the run asks for it.
     @MainActor
-    static func typingModel(zip: String?, scratch: URL) async throws -> KeyboardNeuralLM? {
+    private func typingModel(zip: String?) async throws -> KeyboardNeuralLM? {
         guard let zip, !zip.isEmpty else { return nil }
-        let root = scratch.appendingPathComponent("models", isDirectory: true)
-        let copy: @Sendable (URL) async throws -> Void = { try FileManager.default.copyItem(at: URL(fileURLWithPath: zip), to: $0) }
-        let target = try await TypingLMInstaller.install(root: root, fetch: copy)
+        let target = try await SmartAutocorrectTests.install(zip: zip, root: try temporaryFolder().appendingPathComponent("models", isDirectory: true))
         let installed = try XCTUnwrap(TypingLMModelStore.installed(in: target, requiresMarker: true))
-        let suite = "TypingReplay-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let model = KeyboardNeuralLM(execution: .immediate, locate: { installed }, shared: nil, local: defaults, requiresNeuralEngine: false)
+        let model = KeyboardNeuralLM(execution: .immediate, locate: { installed }, shared: nil, local: try temporaryDefaults(), requiresNeuralEngine: false)
         model.warmUp()
         XCTAssertEqual(model.status, .ready)
         return model
@@ -125,29 +116,20 @@ final class TypingReplayBenchTests: XCTestCase {
         defer { FullKeyboardView.simulatedFoldableScreen = nil }
         // Nothing learned by an earlier configuration (or run) may carry over: your own words start empty.
         Self.forgetLearnedWords()
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("replay-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: scratch) }
+        let scratch = try temporaryFolder()
 
         let first = episodes.stretches.first?.words.first
-        let buffer = KeyboardTextBuffer()
-        let dictation = KeyboardDictationModel()
-        dictation.hasFullAccess = true
-        let host = AfterwordKeyboardHost(buffer: buffer, model: dictation)
-        // The Duo shows the globe key (the Sandbox host turns it off): space starts where it did.
-        dictation.needsGlobeKey = true
-        // The cover screen held upright, as recorded; the simulator's own screen is narrower.
-        host.keyboard.orientationOverride = .portrait
-        host.prepareForField()
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: first?.viewWidth ?? 452, height: first?.viewHeight ?? 260))
-        host.view.frame = window.bounds
-        window.addSubview(host.view)
-        window.makeKeyAndVisible()
-        host.keyboardDidAppear()
-        host.view.layoutIfNeeded()
-        defer { window.isHidden = true }
+        let mounted = MountedKeyboard(width: first?.viewWidth ?? 452, height: first?.viewHeight ?? 260) { host in
+            // The Duo shows the globe key (the Sandbox host turns it off): space starts where it did.
+            host.model.needsGlobeKey = true
+            // The cover screen held upright, as recorded; the simulator's own screen is narrower.
+            host.keyboard.orientationOverride = .portrait
+        }
+        defer { mounted.close() }
+        let (host, buffer) = (mounted.host, mounted.buffer)
         let keyboard = host.keyboard
         let engine = keyboard.engine
+        engine.autoCapitalizes = true
         // Learn how I type and Adaptive touch as on the phone, starting from nothing and kept in
         // memory (a scratch journal): each configuration learns only from the replay itself.
         engine.journal = TypingJournal(directory: scratch, saveInterval: 3600)
@@ -229,7 +211,7 @@ final class TypingReplayBenchTests: XCTestCase {
     @MainActor
     static func forgetLearnedWords() {
         guard let defaults = KeyboardKitStorage.defaults else { return }
-        for key in defaults.dictionaryRepresentation().keys where key == LearnedWordsStore.defaultsKey || LearnedWordsStore.isScopedKey(key) {
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(LearnedWordsStore.defaultsKey) {
             defaults.removeObject(forKey: key)
         }
     }

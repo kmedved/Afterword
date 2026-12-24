@@ -19,14 +19,20 @@ import Foundation
 ///   flags (`-v`, `-m`) require a known CLI command or preceding flag context (`git commit -m`).
 enum SpokenCodeSymbols {
     private struct Token {
-        var text: String
+        let core: String
+        /// Kept, not computed: every step asks for it several times a word.
+        let lower: String
         var trailingPunctuation: String
-        var leadingPunctuation: String
+        let leadingPunctuation: String
 
-        var core: String { text }
-        var lower: String { text.lowercased() }
+        init(_ core: String, trailingPunctuation: String, leadingPunctuation: String) {
+            self.core = core
+            self.lower = core.lowercased()
+            self.trailingPunctuation = trailingPunctuation
+            self.leadingPunctuation = leadingPunctuation
+        }
 
-        var raw: String { leadingPunctuation + text + trailingPunctuation }
+        var raw: String { leadingPunctuation + core + trailingPunctuation }
     }
 
     private static let leadingMarks: Set<Character> = ["(", "[", "{", "\"", "“", "‘", "'", "`"]
@@ -94,17 +100,25 @@ enum SpokenCodeSymbols {
         "swiftformat", "swiftlint", "claude", "codex", "github", "vscode",
     ]
 
-    /// Common CLI executables after which `"dash <single-letter>"` is a short option flag.
-    private static let knownCLICommands: Set<String> = [
-        "git", "swift", "xcodebuild", "xcrun", "ls", "grep", "rg", "find", "fd", "curl", "ssh", "scp", "rsync",
-        "rm", "cp", "mv", "mkdir", "chmod", "chown", "tar", "zip", "unzip", "gzip", "sed", "awk", "sort", "uniq",
-        "head", "tail", "wc", "cat", "ps", "kill", "lsof", "open", "say", "afconvert", "ffmpeg", "python", "python3",
-        "pytest", "pip", "uv", "node", "npm", "npx", "pnpm", "yarn", "bun", "cargo", "rustc", "go", "docker",
-        "kubectl", "helm", "terraform", "gh", "jq", "make", "cmake", "ninja", "afterword", "claude", "codex",
+    /// CLI executables that are nothing but that, after which even "dash a" is a flag ("ls dash a").
+    private static let knownExecutables: Set<String> = [
+        "git", "xcodebuild", "xcrun", "ls", "grep", "rg", "fd", "ssh", "scp", "rsync", "rm", "cp", "mv", "mkdir", "chmod",
+        "chown", "tar", "unzip", "gzip", "sed", "awk", "uniq", "wc", "ps", "lsof", "afconvert", "ffmpeg", "python3",
+        "pytest", "pip", "uv", "npm", "npx", "pnpm", "rustc", "docker", "kubectl", "gh", "jq", "cmake",
+    ]
+
+    /// Those, and commands and subcommands that are also everyday words ("make", "status"), after which
+    /// `"dash <single-letter>"` is a short option flag, but "dash a" and "dash I" are not.
+    private static let knownCLICommands = knownExecutables.union([
+        "swift", "find", "curl", "zip", "sort", "head", "tail", "cat", "kill", "open", "say", "python", "node", "yarn",
+        "bun", "cargo", "go", "helm", "terraform", "make", "ninja", "afterword", "claude", "codex", "cd",
         // Common git / swift / docker subcommands that precede short flags
         "commit", "checkout", "switch", "branch", "log", "diff", "status", "push", "pull", "fetch", "rebase",
         "merge", "stash", "reset", "add", "test", "build", "run", "exec", "apply", "delete", "get", "describe",
-    ]
+    ])
+
+    /// Folders at the top of the disk: "cat slash etc slash hosts" is "cat /etc/hosts".
+    private static let absoluteRoots: Set<String> = ["usr", "etc", "tmp", "var", "opt", "private", "Applications", "Users", "Library"]
 
     /// Formats spoken code symbols and casing commands line by line (preserving line breaks).
     static func format(_ text: String, language: String?) -> String {
@@ -116,33 +130,30 @@ enum SpokenCodeSymbols {
     }
 
     private static func formatLine(_ line: String) -> String {
-        let rawTokens = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-        guard !rawTokens.isEmpty else { return line }
-        var tokens = rawTokens.map(parseToken)
-
-        tokens = applyingCasingCommands(tokens)
-        tokens = applyingUnderscores(tokens)
-        tokens = applyingFlags(tokens)
-        tokens = applyingDotsAndDotfiles(tokens)
-        tokens = applyingSlashes(tokens)
-
+        var tokens = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(parseToken)
+        guard !tokens.isEmpty else { return line }
+        for step in [casingCommand, underscores, flags, dots, slashes] {
+            var output: [Token] = []
+            var i = 0
+            while i < tokens.count {
+                let (token, next) = step(tokens, i, &output) ?? (tokens[i], i + 1)
+                output.append(token)
+                i = next
+            }
+            tokens = output
+        }
         return tokens.map(\.raw).joined(separator: " ")
     }
 
     // MARK: Tokenization
 
-    private static func parseToken(_ raw: String) -> Token {
-        var chars = Array(raw)
-        var leading = ""
-        while let first = chars.first, leadingMarks.contains(first), chars.count > 1 {
-            leading.append(chars.removeFirst())
-        }
-        var trailing = ""
-        while let last = chars.last, trailingMarks.contains(last), chars.count > 1 {
-            // Keep trailing dot on ellipsis or leading-dot paths; strip normal punctuation.
-            trailing.insert(chars.removeLast(), at: trailing.startIndex)
-        }
-        return Token(text: String(chars), trailingPunctuation: trailing, leadingPunctuation: leading)
+    private static func parseToken(_ raw: Substring) -> Token {
+        var core = raw
+        while core.count > 1, let first = core.first, leadingMarks.contains(first) { core.removeFirst() }
+        let leading = raw.dropLast(core.count)
+        let unmarked = core
+        while core.count > 1, let last = core.last, trailingMarks.contains(last) { core.removeLast() }
+        return Token(String(core), trailingPunctuation: String(unmarked.dropFirst(core.count)), leadingPunctuation: String(leading))
     }
 
     private static func isIdentifierWord(_ text: String) -> Bool {
@@ -160,7 +171,34 @@ enum SpokenCodeSymbols {
         return text.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == "." || $0 == "~") }
     }
 
-    // MARK: 1. Casing commands
+    /// Whether the token at `i` is the bare word `word`, with no mark on either side.
+    private static func isBare(_ word: String, _ tokens: [Token], _ i: Int, mayOpen: Bool = false) -> Bool {
+        i < tokens.count && tokens[i].lower == word && tokens[i].trailingPunctuation.isEmpty
+            && (mayOpen || tokens[i].leadingPunctuation.isEmpty)
+    }
+
+    /// The words of "a dot b dot c" from `start`, and where they end: every word but the first follows one of
+    /// `joiners`, and none has a mark before it, nor after it unless it's the last. `accepts` gets the word's number.
+    private static func chain(
+        _ tokens: [Token], from start: Int, joiners: [String], accepts: (Token, Int) -> Bool
+    ) -> (words: [Token], end: Int)? {
+        guard start < tokens.count, accepts(tokens[start], 0) else { return nil }
+        var words = [tokens[start]]
+        var end = start + 1
+        while words[words.count - 1].trailingPunctuation.isEmpty, end + 1 < tokens.count,
+              joiners.contains(where: { isBare($0, tokens, end) }),
+              tokens[end + 1].leadingPunctuation.isEmpty, accepts(tokens[end + 1], words.count) {
+            words.append(tokens[end + 1])
+            end += 2
+        }
+        return (words, end)
+    }
+
+    private static func joined(_ text: String, opening: Token, closing: Token) -> Token {
+        Token(text, trailingPunctuation: closing.trailingPunctuation, leadingPunctuation: opening.leadingPunctuation)
+    }
+
+    // MARK: Casing commands
 
     private enum CasingKind {
         case camel
@@ -170,44 +208,16 @@ enum SpokenCodeSymbols {
         case kebab
     }
 
-    private static func applyingCasingCommands(_ tokens: [Token]) -> [Token] {
-        var output: [Token] = []
-        var i = 0
-        while i < tokens.count {
-            if let (kind, cmdLen) = matchCasingCommand(tokens, at: i) {
-                let wordsStart = i + cmdLen
-                var wordsEnd = wordsStart
-                var words: [String] = []
-                while wordsEnd < tokens.count && words.count < 6 {
-                    let candidate = tokens[wordsEnd]
-                    guard candidate.leadingPunctuation.isEmpty,
-                          isSimpleAlphaNum(candidate.core),
-                          !casingStopwords.contains(candidate.lower) else {
-                        break
-                    }
-                    words.append(candidate.core)
-                    wordsEnd += 1
-                    if !candidate.trailingPunctuation.isEmpty {
-                        break
-                    }
-                }
-                let minimumWords = (kind == .pascal || kind == .screamingSnake) ? 1 : 2
-                if words.count >= minimumWords {
-                    let joined = joinCased(words, kind: kind)
-                    let lastTok = tokens[wordsEnd - 1]
-                    output.append(Token(
-                        text: joined,
-                        trailingPunctuation: lastTok.trailingPunctuation,
-                        leadingPunctuation: tokens[i].leadingPunctuation
-                    ))
-                    i = wordsEnd
-                    continue
-                }
-            }
-            output.append(tokens[i])
-            i += 1
+    private static func casingCommand(_ tokens: [Token], _ i: Int, _: inout [Token]) -> (Token, Int)? {
+        guard let (kind, length) = matchCasingCommand(tokens, at: i) else { return nil }
+        var words: [Token] = []
+        for token in tokens[(i + length)...].prefix(6) {
+            guard words.last?.trailingPunctuation.isEmpty ?? true, token.leadingPunctuation.isEmpty,
+                  isSimpleAlphaNum(token.core), !casingStopwords.contains(token.lower) else { break }
+            words.append(token)
         }
-        return output
+        guard let last = words.last, words.count >= (kind == .pascal || kind == .screamingSnake ? 1 : 2) else { return nil }
+        return (joined(joinCased(words.map(\.core), kind: kind), opening: tokens[i], closing: last), i + length + words.count)
     }
 
     private static func matchCasingCommand(_ tokens: [Token], at index: Int) -> (CasingKind, Int)? {
@@ -253,143 +263,38 @@ enum SpokenCodeSymbols {
         return first.uppercased() + word.dropFirst().lowercased()
     }
 
-    // MARK: 2. Underscores
+    // MARK: Symbols
 
-    private static func applyingUnderscores(_ tokens: [Token]) -> [Token] {
-        var output: [Token] = []
-        var i = 0
-        while i < tokens.count {
-            // Leading underscore: "leading underscore foo" or "underscore foo" when starting an identifier
-            if tokens[i].lower == "leading", tokens[i].trailingPunctuation.isEmpty,
-               i + 2 < tokens.count,
-               tokens[i + 1].lower == "underscore", tokens[i + 1].trailingPunctuation.isEmpty,
-               tokens[i + 2].leadingPunctuation.isEmpty,
-               isIdentifierWord(tokens[i + 2].core), !dotLeftStopwords.contains(tokens[i + 2].lower) {
-                var joined = "_" + tokens[i + 2].core
-                var trailing = tokens[i + 2].trailingPunctuation
-                var next = i + 3
-                while trailing.isEmpty, next + 1 < tokens.count,
-                      tokens[next].lower == "underscore", tokens[next].trailingPunctuation.isEmpty,
-                      tokens[next + 1].leadingPunctuation.isEmpty, isIdentifierWord(tokens[next + 1].core) {
-                    joined += "_" + tokens[next + 1].core
-                    trailing = tokens[next + 1].trailingPunctuation
-                    next += 2
-                }
-                output.append(Token(text: joined, trailingPunctuation: trailing, leadingPunctuation: tokens[i].leadingPunctuation))
-                i = next
-                continue
-            }
-
-            // Infix underscore chain: "<lhs> underscore <rhs> (underscore <more>)*"
-            if tokens[i].trailingPunctuation.isEmpty,
-               isIdentifierWord(tokens[i].core),
-               !dotLeftStopwords.contains(tokens[i].lower),
-               i + 2 < tokens.count,
-               tokens[i + 1].leadingPunctuation.isEmpty,
-               tokens[i + 1].lower == "underscore",
-               tokens[i + 1].trailingPunctuation.isEmpty,
-               tokens[i + 2].leadingPunctuation.isEmpty,
-               isIdentifierWord(tokens[i + 2].core),
-               !dotLeftStopwords.contains(tokens[i + 2].lower) {
-                var joined = tokens[i].core + "_" + tokens[i + 2].core
-                var trailing = tokens[i + 2].trailingPunctuation
-                var next = i + 3
-                while trailing.isEmpty, next + 1 < tokens.count,
-                      tokens[next].leadingPunctuation.isEmpty,
-                      tokens[next].lower == "underscore",
-                      tokens[next].trailingPunctuation.isEmpty,
-                      tokens[next + 1].leadingPunctuation.isEmpty,
-                      isIdentifierWord(tokens[next + 1].core) {
-                    joined += "_" + tokens[next + 1].core
-                    trailing = tokens[next + 1].trailingPunctuation
-                    next += 2
-                }
-                output.append(Token(text: joined, trailingPunctuation: trailing, leadingPunctuation: tokens[i].leadingPunctuation))
-                i = next
-                continue
-            }
-
-            output.append(tokens[i])
-            i += 1
-        }
-        return output
+    /// "max underscore count" -> max_count, "leading underscore name" -> _name.
+    private static func underscores(_ tokens: [Token], _ i: Int, _: inout [Token]) -> (Token, Int)? {
+        let leads = isBare("leading", tokens, i, mayOpen: true) && isBare("underscore", tokens, i + 1, mayOpen: true)
+        let start = leads ? i + 2 : i
+        guard let (words, end) = chain(tokens, from: start, joiners: ["underscore"], accepts: { token, number in
+            isIdentifierWord(token.core) && (number > (leads ? 0 : 1) || !dotLeftStopwords.contains(token.lower))
+        }), leads ? words[0].leadingPunctuation.isEmpty : words.count > 1 else { return nil }
+        let name = words.map(\.core).joined(separator: "_")
+        return (joined(leads ? "_" + name : name, opening: tokens[i], closing: words[words.count - 1]), end)
     }
 
-    // MARK: 3. CLI Flags
-
-    private static func applyingFlags(_ tokens: [Token]) -> [Token] {
-        var output: [Token] = []
-        var i = 0
-        while i < tokens.count {
-            // Long flags: "dash dash <word>", "dash-dash <word>", "double dash <word>", "double-dash <word>"
-            let longPrefixLen: Int? = {
-                let w0 = tokens[i].lower
-                if (w0 == "dash-dash" || w0 == "double-dash") && tokens[i].trailingPunctuation.isEmpty {
-                    return 1
-                }
-                if (w0 == "dash" || w0 == "double"), tokens[i].trailingPunctuation.isEmpty,
-                   i + 1 < tokens.count,
-                   tokens[i + 1].leadingPunctuation.isEmpty,
-                   tokens[i + 1].lower == "dash",
-                   tokens[i + 1].trailingPunctuation.isEmpty {
-                    return 2
-                }
-                return nil
-            }()
-
-            if let prefixLen = longPrefixLen, i + prefixLen < tokens.count {
-                let target = tokens[i + prefixLen]
-                if target.leadingPunctuation.isEmpty, isValidFlagToken(target.core) {
-                    var flagName = target.core.lowercased()
-                    var trailing = target.trailingPunctuation
-                    var next = i + prefixLen + 1
-                    // Allow hyphenated long flags: "dash dash dry dash run" -> "--dry-run"
-                    while trailing.isEmpty, next + 1 < tokens.count,
-                          tokens[next].leadingPunctuation.isEmpty,
-                          (tokens[next].lower == "dash" || tokens[next].lower == "hyphen"),
-                          tokens[next].trailingPunctuation.isEmpty,
-                          tokens[next + 1].leadingPunctuation.isEmpty,
-                          isValidFlagToken(tokens[next + 1].core) {
-                        flagName += "-" + tokens[next + 1].core.lowercased()
-                        trailing = tokens[next + 1].trailingPunctuation
-                        next += 2
-                    }
-                    // Strip benign ASR comma directly before "--flag" ("run tests, dash dash verbose")
-                    if var prev = output.last, prev.trailingPunctuation == "," {
-                        prev.trailingPunctuation = ""
-                        output[output.count - 1] = prev
-                    }
-                    output.append(Token(
-                        text: "--" + flagName,
-                        trailingPunctuation: trailing,
-                        leadingPunctuation: tokens[i].leadingPunctuation
-                    ))
-                    i = next
-                    continue
-                }
-            }
-
-            // Short flags: "dash <single-letter>" ONLY in CLI context (after known CLI command or another flag)
-            if tokens[i].lower == "dash", tokens[i].trailingPunctuation.isEmpty,
-               i + 1 < tokens.count,
-               tokens[i + 1].leadingPunctuation.isEmpty,
-               tokens[i + 1].core.count == 1,
-               tokens[i + 1].core.first?.isASCII == true,
-               tokens[i + 1].core.first?.isLetter == true,
-               hasCLIContext(preceding: output) {
-                output.append(Token(
-                    text: "-" + tokens[i + 1].core,
-                    trailingPunctuation: tokens[i + 1].trailingPunctuation,
-                    leadingPunctuation: tokens[i].leadingPunctuation
-                ))
-                i += 2
-                continue
-            }
-
-            output.append(tokens[i])
-            i += 1
+    /// "dash dash dry dash run" -> --dry-run; "dash m" -> -m, only after a command or another flag.
+    private static func flags(_ tokens: [Token], _ i: Int, _ output: inout [Token]) -> (Token, Int)? {
+        let long: Int? = if ["dash-dash", "double-dash"].contains(where: { isBare($0, tokens, i, mayOpen: true) }) { 1 }
+            else if ["dash", "double"].contains(where: { isBare($0, tokens, i, mayOpen: true) }), isBare("dash", tokens, i + 1) { 2 }
+            else { nil }
+        if let long, i + long < tokens.count, tokens[i + long].leadingPunctuation.isEmpty,
+           let (words, end) = chain(tokens, from: i + long, joiners: ["dash", "hyphen"], accepts: { token, number in
+               // "dash dash parallel dash dash verbose" is two flags, and "dash dash force dash m" too.
+               isValidFlagToken(token.core) && (number == 0 || (token.lower != "dash" && token.core.count > 1))
+           }) {
+            // A pause the engine heard before the flag ("run tests, dash dash verbose") goes.
+            if output.last?.trailingPunctuation == "," { output[output.count - 1].trailingPunctuation = "" }
+            let name = words.map { $0.core.lowercased() }.joined(separator: "-")
+            return (joined("--" + name, opening: tokens[i], closing: words[words.count - 1]), end)
         }
-        return output
+        guard isBare("dash", tokens, i, mayOpen: true), i + 1 < tokens.count, tokens[i + 1].leadingPunctuation.isEmpty,
+              tokens[i + 1].core.count == 1, isValidFlagToken(tokens[i + 1].core), tokens[i + 1].core != "I",
+              hasCLIContext(preceding: output, commands: tokens[i + 1].lower == "a" ? knownExecutables : knownCLICommands) else { return nil }
+        return (joined("-" + tokens[i + 1].core, opening: tokens[i], closing: tokens[i + 1]), i + 2)
     }
 
     private static func isValidFlagToken(_ word: String) -> Bool {
@@ -397,122 +302,48 @@ enum SpokenCodeSymbols {
         return word.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
     }
 
-    private static func hasCLIContext(preceding output: [Token]) -> Bool {
+    private static func hasCLIContext(preceding output: [Token], commands: Set<String>) -> Bool {
         guard !output.isEmpty else { return false }
         for token in output.suffix(4).reversed() {
             if token.core.hasPrefix("-") && token.core.count >= 2 { return true }
-            if knownCLICommands.contains(token.lower) { return true }
+            if commands.contains(token.lower) { return true }
             if !token.trailingPunctuation.isEmpty && token.trailingPunctuation != "," { break }
         }
         return false
     }
 
-    // MARK: 4. Dotted filenames & dotfiles
-
-    private static func applyingDotsAndDotfiles(_ tokens: [Token]) -> [Token] {
-        var output: [Token] = []
-        var i = 0
-        while i < tokens.count {
-            // Explicit dotfiles: "dot gitignore" -> ".gitignore", "dot env" -> ".env"
-            if tokens[i].lower == "dot", tokens[i].trailingPunctuation.isEmpty,
-               i + 1 < tokens.count,
-               tokens[i + 1].leadingPunctuation.isEmpty,
-               knownDotfiles.contains(tokens[i + 1].lower) {
-                output.append(Token(
-                    text: "." + tokens[i + 1].lower,
-                    trailingPunctuation: tokens[i + 1].trailingPunctuation,
-                    leadingPunctuation: tokens[i].leadingPunctuation
-                ))
-                i += 2
-                continue
-            }
-
-            // Filename/domain with known extension: "<name> dot <ext> (dot <ext>)*"
-            if tokens[i].trailingPunctuation.isEmpty,
-               isPathToken(tokens[i].core),
-               !dotLeftStopwords.contains(tokens[i].lower),
-               i + 2 < tokens.count,
-               tokens[i + 1].leadingPunctuation.isEmpty,
-               tokens[i + 1].lower == "dot",
-               tokens[i + 1].trailingPunctuation.isEmpty,
-               tokens[i + 2].leadingPunctuation.isEmpty,
-               knownExtensions.contains(tokens[i + 2].lower) {
-                var joined = tokens[i].core + "." + tokens[i + 2].lower
-                var trailing = tokens[i + 2].trailingPunctuation
-                var next = i + 3
-                while trailing.isEmpty, next + 1 < tokens.count,
-                      tokens[next].leadingPunctuation.isEmpty,
-                      tokens[next].lower == "dot",
-                      tokens[next].trailingPunctuation.isEmpty,
-                      tokens[next + 1].leadingPunctuation.isEmpty,
-                      knownExtensions.contains(tokens[next + 1].lower) {
-                    joined += "." + tokens[next + 1].lower
-                    trailing = tokens[next + 1].trailingPunctuation
-                    next += 2
-                }
-                output.append(Token(text: joined, trailingPunctuation: trailing, leadingPunctuation: tokens[i].leadingPunctuation))
-                i = next
-                continue
-            }
-
-            output.append(tokens[i])
-            i += 1
+    /// "dot gitignore" -> .gitignore, "main dot swift" -> main.swift.
+    private static func dots(_ tokens: [Token], _ i: Int, _: inout [Token]) -> (Token, Int)? {
+        if isBare("dot", tokens, i, mayOpen: true), i + 1 < tokens.count, tokens[i + 1].leadingPunctuation.isEmpty,
+           knownDotfiles.contains(tokens[i + 1].lower) {
+            return (joined("." + tokens[i + 1].lower, opening: tokens[i], closing: tokens[i + 1]), i + 2)
         }
-        return output
+        guard let (words, end) = chain(tokens, from: i, joiners: ["dot"], accepts: { token, number in
+            number > 0 ? knownExtensions.contains(token.lower) : isPathToken(token.core) && !dotLeftStopwords.contains(token.lower)
+        }), words.count > 1 else { return nil }
+        let name = ([words[0].core] + words.dropFirst().map(\.lower)).joined(separator: ".")
+        return (joined(name, opening: tokens[i], closing: words[words.count - 1]), end)
     }
 
-    // MARK: 5. File paths ("slash")
-
-    private static func applyingSlashes(_ tokens: [Token]) -> [Token] {
-        var output: [Token] = []
-        var i = 0
-        while i < tokens.count {
-            if tokens[i].trailingPunctuation.isEmpty,
-               isPathToken(tokens[i].core),
-               !slashStopwords.contains(tokens[i].lower),
-               i + 2 < tokens.count,
-               tokens[i + 1].leadingPunctuation.isEmpty,
-               tokens[i + 1].lower == "slash",
-               tokens[i + 1].trailingPunctuation.isEmpty,
-               tokens[i + 2].leadingPunctuation.isEmpty,
-               isPathToken(tokens[i + 2].core),
-               !slashStopwords.contains(tokens[i + 2].lower) {
-                var segments = [tokens[i].core, tokens[i + 2].core]
-                var trailing = tokens[i + 2].trailingPunctuation
-                var next = i + 3
-                while trailing.isEmpty, next + 1 < tokens.count,
-                      tokens[next].leadingPunctuation.isEmpty,
-                      tokens[next].lower == "slash",
-                      tokens[next].trailingPunctuation.isEmpty,
-                      tokens[next + 1].leadingPunctuation.isEmpty,
-                      isPathToken(tokens[next + 1].core),
-                      !slashStopwords.contains(tokens[next + 1].lower) {
-                    segments.append(tokens[next + 1].core)
-                    trailing = tokens[next + 1].trailingPunctuation
-                    next += 2
-                }
-
-                let looksLikePath = segments.count >= 3
-                    || knownPathRoots.contains(segments[0].lowercased())
-                    || segments.contains(where: { seg in
-                        seg.contains(".") || seg.contains("_") || seg.contains("-")
-                            || seg.dropFirst().contains(where: \.isUppercase)
-                    })
-
-                if looksLikePath {
-                    output.append(Token(
-                        text: segments.joined(separator: "/"),
-                        trailingPunctuation: trailing,
-                        leadingPunctuation: tokens[i].leadingPunctuation
-                    ))
-                    i = next
-                    continue
-                }
-            }
-
-            output.append(tokens[i])
-            i += 1
+    /// "docs slash decisions" -> docs/decisions, when it looks like a path; "slash etc slash hosts" -> /etc/hosts.
+    private static func slashes(_ tokens: [Token], _ i: Int, _: inout [Token]) -> (Token, Int)? {
+        let isAbsolute = isBare("slash", tokens, i, mayOpen: true) && i + 1 < tokens.count
+            && tokens[i + 1].leadingPunctuation.isEmpty && absoluteRoots.contains(tokens[i + 1].core)
+        guard let (words, end) = chain(tokens, from: isAbsolute ? i + 1 : i, joiners: ["slash"], accepts: { token, _ in
+            isPathToken(token.core) && !slashStopwords.contains(token.lower)
+        }) else { return nil }
+        if isAbsolute, words.count > 1 || words[0].core == "tmp" {
+            return (joined("/" + words.map(\.core).joined(separator: "/"), opening: tokens[i], closing: words[words.count - 1]), end)
         }
-        return output
+        guard words.count > 1 else { return nil }
+        // The path after a command starts at the top of the disk, unless the "command" is a folder ("build").
+        if absoluteRoots.contains(words[1].core), knownCLICommands.contains(words[0].lower), !knownPathRoots.contains(words[0].lower) {
+            return nil
+        }
+        let looksLikePath = words.count > 2 || knownPathRoots.contains(words[0].lower) || words.contains {
+            $0.core.contains(where: { "._-".contains($0) }) || $0.core.dropFirst().contains(where: \.isUppercase)
+        }
+        guard looksLikePath else { return nil }
+        return (joined(words.map(\.core).joined(separator: "/"), opening: tokens[i], closing: words[words.count - 1]), end)
     }
 }

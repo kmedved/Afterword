@@ -1,5 +1,4 @@
 import Foundation
-import AfterwordCore
 
 /// Settings › Labs › Smart context autocorrect's typing model: one multilingual language model
 /// that reads the sentence before the word being typed. Afterword downloads it as one pinned release
@@ -77,15 +76,6 @@ enum TypingLMModelStore {
 
     static var directory: URL {
         overrideDirectory ?? modelsRoot.appendingPathComponent(folderName, isDirectory: true)
-    }
-
-    /// Creates `root`, out of backups (the model downloads again).
-    static func prepareRoot(_ root: URL = modelsRoot) throws {
-        var folder = root
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? folder.setResourceValues(values)
     }
 
     /// A model ready to load: its compiled folder and its tokenizer.

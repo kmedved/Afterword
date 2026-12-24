@@ -6,18 +6,17 @@ import os
 /// Opt-in live transcription while recording on Mac.
 ///
 /// Runs `LiveTranscriptionSession` in parallel with `AudioCaptureService`'s crash-safe ADTS `.aac`
-/// writer (never touching the archive). Supports Metal 4 `Cohere 2.0 (2B)` (`20.0 s` cap),
-/// `Cohere 2.0 Nano` (`15.0 s` cap keeping Core ML inside its fast 5 s / 15 s ANE shapes), and
-/// installed Parakeet ANE models (`20.0 s` cap), while skipping slow 8-bit Core ML 2B fallback for
-/// live `0.3 s` partials. If no fast local live model is installed on disk, stays idle with a
-/// non-blocking status notice and lets normal post-recording transcription run.
+/// writer (never touching the archive), on `Cohere 2.0 (2B)` (`20.0 s` cap), `Cohere 2.0 Nano` (`15.0 s` cap), or
+/// an installed Parakeet model (`20.0 s` cap). If none is installed on disk, stays idle with a non-blocking status
+/// notice and lets normal post-recording transcription run.
 @MainActor
-final class MacLiveRecordingTranscriber: ObservableObject {
-    @Published private(set) var isActive = false
-    @Published private(set) var engineLabel: String?
-    @Published private(set) var committedText: String = ""
-    @Published private(set) var partialText: String = ""
-    @Published private(set) var statusNote: String?
+@Observable
+final class MacLiveRecordingTranscriber {
+    private(set) var isActive = false
+    private(set) var engineLabel: String?
+    private(set) var committedText: String = ""
+    private(set) var partialText: String = ""
+    private(set) var statusNote: String?
 
     private let cohereStore: CohereModelStore
     private let parakeetStore: ParakeetModelStore
@@ -38,10 +37,6 @@ final class MacLiveRecordingTranscriber: ObservableObject {
         self.log = log
     }
 
-    var combinedPreviewText: String {
-        LiveTranscriptionSession.joinSegments(committedSegments + (partialText.isEmpty ? [] : [partialText]))
-    }
-
     /// Starts a live transcription session and returns a non-blocking 16 kHz PCM sink for
     /// `AudioCaptureService.livePCMObserver`, or `nil` if no fast local live model is installed.
     func startIfAvailable(
@@ -53,13 +48,7 @@ final class MacLiveRecordingTranscriber: ObservableObject {
         cancel()
 
         // Pick an installed fast local model without downloading mid-recording.
-        var cohereBackends: [String: CohereRuntimeBackend] = [:]
-        if let twoBBackend = cohereStore.installedBackend(for: CohereModelCatalog.cohere2BID) {
-            cohereBackends[CohereModelCatalog.cohere2BID] = twoBBackend
-        }
-        if let nanoBackend = cohereStore.installedBackend(for: CohereModelCatalog.cohereNanoID) {
-            cohereBackends[CohereModelCatalog.cohereNanoID] = nanoBackend
-        }
+        let cohereInstalled = Set(CohereModelCatalog.presets.map(\.id).filter { cohereStore.isInstalled(variant: $0) })
         let parakeetInstalled = parakeetStore.isInstalledForDictation(variant: parakeetVariant)
 
         guard let selected = MacLiveRecordingModel.select(
@@ -67,21 +56,14 @@ final class MacLiveRecordingTranscriber: ObservableObject {
             preferredCohereVariant: cohereVariant,
             parakeetVariant: parakeetVariant,
             locale: locale,
-            cohereBackends: cohereBackends,
+            cohereInstalled: cohereInstalled,
             parakeetInstalled: parakeetInstalled
         ) else {
-            if cohereBackends[CohereModelCatalog.cohere2BID] == .coreML {
-                statusNote = "Live preview requires Cohere 2.0 (Metal 4), Cohere 2.0 Nano, or a Parakeet model in Settings → Transcription."
-            } else {
-                statusNote = "Download Cohere 2.0, Cohere 2.0 Nano, or a Parakeet model in Settings → Transcription for live preview."
-            }
+            statusNote = "Download Cohere 2.0, Cohere 2.0 Nano, or a Parakeet model in Settings → Transcription for live preview."
             return nil
         }
 
         statusNote = nil
-        committedSegments = []
-        committedText = ""
-        partialText = ""
         activeLocale = locale
         activeEngineID = selected.engineID
         activeModelVariant = selected.modelVariant
@@ -106,30 +88,13 @@ final class MacLiveRecordingTranscriber: ObservableObject {
         case .parakeet(let variant):
             let store = parakeetStore
             decoder = { samples, includeTiming in
-                if includeTiming {
-                    let decoded = try await store.transcribeDictationSamplesWithTimings(
-                        samples,
-                        locale: locale,
-                        variant: variant,
-                        compute: .cpuDecoder
-                    )
-                    let words: [TimedTextPiece] = decoded.tokenTimings.map { tok in
-                        TimedTextPiece(
-                            startMs: Int((tok.startTime * 1_000.0).rounded()),
-                            endMs: Int((tok.endTime * 1_000.0).rounded()),
-                            text: tok.token
-                        )
-                    }
-                    return LiveTranscriptionDecodeResult(text: decoded.text, words: words)
-                } else {
-                    let text = try await store.transcribeDictationSamples(
-                        samples,
-                        locale: locale,
-                        variant: variant,
-                        compute: .cpuDecoder
-                    )
-                    return LiveTranscriptionDecodeResult(text: text, words: [])
-                }
+                let decoded = try await store.transcribeDictationSamplesWithTimings(
+                    samples, locale: locale, variant: variant, compute: .cpuDecoder
+                )
+                return LiveTranscriptionDecodeResult(
+                    text: decoded.text,
+                    words: includeTiming ? ParakeetModelStore.words(from: decoded.tokenTimings) : []
+                )
             }
         }
 
@@ -155,9 +120,9 @@ final class MacLiveRecordingTranscriber: ObservableObject {
         let log = self.log
         let feeder = LiveTranscriptionFeeder(
             priority: .utility,
-            onError: .continue({ error in
+            onError: { error in
                 log.warning("Live recording transcription chunk failed: \(error.localizedDescription)")
-            })
+            }
         ) { samples, emitPartial in
             try await liveSession.append(samples: samples, emitPartial: emitPartial)
         }
@@ -201,12 +166,7 @@ final class MacLiveRecordingTranscriber: ObservableObject {
             log.warning("Live recording transcription finish failed: \(error.localizedDescription)")
         }
 
-        self.session = nil
-        self.isActive = false
-        self.partialText = ""
-        self.activeEngineID = nil
-        self.activeModelVariant = nil
-        self.activeLocale = nil
+        endSession()
         await cohereStore.unloadDictationModel()
         _ = await parakeetStore.unloadDictationModel()
         return transcript
@@ -215,11 +175,15 @@ final class MacLiveRecordingTranscriber: ObservableObject {
     func cancel() {
         feeder?.cancel()
         feeder = nil
-        session = nil
-        isActive = false
+        endSession()
         engineLabel = nil
         committedSegments = []
         committedText = ""
+    }
+
+    private func endSession() {
+        session = nil
+        isActive = false
         partialText = ""
         activeEngineID = nil
         activeModelVariant = nil

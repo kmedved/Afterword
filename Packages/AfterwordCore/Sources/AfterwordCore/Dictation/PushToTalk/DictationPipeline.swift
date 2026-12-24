@@ -1,7 +1,4 @@
 import Foundation
-import Synchronization
-
-// CONTRACT (v2.1 Mac push-to-talk). Owner: Core agent. Public API is frozen; bodies are stubs to implement.
 
 /// Per-app dictation behavior. Code- and prompt-aware behavior lives here as options, never as
 /// new `DictationStyle` cases (the iPhone keyboard persists and cycles those).
@@ -187,101 +184,6 @@ public struct DictationAppProfiles: Codable, Equatable, Sendable {
     }
 }
 
-/// What an optional cleanup stage (Foundation Models, MLX, opt-in cloud) sees.
-public struct DictationCleanupRequest: Sendable, Equatable {
-    public var text: String
-    public var style: DictationStyle
-    public var appBundleID: String?
-    public var vocabulary: DictationVocabulary
-    /// Non-empty when Select-to-Rewrite Edit Mode is active (never populated from secure fields).
-    public var selectedText: String?
-    public var textBefore: String?
-    public var textAfter: String?
-    public var customMode: DictationCustomMode?
-    public var isSecureTarget: Bool
-
-    public init(
-        text: String,
-        style: DictationStyle,
-        appBundleID: String?,
-        vocabulary: DictationVocabulary,
-        selectedText: String? = nil,
-        textBefore: String? = nil,
-        textAfter: String? = nil,
-        customMode: DictationCustomMode? = nil,
-        isSecureTarget: Bool = false
-    ) {
-        self.text = text
-        self.style = style
-        self.appBundleID = appBundleID
-        self.vocabulary = vocabulary
-        self.selectedText = selectedText
-        self.textBefore = textBefore
-        self.textAfter = textAfter
-        self.customMode = customMode
-        self.isSecureTarget = isSecureTarget
-    }
-}
-
-/// The async cleanup slot between the formatter and insertion. A no-op in v2.1.
-public protocol DictationCleanupStage: Sendable {
-    /// Short display name for the HUD ("On-device", "Claude").
-    var displayName: String { get }
-    func cleanup(_ request: DictationCleanupRequest) async throws -> String
-}
-
-/// Keep the local attempt inside the same deadline and output guard as the cloud attempt.
-/// Refusals, field restrictions and cancellation must not start a second cleanup.
-public struct AutomaticCleanupStage: DictationCleanupStage {
-    private let cloud: any DictationCleanupStage
-    private let local: @Sendable () -> (any DictationCleanupStage)?
-
-    public init(cloud: any DictationCleanupStage, local: @escaping @Sendable () -> (any DictationCleanupStage)?) {
-        self.cloud = cloud
-        self.local = local
-    }
-
-    public var displayName: String { cloud.displayName }
-
-    public func cleanup(_ request: DictationCleanupRequest) async throws -> String {
-        do {
-            return try await cloud.cleanup(request)
-        } catch {
-            guard !Task.isCancelled, Self.isUnavailable(error), let stage = local() else { throw error }
-            return try await stage.cleanup(request)
-        }
-    }
-
-    /// Whether the provider can't be used now: no key, a rejected key, no credit or quota left, an outage, or no
-    /// network. A malformed request (400) or a retired model (404) is a fault to fix, so it stays a failure.
-    public static func isUnavailable(_ error: any Error) -> Bool {
-        switch error as? AnthropicCleanupError {
-        case .missingAPIKey: return true
-        case .httpError(let status, _): return [401, 402, 403, 408, 429].contains(status) || (500...599).contains(status)
-        default: break
-        }
-        guard let urlError = error as? URLError else { return false }
-        switch urlError.code {
-        case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed, .internationalRoamingOff,
-             .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .timedOut:
-            return true
-        default:
-            return false
-        }
-    }
-}
-
-/// How the cleanup slot went.
-public enum DictationCleanupOutcome: String, Codable, Equatable, Sendable {
-    /// No cleanup stage configured.
-    case skipped
-    case applied
-    /// It missed the deadline; the formatter's text was used.
-    case timedOut
-    /// It threw (offline, refusal, …); the formatter's text was used.
-    case failed
-}
-
 /// Raw transcript in, text to insert out, in a fixed stage order:
 /// raw → profile (per-app style + options) → `DictationFormatter.format` → cleanup slot
 /// (deadline, falls back to its input) → newline flattening (profile) →
@@ -295,6 +197,9 @@ public enum DictationPipeline {
         public var textAfter: String?
         /// Currently selected text in the target (for Select-to-Rewrite Edit Mode; never from secure fields).
         public var selectedText: String?
+        /// The selection's length in UTF-16 units as the app reports it: of a long one `selectedText` is only the
+        /// beginning, and it's nil when the app wouldn't give the text.
+        public var selectionLength: Int
         public var isSecureTarget: Bool
         public var preferences: MacDictationPreferences
         /// Multi-part identifiers scanned from pinned project folders (separate budget from `vocabulary.maxHints`).
@@ -311,6 +216,7 @@ public enum DictationPipeline {
             textBefore: String?,
             textAfter: String?,
             selectedText: String? = nil,
+            selectionLength: Int = 0,
             isSecureTarget: Bool = false,
             preferences: MacDictationPreferences,
             projectSymbols: [String] = [],
@@ -322,6 +228,7 @@ public enum DictationPipeline {
             self.textBefore = textBefore
             self.textAfter = textAfter
             self.selectedText = selectedText
+            self.selectionLength = selectionLength
             self.isSecureTarget = isSecureTarget
             self.preferences = preferences
             self.projectSymbols = projectSymbols
@@ -339,8 +246,13 @@ public enum DictationPipeline {
         /// Joined to the surrounding text; what gets inserted. Empty means nothing to insert.
         public var insertionText: String
         public var cleanup: DictationCleanupOutcome
+        /// Why cleanup `failed` ("http_401", "over_trimmed", "timeout"); never any dictated text.
+        public var cleanupReason: String?
         public var formatMs: Int
         public var cleanupMs: Int
+        /// A Select-to-Rewrite that gave no text: nothing goes in, so the spoken instruction never
+        /// overwrites the selection.
+        public var selectionRewriteFailed: Bool
 
         public init(
             style: DictationStyle,
@@ -348,17 +260,35 @@ public enum DictationPipeline {
             cleanedText: String,
             insertionText: String,
             cleanup: DictationCleanupOutcome,
+            cleanupReason: String? = nil,
             formatMs: Int,
-            cleanupMs: Int
+            cleanupMs: Int,
+            selectionRewriteFailed: Bool = false
         ) {
             self.style = style
             self.formattedText = formattedText
             self.cleanedText = cleanedText
             self.insertionText = insertionText
             self.cleanup = cleanup
+            self.cleanupReason = cleanupReason
             self.formatMs = formatMs
             self.cleanupMs = cleanupMs
+            self.selectionRewriteFailed = selectionRewriteFailed
         }
+    }
+
+    /// The longest selection Select-to-Rewrite takes, in UTF-16 units.
+    public static let maxSelectionLength = 4_000
+
+    /// Measured as selected, not trimmed: of a longer selection only the beginning may have been read, or nothing.
+    private static func isTooLong(_ selected: String?, length: Int) -> Bool {
+        max(length, selected?.utf16.count ?? 0) > maxSelectionLength
+    }
+
+    /// Whether a selection is one to rewrite, or to refuse because it's too long. The dictation replaces any
+    /// other (none, or only spaces) as it would without Edit Mode.
+    public static func isSelectionToRewrite(_ selected: String?, length: Int) -> Bool {
+        isTooLong(selected, length: length) || selected?.contains { !$0.isWhitespace } == true
     }
 
     /// Runs every stage. `cleanup` nil skips the slot. A cleanup stage that throws or misses
@@ -371,7 +301,8 @@ public enum DictationPipeline {
     ///   block insertion. Cancelling the caller's task counts as `failed`. Verbatim style skips
     ///   cleanup completely unless Select-to-Rewrite Edit Mode is active on selected text.
     /// - Select-to-Rewrite Edit Mode runs only when `editModeEnabled`, the target isn't secure, and
-    ///   the target's profile doesn't flatten newlines (never in a terminal).
+    ///   the target's profile doesn't flatten newlines (never in a terminal). One that can't run,
+    ///   fails or is too long (`maxSelectionLength`) inserts nothing (`selectionRewriteFailed`).
     /// - Applied cleanup output (outside Edit Mode) gets the personal dictionary's spellings and
     ///   sound-alike spellings restored again, so an LLM can't undo them.
     /// - Flattening turns every whitespace run that holds a line break into one space and
@@ -383,12 +314,11 @@ public enum DictationPipeline {
         cleanup: (any DictationCleanupStage)? = nil,
         cleanupDeadline: Duration = .milliseconds(1_500)
     ) async -> Output {
-        let clock = ContinuousClock()
         let preferences = input.preferences
         let resolved = preferences.resolvedProfile(forBundleID: input.appBundleID)
         let style = resolved.style
 
-        let formatStart = clock.now
+        let formatStart = ContinuousClock.now
         let formatted = DictationFormatter.format(
             input.rawText,
             style: style,
@@ -397,35 +327,16 @@ public enum DictationPipeline {
             projectSymbols: input.projectSymbols,
             isCommonWord: input.isWord
         )
-        let formatMs = milliseconds(formatStart.duration(to: clock.now))
+        let formatMs = formatStart.duration(to: .now).milliseconds
 
-        var cleaned = formatted
-        var outcome = DictationCleanupOutcome.skipped
-        var cleanupMs = 0
-        let activeCustomMode = preferences.activeCustomMode
         // Select-to-Rewrite needs the user's opt-in, a non-secure field, and a target that isn't a
         // terminal (`flattensNewlines`): highlighted scrollback must never become an LLM rewrite.
-        let effectiveSelectedText: String? = {
-            guard preferences.editModeApplies(forBundleID: input.appBundleID, isSecureTarget: input.isSecureTarget),
-                  let trimmed = input.selectedText?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !trimmed.isEmpty else { return nil }
-            return trimmed
-        }()
-        // Verbatim style must never be altered by an LLM cleanup stage (Select-to-Rewrite Edit Mode
-        // still runs when the user explicitly selected text to transform). Production callers also
-        // apply `DictationCleanupSkipPolicy` so trivial 1-2 word replies skip LLM latency cleanly.
-        let skippedByPolicy = input.applyCleanupGuards
-            && DictationCleanupSkipPolicy.shouldSkipLLM(
-                text: formatted,
-                style: style,
-                isSecure: input.isSecureTarget,
-                hasSelectionForEdit: effectiveSelectedText != nil
-            )
-        let shouldRunCleanup = !isBlank(formatted)
-            && !skippedByPolicy
-            && (style != .verbatim || effectiveSelectedText != nil)
-        if let cleanup, shouldRunCleanup {
-            let request = DictationCleanupRequest(
+        let rewrites = preferences.editModeApplies(forBundleID: input.appBundleID, isSecureTarget: input.isSecureTarget)
+            && isSelectionToRewrite(input.selectedText, length: input.selectionLength)
+        let isTooLong = rewrites && isTooLong(input.selectedText, length: input.selectionLength)
+        let effectiveSelectedText = rewrites ? (input.selectedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        let slot = DictationCleanup(
+            DictationCleanupRequest(
                 text: formatted,
                 style: style,
                 appBundleID: input.appBundleID,
@@ -433,61 +344,36 @@ public enum DictationPipeline {
                 selectedText: effectiveSelectedText,
                 textBefore: input.isSecureTarget ? nil : input.textBefore,
                 textAfter: input.isSecureTarget ? nil : input.textAfter,
-                customMode: activeCustomMode,
+                customMode: preferences.activeCustomMode,
                 isSecureTarget: input.isSecureTarget
-            )
-            let cleanupStart = clock.now
-            let race = await runCleanup(cleanup, request: request, deadline: cleanupDeadline)
-            cleanupMs = milliseconds(cleanupStart.duration(to: clock.now))
-            switch race {
-            case let .finished(.success(text)):
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty {
-                    outcome = .failed
-                } else if effectiveSelectedText == nil, style != .verbatim {
-                    if input.applyCleanupGuards,
-                       !DictationCleanupGuard.accepts(
-                           original: formatted,
-                           candidate: trimmed,
-                           style: style,
-                           glossaryTerms: preferences.vocabulary.cleanedTerms,
-                           isCommonWord: input.isWord
-                       ).accepted {
-                        outcome = .failed
-                    } else {
-                        // An LLM may re-case or "correct" dictionary words, or tack a final period
-                        // onto a `.casual` / `endsWithPeriod == false` utterance; restore both.
-                        let restored = restoringDictionarySpellings(in: trimmed, input: input, options: resolved.options)
-                        cleaned = DictationFormatter.enforcePostCleanupStyle(
-                            restored,
-                            original: formatted,
-                            style: style,
-                            options: resolved.options
-                        )
-                        outcome = .applied
-                    }
-                } else {
-                    cleaned = trimmed
-                    outcome = .applied
-                }
-            case .finished(.failure), .cancelled:
-                outcome = .failed
-            case .timedOut:
-                outcome = .timedOut
-            }
+            ),
+            options: resolved.options,
+            projectSymbols: input.projectSymbols,
+            appliesGuards: input.applyCleanupGuards,
+            isCommonWord: input.isWord
+        )
+        var cleaned = slot.keepingText(.skipped, nil)
+        if let cleanup, !isTooLong {
+            cleaned = await slot.run(cleanup, deadline: cleanupDeadline)
+            if cleaned.outcome != .failed { cleaned.reason = nil }
+            if cleaned.outcome == .timedOut, Task.isCancelled { cleaned.outcome = .failed }
         }
 
-        var text = resolved.flattensNewlines ? flatteningNewlines(cleaned) : cleaned
+        var text = resolved.flattensNewlines ? flatteningNewlines(cleaned.text) : cleaned.text
         while let last = text.last, last.isWhitespace || last.isNewline {
             text.removeLast()
         }
         let protectedTerms = preferences.vocabulary.cleanedTerms + input.projectSymbols
+        let selectionRewriteFailed = effectiveSelectedText != nil && cleaned.outcome != .applied && !isBlank(formatted)
         let insertion: String
-        if text.isEmpty {
+        if text.isEmpty || selectionRewriteFailed {
             insertion = ""
-        } else if effectiveSelectedText != nil && outcome == .applied {
-            // Select-to-Rewrite replaces the exact selected range directly without extra join spaces.
-            insertion = text
+        } else if effectiveSelectedText != nil, let selected = input.selectedText {
+            // Select-to-Rewrite replaces the exact selected range directly without extra join spaces, and keeps
+            // the spaces and line breaks at its ends (a triple-click selects the paragraph's own).
+            let before = selected.prefix { $0.isWhitespace }
+            let after = String(selected.reversed().prefix { $0.isWhitespace }.reversed())
+            insertion = before + text + after
         } else {
             insertion = DictationFormatter.insertionText(
                 for: text,
@@ -501,36 +387,13 @@ public enum DictationPipeline {
         return Output(
             style: style,
             formattedText: formatted,
-            cleanedText: cleaned,
+            cleanedText: cleaned.text,
             insertionText: insertion,
-            cleanup: outcome,
+            cleanup: cleaned.outcome,
+            cleanupReason: cleaned.reason,
             formatMs: formatMs,
-            cleanupMs: cleanupMs
-        )
-    }
-
-    /// `text` with the personal dictionary's exact spellings, project symbols, and sound-alike
-    /// spellings restored, exactly as the formatter's last two stages apply them. Used on cleanup
-    /// output so Foundation Models / Claude can never silently undo a dictionary spelling.
-    static func restoringDictionarySpellings(
-        in text: String,
-        input: Input,
-        options: DictationFormatter.Options
-    ) -> String {
-        let vocabulary = input.preferences.vocabulary
-        let spelled = vocabulary.restoringTermSpellings(
-            in: text,
-            preserveLowercase: options.preserveLowercaseTerms,
-            extraTerms: input.projectSymbols,
-            joinSpokenIdentifiers: options.codeSymbols,
-            isCommonWord: input.isWord
-        )
-        return SoundAlikeSpelling.apply(
-            vocabulary.cleanedTerms + input.projectSymbols,
-            to: spelled,
-            language: options.language,
-            allowDistinctiveLowercaseTerms: options.preserveLowercaseTerms,
-            isCommonWord: input.isWord
+            cleanupMs: cleaned.milliseconds,
+            selectionRewriteFailed: selectionRewriteFailed
         )
     }
 
@@ -566,105 +429,5 @@ public enum DictationPipeline {
 
     private static func isBlank(_ text: String) -> Bool {
         text.allSatisfy { $0.isWhitespace || $0.isNewline }
-    }
-
-    private static func milliseconds(_ duration: Duration) -> Int {
-        let components = duration.components
-        let ms = Double(components.seconds) * 1_000 + Double(components.attoseconds) / 1e15
-        return max(0, Int(ms.rounded()))
-    }
-
-    // MARK: Cleanup race
-
-    enum CleanupRace: Sendable {
-        case finished(Result<String, any Error>)
-        case timedOut
-        case cancelled
-    }
-
-    /// Runs `stage` against `deadline` without ever waiting on a stage that overruns it.
-    static func runCleanup(
-        _ stage: any DictationCleanupStage,
-        request: DictationCleanupRequest,
-        deadline: Duration
-    ) async -> CleanupRace {
-        if Task.isCancelled { return .cancelled }
-        let race = CleanupRaceBox()
-        let result = await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<CleanupRace, Never>) in
-                guard race.install(continuation) else { return }
-                let work = Task {
-                    let result: Result<String, any Error>
-                    do {
-                        result = .success(try await stage.cleanup(request))
-                    } catch {
-                        result = .failure(error)
-                    }
-                    race.deliver(.finished(result))
-                }
-                let timer = Task {
-                    try? await Task.sleep(for: deadline)
-                    race.deliver(.timedOut)
-                }
-                race.track([work, timer])
-            }
-        } onCancel: {
-            race.deliver(.cancelled)
-        }
-        race.cancelTasks()
-        return result
-    }
-}
-
-/// The first of the cleanup, the deadline, or cancellation wins; the rest are ignored.
-private final class CleanupRaceBox: Sendable {
-    private struct State {
-        var continuation: CheckedContinuation<DictationPipeline.CleanupRace, Never>?
-        var result: DictationPipeline.CleanupRace?
-        var tasks: [Task<Void, Never>] = []
-        var tasksCancelled = false
-    }
-
-    private let state = Mutex(State())
-
-    /// Stores the continuation, or resumes it at once if the race is already decided (returns false).
-    func install(_ continuation: CheckedContinuation<DictationPipeline.CleanupRace, Never>) -> Bool {
-        let decided: DictationPipeline.CleanupRace? = state.withLock { state in
-            if let result = state.result { return result }
-            state.continuation = continuation
-            return nil
-        }
-        if let decided {
-            continuation.resume(returning: decided)
-            return false
-        }
-        return true
-    }
-
-    func deliver(_ outcome: DictationPipeline.CleanupRace) {
-        let continuation: CheckedContinuation<DictationPipeline.CleanupRace, Never>? = state.withLock { state in
-            guard state.result == nil else { return nil }
-            state.result = outcome
-            defer { state.continuation = nil }
-            return state.continuation
-        }
-        continuation?.resume(returning: outcome)
-    }
-
-    func track(_ tasks: [Task<Void, Never>]) {
-        let cancelNow = state.withLock { state in
-            state.tasks += tasks
-            return state.tasksCancelled
-        }
-        if cancelNow { tasks.forEach { $0.cancel() } }
-    }
-
-    func cancelTasks() {
-        let tasks = state.withLock { state in
-            state.tasksCancelled = true
-            defer { state.tasks = [] }
-            return state.tasks
-        }
-        tasks.forEach { $0.cancel() }
     }
 }

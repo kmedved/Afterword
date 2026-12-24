@@ -67,8 +67,6 @@ public enum TrainingNightly {
         public var notes: [String] = []
         /// What went wrong badly enough that the run didn't do its job (a report it couldn't write).
         public var errors: [String] = []
-
-        public init() {}
     }
 
     /// Transcribes one clip with one engine (`cohere-2b`, `parakeet`) and returns its text.

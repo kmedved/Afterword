@@ -1,14 +1,13 @@
 import UIKit
-import AfterwordCore
 
-/// Settings › Labs › Smart context autocorrect in the keys (off by default): a neural typing
+/// Smart context autocorrect in the keys: a neural typing
 /// model reads the line before the word being typed (`TypingLMScoring`; in the keyboard,
 /// `KeyboardNeuralLM`). The keys do two things with it, and without one type exactly as before.
 ///
 /// - At every word boundary they hand it the text before the cursor (`syncTypingLM`), so the
 ///   next word's odds are ready before its first letter: at once after their own edit (a
 ///   space, a mark, a picked suggestion, a correction), and once the cursor has rested 40 ms
-///   after the host moved it or the field or language changed. The decoder then reads those
+///   after the host moved it or the field changed. The decoder then reads those
 ///   odds for the word's candidates (`TypingDecoder+NeuralLM`). Nothing is handed over in a
 ///   field Learn how I type may not read either (a password, code, card, address or secure
 ///   field, or one that turns autocorrection off), and whatever was held is dropped there.
@@ -61,8 +60,8 @@ extension FullKeyboardEngine {
         static let debounce: TimeInterval = 0.04
     }
 
-    /// Whether the model may read this field: a text field that takes autocorrect, with a
-    /// typing model for its language to offer the words. Never a secure field, nor one Learn
+    /// Whether the model may read this field: a text field that takes autocorrect, with the
+    /// typing model to offer the words. Never a secure field, nor one Learn
     /// how I type keeps out of (`TypingJournal.allows`).
     var allowsTypingLM: Bool {
         autocorrect.isEnabled && target.isSecureTextEntry != true
@@ -159,10 +158,9 @@ extension FullKeyboardEngine {
         // The first word of a text or a line stays with the typing model, as it does going forward.
         guard autocorrect.typingLM != nil, autocorrect.typingLMReadsField, finished.text.count >= 2,
               !TypingLMContext.key(String(finished.before.dropLast(finished.text.count + 1))).isEmpty,
-              let model = autocorrect.decoder?.model ?? autocorrect.contextModel,
-              model.language == autocorrect.language.rawValue else { return }
+              let model = autocorrect.decoder?.model ?? autocorrect.contextModel else { return }
         let activeWeight = finished.swipeLmWeight
-            ?? (autocorrect.decoder?.parameters ?? TypingDecoder.Parameters.tuned(for: model.language)).lmWeight
+            ?? (autocorrect.decoder?.parameters ?? TypingDecoder.Parameters()).lmWeight
         let perNat = 1 / max(0.01, activeWeight)
         var candidates: [NeuralRepairRequest.Candidate] = []
         func add(_ raw: String, touch: Double, margin: Double) {
@@ -193,8 +191,6 @@ extension FullKeyboardEngine {
         guard !candidates.isEmpty,
               model.index(of: finished.text.lowercased()) != nil || autocorrect.knowsAsTyped(finished.text),
               model.index(of: next.lowercased()) != nil || autocorrect.knowsAsTyped(next) else { return }
-        if let partner = autocorrect.workingPartner, partner.knowsAsTyped(finished.text),
-           autocorrect.languageLean(partner, before: finished.before + next) > 0 { return }
         neuralTyping.staged = NeuralRepairRequest(finished: finished, word: next, ending: ending, candidates: candidates)
     }
 
@@ -205,7 +201,7 @@ extension FullKeyboardEngine {
         let finished = request.finished
         guard let model = autocorrect.typingLM, autocorrect.typingLMReadsField,
               retroactiveRepair.selectionEpoch == finished.selectionEpoch,
-              typingContext == finished.before + request.word + request.ending else { return }
+              follows(finished, token: request.word + request.ending, in: typingContext ?? "") else { return }
         let left = String(finished.before.dropLast(finished.text.count + 1))
         let started = typingLog != nil ? DispatchTime.now().uptimeNanoseconds : 0
         model.scoreClause(
@@ -217,12 +213,6 @@ extension FullKeyboardEngine {
                 : nil
             self.applyNeuralRepair(request, to: choice.text, lmDelta: choice.delta, lmMS: elapsedMS)
         }
-    }
-
-    /// The candidate the model prefers to the word as typed by its margin, the taps' count
-    /// against it taken off; nil to leave the word.
-    static func neuralChoice(_ request: NeuralRepairRequest, scores: [String: Double]) -> String? {
-        neuralChoiceDetail(request, scores: scores)?.text
     }
 
     /// Chosen candidate plus raw neural clause `Δ log P` (`ln P(chosen) - ln P(typed)` in nats).
@@ -246,7 +236,7 @@ extension FullKeyboardEngine {
         let finished = request.finished
         let word = request.word, ending = request.ending
         let before = finished.before + word
-        guard autocorrect.typingLMReadsField, typingContext == before + ending,
+        guard autocorrect.typingLMReadsField, follows(finished, token: word + ending, in: typingContext ?? ""),
               !retroactiveRepair.isSuppressed(wrong: finished.text, right: replacement),
               let verified = canRewriteFinishedWord(finished, plainToken: word, ending: ending, before: before, committed: ending),
               let raw = target.documentContextBeforeInput else { return }
@@ -275,15 +265,13 @@ extension FullKeyboardEngine {
         }
         replaceRetroactiveSpan(
             from: verified.oldRawSpan + raw.suffix(ending.count), to: renderedCorrectedFull,
-            plainInserted: correctedPlain + ending, prefixPlain: prefixPlain,
+            prefixPlain: prefixPlain,
             prefixCap: min(finished.text.count, replacement.count)
         )
-        let language = autocorrect.language
-        autocorrect.lastRevisionLanguage = language
-        learning?.record(.autocorrected, typed: finished.text, final: replacement, language: language.rawValue)
+        learning?.record(.autocorrected, typed: finished.text, final: replacement)
         recordCorrection(
-            original: finished.text + " " + (own?.original ?? word), corrected: correctedPlain, ending: ending,
-            changes: [.init(from: finished.text, to: replacement, language: language, isRetroactiveRevision: true)] + (own?.changes ?? [])
+            original: finished.text + " " + (own?.original ?? word), corrected: correctedPlain,
+            changes: [.init(from: finished.text, to: replacement, isRetroactiveRevision: true)] + (own?.changes ?? [])
         )
         let expectedBefore = prefixPlain + SmartPunctuation.plain(renderedCorrectedFull)
         let shouldHoldSpace = ending.isEmpty && textAfterSeparates
@@ -293,14 +281,14 @@ extension FullKeyboardEngine {
             swipedWord = swiped
         }
         retroactiveRepair.liveUndo = RetroactiveWordRepair.UndoUnit(
-            wrong: finished.text, right: replacement, next: word,
+            wrong: finished.text, right: replacement,
             restoredPlain: original, correctedPlain: correctedPlain, ending: ending,
             renderedCorrectedFull: renderedCorrectedFull, renderedRestoredFull: renderedRestoredFull,
             prefixPlain: prefixPlain,
             expectedBefore: expectedBefore,
             restoredExpectedBefore: prefixPlain + SmartPunctuation.plain(renderedRestoredFull),
-            charBeforeSpan: verified.charBeforeSpan, after: target.documentContextAfterInput,
-            document: target.documentIdentifier, holdsSpace: shouldHoldSpace, language: language
+            after: target.documentContextAfterInput,
+            document: target.documentIdentifier, holdsSpace: shouldHoldSpace
         )
         // The word just finished is read again from the text as it stands, so the next word
         // may still revise it.

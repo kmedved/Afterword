@@ -39,7 +39,6 @@ extension KeyboardTextBuffer: KeyboardTextTarget {
     var autocorrectionType: UITextAutocorrectionType? { .default }
     var keyboardType: UIKeyboardType? { .default }
     var returnKeyType: UIReturnKeyType? { .default }
-    var keyboardAppearance: UIKeyboardAppearance? { .default }
     var smartQuotesType: UITextSmartQuotesType? { .default }
     var smartDashesType: UITextSmartDashesType? { .default }
 

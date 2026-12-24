@@ -3,16 +3,16 @@ import Compression
 import Darwin
 #endif
 import Foundation
+import Synchronization
 import Testing
 @testable import AfterwordCore
 
 private let now = Date(timeIntervalSince1970: 1_765_560_000) // 2025-12-12T17:20:00Z
 
-private func phoneStore() -> (TrainingStore, URL) {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent("TrainingHubUpload-\(UUID().uuidString)", isDirectory: true)
+private func phoneStore(at root: URL) -> TrainingStore {
     let store = TrainingStore(root: root)
     store.updateDevice(creating: TrainingDeviceInfo(platform: "ios", name: "iPhone"), { $0.enrolled = true }, now: now)
-    return (store, root)
+    return store
 }
 
 private func wav(in root: URL) throws -> URL {
@@ -33,10 +33,12 @@ private func files(in folder: URL) -> [String] {
 
 @Suite("Training Capture: sending to the hub over the tailnet (DEC-44)")
 struct TrainingHubUploadTests {
+    private let folder = TemporaryFolder()
+    private var root: URL { folder.url.appendingPathComponent("Training", isDirectory: true) }
+
     @Test("An upload sends only days changed since the last accepted snapshot, and every day still holding audio")
     func incrementalSnapshot() throws {
-        let (store, root) = phoneStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = phoneStore(at: root)
         let old = now.timeIntervalSince1970 - 3 * 86_400
         let recent = now.timeIntervalSince1970 - 60
         let oldRecord = try #require(store.appendDictation(record(at: old), audio: nil))
@@ -48,22 +50,19 @@ struct TrainingHubUploadTests {
                                               ofItemAtPath: root.appendingPathComponent("\(oldDay)/dictations.jsonl").path)
 
         let incremental = root.deletingLastPathComponent().appendingPathComponent("snap-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: incremental) }
         #expect(store.exportSnapshot(to: incremental, changedSince: cutoff.timeIntervalSince1970))
         #expect(files(in: incremental).contains("\(recentDay)/audio"))
         #expect(!files(in: incremental).contains(oldDay))
         #expect(files(in: incremental).contains(TrainingStore.deviceFileName))
 
         let full = root.deletingLastPathComponent().appendingPathComponent("snap-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: full) }
         #expect(store.exportSnapshot(to: full))
         #expect(files(in: full).contains("\(oldDay)/dictations.jsonl"))
     }
 
     @Test("A Warm Session clip waits staged, then is kept with what the keyboard knows, or dropped")
     func warmStaging() throws {
-        let (store, root) = phoneStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = phoneStore(at: root)
         let job = UUID().uuidString
         let clip = try wav(in: root)
         #expect(store.stageWarmDictation(record(at: now.timeIntervalSince1970, source: .iosWarmSession), audio: clip, jobID: job))
@@ -77,6 +76,12 @@ struct TrainingHubUploadTests {
         let dropped = UUID().uuidString
         #expect(store.stageWarmDictation(record(at: now.timeIntervalSince1970, source: .iosWarmSession), audio: try wav(in: root), jobID: dropped))
         store.discardStagedWarm(jobID: dropped)
+        #expect(files(in: root.appendingPathComponent(".warm")).isEmpty)
+
+        // The text couldn't be given to the keyboard: nothing is staged and the clip stays the caller's.
+        let refused = try wav(in: root)
+        #expect(!store.stageWarmDictation(record(at: now.timeIntervalSince1970, source: .iosWarmSession), audio: refused, jobID: job, once: { false }))
+        #expect(FileManager.default.fileExists(atPath: refused.path))
         #expect(files(in: root.appendingPathComponent(".warm")).isEmpty)
 
         // Paused: nothing is staged and the clip stays the caller's.
@@ -94,10 +99,27 @@ struct TrainingHubUploadTests {
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".upload").path))
     }
 
+    @Test("A keyboard that has the text before its clip is staged waits for the clip")
+    func warmStagingRace() async throws {
+        let store = phoneStore(at: root)
+        let job = UUID().uuidString
+        let clip = try wav(in: root)
+        let (texts, published) = AsyncStream.makeStream(of: Void.self)
+        let keyboard = Task.detached { [root] in
+            for await _ in texts { break }
+            return TrainingStore(root: root).keepStagedWarm(jobID: job) { $0.insertedText = "Sent." }
+        }
+        #expect(store.stageWarmDictation(record(at: now.timeIntervalSince1970, source: .iosWarmSession), audio: clip, jobID: job, once: {
+            published.yield()
+            Thread.sleep(forTimeInterval: 0.3)
+            return true
+        }))
+        #expect(await keyboard.value?.insertedText == "Sent.")
+    }
+
     @Test("The hub's endpoint is used only when it names this very device, over HTTPS")
     func endpointBinding() throws {
-        let (store, root) = phoneStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = phoneStore(at: root)
         let device = try #require(store.device())
         func write(_ endpoint: TrainingHubEndpoint) throws {
             try JSONEncoder().encode(endpoint).write(to: root.appendingPathComponent(TrainingStore.hubEndpointFileName))
@@ -112,15 +134,12 @@ struct TrainingHubUploadTests {
 
     @Test("The archive is a raw-deflated ustar: names, sizes, checksums and the end marker")
     func archive() throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("TrainingArchive-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let audio = folder.appendingPathComponent("2025-12-12/audio", isDirectory: true)
+        let audio = root.appendingPathComponent("2025-12-12/audio", isDirectory: true)
         try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
-        try Data("{}\n".utf8).write(to: folder.appendingPathComponent("device.json"))
+        try Data("{}\n".utf8).write(to: root.appendingPathComponent("device.json"))
         try Data(repeating: 1, count: 1_000).write(to: audio.appendingPathComponent("\(UUID().uuidString).wav"))
-        let out = folder.deletingLastPathComponent().appendingPathComponent("\(UUID().uuidString).deflate")
-        defer { try? FileManager.default.removeItem(at: out) }
-        try TrainingArchive.write(TrainingArchive.entries(in: folder), to: out)
+        let out = folder.url.appendingPathComponent("archive.deflate")
+        try TrainingArchive.write(TrainingArchive.entries(in: root), to: out)
 
         var tar = Data()
         var input = try Data(contentsOf: out)
@@ -153,8 +172,7 @@ struct TrainingHubUploadTests {
 
     @Test("The hub's receipt is kept and reclaims the clips it lists; a refusal only records why")
     func receiptAnswer() throws {
-        let (store, root) = phoneStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = phoneStore(at: root)
         let kept = try #require(store.appendDictation(record(at: Date().timeIntervalSince1970 - 60), audio: try wav(in: root)))
         let device = try #require(store.device())
         let uploader = TrainingHubUploader(store: store, configuration: .ephemeral)
@@ -173,10 +191,40 @@ struct TrainingHubUploadTests {
         #expect(store.summary().audioFiles == 0 && store.summary().dictations == 1)
     }
 
+    @Test("While the hub doesn't answer, one handoff and one diagnostics archive wait, however old")
+    func waitsWhileTheHubIsAway() throws {
+        let store = phoneStore(at: root)
+        // A hub that takes connections and never answers.
+        let listener = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(listener) }
+        var address = sockaddr_in(sin_len: UInt8(MemoryLayout<sockaddr_in>.size), sin_family: sa_family_t(AF_INET), sin_port: 0,
+                                  sin_addr: in_addr(s_addr: inet_addr("127.0.0.1")), sin_zero: (0, 0, 0, 0, 0, 0, 0, 0))
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        try withUnsafeMutablePointer(to: &address) { pointer in
+            try pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                try #require(bind(listener, $0, length) == 0 && listen(listener, 8) == 0 && getsockname(listener, $0, &length) == 0)
+            }
+        }
+        let deviceID = try #require(store.device()?.deviceID)
+        #expect(store.saveHubEndpoint(TrainingHubEndpoint(url: "http://127.0.0.1:\(UInt16(bigEndian: address.sin_port))", token: "t", deviceID: deviceID)))
+        let uploader = TrainingHubUploader(store: store, configuration: .ephemeral)
+        let log = root.appendingPathComponent(TrainingStore.deviceFileName)
+        #expect(uploader.sendStore() == .started)
+        #expect(uploader.sendDiagnostics([log]) == .started)
+        // An hour on (the archives are old, the last diagnostics too), both still wait.
+        let folder = try #require(store.uploadFolder())
+        for name in try FileManager.default.contentsOfDirectory(atPath: folder.path) {
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3_600)], ofItemAtPath: folder.appendingPathComponent(name).path)
+        }
+        store.updateUploadStatus { $0.lastDiagnosticsAt = Date().timeIntervalSince1970 - 3_600 }
+        #expect(uploader.sendStore() == .busy)
+        #expect(uploader.sendDiagnostics([log]) == .busy)
+        #expect(uploader.sendStore(force: true) == .started)
+    }
+
     @Test("saveHubEndpoint writes 0600 hub.json and removeHubEndpoint deletes it")
     func saveAndRemoveHubEndpoint() throws {
-        let (store, root) = phoneStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = phoneStore(at: root)
         let device = try #require(store.device())
         let endpoint = TrainingHubEndpoint(url: "https://hub.tail.ts.net:10000", token: "secret-token", deviceID: device.deviceID)
         #expect(store.saveHubEndpoint(endpoint))
@@ -186,6 +234,28 @@ struct TrainingHubUploadTests {
         #expect(perms == 0o600)
         #expect(store.removeHubEndpoint())
         #expect(store.hubEndpoint() == nil)
+    }
+
+    @Test("A hub that doesn't answer isn't waited for: the local text goes in at once")
+    func silentHub() async throws {
+        let client = HubTranscriptionClient()
+        // Nothing listens on port 1.
+        let endpoint = TrainingHubEndpoint(url: "http://127.0.0.1:1", token: "t", deviceID: "d")
+        #expect(!client.isAnswering(endpoint))
+        let attempt = await client.transcribe(pcm16kInt16: Data(count: 320), endpoint: endpoint)
+        #expect(attempt.missReason == .offline && !client.isAnswering(endpoint))
+
+        let started = ContinuousClock.now
+        let raced = try await HubTranscriptionRacer.race(
+            hubDeadline: .zero,
+            hub: {
+                try? await Task.sleep(for: .seconds(5))
+                return .miss(reason: .offline, totalMs: 5_000)
+            },
+            local: { "nano" }
+        )
+        guard case .local(let text, _) = raced else { Issue.record("Expected the local text"); return }
+        #expect(text == "nano" && started.duration(to: .now) < .seconds(2))
     }
 
     @Test("HubTranscriptionRacer: hub win, fast busy fallback, deadline fallback, and local-error rescue")
@@ -281,10 +351,10 @@ struct TrainingHubUploadTests {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("afterword-hubsock-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let sockURL = dir.appendingPathComponent("hub.sock")
-        let warmed = LockedFlag()
+        let warmed = Mutex(false)
         let server = HubTranscribeSocketServer(
             socketURL: sockURL,
-            onWarm: { warmed.set() },
+            onWarm: { warmed.withLock { $0 = true } },
             onTranscribe: { samples, locale in
                 #expect(samples.count == 1600)
                 #expect(locale?.identifier == "en_US" || locale?.identifier == "en-US")
@@ -297,7 +367,7 @@ struct TrainingHubUploadTests {
         let pcm = HubTranscriptionClient.encodePCM16kInt16(fromFloatSamples: [Float](repeating: 0.25, count: 1600))
         let warmReply = try sendUnixRequest(to: sockURL, header: #"{"v":1,"op":"warm"}"#, payload: Data())
         #expect(warmReply.contains(#""ok":true"#))
-        #expect(warmed.value)
+        #expect(warmed.withLock { $0 })
 
         let trReply = try sendUnixRequest(
             to: sockURL,
@@ -347,11 +417,4 @@ struct TrainingHubUploadTests {
         return String(decoding: out, as: UTF8.self)
     }
     #endif
-}
-
-private final class LockedFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var flag = false
-    func set() { lock.withLock { flag = true } }
-    var value: Bool { lock.withLock { flag } }
 }

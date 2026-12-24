@@ -28,18 +28,17 @@ enum CloudKitSchema {
         case recording(UUID)
         case audio(UUID)
         case transcript(recordingID: UUID, engineKey: String)
-        case dictationTerm(String)
-        case dictationReplacement(UUID)
-        case dictationProfile(String)
+        /// A `DictationSyncLedger` entry, by record name.
+        case dictation(String)
+
+        private static let dictationTypes = ["dterm-": "DictationTerm", "drep-": "DictationReplacement", "dprof-": "DictationProfile"]
 
         var recordType: String {
             switch self {
             case .recording: return "Recording"
             case .audio: return "AudioFile"
             case .transcript: return "Transcript"
-            case .dictationTerm: return "DictationTerm"
-            case .dictationReplacement: return "DictationReplacement"
-            case .dictationProfile: return "DictationProfile"
+            case .dictation(let name): return Self.dictationTypes.first { name.hasPrefix($0.key) }?.value ?? ""
             }
         }
 
@@ -47,7 +46,7 @@ enum CloudKitSchema {
             switch self {
             case .recording(let id), .audio(let id), .transcript(let id, _):
                 return id
-            case .dictationTerm, .dictationReplacement, .dictationProfile:
+            case .dictation:
                 return nil
             }
         }
@@ -61,48 +60,31 @@ enum CloudKitSchema {
             case .transcript(let id, let engineKey):
                 let safeEngine = RecordingStoreLayout.sanitizeEngineKey(engineKey)
                 return CKRecord.ID(recordName: "tx-\(id.uuidString.lowercased())-\(safeEngine)", zoneID: libraryZoneID)
-            case .dictationTerm(let key):
-                return CKRecord.ID(recordName: key, zoneID: libraryZoneID)
-            case .dictationReplacement(let id):
-                return CKRecord.ID(recordName: "drep-\(id.uuidString.lowercased())", zoneID: libraryZoneID)
-            case .dictationProfile(let key):
-                return CKRecord.ID(recordName: key, zoneID: libraryZoneID)
+            case .dictation(let name):
+                return CKRecord.ID(recordName: name, zoneID: libraryZoneID)
             }
         }
 
         init?(recordID: CKRecord.ID) {
             let name = recordID.recordName
-            if recordID.zoneID == libraryZoneID, name.hasPrefix("rec-") {
-                let raw = String(name.dropFirst(4))
-                guard let uuid = UUID(uuidString: raw),
-                      name == "rec-\(uuid.uuidString.lowercased())" else { return nil }
-                self = .recording(uuid)
-            } else if recordID.zoneID == audioZoneID, name.hasPrefix("audio-") {
-                let raw = String(name.dropFirst(6))
-                guard let uuid = UUID(uuidString: raw),
-                      name == "audio-\(uuid.uuidString.lowercased())" else { return nil }
-                self = .audio(uuid)
-            } else if recordID.zoneID == libraryZoneID, name.hasPrefix("tx-") {
-                let remainder = name.dropFirst(3)
-                guard remainder.count > 37 else { return nil }
-                let uuidPart = String(remainder.prefix(36))
-                let separatorIndex = remainder.index(remainder.startIndex, offsetBy: 36)
-                guard remainder[separatorIndex] == "-" else { return nil }
-                let enginePart = String(remainder[remainder.index(after: separatorIndex)...])
-                guard !enginePart.isEmpty, let uuid = UUID(uuidString: uuidPart) else { return nil }
-                self = .transcript(recordingID: uuid, engineKey: enginePart)
-            } else if recordID.zoneID == libraryZoneID, name.hasPrefix("dterm-"), name.count > 6 {
-                self = .dictationTerm(name)
-            } else if recordID.zoneID == libraryZoneID, name.hasPrefix("drep-") {
-                let raw = String(name.dropFirst(5))
-                guard let uuid = UUID(uuidString: raw),
-                      name == "drep-\(uuid.uuidString.lowercased())" else { return nil }
-                self = .dictationReplacement(uuid)
-            } else if recordID.zoneID == libraryZoneID, name.hasPrefix("dprof-"), name.count > 6 {
-                self = .dictationProfile(name)
-            } else {
-                return nil
+            func id(after prefix: String) -> UUID? {
+                name.hasPrefix(prefix) ? UUID(uuidString: String(name.dropFirst(prefix.count).prefix(36))) : nil
             }
+            let kind: RecordKind?
+            if let recording = id(after: "rec-") {
+                kind = .recording(recording)
+            } else if let recording = id(after: "audio-") {
+                kind = .audio(recording)
+            } else if let recording = id(after: "tx-") {
+                kind = .transcript(recordingID: recording, engineKey: String(name.dropFirst(40)))
+            } else if Self.dictationTypes.keys.contains(where: { name.hasPrefix($0) && name.count > $0.count }) {
+                kind = .dictation(name)
+            } else {
+                kind = nil
+            }
+            // Only the exact spelling this app writes, in the zone it writes it to.
+            guard let kind, kind.recordID == recordID, name != "tx-", !name.hasSuffix("-") else { return nil }
+            self = kind
         }
     }
 
@@ -255,166 +237,70 @@ enum CloudKitSchema {
 
     // MARK: - Dictation Dictionary & App Profiles (Library Zone Only)
 
-    static func apply(dictationTerm entry: SyncedDictationTerm, to existing: CKRecord? = nil) -> CKRecord {
-        let record = existing ?? CKRecord(
-            recordType: "DictationTerm",
-            recordID: RecordKind.dictationTerm(entry.id).recordID
-        )
-        record["term"] = entry.term
+    static func apply(dictation entry: SyncedDictationEntry, to existing: CKRecord? = nil) -> CKRecord {
+        let kind = RecordKind.dictation(entry.id)
+        let record = existing ?? CKRecord(recordType: kind.recordType, recordID: kind.recordID)
+        switch entry.value {
+        case .term(let term): record["term"] = term
+        case .replacement(let from, let to): (record["from"], record["to"]) = (from, to)
+        case .profile(let bundleID, let profile): (record["bundleID"], record["profileJSON"]) = (bundleID, encodeJSONField(profile))
+        case nil:
+            // Overwrite what the record said: the cached copy `existing` holds only system fields, so the server would
+            // keep the deleted entry's text otherwise.
+            switch kind.recordType {
+            case "DictationTerm": record["term"] = ""
+            case "DictationReplacement": (record["from"], record["to"]) = ("", "")
+            default:
+                if let bundleID = entry.bundleID { record["bundleID"] = bundleID }
+                record["profileJSON"] = nil
+            }
+        }
         record["modifiedAt"] = entry.modifiedAt
-        record["deletedAt"] = entry.deletedAt
+        record["deletedAt"] = entry.value == nil ? entry.modifiedAt : nil
         return record
     }
 
-    static func decodeDictationTerm(from record: CKRecord) throws -> SyncedDictationTerm {
-        guard record.recordType == "DictationTerm",
-              case .dictationTerm(let key) = RecordKind(recordID: record.recordID),
+    static func decodeDictation(from record: CKRecord) throws -> SyncedDictationEntry {
+        guard case .dictation(let name)? = RecordKind(recordID: record.recordID),
               let modifiedAt = record["modifiedAt"] as? Date else {
             throw SchemaError.invalidRecord(record.recordID.recordName)
         }
-        return SyncedDictationTerm(
-            id: key,
-            term: record["term"] as? String ?? "",
-            modifiedAt: modifiedAt,
-            deletedAt: record["deletedAt"] as? Date
-        )
-    }
-
-    static func apply(dictationReplacement entry: SyncedDictationReplacement, to existing: CKRecord? = nil) -> CKRecord {
-        let record = existing ?? CKRecord(
-            recordType: "DictationReplacement",
-            recordID: RecordKind.dictationReplacement(entry.id).recordID
-        )
-        record["from"] = entry.from
-        record["to"] = entry.to
-        record["modifiedAt"] = entry.modifiedAt
-        record["deletedAt"] = entry.deletedAt
-        return record
-    }
-
-    static func decodeDictationReplacement(from record: CKRecord) throws -> SyncedDictationReplacement {
-        guard record.recordType == "DictationReplacement",
-              case .dictationReplacement(let id) = RecordKind(recordID: record.recordID),
-              let modifiedAt = record["modifiedAt"] as? Date else {
-            throw SchemaError.invalidRecord(record.recordID.recordName)
+        var value: DictationValue?
+        if record["deletedAt"] == nil {
+            if let term = record["term"] as? String {
+                value = .term(term)
+            } else if let from = record["from"] as? String {
+                value = .replacement(from: from, to: record["to"] as? String ?? "")
+            } else if let bundleID = record["bundleID"] as? String,
+                      let profile = decodeJSONField(DictationAppProfile.self, record["profileJSON"]) {
+                value = .profile(bundleID: bundleID, profile)
+            }
         }
-        return SyncedDictationReplacement(
-            id: id,
-            from: record["from"] as? String ?? "",
-            to: record["to"] as? String ?? "",
-            modifiedAt: modifiedAt,
-            deletedAt: record["deletedAt"] as? Date
-        )
+        return SyncedDictationEntry(id: name, value: value, modifiedAt: modifiedAt, bundleID: record["bundleID"] as? String)
     }
 
-    static func apply(dictationProfile entry: SyncedDictationAppProfile, to existing: CKRecord? = nil) -> CKRecord {
-        let record = existing ?? CKRecord(
-            recordType: "DictationProfile",
-            recordID: RecordKind.dictationProfile(entry.id).recordID
-        )
-        record["bundleID"] = entry.bundleID
-        if let profile = entry.profile,
-           let data = try? AfterwordJSONCoding.makeEncoder().encode(profile),
-           let json = String(data: data, encoding: .utf8) {
-            record["profileJSON"] = json
-        } else {
-            record["profileJSON"] = nil
-        }
-        record["modifiedAt"] = entry.modifiedAt
-        record["deletedAt"] = entry.deletedAt
-        return record
-    }
+    // MARK: - Gzip
 
-    static func decodeDictationProfile(from record: CKRecord) throws -> SyncedDictationAppProfile {
-        guard record.recordType == "DictationProfile",
-              case .dictationProfile = RecordKind(recordID: record.recordID),
-              let bundleID = record["bundleID"] as? String, !bundleID.isEmpty,
-              let modifiedAt = record["modifiedAt"] as? Date else {
-            throw SchemaError.invalidRecord(record.recordID.recordName)
-        }
-        let profile: DictationAppProfile?
-        if let json = record["profileJSON"] as? String, !json.isEmpty {
-            profile = try? AfterwordJSONCoding.makeDecoder().decode(DictationAppProfile.self, from: Data(json.utf8))
-        } else {
-            profile = nil
-        }
-        return SyncedDictationAppProfile(
-            bundleID: bundleID,
-            profile: profile,
-            modifiedAt: modifiedAt,
-            deletedAt: record["deletedAt"] as? Date
-        )
+    private static func checksum(_ data: Data) -> UInt32 {
+        UInt32(data.withUnsafeBytes { crc32(0, $0.bindMemory(to: UInt8.self).baseAddress, UInt32($0.count)) })
     }
-
-    // MARK: - Gzip Helpers
 
     static func gzip(_ data: Data) throws -> Data {
-        var stream = z_stream()
-        guard deflateInit2_(
-            &stream,
-            Z_DEFAULT_COMPRESSION,
-            Z_DEFLATED,
-            MAX_WBITS + 16,
-            8,
-            Z_DEFAULT_STRATEGY,
-            ZLIB_VERSION,
-            Int32(MemoryLayout<z_stream>.size)
-        ) == Z_OK else {
-            throw SchemaError.gzipFailure
-        }
-        defer { deflateEnd(&stream) }
-
-        var output = Data(count: max(64, Int(deflateBound(&stream, UInt(data.count)))))
-        let status: Int32 = data.withUnsafeBytes { input in
-            output.withUnsafeMutableBytes { outBuf in
-                stream.next_in = UnsafeMutablePointer(mutating: input.bindMemory(to: UInt8.self).baseAddress)
-                stream.avail_in = UInt32(input.count)
-                stream.next_out = outBuf.bindMemory(to: UInt8.self).baseAddress
-                stream.avail_out = UInt32(outBuf.count)
-                return deflate(&stream, Z_FINISH)
-            }
-        }
-        guard status == Z_STREAM_END else {
-            throw SchemaError.gzipFailure
-        }
-        return output.prefix(Int(stream.total_out))
+        var out = Data([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0x13])
+        out += try (data as NSData).compressed(using: .zlib)
+        for value in [checksum(data), UInt32(data.count)] { withUnsafeBytes(of: value.littleEndian) { out += Data($0) } }
+        return out
     }
 
+    /// Reads what `gzip` writes, here and in older builds: a plain 10-byte header, raw deflate, an 8-byte trailer. A
+    /// damaged file is malformed (its record is dropped), never a passing disk error (which would be retried forever).
     static func gunzip(_ data: Data) throws -> Data {
-        var stream = z_stream()
-        guard inflateInit2_(
-            &stream,
-            MAX_WBITS + 16,
-            ZLIB_VERSION,
-            Int32(MemoryLayout<z_stream>.size)
-        ) == Z_OK else {
+        guard data.count > 18, data.starts(with: [0x1f, 0x8b, 8, 0]),
+              let raw = try? (data.dropFirst(10).dropLast(8) as NSData).decompressed(using: .zlib) as Data,
+              withUnsafeBytes(of: checksum(raw).littleEndian, { data.suffix(8).prefix(4).elementsEqual($0) }) else {
             throw SchemaError.gzipFailure
         }
-        defer { inflateEnd(&stream) }
-
-        return try data.withUnsafeBytes { input in
-            stream.next_in = UnsafeMutablePointer(mutating: input.bindMemory(to: UInt8.self).baseAddress)
-            stream.avail_in = UInt32(input.count)
-            var output = Data()
-            var chunk = Data(count: 64 * 1024)
-            let maxDecodedBytes = 32 * 1024 * 1024
-            while output.count < maxDecodedBytes {
-                let status: Int32 = chunk.withUnsafeMutableBytes { outBuf in
-                    stream.next_out = outBuf.bindMemory(to: UInt8.self).baseAddress
-                    stream.avail_out = UInt32(outBuf.count)
-                    return inflate(&stream, Z_NO_FLUSH)
-                }
-                let written = chunk.count - Int(stream.avail_out)
-                if written > 0 {
-                    output.append(chunk.prefix(written))
-                }
-                if status == Z_STREAM_END {
-                    return output
-                }
-                guard status == Z_OK else { break }
-            }
-            throw SchemaError.gzipFailure
-        }
+        return raw
     }
 }
 #endif

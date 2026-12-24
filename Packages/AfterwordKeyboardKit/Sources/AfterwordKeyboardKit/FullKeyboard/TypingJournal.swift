@@ -1,7 +1,6 @@
 import CoreGraphics
 import Foundation
 import UIKit
-import AfterwordCore
 
 /// Learn how I type (on by default): a private, on-device record of how you type and dictate,
 /// kept in the App Group so the app can show it and the keyboard can personalize itself.
@@ -14,8 +13,6 @@ import AfterwordCore
 struct TypingJournalSettings {
     private enum Key {
         static let enabled = "experiments.typingJournal"
-        static let learnsPerLanguage = "experiments.learnPerLanguage"
-        static let disabledDictationFixes = "typingJournal.disabledDictationFixes"
         static let erasedAt = "typingJournal.erasedAt"
         static let editedAt = "typingJournal.editedAt"
     }
@@ -33,28 +30,10 @@ struct TypingJournalSettings {
         nonmutating set { defaults?.set(newValue, forKey: Key.enabled) }
     }
 
-    /// Experiment (Learn each language separately): learned words and fixes stay with the
-    /// language you typed or dictated them in. Off by default, like every experiment: one
-    /// shared list and one shared learning, exactly as before.
-    var learnsPerLanguage: Bool {
-        get { defaults?.bool(forKey: Key.learnsPerLanguage) ?? false }
-        nonmutating set { defaults?.set(newValue, forKey: Key.learnsPerLanguage) }
-    }
-
-    /// Learned dictation fixes you switched off in Typing insights (their ids).
-    var disabledDictationFixes: Set<String> {
-        get { Set(defaults?.stringArray(forKey: Key.disabledDictationFixes) ?? []) }
-        nonmutating set { defaults?.set(newValue.sorted(), forKey: Key.disabledDictationFixes) }
-    }
-
-    /// The words autocorrect learned to leave alone (`LearnedWordsStore`), the shared list
-    /// and every language's own.
+    /// The words autocorrect learned to leave alone, and the ones on their way (`LearnedWordsStore`).
     func eraseLearnedWords() {
-        guard let defaults else { return }
-        defaults.removeObject(forKey: LearnedWordsStore.defaultsKey)
-        for key in defaults.dictionaryRepresentation().keys where LearnedWordsStore.isScopedKey(key) {
-            defaults.removeObject(forKey: key)
-        }
+        defaults?.removeObject(forKey: LearnedWordsStore.defaultsKey)
+        defaults?.removeObject(forKey: LearnedWordsStore.pendingKey)
     }
 
     /// When Delete what Afterword learned last ran, so another process drops what it still holds.
@@ -98,10 +77,9 @@ struct TypingJournalCorrection: Codable, Equatable, Sendable {
     var typed: String
     var final: String
     var at: TimeInterval
-    /// The keyboard language it was typed in (`KeyboardLanguage.rawValue`); nil for a
-    /// journal written before corrections carried one. It marks the language either way
-    /// (`Learn each language separately`).
-    var language: String? = nil
+    /// The keyboard language it was typed in; nil for a journal written before corrections
+    /// carried one. Nothing reads it.
+    var language: String? = KeyboardLanguage.code
 }
 
 struct TypingJournalSnapshot: Codable, Equatable, Sendable {
@@ -110,11 +88,6 @@ struct TypingJournalSnapshot: Codable, Equatable, Sendable {
     var keys: [String: TypingJournalKeyStats] = [:]
     var corrections: [TypingJournalCorrection] = []
 
-    var tapCount: Int { keys.values.reduce(0) { $0 + $1.count } }
-
-    var isEmpty: Bool {
-        tapCount == 0 && corrections.isEmpty
-    }
 }
 
 extension TypingJournalSnapshot {
@@ -151,7 +124,7 @@ final class TypingJournal {
     /// keys and dictation so they never overwrite each other; nil while it is off.
     static func sharedIfEnabled(settings: TypingJournalSettings = TypingJournalSettings()) -> TypingJournal? {
         guard settings.isEnabled else {
-            shared?.flush()
+            shared?.save()
             shared = nil
             return nil
         }
@@ -173,23 +146,17 @@ final class TypingJournal {
     private var pendingSaveWork: DispatchWorkItem?
     private var inFlightWrites = 0
     private var writeSequence = 0
-    nonisolated(unsafe) private var completedWrites = 0
     private var erasedWord: String?
     private var loadedAt: TimeInterval
     private var syncedEditedAt: TimeInterval
     private var fileDate: Date?
     private var lastDiskCheckAt: TimeInterval = 0
-    private var learning: (revision: Int, disabled: Set<String>, value: TypingLearning)?
-    /// `typingLearning(for:)`, one language at a time, for Learn each language separately.
-    private var languageLearning: [String: (revision: Int, disabled: Set<String>, value: TypingLearning)] = [:]
-    /// Bumped when corrections or dictation fixes can change what the keyboard learns.
+    private var learning: (revision: Int, value: TypingLearning)?
+    /// Bumped when corrections can change what the keyboard learns.
     private(set) var revision = 0
     /// Bumped whenever per-key tap offsets (`snapshot.keys` or `pendingKeys`) change.
     private(set) var keysRevision = 0
     private static let diskStatMinInterval: TimeInterval = 1.0
-
-    /// Completed disk writes performed by this journal instance (for tests).
-    var writeCount: Int { Self.writeQueue.sync { completedWrites } }
 
     init(
         directory: URL? = KeyboardKitStorage.containerURL,
@@ -213,7 +180,7 @@ final class TypingJournal {
         lifecycle.tokens = notifications.map { name in
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.flush()
+                    self?.save()
                 }
             }
         }
@@ -226,7 +193,7 @@ final class TypingJournal {
         return snapshot
     }
 
-    /// Erases everything Learn how I type gathered: the file, the switched-off fixes, the words
+    /// Erases everything Learn how I type gathered: the file, the words
     /// autocorrect learned to keep, and (through `erasedAt`) whatever another process still
     /// holds in memory.
     static func delete(
@@ -236,7 +203,6 @@ final class TypingJournal {
         let now = Date().timeIntervalSince1970
         settings.erasedAt = max(now.nextUp, settings.erasedAt.nextUp, settings.editedAt.nextUp)
         settings.editedAt = 0
-        settings.disabledDictationFixes = []
         settings.eraseLearnedWords()
         shared?.refreshFromDisk(force: true)
         if let url = directory?.appendingPathComponent(fileName) {
@@ -245,7 +211,6 @@ final class TypingJournal {
             }
         }
     }
-
 
     /// Fields a journal may learn from: plain text or web search that allows autocorrect,
     /// never addresses, codes, or anything credential-shaped.
@@ -267,25 +232,11 @@ final class TypingJournal {
         .creditCardExpirationYear, .creditCardType,
     ]
 
-    var current: TypingJournalSnapshot {
-        syncExternalChanges()
-        var merged = snapshot
-        Self.add(pendingKeys, to: &merged)
-        return merged
-    }
-
-    /// Per-key tap stats without cloning the ~3,500 correction/dictation arrays on `snapshot`.
+    /// Per-key tap stats, the ones not yet written included.
     var currentKeys: [String: TypingJournalKeyStats] {
         syncExternalChanges()
-        guard !pendingKeys.isEmpty else { return snapshot.keys }
         var merged = snapshot.keys
-        for (key, stats) in pendingKeys {
-            var entry = merged[key] ?? TypingJournalKeyStats()
-            entry.count += stats.count
-            entry.dx += stats.dx
-            entry.dy += stats.dy
-            merged[key] = entry
-        }
+        Self.add(pendingKeys, to: &merged)
         return merged
     }
 
@@ -294,33 +245,14 @@ final class TypingJournal {
         refreshFromDisk(force: true)
     }
 
-    /// Typo fixes, rejected autocorrections, and single-word dictation spellings for the keys,
-    /// derived once per change.
+    /// Typo fixes and rejected autocorrections for the keys, derived once per change.
     var typingLearning: TypingLearning {
         refreshFromDisk(force: false)
-        let disabled = settings.disabledDictationFixes
-        if let learning, learning.revision == revision, learning.disabled == disabled { return learning.value }
+        if let learning, learning.revision == revision { return learning.value }
         let value = TypingLearning.derive(from: snapshot.corrections)
-        learning = (revision, disabled, value)
+        learning = (revision, value)
         return value
     }
-
-    /// Typo fixes and rejected autocorrections for `language`'s keys: with Learn each
-    /// language separately on, only the corrections typed in that language and the ones never
-    /// tagged; off, all of them.
-    func typingLearning(for language: KeyboardLanguage?) -> TypingLearning {
-        guard settings.learnsPerLanguage, let language else { return typingLearning }
-        refreshFromDisk(force: false)
-        let code = language.rawValue
-        let disabled = settings.disabledDictationFixes
-        if let cached = languageLearning[code], cached.revision == revision, cached.disabled == disabled {
-            return cached.value
-        }
-        let value = TypingLearning.derive(from: snapshot.corrections, language: code)
-        languageLearning[code] = (revision, disabled, value)
-        return value
-    }
-
 
     func recordTap(on key: KeyboardKey, at point: CGPoint) {
         guard let character = key.character?.lowercased(), character.count == 1,
@@ -344,24 +276,20 @@ final class TypingJournal {
 
     /// Called when a word is finished; a retyped word the erased one was a slip of is a fix
     /// (`TypingLearning.isSlip`), never a change of mind.
-    func didFinish(word: String?, language: String? = nil) {
+    func didFinish(word: String?) {
         defer { erasedWord = nil }
         guard let erased = erasedWord, let word, !word.isEmpty,
               erased.lowercased() != word.lowercased(),
-              TypingLearning.isSlip(typed: erased, final: word, language: language)
+              TypingLearning.isSlip(typed: erased, final: word)
         else { return }
-        record(.retyped, typed: erased, final: word, language: language)
+        record(.retyped, typed: erased, final: word)
     }
 
-    func record(_ kind: TypingJournalCorrection.Kind, typed: String, final: String, language: String? = nil) {
+    func record(_ kind: TypingJournalCorrection.Kind, typed: String, final: String) {
         guard !typed.isEmpty, !final.isEmpty, typed != final else { return }
         if kind != .retyped { erasedWord = nil }
         refreshFromDisk(force: true)
-        snapshot.corrections.append(
-            TypingJournalCorrection(
-                kind: kind, typed: typed, final: final, at: Date().timeIntervalSince1970, language: language
-            )
-        )
+        snapshot.corrections.append(TypingJournalCorrection(kind: kind, typed: typed, final: final, at: Date().timeIntervalSince1970))
         // Forward autocorrections never teach the keys (`TypingLearning.derive` skips them), so
         // they leave the learning cache alone unless a full journal evicts a fix that did
         // (from Jex, github.com/joelhooks/jex, MIT).
@@ -374,7 +302,6 @@ final class TypingJournal {
         if affectsLearning { revision += 1 }
         scheduleSave()
     }
-
 
     /// Coalesces rapid word corrections and tap batches into at most one background write per
     /// `saveInterval`, keeping JSON encoding and `.atomic` disk sync off the main thread.
@@ -401,7 +328,7 @@ final class TypingJournal {
             scheduleSave()
             return
         }
-        Self.add(pendingKeys, to: &snapshot)
+        Self.add(pendingKeys, to: &snapshot.keys)
         pendingKeys = [:]
         unsavedTaps = 0
         needsSave = false
@@ -414,7 +341,6 @@ final class TypingJournal {
         inFlightWrites += 1
         Self.writeQueue.async { [weak self] in
             let writtenDate = Self.writeSnapshot(snapshotToWrite, to: url)
-            if writtenDate != nil { self?.completedWrites += 1 }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self else { return }
@@ -430,9 +356,9 @@ final class TypingJournal {
         }
     }
 
-    /// Synchronously flushes any unsaved taps, corrections, or dictation fixes on the serial
+    /// Synchronously flushes any unsaved taps or corrections on the serial
     /// writer queue so nothing is lost when the keyboard disappears or the host backgrounds.
-    func flush() {
+    func save() {
         pendingSaveWork?.cancel()
         pendingSaveWork = nil
         syncExternalChanges()
@@ -447,23 +373,14 @@ final class TypingJournal {
         if !needsSave, inFlightWrites == 0 {
             refreshFromDisk(force: true)
         }
-        Self.add(pendingKeys, to: &snapshot)
+        Self.add(pendingKeys, to: &snapshot.keys)
         pendingKeys = [:]
         unsavedTaps = 0
         needsSave = false
         guard let url else { return }
         let snapshotToWrite = snapshot
         writeSequence += 1
-        let writtenDate = Self.writeQueue.sync { () -> Date? in
-            let date = Self.writeSnapshot(snapshotToWrite, to: url)
-            if date != nil { self.completedWrites += 1 }
-            return date
-        }
-        fileDate = writtenDate
-    }
-
-    func save() {
-        flush()
+        fileDate = Self.writeQueue.sync { Self.writeSnapshot(snapshotToWrite, to: url) }
     }
 
     nonisolated private static func writeSnapshot(_ snapshot: TypingJournalSnapshot, to url: URL) -> Date? {
@@ -531,13 +448,11 @@ final class TypingJournal {
         keysRevision &+= 1
     }
 
-    private static func add(_ pending: [String: TypingJournalKeyStats], to snapshot: inout TypingJournalSnapshot) {
+    private static func add(_ pending: [String: TypingJournalKeyStats], to keys: inout [String: TypingJournalKeyStats]) {
         for (key, stats) in pending {
-            var merged = snapshot.keys[key] ?? TypingJournalKeyStats()
-            merged.count += stats.count
-            merged.dx += stats.dx
-            merged.dy += stats.dy
-            snapshot.keys[key] = merged
+            keys[key, default: TypingJournalKeyStats()].count += stats.count
+            keys[key]?.dx += stats.dx
+            keys[key]?.dy += stats.dy
         }
     }
 

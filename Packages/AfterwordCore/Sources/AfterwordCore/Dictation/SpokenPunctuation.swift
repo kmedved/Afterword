@@ -20,7 +20,7 @@ import Foundation
 ///   their words ("well-known", "John's", "ana@gmail"; English "at sign" is
 ///   `SpokenCleanupRules.spokenSymbols`'s), "hashtag" and "dollar sign" go on the next word
 ///   ("#blessed"), and a word after ".", "?" or "!" starts with a capital.
-/// - Quotes and brackets open and close: “ ” (« » in French, „ “ in German), ( ). A closing name
+/// - Quotes and brackets open and close: “ ” (« » in French, „ “ in German, " in code), ( ). A closing name
 ///   counts only while one is open, and a bare "quote" ("comillas", "guillemets",
 ///   "Anführungszeichen", "virgolette", "aspas") opens only with a closing name later, never in
 ///   "quote unquote".
@@ -35,49 +35,18 @@ import Foundation
 ///   also stays a word where it is a stretch of time ("a 10-day period", "the review period", "a
 ///   longer period", "after that quiet period, …"). A colon needs words after it.
 enum SpokenPunctuation {
-    static func format(_ text: String, language: String?) -> String {
+    /// `straightQuotes`: a shell or a compiler reads only `"`.
+    static func format(_ text: String, language: String?, straightQuotes: Bool = false) -> String {
         guard let table = Table.forLanguage(language), !text.isEmpty else { return text }
-        var writer = Writer(tokens: tokenize(text), table: table)
-        return writer.write()
+        var writer = Writer(tokens: SpokenToken.tokens(in: text), table: table)
+        let written = writer.write()
+        guard straightQuotes, table.quotes == ("“", "”") else { return written }
+        return String(written.map { $0 == "“" || $0 == "”" ? "\"" : $0 })
     }
 
     // MARK: Words
 
-    fileprivate struct Token {
-        let text: String
-        let isWord: Bool
-        /// Lowercased, accents folded, curly apostrophes straight: "D’Interrogation" reads
-        /// "d'interrogation".
-        let folded: String
-    }
-
-    fileprivate static func fold(_ text: String) -> String {
-        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
-            .replacingOccurrences(of: "’", with: "'")
-    }
-
-    /// Alternating words (letters, digits, apostrophes) and the separators between them.
-    private static func tokenize(_ text: String) -> [Token] {
-        var tokens: [Token] = []
-        var current = ""
-        var currentIsWord: Bool?
-        func flush() {
-            guard let isWord = currentIsWord else { return }
-            tokens.append(Token(text: current, isWord: isWord, folded: isWord ? fold(current) : current))
-        }
-        for character in text {
-            let isWord = character.isLetter || character.isNumber || character == "'" || character == "’"
-            if currentIsWord == isWord {
-                current.append(character)
-            } else {
-                flush()
-                current = String(character)
-                currentIsWord = isWord
-            }
-        }
-        flush()
-        return tokens
-    }
+    private typealias Token = SpokenToken
 
     /// Marks a speech model puts around a spoken name: the name's mark replaces them.
     private static let pauseMarks = ",.;:!?…"
@@ -94,11 +63,6 @@ enum SpokenPunctuation {
         var out = ""
         var capitalizeNext = false
         var lowercaseNext = false
-
-        init(tokens: [Token], table: Table) {
-            self.tokens = tokens
-            self.table = table
-        }
 
         mutating func write() -> String {
             var index = 0
@@ -589,7 +553,7 @@ enum SpokenPunctuation {
         let timeSpans: TimeSpanWords?
 
         init(
-            commands: [(String, Mark, Family, Placement)],
+            commands: [([String], Mark, Family, Placement)],
             blockers: [String],
             numbers: [String],
             prepositions: [String],
@@ -606,16 +570,18 @@ enum SpokenPunctuation {
             possessives: Bool = false,
             timeSpans: TimeSpanWords? = nil
         ) {
-            let fold = SpokenPunctuation.fold
+            let fold = SpokenToken.fold
             self.commands = commands
-                .map { phrase, mark, family, placement in
-                    Command(
-                        words: fold(phrase).split(whereSeparator: { $0 == " " || $0 == "-" }).map(String.init),
-                        mark: mark,
-                        family: family,
-                        strict: placement == .strict || placement == .strictFollowing,
-                        needsFollowing: placement == .following || placement == .strictFollowing
-                    )
+                .flatMap { phrases, mark, family, placement in
+                    phrases.map { phrase in
+                        Command(
+                            words: fold(phrase).split(whereSeparator: { $0 == " " || $0 == "-" }).map(String.init),
+                            mark: mark,
+                            family: family,
+                            strict: placement == .strict || placement == .strictFollowing,
+                            needsFollowing: placement == .following || placement == .strictFollowing
+                        )
+                    }
                 }
                 .sorted { $0.words.count > $1.words.count }
             self.blockers = Set(blockers.map(fold))
@@ -636,8 +602,7 @@ enum SpokenPunctuation {
         }
 
         static func forLanguage(_ language: String?) -> Table? {
-            let code = language.flatMap { Locale(identifier: $0).language.languageCode?.identifier } ?? "en"
-            switch code {
+            switch DictationLanguageCode.code(language) {
             case "en": return english
             case "es": return spanish
             case "fr": return french
@@ -714,47 +679,34 @@ enum SpokenPunctuation {
         case lenient, strict, following, strictFollowing
     }
 
+    /// Words before a mark named as a thing: "the trailing comma", "use semicolons", "add dash".
+    private static let namedMark = ["trailing", "leading", "middle", "use", "add", "show", "unquoted"]
+
     private static let english = Table(
         commands: [
-            ("question mark", .attach("?"), .question, .strict),
-            ("exclamation point", .attach("!"), .exclamation, .strict),
-            ("exclamation mark", .attach("!"), .exclamation, .strict),
-            ("full stop", .attach("."), .period, .lenient),
-            ("period", .attach("."), .period, .strict),
-            ("comma", .attach(","), .comma, .lenient),
-            ("semicolon", .attach(";"), .semicolon, .lenient),
-            ("semi colon", .attach(";"), .semicolon, .lenient),
-            ("colon", .attach(":"), .colon, .following),
-            ("ellipsis", .attach("…"), .ellipsis, .lenient),
-            ("dot dot dot", .attach("…"), .ellipsis, .lenient),
-            ("em dash", .join("—"), .dash, .strict),
-            ("dash", .spaced("–"), .dash, .lenient),
-            ("hyphen", .join("-"), .hyphen, .lenient),
-            ("apostrophe", .join("'"), .apostrophe, .lenient),
+            (["question mark"], .attach("?"), .question, .strict),
+            (["exclamation point", "exclamation mark"], .attach("!"), .exclamation, .strict),
+            (["full stop"], .attach("."), .period, .lenient),
+            (["period"], .attach("."), .period, .strict),
+            (["comma"], .attach(","), .comma, .lenient),
+            (["semicolon", "semi colon"], .attach(";"), .semicolon, .lenient),
+            (["colon"], .attach(":"), .colon, .following),
+            (["ellipsis", "dot dot dot"], .attach("…"), .ellipsis, .lenient),
+            (["em dash"], .join("—"), .dash, .strict),
+            (["dash"], .spaced("–"), .dash, .lenient),
+            (["hyphen"], .join("-"), .hyphen, .lenient),
+            (["apostrophe"], .join("'"), .apostrophe, .lenient),
             // "at sign" is Clean up's (`SpokenCleanupRules.spokenSymbols`), which runs first.
-            ("hashtag", .prefix("#"), .hashtag, .lenient),
-            ("dollar sign", .prefix("$"), .dollar, .lenient),
-            ("open quote", .open("“"), .quote, .lenient),
-            ("open quotes", .open("“"), .quote, .lenient),
-            ("begin quote", .open("“"), .quote, .lenient),
-            ("close quote", .close(.quote), .quote, .lenient),
-            ("close quotes", .close(.quote), .quote, .lenient),
-            ("end quote", .close(.quote), .quote, .lenient),
-            ("end quotes", .close(.quote), .quote, .lenient),
-            ("unquote", .close(.quote), .quote, .lenient),
-            ("quote", .toggleQuote(toggles: false), .quote, .lenient),
-            ("open paren", .open("("), .paren, .lenient),
-            ("open parenthesis", .open("("), .paren, .lenient),
-            ("open parentheses", .open("("), .paren, .lenient),
-            ("close paren", .close(.paren), .paren, .lenient),
-            ("close parenthesis", .close(.paren), .paren, .lenient),
-            ("close parentheses", .close(.paren), .paren, .lenient),
-            ("smiley face", .emoticon(":-)"), .smiley, .strict),
-            ("smiley", .emoticon(":-)"), .smiley, .strict),
-            ("frowny face", .emoticon(":-("), .smiley, .strict),
-            ("frowny", .emoticon(":-("), .smiley, .strict),
-            ("winky face", .emoticon(";-)"), .smiley, .strict),
-            ("winky", .emoticon(";-)"), .smiley, .strict),
+            (["hashtag"], .prefix("#"), .hashtag, .lenient),
+            (["dollar sign"], .prefix("$"), .dollar, .lenient),
+            (["open quote", "open quotes", "begin quote"], .open("“"), .quote, .lenient),
+            (["close quote", "close quotes", "end quote", "end quotes", "unquote"], .close(.quote), .quote, .lenient),
+            (["quote"], .toggleQuote(toggles: false), .quote, .lenient),
+            (["open paren", "open parenthesis", "open parentheses"], .open("("), .paren, .lenient),
+            (["close paren", "close parenthesis", "close parentheses"], .close(.paren), .paren, .lenient),
+            (["smiley face", "smiley"], .emoticon(":-)"), .smiley, .strict),
+            (["frowny face", "frowny"], .emoticon(":-("), .smiley, .strict),
+            (["winky face", "winky"], .emoticon(";-)"), .smiley, .strict),
         ],
         blockers: [
             "a", "an", "the", "this", "that", "these", "those", "my", "your", "his", "her", "its", "our", "their",
@@ -768,7 +720,9 @@ enum SpokenPunctuation {
         prepositions: ["in", "on", "at", "to", "for", "with", "by", "from", "about", "into", "than", "like", "without", "per"],
         prepositionsEndSentences: true,
         familyBlockers: [
-            .comma: ["oxford", "serial", "decimal"],
+            .comma: ["oxford", "serial", "decimal"] + namedMark,
+            .semicolon: namedMark,
+            .ellipsis: namedMark,
             .period: [
                 "trial", "grace", "time", "free", "waiting", "cooling", "notice", "billing", "school", "class",
                 "study", "rest", "transition", "transitional", "warranty", "introductory", "honeymoon", "probation",
@@ -784,7 +738,7 @@ enum SpokenPunctuation {
                 "desperate", "frantic", "yard", "metre", "meter", "hundred", "fifty", "mile", "i", "you", "we",
                 "they", "he", "she", "i'll", "we'll", "you'll", "they'll", "i'd", "will", "must", "gotta", "gonna",
                 "can", "could", "should", "would", "might", "let's", "and",
-            ],
+            ] + namedMark,
             .hashtag: [
                 "i", "you", "we", "they", "he", "she", "will", "can", "can't", "don't", "do", "didn't", "would",
                 "should", "could", "must", "never", "always", "just", "popular", "trending", "viral", "new", "own",
@@ -837,52 +791,32 @@ enum SpokenPunctuation {
 
     private static let spanish = Table(
         commands: [
-            ("punto y coma", .attach(";"), .semicolon, .lenient),
-            ("punto y aparte", .lineEnd(".", "\n\n"), .period, .lenient),
-            ("punto y seguido", .attach("."), .period, .lenient),
-            ("punto final", .attach("."), .period, .lenient),
-            ("punto", .attach("."), .period, .strict),
-            ("coma", .attach(","), .comma, .lenient),
-            ("dos puntos", .attach(":"), .colon, .strictFollowing),
-            ("abrir signo de interrogación", .open("¿"), .question, .lenient),
-            ("abre signo de interrogación", .open("¿"), .question, .lenient),
-            ("signo de interrogación de apertura", .open("¿"), .question, .lenient),
-            ("abrir interrogación", .open("¿"), .question, .lenient),
-            ("cerrar signo de interrogación", .attach("?"), .question, .lenient),
-            ("cierra signo de interrogación", .attach("?"), .question, .lenient),
-            ("signo de interrogación de cierre", .attach("?"), .question, .lenient),
-            ("cerrar interrogación", .attach("?"), .question, .lenient),
-            ("signo de interrogación", .attach("?"), .question, .strict),
-            ("abrir signo de exclamación", .open("¡"), .exclamation, .lenient),
-            ("abre signo de exclamación", .open("¡"), .exclamation, .lenient),
-            ("signo de exclamación de apertura", .open("¡"), .exclamation, .lenient),
-            ("abrir exclamación", .open("¡"), .exclamation, .lenient),
-            ("cerrar signo de exclamación", .attach("!"), .exclamation, .lenient),
-            ("cierra signo de exclamación", .attach("!"), .exclamation, .lenient),
-            ("signo de exclamación de cierre", .attach("!"), .exclamation, .lenient),
-            ("cerrar exclamación", .attach("!"), .exclamation, .lenient),
-            ("signo de exclamación", .attach("!"), .exclamation, .strict),
-            ("signo de admiración", .attach("!"), .exclamation, .strict),
-            ("abrir comillas", .open("“"), .quote, .lenient),
-            ("abre comillas", .open("“"), .quote, .lenient),
-            ("comillas de apertura", .open("“"), .quote, .lenient),
-            ("comillas iniciales", .open("“"), .quote, .lenient),
-            ("cerrar comillas", .close(.quote), .quote, .lenient),
-            ("cierra comillas", .close(.quote), .quote, .lenient),
-            ("comillas de cierre", .close(.quote), .quote, .lenient),
-            ("comillas finales", .close(.quote), .quote, .lenient),
-            ("comillas", .toggleQuote(toggles: true), .quote, .lenient),
-            ("abrir paréntesis", .open("("), .paren, .lenient),
-            ("abre paréntesis", .open("("), .paren, .lenient),
-            ("paréntesis de apertura", .open("("), .paren, .lenient),
-            ("cerrar paréntesis", .close(.paren), .paren, .lenient),
-            ("cierra paréntesis", .close(.paren), .paren, .lenient),
-            ("paréntesis de cierre", .close(.paren), .paren, .lenient),
-            ("puntos suspensivos", .attach("…"), .ellipsis, .lenient),
-            ("guion", .join("-"), .hyphen, .lenient),
-            ("arroba", .join("@"), .at, .lenient),
-            ("apóstrofo", .join("'"), .apostrophe, .lenient),
-            ("hashtag", .prefix("#"), .hashtag, .lenient),
+            (["punto y coma"], .attach(";"), .semicolon, .lenient),
+            (["punto y aparte"], .lineEnd(".", "\n\n"), .period, .lenient),
+            (["punto y seguido", "punto final"], .attach("."), .period, .lenient),
+            (["punto"], .attach("."), .period, .strict),
+            (["coma"], .attach(","), .comma, .lenient),
+            (["dos puntos"], .attach(":"), .colon, .strictFollowing),
+            (["abrir signo de interrogación", "abre signo de interrogación", "signo de interrogación de apertura",
+              "abrir interrogación"], .open("¿"), .question, .lenient),
+            (["cerrar signo de interrogación", "cierra signo de interrogación", "signo de interrogación de cierre",
+              "cerrar interrogación"], .attach("?"), .question, .lenient),
+            (["signo de interrogación"], .attach("?"), .question, .strict),
+            (["abrir signo de exclamación", "abre signo de exclamación", "signo de exclamación de apertura",
+              "abrir exclamación"], .open("¡"), .exclamation, .lenient),
+            (["cerrar signo de exclamación", "cierra signo de exclamación", "signo de exclamación de cierre",
+              "cerrar exclamación"], .attach("!"), .exclamation, .lenient),
+            (["signo de exclamación", "signo de admiración"], .attach("!"), .exclamation, .strict),
+            (["abrir comillas", "abre comillas", "comillas de apertura", "comillas iniciales"], .open("“"), .quote, .lenient),
+            (["cerrar comillas", "cierra comillas", "comillas de cierre", "comillas finales"], .close(.quote), .quote, .lenient),
+            (["comillas"], .toggleQuote(toggles: true), .quote, .lenient),
+            (["abrir paréntesis", "abre paréntesis", "paréntesis de apertura"], .open("("), .paren, .lenient),
+            (["cerrar paréntesis", "cierra paréntesis", "paréntesis de cierre"], .close(.paren), .paren, .lenient),
+            (["puntos suspensivos"], .attach("…"), .ellipsis, .lenient),
+            (["guion"], .join("-"), .hyphen, .lenient),
+            (["arroba"], .join("@"), .at, .lenient),
+            (["apóstrofo"], .join("'"), .apostrophe, .lenient),
+            (["hashtag"], .prefix("#"), .hashtag, .lenient),
         ],
         blockers: [
             "el", "la", "los", "las", "un", "una", "unos", "unas", "este", "esta", "ese", "esa", "aquel", "aquella",
@@ -909,44 +843,29 @@ enum SpokenPunctuation {
 
     private static let french = Table(
         commands: [
-            ("point virgule", .attach(";"), .semicolon, .lenient),
-            ("point d'interrogation", .attach("?"), .question, .strict),
-            ("point d'exclamation", .attach("!"), .exclamation, .strict),
-            ("points de suspension", .attach("…"), .ellipsis, .lenient),
-            ("point final", .attach("."), .period, .lenient),
-            ("point à la ligne", .lineEnd(".", "\n"), .period, .lenient),
-            ("point", .attach("."), .period, .strict),
-            ("virgule", .attach(","), .comma, .lenient),
-            ("deux points", .attach(":"), .colon, .strictFollowing),
-            ("ouvrir les guillemets", .open("«"), .quote, .lenient),
-            ("ouvrez les guillemets", .open("«"), .quote, .lenient),
-            ("ouvrir guillemets", .open("«"), .quote, .lenient),
-            ("ouvrez guillemets", .open("«"), .quote, .lenient),
-            ("guillemets ouvrants", .open("«"), .quote, .lenient),
-            ("guillemet ouvrant", .open("«"), .quote, .lenient),
-            ("fermer les guillemets", .close(.quote), .quote, .lenient),
-            ("fermez les guillemets", .close(.quote), .quote, .lenient),
-            ("fermer guillemets", .close(.quote), .quote, .lenient),
-            ("fermez guillemets", .close(.quote), .quote, .lenient),
-            ("guillemets fermants", .close(.quote), .quote, .lenient),
-            ("guillemet fermant", .close(.quote), .quote, .lenient),
-            ("fin des guillemets", .close(.quote), .quote, .lenient),
-            ("guillemets", .toggleQuote(toggles: true), .quote, .lenient),
-            ("ouvrir la parenthèse", .open("("), .paren, .lenient),
-            ("ouvrez la parenthèse", .open("("), .paren, .lenient),
-            ("ouvrir parenthèse", .open("("), .paren, .lenient),
-            ("ouvrez parenthèse", .open("("), .paren, .lenient),
-            ("parenthèse ouvrante", .open("("), .paren, .lenient),
-            ("fermer la parenthèse", .close(.paren), .paren, .lenient),
-            ("fermez la parenthèse", .close(.paren), .paren, .lenient),
-            ("fermer parenthèse", .close(.paren), .paren, .lenient),
-            ("fermez parenthèse", .close(.paren), .paren, .lenient),
-            ("parenthèse fermante", .close(.paren), .paren, .lenient),
-            ("tiret", .spaced("–"), .dash, .strict),
-            ("trait d'union", .join("-"), .hyphen, .lenient),
-            ("arobase", .join("@"), .at, .lenient),
-            ("apostrophe", .join("'"), .apostrophe, .lenient),
-            ("hashtag", .prefix("#"), .hashtag, .lenient),
+            (["point virgule"], .attach(";"), .semicolon, .lenient),
+            (["point d'interrogation"], .attach("?"), .question, .strict),
+            (["point d'exclamation"], .attach("!"), .exclamation, .strict),
+            (["points de suspension"], .attach("…"), .ellipsis, .lenient),
+            (["point final"], .attach("."), .period, .lenient),
+            (["point à la ligne"], .lineEnd(".", "\n"), .period, .lenient),
+            (["point"], .attach("."), .period, .strict),
+            (["virgule"], .attach(","), .comma, .lenient),
+            (["deux points"], .attach(":"), .colon, .strictFollowing),
+            (["ouvrir les guillemets", "ouvrez les guillemets", "ouvrir guillemets", "ouvrez guillemets",
+              "guillemets ouvrants", "guillemet ouvrant"], .open("«"), .quote, .lenient),
+            (["fermer les guillemets", "fermez les guillemets", "fermer guillemets", "fermez guillemets",
+              "guillemets fermants", "guillemet fermant", "fin des guillemets"], .close(.quote), .quote, .lenient),
+            (["guillemets"], .toggleQuote(toggles: true), .quote, .lenient),
+            (["ouvrir la parenthèse", "ouvrez la parenthèse", "ouvrir parenthèse", "ouvrez parenthèse",
+              "parenthèse ouvrante"], .open("("), .paren, .lenient),
+            (["fermer la parenthèse", "fermez la parenthèse", "fermer parenthèse", "fermez parenthèse",
+              "parenthèse fermante"], .close(.paren), .paren, .lenient),
+            (["tiret"], .spaced("–"), .dash, .strict),
+            (["trait d'union"], .join("-"), .hyphen, .lenient),
+            (["arobase"], .join("@"), .at, .lenient),
+            (["apostrophe"], .join("'"), .apostrophe, .lenient),
+            (["hashtag"], .prefix("#"), .hashtag, .lenient),
         ],
         blockers: [
             "le", "la", "les", "l'", "un", "une", "des", "du", "de", "d'", "ce", "cet", "cette", "ces", "mon", "ma",
@@ -971,31 +890,23 @@ enum SpokenPunctuation {
 
     private static let german = Table(
         commands: [
-            ("komma", .attach(","), .comma, .lenient),
-            ("punkt", .attach("."), .period, .strict),
-            ("fragezeichen", .attach("?"), .question, .strict),
-            ("ausrufezeichen", .attach("!"), .exclamation, .strict),
-            ("ausrufungszeichen", .attach("!"), .exclamation, .strict),
-            ("doppelpunkt", .attach(":"), .colon, .following),
-            ("semikolon", .attach(";"), .semicolon, .lenient),
-            ("strichpunkt", .attach(";"), .semicolon, .lenient),
-            ("auslassungspunkte", .attach("…"), .ellipsis, .lenient),
-            ("anführungszeichen unten", .open("„"), .quote, .lenient),
-            ("anführungszeichen auf", .open("„"), .quote, .lenient),
-            ("anführungszeichen oben", .close(.quote), .quote, .lenient),
-            ("anführungszeichen zu", .close(.quote), .quote, .lenient),
-            ("abführungszeichen", .close(.quote), .quote, .lenient),
-            ("anführungszeichen", .toggleQuote(toggles: true), .quote, .lenient),
-            ("klammer auf", .open("("), .paren, .lenient),
-            ("öffnende klammer", .open("("), .paren, .lenient),
-            ("klammer zu", .close(.paren), .paren, .lenient),
-            ("schließende klammer", .close(.paren), .paren, .lenient),
-            ("gedankenstrich", .spaced("–"), .dash, .strict),
-            ("bindestrich", .join("-"), .hyphen, .lenient),
-            ("at zeichen", .join("@"), .at, .lenient),
-            ("klammeraffe", .join("@"), .at, .lenient),
-            ("apostroph", .join("'"), .apostrophe, .lenient),
-            ("hashtag", .prefix("#"), .hashtag, .lenient),
+            (["komma"], .attach(","), .comma, .lenient),
+            (["punkt"], .attach("."), .period, .strict),
+            (["fragezeichen"], .attach("?"), .question, .strict),
+            (["ausrufezeichen", "ausrufungszeichen"], .attach("!"), .exclamation, .strict),
+            (["doppelpunkt"], .attach(":"), .colon, .following),
+            (["semikolon", "strichpunkt"], .attach(";"), .semicolon, .lenient),
+            (["auslassungspunkte"], .attach("…"), .ellipsis, .lenient),
+            (["anführungszeichen unten", "anführungszeichen auf"], .open("„"), .quote, .lenient),
+            (["anführungszeichen oben", "anführungszeichen zu", "abführungszeichen"], .close(.quote), .quote, .lenient),
+            (["anführungszeichen"], .toggleQuote(toggles: true), .quote, .lenient),
+            (["klammer auf", "öffnende klammer"], .open("("), .paren, .lenient),
+            (["klammer zu", "schließende klammer"], .close(.paren), .paren, .lenient),
+            (["gedankenstrich"], .spaced("–"), .dash, .strict),
+            (["bindestrich"], .join("-"), .hyphen, .lenient),
+            (["at zeichen", "klammeraffe"], .join("@"), .at, .lenient),
+            (["apostroph"], .join("'"), .apostrophe, .lenient),
+            (["hashtag"], .prefix("#"), .hashtag, .lenient),
         ],
         blockers: [
             "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "einer", "eines", "kein",
@@ -1025,38 +936,25 @@ enum SpokenPunctuation {
 
     private static let italian = Table(
         commands: [
-            ("punto e virgola", .attach(";"), .semicolon, .lenient),
-            ("punto interrogativo", .attach("?"), .question, .strict),
-            ("punto di domanda", .attach("?"), .question, .strict),
-            ("punto esclamativo", .attach("!"), .exclamation, .strict),
-            ("punto fermo", .attach("."), .period, .lenient),
-            ("punto a capo", .lineEnd(".", "\n"), .period, .lenient),
-            ("punto", .attach("."), .period, .strict),
-            ("virgola", .attach(","), .comma, .lenient),
-            ("due punti", .attach(":"), .colon, .strictFollowing),
-            ("puntini di sospensione", .attach("…"), .ellipsis, .lenient),
-            ("tre puntini", .attach("…"), .ellipsis, .lenient),
-            ("apri virgolette", .open("“"), .quote, .lenient),
-            ("aperte virgolette", .open("“"), .quote, .lenient),
-            ("aperta virgolette", .open("“"), .quote, .lenient),
-            ("virgolette aperte", .open("“"), .quote, .lenient),
-            ("chiudi virgolette", .close(.quote), .quote, .lenient),
-            ("chiuse virgolette", .close(.quote), .quote, .lenient),
-            ("chiusa virgolette", .close(.quote), .quote, .lenient),
-            ("virgolette chiuse", .close(.quote), .quote, .lenient),
-            ("virgolette", .toggleQuote(toggles: true), .quote, .lenient),
-            ("apri parentesi", .open("("), .paren, .lenient),
-            ("aperta parentesi", .open("("), .paren, .lenient),
-            ("parentesi aperta", .open("("), .paren, .lenient),
-            ("chiudi parentesi", .close(.paren), .paren, .lenient),
-            ("chiusa parentesi", .close(.paren), .paren, .lenient),
-            ("parentesi chiusa", .close(.paren), .paren, .lenient),
-            ("lineetta", .spaced("–"), .dash, .strict),
-            ("trattino", .join("-"), .hyphen, .lenient),
-            ("chiocciola", .join("@"), .at, .lenient),
-            ("apostrofo", .join("'"), .apostrophe, .lenient),
-            ("hashtag", .prefix("#"), .hashtag, .lenient),
-            ("cancelletto", .prefix("#"), .hashtag, .lenient),
+            (["punto e virgola"], .attach(";"), .semicolon, .lenient),
+            (["punto interrogativo", "punto di domanda"], .attach("?"), .question, .strict),
+            (["punto esclamativo"], .attach("!"), .exclamation, .strict),
+            (["punto fermo"], .attach("."), .period, .lenient),
+            (["punto a capo"], .lineEnd(".", "\n"), .period, .lenient),
+            (["punto"], .attach("."), .period, .strict),
+            (["virgola"], .attach(","), .comma, .lenient),
+            (["due punti"], .attach(":"), .colon, .strictFollowing),
+            (["puntini di sospensione", "tre puntini"], .attach("…"), .ellipsis, .lenient),
+            (["apri virgolette", "aperte virgolette", "aperta virgolette", "virgolette aperte"], .open("“"), .quote, .lenient),
+            (["chiudi virgolette", "chiuse virgolette", "chiusa virgolette", "virgolette chiuse"], .close(.quote), .quote, .lenient),
+            (["virgolette"], .toggleQuote(toggles: true), .quote, .lenient),
+            (["apri parentesi", "aperta parentesi", "parentesi aperta"], .open("("), .paren, .lenient),
+            (["chiudi parentesi", "chiusa parentesi", "parentesi chiusa"], .close(.paren), .paren, .lenient),
+            (["lineetta"], .spaced("–"), .dash, .strict),
+            (["trattino"], .join("-"), .hyphen, .lenient),
+            (["chiocciola"], .join("@"), .at, .lenient),
+            (["apostrofo"], .join("'"), .apostrophe, .lenient),
+            (["hashtag", "cancelletto"], .prefix("#"), .hashtag, .lenient),
         ],
         blockers: [
             "il", "lo", "la", "i", "gli", "le", "l'", "un", "uno", "una", "un'", "questo", "questa", "quel", "quello",
@@ -1082,33 +980,25 @@ enum SpokenPunctuation {
 
     private static let portuguese = Table(
         commands: [
-            ("ponto e vírgula", .attach(";"), .semicolon, .lenient),
-            ("ponto de interrogação", .attach("?"), .question, .strict),
-            ("ponto de exclamação", .attach("!"), .exclamation, .strict),
-            ("ponto final", .attach("."), .period, .lenient),
-            ("ponto parágrafo", .lineEnd(".", "\n\n"), .period, .lenient),
-            ("ponto", .attach("."), .period, .strict),
-            ("vírgula", .attach(","), .comma, .lenient),
-            ("dois pontos", .attach(":"), .colon, .strictFollowing),
-            ("reticências", .attach("…"), .ellipsis, .lenient),
-            ("abre aspas", .open("“"), .quote, .lenient),
-            ("abrir aspas", .open("“"), .quote, .lenient),
-            ("fecha aspas", .close(.quote), .quote, .lenient),
-            ("fechar aspas", .close(.quote), .quote, .lenient),
-            ("aspas", .toggleQuote(toggles: true), .quote, .lenient),
-            ("abre parênteses", .open("("), .paren, .lenient),
-            ("abre parêntese", .open("("), .paren, .lenient),
-            ("abrir parênteses", .open("("), .paren, .lenient),
-            ("abrir parêntese", .open("("), .paren, .lenient),
-            ("fecha parênteses", .close(.paren), .paren, .lenient),
-            ("fecha parêntese", .close(.paren), .paren, .lenient),
-            ("fechar parênteses", .close(.paren), .paren, .lenient),
-            ("fechar parêntese", .close(.paren), .paren, .lenient),
-            ("travessão", .spaced("–"), .dash, .strict),
-            ("hífen", .join("-"), .hyphen, .lenient),
-            ("arroba", .join("@"), .at, .lenient),
-            ("apóstrofo", .join("'"), .apostrophe, .lenient),
-            ("hashtag", .prefix("#"), .hashtag, .lenient),
+            (["ponto e vírgula"], .attach(";"), .semicolon, .lenient),
+            (["ponto de interrogação"], .attach("?"), .question, .strict),
+            (["ponto de exclamação"], .attach("!"), .exclamation, .strict),
+            (["ponto final"], .attach("."), .period, .lenient),
+            (["ponto parágrafo"], .lineEnd(".", "\n\n"), .period, .lenient),
+            (["ponto"], .attach("."), .period, .strict),
+            (["vírgula"], .attach(","), .comma, .lenient),
+            (["dois pontos"], .attach(":"), .colon, .strictFollowing),
+            (["reticências"], .attach("…"), .ellipsis, .lenient),
+            (["abre aspas", "abrir aspas"], .open("“"), .quote, .lenient),
+            (["fecha aspas", "fechar aspas"], .close(.quote), .quote, .lenient),
+            (["aspas"], .toggleQuote(toggles: true), .quote, .lenient),
+            (["abre parênteses", "abre parêntese", "abrir parênteses", "abrir parêntese"], .open("("), .paren, .lenient),
+            (["fecha parênteses", "fecha parêntese", "fechar parênteses", "fechar parêntese"], .close(.paren), .paren, .lenient),
+            (["travessão"], .spaced("–"), .dash, .strict),
+            (["hífen"], .join("-"), .hyphen, .lenient),
+            (["arroba"], .join("@"), .at, .lenient),
+            (["apóstrofo"], .join("'"), .apostrophe, .lenient),
+            (["hashtag"], .prefix("#"), .hashtag, .lenient),
         ],
         blockers: [
             "o", "a", "os", "as", "um", "uma", "uns", "umas", "este", "esta", "estes", "estas", "esse", "essa",

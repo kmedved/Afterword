@@ -64,7 +64,7 @@ struct AutomaticDictationTests {
 
         let phone = try JSONDecoder().decode(KeyboardPreferences.self, from: old)
         #expect(KeyboardDictationRoute.resolve(
-            hasFullAccess: true, captureMode: phone.captureMode, supportsInKeyboardCapture: true,
+            hasFullAccess: true, supportsInKeyboardCapture: true,
             inKeyboardUnavailable: false, isWarmSessionAvailable: false, memory: .allowed
         ) == .inKeyboard)
         for encoded in try [JSONEncoder().encode(mac), JSONEncoder().encode(phone)] {
@@ -92,7 +92,7 @@ struct AutomaticDictationTests {
         // The HUD may miss the utterance.
         let liveCalls = Mutex(0)
         let live = LiveTranscriptionSession(
-            configuration: .cohere2BDictation,
+            configuration: .general,
             decoder: { _, _ in
                 liveCalls.withLock { $0 += 1 }
                 return LiveTranscriptionDecodeResult(text: "should not decode")
@@ -110,7 +110,7 @@ struct AutomaticDictationTests {
         }
         let normalCalls = Mutex(0)
         let liveNormal = LiveTranscriptionSession(
-            configuration: .cohere2BDictation,
+            configuration: .general,
             decoder: { _, _ in
                 normalCalls.withLock { $0 += 1 }
                 return LiveTranscriptionDecodeResult(text: "normal voice")
@@ -287,7 +287,7 @@ struct AutomaticDictationTests {
                 #expect(first.isEmpty)
                 var windows = buffer.append(samples[(size - 1)..<count])
                 #expect(windows.count == (count >= size + stride ? 2 : count >= size ? 1 : 0))
-                if let tail = buffer.takeTail() { windows.append(tail) }
+                if let tail = buffer.openWindow { windows.append(tail) }
                 let expected = WhisperUtteranceDecoder.windowRanges(totalSamples: count, configuration: config)
                 #expect(windows.count == expected.count)
                 for (window, range) in zip(windows, expected) {

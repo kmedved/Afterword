@@ -4,19 +4,24 @@
 
 System-wide push-to-talk on the Mac: hold **Right Option** (default) in any text field, speak,
 release, and the text is inserted where the cursor is. It is the Mac half of replacing Aqua Voice,
-Hex, and Superwhisper ([V2_DICTATION_ROADMAP.md](V2_DICTATION_ROADMAP.md)).
+Hex, and Superwhisper; the iPhone half is `Afterword-Keyboard`
+([UPSTREAM.md](../Packages/AfterwordKeyboardKit/UPSTREAM.md), [DECISIONS.md](DECISIONS.md) sections 10 to 15).
 
 ## Invariants (dictation-specific, on top of the five in AGENTS.md)
 
 - **Dictation audio is ephemeral.** It lives in memory only: never written to disk, never in the
   recordings library, never in CloudKit. The history is local, text-only, and pruned.
-  *Personal-build exception:* with Settings › Dictation › Training turned on (owner builds only,
-  compiled out of every distributed build), push-to-talk dictations are kept in the local
-  `TrainingVault` for the chosen window (default 21 days) and then deleted
-  ([TRAINING_CAPTURE.md](TRAINING_CAPTURE.md)).
+  *Personal-build exceptions* (compiled out of every distributed build,
+  [TRAINING_CAPTURE.md](TRAINING_CAPTURE.md)): with Settings › Dictation › Training on, as it is by
+  default, push-to-talk dictations are kept in the local `TrainingVault` for the chosen window
+  (default 21 days) and then deleted; and a Mac without Cohere 2B also sends each dictation to the
+  owner's hub, which transcribes it in memory.
 - **No silent engine fallback.** An explicitly chosen engine whose model isn't installed is an
   error in the HUD, never a different engine. The dictation model store never downloads and never
   deletes; Settings → Transcription manages models, and Remove unloads dictation's copy first.
+  Cleanup is different by design: if its engine fails or is late, the formatter's text goes in.
+- **CloudKit gets small records only:** the dictionary, replacements, app profiles and project
+  symbols, in the `Library` zone. Nothing that makes an iPhone download audio.
 - **Never into a secure field.** Text bound for a password field is not inserted and not recorded.
 - **Never into the wrong place.** If focus changes between release and insertion, the text is kept
   for **Paste Last** (⌃⌥⌘V) instead of being typed elsewhere.
@@ -41,13 +46,13 @@ Hex, and Superwhisper ([V2_DICTATION_ROADMAP.md](V2_DICTATION_ROADMAP.md)).
 
 ```
 Right Option down ─► PushToTalkMachine ─► startCapture
-                                           ├─ MacDictationAudioCapture.begin(sink:)   (mic → 16 kHz mono Float32, in memory)
+                                           ├─ MacDictationAudioCapture.start(sink:)   (first: mic → 16 kHz mono Float32, in memory)
                                            ├─ MacDictationTranscriber.beginSession()  (dedicated warm engine; sink buffers until it attaches)
                                            └─ MacTextInserter.currentTarget()          (key-down target: app, element, text around the cursor)
-   …speaking… Cohere and Parakeet decode complete windows as they fill. Live partials update the HUD.
+   …speaking… full windows are decoded as they fill (DictationWindowSession); a separate live preview feeds the HUD only.
 Right Option up ───► finishCapture
-                      ├─ adaptive tail (0–250 ms), mic stops (engine stops unless Keep Warm)
-                      ├─ session.finish()          (decode any remaining audio, join overlapping windows)
+                      ├─ adaptive tail (0–250 ms), mic stops (unless Keep Warm)
+                      ├─ session.finish()          (decode the open window; join windows)
                       ├─ DictationPipeline.process  (per-app profile → DictationFormatter → cleanup tier (Fast Local / FM / Local LLM / BYOK cloud) → newline flattening → insertionText)
                       ├─ focus re-check             (same app + same AX element as at release, not secure)
                       └─ MacTextInserter.insert     (verified AX insertion, else pasteboard → ⌘V → restore)
@@ -67,10 +72,10 @@ logged as a one-line summary (never the text).
 | Pipeline + profiles | `.../PushToTalk/DictationPipeline.swift` | `DictationAppProfile` options (style, period, newline flattening) — never new `DictationStyle` cases (the iPhone keyboard persists and cycles those). |
 | Timings + stats | `.../PushToTalk/DictationLatency.swift` | Proof gate: p95 release→insert < 300 ms (utterances ≤ 30 s, ≥ 20 samples). |
 | History | `.../PushToTalk/DictationHistory.swift` | `Dictation/History.json`, 0600, excluded from backup, pruned by age/count. |
-| Sample buffer | `.../PushToTalk/DictationSampleBuffer.swift` | In-memory accumulator, level metering, short-clip padding. |
+| Recognition session | `.../PushToTalk/DictationWindowSession.swift`, `DictationRoomLevel.swift` | Decodes everything captured: complete windows as they fill, the open one at release. The HUD's preview is a separate `LiveTranscriptionSession`. The room's noise floor ends the release tail. Unit-tested. |
 | Controller | `App/Mac/Dictation/MacDictationController.swift` | Orchestration, ownership lock, permissions polling, Paste Last, history/latency persistence. |
-| Microphone | `App/Mac/Dictation/MacDictationAudioCapture.swift` | Start-on-press (prepared engine); Keep Warm option; built-in mic when output is Bluetooth; DEBUG fixture source (`AFTERWORD_DICTATION_FIXTURE`). |
-| Engine | `App/Mac/Dictation/MacDictationTranscriber.swift` | Dedicated model stores for Parakeet and Cohere 2B / Nano. Both use complete windows for final text. Cohere uses Metal 4 with a key-down GPU wake or Core ML fallback. Apple Speech streams through `SpeechAnalyzer`. |
+| Microphone | `App/Mac/Dictation/MacDictationAudioCapture.swift` | Start-on-press on one microphone opened by device (HAL unit, about 10 ms buffers); Keep Warm option; built-in mic when the default input is Bluetooth; DEBUG fixture source (`AFTERWORD_DICTATION_FIXTURE`). |
+| Engine | `App/Mac/Dictation/MacDictationTranscriber.swift` | Dedicated model stores for Parakeet and Cohere 2B / Nano. Both use complete windows for final text. Cohere runs on Metal 4 with a key-down GPU wake. Apple Speech streams through `SpeechAnalyzer`. |
 | Hotkey | `App/Mac/Dictation/MacHotkeyMonitor.swift` | Active session `CGEventTap`; swallows only Space/Escape while dictating; re-enables on tap timeout. |
 | Insertion | `App/Mac/Dictation/MacTextInserter.swift` | Off-main AX with messaging timeouts; verified AX insert outside a deny list; transient/concealed pasteboard with full restore. |
 | Permissions | `App/Mac/Dictation/MacDictationPermissions.swift` | Accessibility (one prompt), Secure Event Input detection, Settings deep links. |
@@ -79,22 +84,29 @@ logged as a one-line summary (never the text).
 
 ## Decisions
 
-- **Start-on-press, not always-on.** The engine is built and `prepare()`d ahead of time and started
-  on the key press; samples captured before the recognition session attaches are buffered, so the
+- **Start-on-press, not always-on.** The microphone is opened ahead of time and started by the key
+  press before anything else happens (the permission's last known answer is used, and the pill is
+  built at launch); samples captured before the recognition session attaches are buffered, so the
   first word isn't lost. An always-running microphone would keep the menu-bar mic indicator on and
   hold Bluetooth headsets in their low-quality hands-free profile. Keeping the microphone warm is
   automatic (CBT-86): only when its cold starts are slow (median press-to-first-audio over 300 ms
   across the last few dictations) and it isn't a Bluetooth headset.
 - **Automatic microphone.** When the default input is a Bluetooth headset, push-to-talk prefers
   the Mac's built-in microphone. Otherwise it keeps the dedicated USB microphone policy (CBT-80),
-  including on a Mac Studio without a built-in mic. Opening the selected input directly through
-  `MacDictationDeviceInput` avoids waking the Bluetooth call profile. Other apps keep their system
-  default.
+  including on a Mac Studio without a built-in mic. Every microphone is opened directly
+  (`MacDictationMicrophone`), never through `AVAudioEngine`: that opens the default input first and
+  wakes the Bluetooth call profile, delivers 100 ms buffers, and crashed when freed (CBT-88). An
+  unplugged microphone ends the dictation with what was said; a changed sample rate reopens it and
+  recording goes on. Other apps keep their system default.
 - **Complete dictations.** Cohere 2B and Nano decode 30-second windows and Parakeet decodes
   15-second windows. Adjacent windows overlap by two seconds. Each full window is decoded while
   the user speaks, leaving at most one incomplete window at release. Only the −60 dBFS peak
-  check can discard a silent window. The live speech detector drives the HUD alone. A busy
-  decoder skips preview work so final text never queues behind pending previews.
+  check can discard a silent window.
+- **The preview never becomes the text.** While the user speaks, the audio is also decoded every 0.3
+  s of speech (0.8 s on Parakeet) for the HUD, only when nothing else is decoding. Using the newest
+  preview as the text (key release → paste p50 87.5 → 43.5 ms) was withdrawn before it reached any
+  device: with a quiet microphone it left out soft last words, and once made safe it was slower than
+  decoding at release on 15 to 30 s dictations.
 - **Adaptive tail.** The release threshold tracks the recording's noise floor plus 8 dB, capped
   at −30 dBFS. Stop if the last 100 ms are already quiet. Otherwise wait for about 120 ms of
   quiet, with a default cap of 250 ms and time to drain the last microphone buffer.
@@ -176,10 +188,11 @@ opt-in, blocked for secure fields and deny-listed apps.
 ### Phase 4 — cleanup and Edit Mode
 
 New profiles use Automatic. In chat, mail and notes apps, a saved Google key enables
-Gemini 3.5 Flash-Lite with minimal thinking. Only the dictation text goes to cleanup by
-default. Surrounding text stays off. Offline, without a working key, or when the provider is
-out of quota or down, Automatic uses Apple Foundation Models when available and otherwise
-keeps the local formatter's text. Coding
+Gemini 3.5 Flash-Lite with minimal thinking. A cloud provider gets the dictation's text and up to
+80 personal dictionary words, plus the active custom mode's instructions and, in Edit Mode, the
+selection; never audio, and the text around the cursor only when that is turned on. Offline,
+without a working key, or when the provider is out of quota or down, Automatic uses Apple
+Foundation Models when available and otherwise keeps the local formatter's text. Coding
 tools, terminals, browsers and remote viewers use local rules. Saved choices take precedence.
 
 Select-to-Rewrite Edit Mode is **off by default** (`editModeEnabled = false`, opt-in in
@@ -195,7 +208,7 @@ Live preview & live recording transcription via a shared `AfterwordCore` adaptiv
 partials, `1.0 s` pause commits keeping trailing silence, forced word-boundary commits with `2.0 s`
 holdback — `15 s` cap for `Cohere 2.0 Nano` and `20 s` for `Cohere 2.0 (2B)` / general engines — and
 `continuing`-sentence decapitalization, driving Parakeet / Fluid Speech Pro or Metal 4 GPU
-`Cohere 2.0 (2B)` / `Cohere 2.0 Nano` with automatic 8-bit Core ML fallback; full parameters in
+`Cohere 2.0 (2B)` / `Cohere 2.0 Nano`; full parameters in
 [DECISIONS.md](DECISIONS.md#9-native-metal-4-gpu-backend-for-cohere-transcribe-2-2b--20-nano-evaluated--shipped-2026-12-08)),
 `afterword dictation last` in the CLI, optional press-Return-after-insert per profile, and an inline
 multi-engine transcript diff view in the Mac library (`tx-<uuid>-<engine>`).
@@ -213,14 +226,16 @@ cd Packages/AfterwordCore && swift test
 # Debug Mac build, then the latency bench (no mic, no insertion, nothing in the library)
 xcodebuild -project Afterword.xcodeproj -scheme Afterword-Mac -destination 'platform=macOS,arch=arm64' CODE_SIGNING_ALLOWED=NO build
 say -v Samantha -o /tmp/dictation-8s.aiff "…" && afconvert -f WAVE -d LEI16@16000 -c 1 /tmp/dictation-8s.aiff /tmp/dictation-8s.wav
-<Debug app>/Contents/MacOS/Afterword --verify-dictation /tmp/dictation-8s.wav --runs 30
+AFTERWORD_DICTATION_FIXTURE=/tmp/dictation-8s.wav <Debug app>/Contents/MacOS/Afterword-Mac --seed-demo -ApplePersistenceIgnoreState YES --verify-dictation /tmp/dictation-8s.wav --runs 30
+# The same over 2, 8, 15 and 30 s in three voices (gate G1)
+scripts/dictation-fixtures.sh && scripts/dictation-bench.sh <Debug app>/Contents/MacOS/Afterword-Mac 10 [--contend]
 
-# Phase 2 coding-accuracy gate (G2), Cohere 2 / Nano, and Phase 4 cleanup verifiers
+# Phase 2 coding-accuracy gate (G2), Cohere on a suite with speakers (docs/ASR_BENCH.md), and Phase 4 cleanup
 scripts/dictation-g2-bench.sh <Debug app>/Contents/MacOS/Afterword-Mac
-<Debug app>/Contents/MacOS/Afterword-Mac --seed-demo -ApplePersistenceIgnoreState YES --verify-cohere <audio> --cohere-variant both --with-diarize
+python3 -I scripts/asr-bench/run.py --app <Debug -O app>/Contents/MacOS/Afterword-Mac --suite notsofar1-eval-sc --engine cohere-2b --diarize
 <Debug app>/Contents/MacOS/Afterword-Mac --seed-demo -ApplePersistenceIgnoreState YES --verify-cleanup
 
-# Cross-app matrix (signed Debug build with Accessibility): the microphone reads a fixture, and
+# Insertion into another app (signed Debug build with Accessibility): the microphone reads a fixture, and
 # the helper makes Afterword press its own hotkey (real HID events through the event tap)
 open -n --env AFTERWORD_DICTATION_FIXTURE=/tmp/afterword-dictation-fixtures/dictation-02s-samantha.wav <signed Debug>/Afterword-Mac.app
 swift scripts/dictation-matrix.swift clipboard-set
@@ -259,7 +274,10 @@ Corpus: 48 technical/coding/DARKO/Afterword clips + 80 sanitized real user promp
 - `30s` (`n=9`): key-up→paste **p50 100 ms, p95 110 ms** (max 110 ms) — **PASS**
 - Empty runs: `0/36`.
 
-### M3 — Automated Cross-App Insertion Matrix (`scripts/dictation-matrix-run.py`, signed `Afterword.app`)
+### M3 — Automated Cross-App Insertion Matrix (signed `Afterword.app`)
+
+Run by `scripts/dictation-matrix-run.py`, last in the repository at `e34bfcc`. By hand, use
+`scripts/dictation-matrix.swift` as above.
 
 | Target App | Method | Release → Insert | Exact 1× | Clipboard Restored | Notes |
 | --- | --- | --- | --- | --- | --- |

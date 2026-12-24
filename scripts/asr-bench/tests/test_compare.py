@@ -57,6 +57,14 @@ class LedgerCase(unittest.TestCase):
 
 
 class GateCommandTests(LedgerCase):
+    def test_a_run_the_app_crashed_in_is_never_the_latest(self):
+        # scripts#1: a crashed incumbent run counts its missing clips as errors, so a worse challenger passed.
+        self.add("good", "parakeet", "clean", scores(uniform(4)))
+        self.add("crashed", "parakeet", "clean", scores(uniform(90)), app_exit=134)
+        runs = ledger.list_runs(self.ledger)
+        self.assertEqual(compare.load_run(self.ledger, "parakeet@clean", runs)["run_id"], "good")
+        self.assertEqual(compare.load_run(self.ledger, "crashed", runs)["run_id"], "crashed", "by id it still loads")
+
     def test_the_documented_gate_command_loads_its_one_challenger(self):
         # Fix 1: --challenger was parsed as a list, so the gate couldn't load it.
         for engine, errors in (("parakeet", 10), ("cohere", 5)):

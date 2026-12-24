@@ -6,13 +6,6 @@ import Combine
 import SwiftUI
 import UIKit
 
-private let keyboardTint = Color(uiColor: UIColor { traits in
-    traits.userInterfaceStyle == .dark
-        ? UIColor(red: 0.34, green: 0.85, blue: 0.80, alpha: 1.0)
-        : UIColor(red: 0.03, green: 0.45, blue: 0.42, alpha: 1.0)
-})
-private let keyboardRecordTint = Color(red: 0.78, green: 0.14, blue: 0.20)
-
 /// The keyboard's preferences as the app edits them. Each edit is one targeted change applied
 /// to the App Group bridge's current preferences under its cross-process lock
 /// (`KeyboardBridge.updatePreferences`), never a copy written back over them, so a word the
@@ -97,33 +90,37 @@ final class KeyboardSettingsModel: ObservableObject {
 /// Settings › Keyboard: setup checklist, dictation capture and warm session, engine, default
 /// style, personal dictionary and replacements, typing switches, and the Keyboard Sandbox.
 struct iPhoneKeyboardSettingsView: View {
-    @ObservedObject var store: AfterwordStore
+    let store: AfterwordStore
     @StateObject private var model: KeyboardSettingsModel
     @State private var newTerm = ""
     @State private var newFrom = ""
     @State private var newTo = ""
-    @State private var microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
     @ObservedObject private var fastLocal = PhoneCleanupTaggerInstaller.shared
-    @State private var cloudKeyDraft = ""
-    @State private var configuredCloudProviders = PhoneKeychainStore.configuredProviders()
-    @State private var syncCloudKeysInICloud = PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain
     @State private var showsSetupDetails = false
     @State private var showsAdvanced = false
-    @State private var diagnosticSummary = KeyboardDiagnosticCapture.shared.summary()
+    // Read when the page appears (`refresh`): Settings makes this view again each time it redraws its own list, and the
+    // Keychain, the App Group and the diagnostics folder are not to be read for that.
+    @State private var microphoneGranted = false
+    @State private var configuredCloudProviders: Set<DictationCloudProvider> = []
+    @State private var syncsCloudKeys = false
+    @State private var diagnostics: KeyboardDiagnosticCapture.Summary?
     @State private var diagnosticExportURL: URL?
     @State private var confirmsPurgeDiagnostics = false
-    @State private var now = Date()
-    private let clock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    /// What the keyboard last reported about Full Access, read again while this page shows.
+    @State private var fullAccessReport: KeyboardBridge.FullAccessReport?
 
     init(store: AfterwordStore) {
         self.store = store
-        _model = StateObject(wrappedValue: KeyboardSettingsModel(
-            bridge: store.dictationSession?.bridge ?? KeyboardBridge.shared()
-        ))
+        _model = StateObject(wrappedValue: KeyboardSettingsModel(bridge: store.dictationSession?.bridge ?? KeyboardBridge.shared()))
     }
 
-    private var fullAccessReport: KeyboardBridge.FullAccessReport? {
-        model.bridge?.fullAccessReport
+    private func refresh() {
+        model.reload()
+        fullAccessReport = model.bridge?.fullAccessReport
+        diagnostics = KeyboardDiagnosticCapture.shared.summary()
+        microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
+        configuredCloudProviders = PhoneKeychainStore.configuredProviders()
+        syncsCloudKeys = PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain
     }
 
     private var isSetupComplete: Bool {
@@ -152,34 +149,30 @@ struct iPhoneKeyboardSettingsView: View {
         }
         .navigationTitle("Keyboard")
         .navigationBarTitleDisplayMode(.inline)
-        .tint(keyboardTint)
+        .tint(libraryTint)
         .onAppear {
-            model.reload()
-            diagnosticSummary = KeyboardDiagnosticCapture.shared.summary()
-            if model.preferences.captureMode == .warmSessionOnly
-                || store.dictationSession?.isWarm == true {
-                showsAdvanced = true
-            }
+            refresh()
+            if store.dictationSession?.isWarm == true { showsAdvanced = true }
         }
         .confirmationDialog("Delete Local Diagnostics?", isPresented: $confirmsPurgeDiagnostics, titleVisibility: .visible) {
             Button("Delete All Diagnostics", role: .destructive) {
                 KeyboardDiagnosticCapture.shared.purgeAll()
                 diagnosticExportURL = nil
-                diagnosticSummary = KeyboardDiagnosticCapture.shared.summary()
+                diagnostics = KeyboardDiagnosticCapture.shared.summary()
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Deletes all locally captured typing logs, dictation logs, and diagnostic audio clips on this iPhone.")
         }
-        .onReceive(clock) {
-            now = $0
-            model.reloadLastDictation()
+        .task {
+            // Both only redraw the page when they changed.
+            while !Task.isCancelled {
+                fullAccessReport = model.bridge?.fullAccessReport
+                model.reloadLastDictation()
+                try? await Task.sleep(for: .seconds(1))
+            }
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-            model.reload()
-            diagnosticSummary = KeyboardDiagnosticCapture.shared.summary()
-            microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
-        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in refresh() }
     }
 
     // MARK: - Setup
@@ -193,13 +186,12 @@ struct iPhoneKeyboardSettingsView: View {
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(keyboardTint)
+                            .foregroundStyle(libraryTint)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Keyboard Ready")
                                 .font(.body.weight(.medium))
-                            Text("\(model.preferences.captureMode.displayName) · \(model.preferences.warmEngine.displayName)")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
+                            Text("Automatic (In-Keyboard) · \(model.preferences.warmEngine.displayName)")
+                                .caption()
                         }
                     }
                 }
@@ -254,7 +246,7 @@ struct iPhoneKeyboardSettingsView: View {
     private func checklistRow(_ title: String, detail: String, done: Bool) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: done ? "checkmark.circle.fill" : "circle")
-                .foregroundStyle(done ? keyboardTint : .secondary)
+                .foregroundStyle(done ? libraryTint : .secondary)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -277,10 +269,21 @@ struct iPhoneKeyboardSettingsView: View {
             Toggle("Show all \(engines.all.filter { keyboardOffers($0.ref) }.count) engines", isOn: settingsShowAll)
             ModelFrontierChart(list: engines, inUse: selectedKeyboardRef)
             if model.preferences.warmEngine == .parakeet {
-                parakeetModelStatus
+                let variant = model.preferences.parakeetVariant
+                modelStatus(
+                    .speech(.parakeet(variant)), name: ParakeetModelCatalog.shortName(for: variant),
+                    size: ParakeetModelCatalog.preset(for: variant)?.approximateSize ?? "model"
+                )
             }
-            if model.preferences.warmEngine == .cohereNano {
-                cohereNanoModelStatus
+            // Under Automatic too: its download may be running, or have stopped.
+            if model.preferences.warmEngine == .cohereNano
+                || (model.preferences.automaticEngine && CohereNanoKeyboardPolicy.isEligible()
+                    && store.transcription?.installedModels.contains(.cohereNano) == false) {
+                modelStatus(.cohereNano, name: "Cohere Nano", size: Self.megabytes(CohereNanoModelStore.release.bytes))
+                if !CohereNanoKeyboardPolicy.isEligible() {
+                    Text("The keyboard runs Cohere Nano only on iPhones with 8 GB of memory; here it dictates with Apple Speech in the keyboard, and with Cohere Nano in the warm session.")
+                        .caption()
+                }
             }
             Picker("Default Style", selection: model.binding(\.style)) {
                 ForEach(DictationStyle.allCases) { style in
@@ -289,20 +292,10 @@ struct iPhoneKeyboardSettingsView: View {
             }
             cleanupControls
             lastDictationRow
-            VStack(alignment: .leading, spacing: 4) {
-                LabeledContent("Live preview while dictating", value: "Automatic")
-                Text("Shows your words as you speak whenever the keyboard has the memory to spare.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                LabeledContent("Microphone with Bluetooth", value: "Automatic")
-                Text(Self.microphoneSummary)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            LabeledContent("Live preview while dictating", value: "Automatic")
+                .explained("Shows your words as you speak whenever the keyboard has the memory to spare.")
+            LabeledContent("Microphone with Bluetooth", value: "Automatic")
+                .explained(Self.microphoneSummary)
             NavigationLink {
                 MicCalibrationView(session: store.dictationSession)
             } label: {
@@ -350,19 +343,13 @@ struct iPhoneKeyboardSettingsView: View {
     private var keyboardEngineList: ModelChoiceList {
         let models = [ASRModelRef.cohere(CohereModelCatalog.cohereNanoID)]
             + ParakeetModelCatalog.presets.map { .parakeet($0.id) } + [.appleSpeech]
-        var pinned: Set<ASRModelRef> = [selectedKeyboardRef]
-        pinned.formUnion((store.transcription?.installedParakeetVariants ?? []).map { .parakeet($0) })
-        if store.transcription?.isCohereNanoInstalled == true || store.transcription?.isDownloadingCohereNano == true {
-            pinned.insert(.cohere(CohereModelCatalog.cohereNanoID))
-        }
-        if let variant = store.transcription?.downloadingParakeetVariant { pinned.insert(.parakeet(variant)) }
         return ModelChoiceBuilder.build(
             job: .keyboard,
             models: models,
             device: ModelBenchmarks.bundled.device(platform: "iOS"),
             // The keyboard recognizes English (`PhoneDictationSessionService.dictationLocale`).
             locale: Locale(identifier: "en_US"),
-            pinned: pinned,
+            pinned: (store.transcription?.listedModels ?? []).union([selectedKeyboardRef]),
             showAll: store.settings.showAllModels,
             ineligible: { ref in
                 ref == .cohere(CohereModelCatalog.cohereNanoID) && !CohereNanoKeyboardPolicy.isEligible() ? .needsMoreMemory : nil
@@ -374,39 +361,39 @@ struct iPhoneKeyboardSettingsView: View {
     /// Afterword (`AfterwordStore.resolveAutomaticKeyboardEngine`).
     private var automaticEngineRow: some View {
         let isSelected = model.preferences.automaticEngine
-        return Button {
+        return KeyboardEngineRow(name: "Automatic", isSelected: isSelected) {
+            Text(isSelected
+                 ? "Using \(selectedKeyboardRef.shortName): the best engine installed on this iPhone. Afterword downloads a better one on Wi-Fi and switches by itself.\(hubSentence)"
+                 : "Let Afterword pick the best engine installed on this iPhone.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } select: {
             model.update { $0.automaticEngine = true }
             if let coordinator = store.transcription, let bridge = model.bridge {
                 store.resolveAutomaticKeyboardEngine(bridge: bridge, coordinator: coordinator)
                 model.reload()
             }
-        } label: {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.title3)
-                    .foregroundStyle(isSelected ? keyboardTint : Color.secondary)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Automatic")
-                        .font(.subheadline.weight(isSelected ? .semibold : .medium))
-                        .foregroundStyle(.primary)
-                    Text(isSelected
-                         ? "Using \(selectedKeyboardRef.shortName): the best engine installed on this iPhone. Afterword downloads a better one on Wi-Fi and switches by itself."
-                         : "Let Afterword pick the best engine installed on this iPhone.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    /// The personal build's Automatic also asks the paired Mac, whether or not Training Capture is on.
+    private var hubSentence: String {
+        #if AFTERWORD_OWNER_BUILD
+        if PhoneTrainingCapture.store?.hubEndpoint() != nil {
+            return " It also sends the audio to your Mac over your private network, and uses the Mac's text when that comes first."
+        }
+        #endif
+        return ""
     }
 
     private func keyboardEngineRow(_ choice: ModelChoice, list: ModelChoiceList) -> some View {
-        let isSelected = !model.preferences.automaticEngine && choice.ref == selectedKeyboardRef
-        return Button {
+        KeyboardEngineRow(
+            name: choice.ref.shortName, badge: modelFrontierBadge(choice),
+            isSelected: !model.preferences.automaticEngine && choice.ref == selectedKeyboardRef
+        ) {
+            ModelChoiceCaption(choice: choice, list: list)
+        } select: {
             model.update { preferences in
                 // An engine picked here is kept: Automatic is off until chosen again.
                 preferences.automaticEngine = false
@@ -418,30 +405,7 @@ struct iPhoneKeyboardSettingsView: View {
                 default: preferences.warmEngine = .appleSpeech
                 }
             }
-        } label: {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.title3)
-                    .foregroundStyle(isSelected ? keyboardTint : Color.secondary)
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(choice.ref.shortName)
-                            .font(.subheadline.weight(isSelected ? .semibold : .medium))
-                            .foregroundStyle(.primary)
-                        if let badge = modelFrontierBadge(choice) {
-                            Text(badge)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(keyboardTint)
-                        }
-                    }
-                    ModelChoiceCaption(choice: choice, list: list)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     // MARK: - Translation
@@ -467,11 +431,9 @@ struct iPhoneKeyboardSettingsView: View {
                 // session only when needed. It stays warm for 15 minutes.
                 LabeledContent("Capture", value: "Automatic")
                 Text("Dictation records in the keyboard. When it can't, Afterword records it and keeps the microphone ready for 15 minutes after each use.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .caption()
                 HStack {
-                    warmStatusBadge
+                    TimelineView(.periodic(from: .now, by: 1)) { warmStatusBadge(at: $0.date) }
                     Spacer()
                     if store.dictationSession?.isWarm == true {
                         Button("Stop", systemImage: "stop.fill") {
@@ -480,7 +442,7 @@ struct iPhoneKeyboardSettingsView: View {
                         .buttonStyle(.bordered)
                     } else {
                         Button("Start", systemImage: "mic.fill") {
-                            Task { await store.dictationSession?.startWarmSession(keepWarm: true) }
+                            Task { await store.dictationSession?.startWarmSession() }
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(store.dictationSession == nil || store.capture.isRecording)
@@ -493,11 +455,8 @@ struct iPhoneKeyboardSettingsView: View {
                 }
             } label: {
                 LabeledContent("Advanced & Warm Session") {
-                    Text(store.dictationSession?.isWarm == true
-                        ? "Warm"
-                        : model.preferences.captureMode == .automatic ? "Automatic" : "Warm Only")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    Text(store.dictationSession?.isWarm == true ? "Warm" : "Automatic")
+                        .caption()
                 }
             }
         } footer: {
@@ -517,8 +476,7 @@ struct iPhoneKeyboardSettingsView: View {
                         .multilineTextAlignment(.trailing)
                 }
                 Text(Date(timeIntervalSince1970: last.at).formatted(.relative(presentation: .named)))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .caption()
             }
             .accessibilityElement(children: .combine)
         } else {
@@ -526,36 +484,31 @@ struct iPhoneKeyboardSettingsView: View {
         }
     }
 
-    /// Cohere Nano's status: downloaded (the keyboard and the warm session can load it),
-    /// downloading, preparing, or a Download button. It lives in the App Group.
+    /// A keyboard model in the App Group: downloaded (the keyboard and the warm session can load it), downloading,
+    /// preparing, or a Download button.
     @ViewBuilder
-    private var cohereNanoModelStatus: some View {
+    private func modelStatus(_ model: LocalModel, name: String, size: String) -> some View {
         let coordinator = store.transcription
-        if coordinator?.isCohereNanoInstalled == true {
+        if coordinator?.installedModels.contains(model) == true {
             Label("Downloaded", systemImage: "checkmark.circle")
-                .foregroundStyle(keyboardTint)
+                .foregroundStyle(libraryTint)
                 .font(.subheadline)
-        } else if coordinator?.isPreparingCohereNano == true {
+        } else if model == .cohereNano, coordinator?.isPreparingCohereNano == true {
             ProgressView {
-                Text("Preparing Cohere Nano…").font(.subheadline)
+                Text("Preparing \(name)…").font(.subheadline)
             }
-        } else if coordinator?.isDownloadingCohereNano == true {
-            ProgressView(value: coordinator?.cohereNanoDownloadProgress ?? 0) {
-                Text("Downloading Cohere Nano…").font(.subheadline)
+        } else if let progress = coordinator?.downloadProgress(of: model) {
+            ProgressView(value: progress) {
+                Text("Downloading \(name)…").font(.subheadline)
             }
         } else {
-            Button("Download Cohere Nano (\(Self.megabytes(CohereNanoModelStore.release.bytes)))", systemImage: "arrow.down.circle") {
-                Task { await coordinator?.downloadCohereNanoModel() }
+            Button("Download \(name) (\(size))", systemImage: "arrow.down.circle") {
+                Task { await coordinator?.download(model) }
             }
             .disabled(coordinator == nil || coordinator?.isDownloadingAnyModel == true)
         }
-        if let error = coordinator?.cohereNanoDownloadError {
+        if let error = coordinator?.modelErrors[model.family] {
             Text(error).font(.footnote).foregroundStyle(.orange)
-        }
-        if !CohereNanoKeyboardPolicy.isEligible() {
-            Text("The keyboard runs Cohere Nano only on iPhones with 8 GB of memory; here it dictates with Apple Speech in the keyboard, and with Cohere Nano in the warm session.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -563,32 +516,7 @@ struct iPhoneKeyboardSettingsView: View {
         "\(Int((Double(bytes) / 1_000_000).rounded())) MB"
     }
 
-    /// The keyboard's Parakeet model: downloaded (the keyboard can load it), downloading, or a
-    /// Download button. The model lives in the App Group, shared with library transcription.
-    @ViewBuilder
-    private var parakeetModelStatus: some View {
-        let variant = model.preferences.parakeetVariant
-        let coordinator = store.transcription
-        if coordinator?.installedParakeetVariants.contains(variant) == true {
-            Label("Downloaded", systemImage: "checkmark.circle")
-                .foregroundStyle(keyboardTint)
-                .font(.subheadline)
-        } else if coordinator?.downloadingParakeetVariant == variant {
-            ProgressView(value: coordinator?.parakeetDownloadProgress ?? 0) {
-                Text("Downloading \(ParakeetModelCatalog.shortName(for: variant))…").font(.subheadline)
-            }
-        } else {
-            Button("Download \(ParakeetModelCatalog.shortName(for: variant)) (\(ParakeetModelCatalog.preset(for: variant)?.approximateSize ?? "model"))", systemImage: "arrow.down.circle") {
-                Task { await coordinator?.downloadParakeetModel(variant: variant) }
-            }
-            .disabled(coordinator == nil || coordinator?.downloadingParakeetVariant != nil)
-        }
-        if let error = coordinator?.parakeetDownloadError {
-            Text(error).font(.footnote).foregroundStyle(.orange)
-        }
-    }
-
-    private var warmStatusBadge: some View {
+    private func warmStatusBadge(at now: Date) -> some View {
         let session = store.dictationSession
         let state = session?.state ?? .offline
         let title: String
@@ -600,13 +528,13 @@ struct iPhoneKeyboardSettingsView: View {
         case .ready:
             let remaining = max(0, (session?.expiresAt ?? now).timeIntervalSince(now))
             let minutes = Int(remaining / 60), seconds = Int(remaining) % 60
-            (title, symbol, tint) = (String(format: "Warm · %d:%02d", minutes, seconds), "mic.fill", keyboardTint)
+            (title, symbol, tint) = (String(format: "Warm · %d:%02d", minutes, seconds), "mic.fill", libraryTint)
         case .starting:
-            (title, symbol, tint) = ("Starting…", "mic.fill", keyboardTint)
+            (title, symbol, tint) = ("Starting…", "mic.fill", libraryTint)
         case .recording:
-            (title, symbol, tint) = ("Dictating", "waveform", keyboardRecordTint)
+            (title, symbol, tint) = ("Dictating", "waveform", recordTint)
         case .transcribing:
-            (title, symbol, tint) = ("Transcribing…", "text.bubble", keyboardTint)
+            (title, symbol, tint) = ("Transcribing…", "text.bubble", libraryTint)
         case .failed:
             (title, symbol, tint) = (session?.lastMessage ?? "Failed", "exclamationmark.triangle", .orange)
         }
@@ -616,8 +544,7 @@ struct iPhoneKeyboardSettingsView: View {
             .accessibilityLabel("Warm session: \(title)")
     }
 
-    private func selectCloudModel(_ choice: DictationCloudModel) {
-        if model.preferences.hostCloudModel.provider != choice.provider { cloudKeyDraft = "" }
+    private func selectCloudModel(_ choice: CloudTextModel) {
         var config = PhoneDictationCleanup.cloudConfig
         config.model = choice
         PhoneDictationCleanup.cloudConfig = config
@@ -631,7 +558,6 @@ struct iPhoneKeyboardSettingsView: View {
         Picker("Text Cleanup", selection: Binding(
             get: { model.preferences.hostCleanupTier },
             set: { choice in
-                PhoneDictationCleanup.tier = choice
                 model.update { $0.hostCleanupTier = choice }
                 if choice == .localTagger || choice == .automatic {
                     fastLocal.install()
@@ -645,14 +571,12 @@ struct iPhoneKeyboardSettingsView: View {
             Text("Apple Foundation Models (On-Device)").tag(DictationCleanupTier.foundationModels)
             Text("Cloud AI (Text-Only BYOK)").tag(DictationCleanupTier.anthropicCloud)
         }
-        .onAppear { configuredCloudProviders = PhoneKeychainStore.configuredProviders() }
         if tier == .automatic {
             let keyed = configuredCloudProviders.contains(cloudModel.provider)
             Text(keyed
                 ? "Uses \(cloudModel.displayName) for dictation text. Offline, it uses Fast Local."
                 : "Using Fast Local. Save a \(cloudModel.provider.displayName) key to use \(cloudModel.displayName) when online.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+                .caption()
         }
         if tier == .localTagger || tier == .automatic {
             LabeledContent("Fast Local Model") {
@@ -671,84 +595,53 @@ struct iPhoneKeyboardSettingsView: View {
             }
             .font(.footnote)
             Text("Removes ums, stutters and simple self-corrections (\u{201C}Tuesday, actually Wednesday\u{201D}) in a few milliseconds, and never adds a word you didn't say. Runs in Afterword and, on iPhones with 8 GB of memory or more, inside the keyboard; never in login, URL, search or number fields. A one-time 30 MB download; until it's ready, dictation uses Rules Only.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+                .caption()
         }
         if tier == .foundationModels {
             LabeledContent("Apple Intelligence", value: PhoneDictationCleanup.foundationModelsAvailability().label)
                 .font(.footnote)
         }
         if tier == .automatic || tier == .anthropicCloud {
-            let selectedProvider = cloudModel.provider
-            let hasKey = configuredCloudProviders.contains(selectedProvider)
+            let provider = cloudModel.provider
             Picker("Cloud Model", selection: Binding(
                 get: { model.preferences.hostCloudModel },
                 set: selectCloudModel
             )) {
-                ForEach(DictationCloudModel.allCases) { choice in
+                ForEach(CloudTextModel.forCleanup) { choice in
                     Text(choice.displayName).tag(choice)
                 }
             }
-            if hasKey {
-                HStack {
-                    Label("\(selectedProvider.displayName) key saved in Keychain", systemImage: "key.fill")
-                        .font(.footnote)
-                        .foregroundStyle(keyboardTint)
-                    Spacer()
-                    Button("Remove", role: .destructive) {
-                        PhoneKeychainStore.deleteAPIKey(for: selectedProvider)
-                        configuredCloudProviders = PhoneKeychainStore.configuredProviders()
-                    }
-                    .font(.footnote)
-                }
-            } else {
-                HStack {
-                    SecureField(selectedProvider.keyPlaceholder, text: $cloudKeyDraft)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Button("Save") {
-                        _ = PhoneKeychainStore.saveAPIKey(
-                            cloudKeyDraft,
-                            for: selectedProvider,
-                            synchronizable: syncCloudKeysInICloud
-                        )
-                        cloudKeyDraft = ""
-                        configuredCloudProviders = PhoneKeychainStore.configuredProviders()
-                    }
-                    .disabled(cloudKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
+            CloudKeyRow(provider: provider, configured: $configuredCloudProviders, allowsRemoval: true)
+            if !configuredCloudProviders.contains(provider) {
                 if tier == .anthropicCloud {
-                    Label("Without a \(selectedProvider.displayName) key, dictation uses Rules Only.",
+                    Label("Without a \(provider.displayName) key, dictation uses Rules Only.",
                           systemImage: "exclamationmark.triangle")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
-                if let fallbackProvider = DictationCloudProvider.preferredReconciliationOrder.first(where: {
-                    configuredCloudProviders.contains($0)
-                }) {
-                    Button("Switch to \(fallbackProvider.defaultModel.displayName)") {
-                        selectCloudModel(fallbackProvider.defaultModel)
-                    }
-                    .font(.footnote)
+                if let fallback = DictationCloudProvider.preferredReconciliationOrder.first(where: configuredCloudProviders.contains) {
+                    Button("Switch to \(fallback.defaultModel.displayName)") { selectCloudModel(fallback.defaultModel) }
+                        .font(.footnote)
                 }
             }
-            Toggle("Sync API keys via iCloud Keychain", isOn: $syncCloudKeysInICloud)
+            Toggle("Sync API keys via iCloud Keychain", isOn: Binding(get: { syncsCloudKeys }, set: syncCloudKeys))
                 .font(.footnote)
-                .onChange(of: syncCloudKeysInICloud) { _, newValue in
-                    var cfg = PhoneDictationCleanup.cloudConfig
-                    cfg.syncKeyInICloudKeychain = newValue
-                    PhoneDictationCleanup.cloudConfig = cfg
-                    for provider in DictationCloudProvider.allCases {
-                        if let existing = PhoneKeychainStore.loadAPIKey(for: provider) {
-                            PhoneKeychainStore.saveAPIKey(existing, for: provider, synchronizable: newValue)
-                        }
-                    }
-                    configuredCloudProviders = PhoneKeychainStore.configuredProviders()
-                }
-            Text("The keyboard with Full Access and warm sessions send only the dictation text to your provider. Audio and text around the cursor stay out of cleanup requests.")
+            Text("The keyboard with Full Access and warm sessions send your provider only the dictation text and the words in your personal dictionary. Audio and text around the cursor stay out of cleanup requests.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    /// Saves every key again, as one that iCloud Keychain syncs or not.
+    private func syncCloudKeys(_ syncs: Bool) {
+        syncsCloudKeys = syncs
+        PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain = syncs
+        for provider in DictationCloudProvider.allCases {
+            if let key = PhoneKeychainStore.loadAPIKey(for: provider) {
+                PhoneKeychainStore.saveAPIKey(key, for: provider, synchronizable: syncs)
+            }
+        }
+        configuredCloudProviders = PhoneKeychainStore.configuredProviders()
     }
 
     // MARK: - Personal dictionary
@@ -848,47 +741,48 @@ struct iPhoneKeyboardSettingsView: View {
     // MARK: - Local Diagnostics (Opt-In)
 
     private var diagnosticsSection: some View {
-        Section {
+        let isOn = diagnostics?.isEnabled == true
+        let hasData = (diagnostics?.totalBytes ?? 0) > 0
+        return Section {
             Toggle(
                 "Record Local Diagnostics (7 Days)",
                 isOn: Binding(
-                    get: { diagnosticSummary.isEnabled },
+                    get: { isOn },
                     set: { enabled in
                         KeyboardDiagnosticCapture.shared.setEnabled(enabled)
                         KeyboardBridgeSignal.preferences.post()
                         diagnosticExportURL = nil
-                        diagnosticSummary = KeyboardDiagnosticCapture.shared.summary()
+                        diagnostics = KeyboardDiagnosticCapture.shared.summary()
                     }
                 )
             )
-            if diagnosticSummary.isEnabled {
+            if isOn {
                 Toggle(
                     "Include Dictation Audio Clips",
                     isOn: Binding(
-                        get: { diagnosticSummary.saveAudio },
+                        get: { diagnostics?.saveAudio == true },
                         set: { save in
                             KeyboardDiagnosticCapture.shared.setSaveAudio(save)
                             KeyboardBridgeSignal.preferences.post()
-                            diagnosticSummary = KeyboardDiagnosticCapture.shared.summary()
+                            diagnostics = KeyboardDiagnosticCapture.shared.summary()
                         }
                     )
                 )
-                if let expires = diagnosticSummary.expiresAt {
+                if let expires = diagnostics?.expiresAt {
                     LabeledContent("Auto-off") {
                         Text(expires.formatted(date: .abbreviated, time: .shortened))
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .caption()
                     }
                 }
             }
-            if diagnosticSummary.totalBytes > 0 || diagnosticSummary.isEnabled {
+            if let diagnostics, hasData || isOn {
                 LabeledContent("Stored locally") {
-                    Text(Self.formatDiagnosticStorage(diagnosticSummary))
+                    Text(Self.formatDiagnosticStorage(diagnostics))
                         .font(.footnote.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
             }
-            if diagnosticSummary.totalBytes > 0 {
+            if hasData {
                 if let exportURL = diagnosticExportURL {
                     ShareLink(item: exportURL) {
                         Label("Share Diagnostics Archive", systemImage: "square.and.arrow.up")
@@ -927,7 +821,7 @@ struct iPhoneKeyboardSettingsView: View {
 /// for comparison. Dictation goes through the same App Group bridge and warm session the
 /// keyboard extension uses.
 private struct KeyboardSandboxView: View {
-    @ObservedObject var store: AfterwordStore
+    let store: AfterwordStore
     @StateObject private var sandbox = KeyboardSandboxModel()
     @State private var nativeText = ""
 
@@ -959,6 +853,9 @@ private struct KeyboardSandboxView: View {
         .navigationTitle("Keyboard Sandbox")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { sandbox.attach(session: store.dictationSession) }
+        .onChange(of: store.dictationSession?.state) { _, state in
+            if let state { sandbox.sessionChanged(state) }
+        }
         .onDisappear { sandbox.detach() }
     }
 }
@@ -990,8 +887,6 @@ private final class KeyboardSandboxModel: ObservableObject {
         dictation.isWarmAvailable = true
         dictation.style = KeyboardKitPreferences.current.style
         dictation.onDictateTap = { [weak self] in self?.startDictation() }
-        dictation.onLocalDictateTap = { [weak self] in self?.startDictation() }
-        dictation.onOpenAppToDictate = { [weak self] in self?.startDictation() }
         dictation.onStopTap = { [weak self] in self?.stopOrAbort() }
         dictation.onCancelTap = { [weak self] in
             self?.cancelDictation()
@@ -1003,10 +898,6 @@ private final class KeyboardSandboxModel: ObservableObject {
     func attach(session: PhoneDictationSessionService?) {
         self.session = session
         host.syncSettings()
-        session?.$state
-            .receive(on: RunLoop.main)
-            .sink { [weak self] state in self?.sessionChanged(state) }
-            .store(in: &cancellables)
     }
 
     func detach() {
@@ -1030,10 +921,8 @@ private final class KeyboardSandboxModel: ObservableObject {
             // Re-check before opening the microphone: releasing Dictate right after tap can clear
             // `jobID` before this Task begins executing.
             guard let self, !Task.isCancelled, self.jobID == job else { return }
-            let openedCold = !session.isWarm
-            let keepWarm = session.preferences.warmDuration.seconds != nil
-            if openedCold {
-                guard await session.startWarmSession(keepWarm: keepWarm, jobID: job) else {
+            if !session.isWarm {
+                guard await session.startWarmSession(jobID: job) else {
                     guard self.jobID == job else { return }
                     self.jobID = nil
                     self.startSent = false
@@ -1043,13 +932,7 @@ private final class KeyboardSandboxModel: ObservableObject {
                     return
                 }
             }
-            guard !Task.isCancelled, self.jobID == job else {
-                // Released/cancelled while warming from cold with Keep Warm Off: release the mic.
-                if openedCold, session.preferences.warmDuration.seconds == nil {
-                    session.stopWarmSession(reason: "sandbox dictation aborted during startup")
-                }
-                return
-            }
+            guard !Task.isCancelled, self.jobID == job else { return }
             self.startSent = true
             self.startTask = nil
             bridge.send(.start, jobID: job, style: self.dictation.style, document: self.buffer.documentIdentifier)
@@ -1086,7 +969,7 @@ private final class KeyboardSandboxModel: ObservableObject {
         KeyboardBridgeSignal.command.post()
     }
 
-    private func sessionChanged(_ state: KeyboardDictationState) {
+    func sessionChanged(_ state: KeyboardDictationState) {
         guard let job = jobID else { return }
         switch state {
         case .starting: dictation.stagePhase = .starting
@@ -1114,14 +997,89 @@ private final class KeyboardSandboxModel: ObservableObject {
         }
     }
 }
+
+/// A way to choose the keyboard's engine: Automatic, or one engine.
+private struct KeyboardEngineRow<Explanation: View>: View {
+    let name: String
+    var badge: String?
+    let isSelected: Bool
+    @ViewBuilder let explanation: Explanation
+    let select: () -> Void
+
+    var body: some View {
+        Button(action: select) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(isSelected ? libraryTint : Color.secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(name)
+                            .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                            .foregroundStyle(.primary)
+                        if let badge {
+                            Text(badge)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(libraryTint)
+                        }
+                    }
+                    explanation
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+/// A cloud provider's API key: saved in the Keychain, or a field to save one from.
+private struct CloudKeyRow: View {
+    let provider: DictationCloudProvider
+    @Binding var configured: Set<DictationCloudProvider>
+    var allowsRemoval = false
+    @State private var draft = ""
+
+    var body: some View {
+        HStack {
+            if configured.contains(provider) {
+                Label("\(provider.displayName) key saved in Keychain", systemImage: "key.fill")
+                    .font(.footnote)
+                    .foregroundStyle(libraryTint)
+                if allowsRemoval {
+                    Spacer()
+                    Button("Remove", role: .destructive) {
+                        PhoneKeychainStore.deleteAPIKey(for: provider)
+                        configured = PhoneKeychainStore.configuredProviders()
+                    }
+                    .font(.footnote)
+                }
+            } else {
+                SecureField(provider.keyPlaceholder, text: $draft)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Save") {
+                    PhoneKeychainStore.saveAPIKey(
+                        draft, for: provider, synchronizable: PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain
+                    )
+                    draft = ""
+                    configured = PhoneKeychainStore.configuredProviders()
+                }
+                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .onChange(of: provider) { draft = "" }
+    }
+}
+
 /// Settings › Keyboard › Translation: the 中 key (off until turned on here), Simplified or
 /// Traditional characters, the tone, the translator (a BYOK cloud model, Claude Sonnet 5.5 by
 /// default, with Apple Intelligence on this iPhone as the fallback), names and family terms to
 /// keep consistent, and what the strip shows after translating.
 private struct KeyboardTranslationSettingsView: View {
     @ObservedObject var model: KeyboardSettingsModel
-    @State private var configuredProviders = PhoneKeychainStore.configuredProviders()
-    @State private var keyDraft = ""
+    @State private var configuredProviders: Set<DictationCloudProvider> = []
     @State private var newEnglish = ""
     @State private var newChinese = ""
 
@@ -1161,32 +1119,13 @@ private struct KeyboardTranslationSettingsView: View {
     @ViewBuilder
     private var translatorSection: some View {
         let provider = settings.model.provider
-        let hasKey = configuredProviders.contains(provider)
         let onDevice = PhoneDictationCleanup.foundationModelsAvailability()
         Section {
             Picker("Translator", selection: model.binding(\.translation.model)) {
-                ForEach(TranslationCloudModel.allCases) { Text($0.displayName).tag($0) }
+                ForEach(CloudTextModel.forTranslation) { Text($0.translationName).tag($0) }
             }
-            .onChange(of: settings.model.provider) { _, _ in keyDraft = "" }
-            if hasKey {
-                Label("\(provider.displayName) key saved", systemImage: "key.fill")
-                    .font(.footnote)
-                    .foregroundStyle(keyboardTint)
-            } else {
-                HStack {
-                    SecureField(provider.keyPlaceholder, text: $keyDraft)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Button("Save") {
-                        PhoneKeychainStore.saveAPIKey(
-                            keyDraft, for: provider,
-                            synchronizable: PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain
-                        )
-                        keyDraft = ""
-                        configuredProviders = PhoneKeychainStore.configuredProviders()
-                    }
-                    .disabled(keyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
+            CloudKeyRow(provider: provider, configured: $configuredProviders)
+            if !configuredProviders.contains(provider) {
                 Label(
                     settings.onDeviceFallback && onDevice.available
                         ? "No \(provider.displayName) key yet: translations run on this iPhone until one is saved."

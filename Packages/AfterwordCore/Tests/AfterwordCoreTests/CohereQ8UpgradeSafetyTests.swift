@@ -1,17 +1,14 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import AfterwordCore
 
 @Suite("Cohere Metal 4 Q8/Q4 layout: fail-closed naming, 0a2d1c2 re-key, locked atomic upgrade")
 struct CohereQ8UpgradeSafetyTests {
-    private typealias Converter = CohereMetalModelConverter
+    private let folder = TemporaryFolder()
+    private var tmp: URL { folder.url }
 
-    private static func scratch(_ label: String) throws -> URL {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("afterword-q8safety-\(label)-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
+    private typealias Converter = CohereMetalModelConverter
 
     private static func readIndex(_ dir: URL) throws -> CohereMetalIndex {
         try JSONDecoder().decode(CohereMetalIndex.self, from: Data(contentsOf: dir.appendingPathComponent("index.json")))
@@ -58,8 +55,6 @@ struct CohereQ8UpgradeSafetyTests {
 
     @Test("Fresh Q8/Q4 export and FP16 upgrade share one layout, and no linear keeps its plain name (older builds fail closed)")
     func freshAndUpgradedLayoutsFailClosed() throws {
-        let tmp = try Self.scratch("layout")
-        defer { try? FileManager.default.removeItem(at: tmp) }
         let fresh = try CohereMiniSnapshot.convert(into: tmp.appendingPathComponent("fresh"), scratch: tmp, quantization: .q8q4)
         let fp16Dir = tmp.appendingPathComponent("fp16")
         let fp16 = try CohereMiniSnapshot.convert(into: fp16Dir, scratch: tmp, quantization: .fp16)
@@ -98,8 +93,6 @@ struct CohereQ8UpgradeSafetyTests {
 
     @Test("Upgrade keeps every non-linear tensor and the vocab files byte-identical")
     func passthroughTensorsAreByteIdentical() throws {
-        let tmp = try Self.scratch("passthrough")
-        defer { try? FileManager.default.removeItem(at: tmp) }
         let dir = tmp.appendingPathComponent("model")
         let fp16 = try CohereMiniSnapshot.convert(into: dir, scratch: tmp, quantization: .fp16)
         let before = try Self.snapshot(dir)
@@ -130,8 +123,6 @@ struct CohereQ8UpgradeSafetyTests {
 
     @Test("A 0a2d1c2 folder (unsuffixed i8/q4) is re-keyed in index.json only; weights.bin is untouched")
     func legacyFolderIsRekeyedWithoutRewritingWeights() throws {
-        let tmp = try Self.scratch("rekey")
-        defer { try? FileManager.default.removeItem(at: tmp) }
         let upgradedDir = tmp.appendingPathComponent("upgraded")
         try CohereMiniSnapshot.convert(into: upgradedDir, scratch: tmp, quantization: .fp16)
         try Converter.upgradeInstalledDirectory(upgradedDir)
@@ -166,8 +157,6 @@ struct CohereQ8UpgradeSafetyTests {
 
     @Test("Validation rejects out-of-bounds tensors and quantized tensors without matching scales")
     func validationCatchesMismatchedPairs() throws {
-        let tmp = try Self.scratch("validate")
-        defer { try? FileManager.default.removeItem(at: tmp) }
         let index = try CohereMiniSnapshot.convert(into: tmp.appendingPathComponent("m"), scratch: tmp, quantization: .q8q4)
         let size = try FileManager.default.attributesOfItem(atPath: tmp.appendingPathComponent("m/weights.bin").path)[.size] as! Int
         #expect(Converter.validationFailure(index, weightsByteCount: size) == nil)
@@ -192,12 +181,10 @@ struct CohereQ8UpgradeSafetyTests {
 
     @Test("Concurrent upgrades of one folder serialize on the flock: one quantizes, the rest see it done or busy")
     func concurrentUpgradesSerialize() throws {
-        let tmp = try Self.scratch("concurrent")
-        defer { try? FileManager.default.removeItem(at: tmp) }
         let dir = tmp.appendingPathComponent("model")
         try CohereMiniSnapshot.convert(into: dir, scratch: tmp, quantization: .fp16)
 
-        let outcomes = OSAllocatedUnfairLockBox<[String]>([])
+        let outcomes = Mutex<[String]>([])
         DispatchQueue.concurrentPerform(iterations: 6) { i in
             let mode: Converter.UpgradeLockMode = i.isMultiple(of: 2) ? .wait : .skipIfBusy
             let result: String
@@ -206,9 +193,9 @@ struct CohereQ8UpgradeSafetyTests {
             } catch {
                 result = "error: \(error)"
             }
-            outcomes.mutate { $0.append(result) }
+            outcomes.withLock { $0.append(result) }
         }
-        let all = outcomes.value
+        let all = outcomes.withLock { $0 }
         #expect(all.filter { $0 == "quantized" }.count == 1, "\(all)")
         #expect(all.allSatisfy { ["quantized", "alreadyQuantized", "busy"].contains($0) }, "\(all)")
         #expect(Converter.weightLayout(try Self.readIndex(dir)) == .q8q4)
@@ -229,12 +216,10 @@ struct CohereQ8UpgradeSafetyTests {
 
     @Test("A folder deleted mid-upgrade is not resurrected, and staging is cleaned up")
     func deletedDuringUpgradeIsNotResurrected() throws {
-        let tmp = try Self.scratch("deleted")
-        defer { try? FileManager.default.removeItem(at: tmp) }
         let dir = tmp.appendingPathComponent("model")
         try CohereMiniSnapshot.convert(into: dir, scratch: tmp, quantization: .fp16)
         #expect(throws: Converter.UpgradeError.self) {
-            try Converter.upgradeInstalledDirectory(dir, stagingDirectory: nil, lockMode: .wait) {
+            try Converter.upgradeInstalledDirectory(dir, lockMode: .wait) { _ in
                 try FileManager.default.removeItem(at: dir)
             }
         }
@@ -244,15 +229,13 @@ struct CohereQ8UpgradeSafetyTests {
 
     @Test("A folder re-downloaded mid-upgrade keeps the new download; the stale upgrade is discarded")
     func replacedDuringUpgradeKeepsReplacement() throws {
-        let tmp = try Self.scratch("replaced")
-        defer { try? FileManager.default.removeItem(at: tmp) }
         let dir = tmp.appendingPathComponent("model")
         try CohereMiniSnapshot.convert(into: dir, scratch: tmp, quantization: .fp16)
         let replacement = tmp.appendingPathComponent("replacement")
         try CohereMiniSnapshot.convert(into: replacement, scratch: tmp, quantization: .fp16)
         let replacementFiles = try Self.snapshot(replacement)
         #expect(throws: Converter.UpgradeError.self) {
-            try Converter.upgradeInstalledDirectory(dir, stagingDirectory: nil, lockMode: .wait) {
+            try Converter.upgradeInstalledDirectory(dir, lockMode: .wait) { _ in
                 _ = try FileManager.default.replaceItemAt(dir, withItemAt: replacement)
             }
         }
@@ -261,47 +244,31 @@ struct CohereQ8UpgradeSafetyTests {
         #expect(try Self.leftoverStaging(in: tmp).isEmpty)
     }
 
-    @Test("An interrupted upgrade leaves the FP16 folder byte-identical; crash leftovers are sweepable")
+    @Test("An interrupted upgrade leaves the FP16 folder byte-identical and cleans up")
     func interruptedUpgradeLeavesOriginal() throws {
         struct Interrupted: Error {}
-        let tmp = try Self.scratch("interrupted")
-        defer { try? FileManager.default.removeItem(at: tmp) }
         let dir = tmp.appendingPathComponent("model")
         try CohereMiniSnapshot.convert(into: dir, scratch: tmp, quantization: .fp16)
         let before = try Self.snapshot(dir)
-        let staging = tmp.appendingPathComponent(Converter.stagingName(folderName: "model"), isDirectory: true)
+        var stagingDir: URL?
         #expect(throws: Interrupted.self) {
-            try Converter.upgradeInstalledDirectory(dir, stagingDirectory: staging, lockMode: .wait) {
+            try Converter.upgradeInstalledDirectory(dir, lockMode: .wait) { staging in
+                stagingDir = staging
                 #expect(FileManager.default.fileExists(atPath: staging.appendingPathComponent("weights.bin").path))
                 throw Interrupted()
             }
         }
         #expect(try Self.snapshot(dir) == before)
+        let staging = try #require(stagingDir)
+        #expect(!FileManager.default.fileExists(atPath: staging.path))
         #expect(try Self.leftoverStaging(in: tmp).isEmpty)
-
-        // If the process dies instead, its `.staging-<folder>-p<pid>-<UUID>` is swept once that PID is gone.
-        let name = Converter.stagingName(folderName: "cohere-2.0", pid: 4_242)
-        #expect(Converter.owningPID(fromStagingName: name) == 4_242)
-        let now = Date()
-        #expect(Converter.isAbandonedStaging(name: name, modifiedAt: now, now: now, selfPID: 1, isActiveInThisProcess: false) { _ in false })
-        #expect(!Converter.isAbandonedStaging(name: name, modifiedAt: now, now: now, selfPID: 1, isActiveInThisProcess: false) { _ in true })
-        #expect(!Converter.isAbandonedStaging(name: name, modifiedAt: now, now: now, selfPID: 4_242, isActiveInThisProcess: true) { _ in true })
-        // 0a2d1c2's PID-less `.<folder>.q8upgrade-<UUID>` leftovers go once untouched for an hour.
-        let legacy = ".cohere-2.0.q8upgrade-\(UUID().uuidString)"
-        #expect(Converter.isAbandonedStaging(name: legacy, modifiedAt: now.addingTimeInterval(-3_700), now: now, isActiveInThisProcess: false) { _ in true })
-        #expect(!Converter.isAbandonedStaging(name: legacy, modifiedAt: now.addingTimeInterval(-60), now: now, isActiveInThisProcess: false) { _ in true })
-        // The upgrade lock file and model folders are never swept.
-        #expect(!Converter.isAbandonedStaging(name: ".cohere-2.0.q8q4.lock", modifiedAt: .distantPast, now: now, isActiveInThisProcess: false) { _ in false })
-        #expect(!Converter.isAbandonedStaging(name: "cohere-2.0", modifiedAt: .distantPast, now: now, isActiveInThisProcess: false) { _ in false })
     }
 
     @Test("vImage and scalar FP16 → FP32 agree on all 65,536 bit patterns")
     func vImageMatchesScalarFP16Conversion() {
-        let bits = (0...UInt16.max).map { $0.littleEndian }
-        let (fast, scalar) = bits.withUnsafeBytes { raw in
-            (Converter.float16ToFloat32(raw.baseAddress!, count: bits.count),
-             Converter.float16ToFloat32Scalar(raw.baseAddress!, count: bits.count))
-        }
+        let bits = Array(0...UInt16.max)
+        let fast = bits.withUnsafeBytes { Converter.float16ToFloat32($0.baseAddress!, count: bits.count) }
+        let scalar = bits.map(Converter.float16BitsToFloat)
         #expect(fast.count == 65_536 && scalar.count == 65_536)
         var mismatches = 0
         for i in 0..<bits.count {
@@ -335,16 +302,4 @@ struct CohereQ8UpgradeSafetyTests {
         #expect(high == [0, 2, 2, 4, 4, 14, 14])
         #expect(Int(packed[1] & 0x0F) == 15)
     }
-}
-
-/// Minimal lock-protected box for collecting results across `concurrentPerform` iterations in tests.
-final class OSAllocatedUnfairLockBox<Value>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: Value
-
-    init(_ value: Value) { stored = value }
-
-    var value: Value { lock.withLock { stored } }
-
-    func mutate(_ body: (inout Value) -> Void) { lock.withLock { body(&stored) } }
 }

@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// The space-bar trackpad as Apple's moves it (black box, iOS 27.2 simulator, a UITextView
 /// logging its selection): the finger drags a point through the text at the text's own scale,
@@ -201,7 +200,6 @@ enum TrackpadCursor {
             before: String?,
             after: String?,
             hasText: Bool? = nil,
-            hapticsEnabled: Bool = false,
             wrapWidth: CGFloat,
             lineHeight: CGFloat,
             width: (Character) -> CGFloat
@@ -222,16 +220,8 @@ enum TrackpadCursor {
             detector.seed(
                 cursor: cursor,
                 row: layout.row(of: cursor),
-                hasAfterContext: after != nil && !hiddenNonEmpty,
-                isEnabled: hapticsEnabled
+                hasAfterContext: after != nil && !hiddenNonEmpty
             )
-        }
-
-        mutating func setBoundaryHapticsEnabled(_ enabled: Bool) {
-            detector.isEnabled = enabled
-            if !enabled {
-                detector.pendingEvents.removeAll()
-            }
         }
 
         mutating func drainHapticEvents() -> [TrackpadHapticEvent] {

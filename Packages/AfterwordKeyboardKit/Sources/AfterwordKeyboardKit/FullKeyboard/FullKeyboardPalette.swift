@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// The full keyboard's colours, light and dark, calibrated against Apple's iOS 26
 /// Liquid Glass system keyboard. Dark follows the keyboard's trait collection, which iOS
@@ -10,20 +9,8 @@ import AfterwordCore
 /// could still say light in dark mode (TestFlight build 29).
 struct FullKeyboardPalette: Equatable {
     /// Light or dark, as iOS's glass behind the keyboard is: everything drawn on the glass
-    /// follows it, with or without a theme.
+    /// follows it.
     let isDark: Bool
-    /// Settings › Labs › Key colors: the keys' own colours. Automatic keeps
-    /// iOS's light or dark keys; a theme changes the keys and nothing on the glass around them.
-    let theme: KeyboardTheme
-
-    init(isDark: Bool, theme: KeyboardTheme = .automatic) {
-        self.theme = theme
-        self.isDark = isDark
-    }
-
-    /// The theme's key colours, nil for Automatic.
-    private var colors: KeyboardThemeColors? { theme.colors }
-
     static func isDark(traits: UITraitCollection) -> Bool {
         traits.userInterfaceStyle == .dark
     }
@@ -38,56 +25,45 @@ struct FullKeyboardPalette: Equatable {
     }
 
     /// The panel behind the keys: a stand-in for the system Liquid Glass platter in standalone
-    /// snapshot scenes. A theme never changes it.
+    /// snapshot scenes.
     var backdrop: UIColor { isDark ? Self.rgb(0x17181A) : Self.rgb(0xDFE1E6) }
 
     /// Text and marks on the glass: the strip, the emoji panel, menus.
     var textBase: UIColor { isDark ? .white : .black }
     var textMuted: UIColor { isDark ? UIColor(white: 1, alpha: 0.56) : Self.rgb(0x525763) }
 
-    /// Whether the keys are dark under light labels: Automatic's in Dark Mode, and every theme
-    /// but White. Decides the labels and the emoji key's face.
-    var keysAreDark: Bool { colors.map { !$0.hasDarkLabels } ?? isDark }
     /// A label or symbol on a key, its pop-up or the accent callout.
-    var keyText: UIColor { keysAreDark ? .white : .black }
-    /// The space bar's language name. On a tinted key, white at 0.7 keeps 5:1 or more where
-    /// Automatic's 0.56 over grey keys would drop under 4.5:1.
-    var keyTextMuted: UIColor {
-        guard let colors else { return textMuted }
-        return colors.hasDarkLabels ? Self.rgb(0x525763) : UIColor(white: 1, alpha: 0.7)
-    }
+    var keyText: UIColor { textBase }
 
     /// Unified iOS 26 Liquid Glass keycap fill across letters and modifiers:
     /// `white @ 0.16` composites to `(61,61,63)` on dark `(23,24,26)` and `(94,94,96)` on dark-field `(64,64,66)`.
-    var keyFill: UIColor { colors?.keyFill ?? (isDark ? UIColor(white: 1, alpha: 0.16) : .white) }
-    var keyPressedFill: UIColor { colors?.keyPressedFill ?? systemPressedFill }
-    /// Automatic's pressed key, for what's pressed on the glass rather than on a key: a menu
-    /// row, the Afterword mark in the strip.
-    var systemPressedFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.28) : Self.rgb(0xD8DCE4) }
+    var keyFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.16) : .white }
+    /// A pressed key of the panels, and what's pressed on the glass: a menu row, an emoji.
+    var keyPressedFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.28) : Self.rgb(0xD8DCE4) }
     /// A held key on the key plane, under its pop-up: Apple's grey (222 on white keys; 105 on
-    /// dark ones, iOS 27.2).
-    var keyHeldFill: UIColor { colors?.keyHeldFill ?? systemHeldFill }
-    /// Automatic's held key, for what's held on the glass rather than on a key: the number
-    /// pad's delete and separator.
-    var systemHeldFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.32) : Self.rgb(0xDEDEDE) }
+    /// dark ones, iOS 27.2). The number pad's held delete and separator too.
+    var keyHeldFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.32) : Self.rgb(0xDEDEDE) }
     /// A held shift, delete, globe, emoji or return key: Apple's darker grey (197, 197, 201;
     /// 131 on dark keys).
-    var functionHeldFill: UIColor { colors?.functionHeldFill ?? (isDark ? UIColor(white: 1, alpha: 0.44) : Self.rgb(0xC5C5C9)) }
+    var functionHeldFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.44) : Self.rgb(0xC5C5C9) }
+    /// What turns `keyFill` into `keyHeldFill` or `functionHeldFill` laid over the key, its label
+    /// included (black labels stay black, white ones white).
+    var keyHeldTint: UIColor { isDark ? UIColor(white: 1, alpha: 0.16 / 0.84) : UIColor(white: 0, alpha: 33.0 / 255) }
+    var functionHeldTint: UIColor {
+        isDark ? UIColor(white: 1, alpha: 0.28 / 0.84) : UIColor(red: 0, green: 0, blue: 4.0 / 58, alpha: 58.0 / 255)
+    }
     /// A held space bar: only a shade darker (242, 242, 247; 56 on dark keys).
-    var spaceHeldFill: UIColor { colors?.spaceHeldFill ?? (isDark ? UIColor(white: 1, alpha: 0.1) : Self.rgb(0xF2F2F7)) }
+    var spaceHeldFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.1) : Self.rgb(0xF2F2F7) }
     /// Secondary fill for non-key chips and the recording panel's cancel pill.
     var functionFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.09) : UIColor(white: 0, alpha: 0.065) }
-    /// Flat keycaps, with or without a theme.
-    var keyShadow: UIColor { .clear }
-
     /// Opaque so balloons and menus float cleanly over the strip and neighbouring keys.
     var popupFill: UIColor { isDark ? Self.rgb(0x4E5056) : .white }
     /// The key pop-up's and the accent callout's bubble: white, or in dark Apple's neutral grey
     /// (63 at its top, lightening downward).
-    var bubbleFill: UIColor { colors?.bubbleFill ?? (isDark ? Self.rgb(0x3F3F41) : .white) }
+    var bubbleFill: UIColor { isDark ? Self.rgb(0x3F3F41) : .white }
     var bubbleShadow: UIColor { UIColor(white: 0, alpha: isDark ? 0.3 : 0.1) }
     /// The accent callout's selected option: a grey square behind it (227, 227, 230; 87 in dark).
-    var accentSelectFill: UIColor { colors?.accentSelectFill ?? (isDark ? Self.rgb(0x57575A) : Self.rgb(0xE3E3E6)) }
+    var accentSelectFill: UIColor { isDark ? Self.rgb(0x57575A) : Self.rgb(0xE3E3E6) }
     var popupBorder: UIColor { isDark ? UIColor(white: 1, alpha: 0.14) : UIColor(white: 0, alpha: 0.08) }
     var popupShadow: UIColor { UIColor(white: 0, alpha: isDark ? 0.42 : 0.18) }
 
@@ -112,13 +88,12 @@ struct FullKeyboardPalette: Equatable {
     var stripPillText: UIColor { isDark ? .white : UIColor(white: 0, alpha: 0.81) }
 
     /// Apple system keyboard action blue (`#007AFF`).
-    var actionFill: UIColor { colors?.actionFill ?? Self.rgb(0x007AFF) }
-    var actionPressedFill: UIColor { colors?.actionPressedFill ?? Self.rgb(0x0062CC) }
+    var actionFill: UIColor { Self.rgb(0x007AFF) }
+    var actionPressedFill: UIColor { Self.rgb(0x0062CC) }
     /// A send, go or search key that's off while the field is empty: Apple's grey (191, 192, 197;
     /// 121 on dark, iOS 27.2).
-    /// With a theme, a step lighter than its keys, so it stays one of them.
     var actionDisabledFill: UIColor {
-        colors?.keyHeldFill ?? (isDark ? UIColor(white: 1, alpha: 0.39) : Self.rgb(0xBFC0C5))
+        (isDark ? UIColor(white: 1, alpha: 0.39) : Self.rgb(0xBFC0C5))
     }
     /// An off return key's glyph: barely there (10% of the label colour on Apple's, light or dark).
     var returnDisabledInk: UIColor { keyText.withAlphaComponent(0.1) }
@@ -165,15 +140,9 @@ enum DictateMarkPath {
 
 extension CGContext {
     /// Draws a continuous-corner iOS 26 Liquid Glass keycap with no legacy under-shadow.
-    func fillKeycap(_ rect: CGRect, fill: UIColor, shadow: UIColor = .clear, radius: CGFloat = FullKeyboardPalette.cornerRadius) {
-        let path = UIBezierPath(roundedRect: rect, cornerRadius: radius).cgPath
-        saveGState()
-        if shadow != .clear {
-            setShadow(offset: CGSize(width: 0, height: 1), blur: 0.5, color: shadow.cgColor)
-        }
-        addPath(path)
+    func fillKeycap(_ rect: CGRect, fill: UIColor, radius: CGFloat = FullKeyboardPalette.cornerRadius) {
+        addPath(UIBezierPath(roundedRect: rect, cornerRadius: radius).cgPath)
         setFillColor(fill.cgColor)
         fillPath()
-        restoreGState()
     }
 }

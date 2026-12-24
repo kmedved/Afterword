@@ -60,6 +60,10 @@ struct LibraryCLIFilterTests {
         #expect(try await run(["--tag", "#Meetings"]) == [ids["jpr"]!, ids["memo"]!])
         #expect(try await run(["--tag", "meetings", "--tag", "work"]) == [ids["jpr"]!])
         #expect(try await run(["--testing"]) == [ids["jpr"]!])
+        // The memo's device isn't known, whatever its `sourceDevice` says for older builds.
+        #expect(try await run(["--device", "watch"]) == [ids["native"]!, ids["jpr"]!])
+        let memo = await AfterwordCLI.run(arguments: ["list", "--root", root.path, "--source", "voicememos"])
+        #expect(memo.stdout.contains("  Unknown  "))
 
         let output = await AfterwordCLI.run(arguments: ["list", "--root", root.path, "--json", "--source", "jpr"])
         let item = try #require(try AfterwordJSONCoding.makeDecoder().decode([Item].self, from: Data(output.stdout.utf8)).first)
@@ -77,6 +81,9 @@ struct LibraryCLIFilterTests {
         #expect(try Self.ids(all) == [ids["native"]!, ids["jpr"]!])
         let jprOnly = await AfterwordCLI.run(arguments: ["search", "budget", "--source", "jpr", "--root", root.path, "--json"])
         #expect(try Self.ids(jprOnly) == [ids["jpr"]!])
+        let marked = await AfterwordCLI.run(arguments: ["search", "budget", "--testing", "--root", root.path, "--json"])
+        let match = try #require(try AfterwordJSONCoding.makeDecoder().decode([Item].self, from: Data(marked.stdout.utf8)).first)
+        #expect(match.id == ids["jpr"] && match.origin?.app == .justPressRecord && match.tags == ["meetings", "work"] && match.testing)
         let tagged = await AfterwordCLI.run(arguments: ["search", "budget", "--tag", "ideas", "--root", root.path, "--json"])
         #expect(try Self.ids(tagged) == [ids["native"]!])
     }

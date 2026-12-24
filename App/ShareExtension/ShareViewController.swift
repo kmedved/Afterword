@@ -1,6 +1,5 @@
 import Combine
 import Foundation
-import os
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -12,49 +11,44 @@ private struct StagedShareManifest: Codable, Sendable {
     let stagedAt: Date
 }
 
-private enum ShareStagingState: Sendable {
-    case staging
-    /// `failedCount` > 0 means a multi-file share only partly succeeded; `failureMessage` explains the first failure.
-    case succeeded(count: Int, failedCount: Int, failureMessage: String?)
-    case failed(String)
-}
+/// What the sheet says: saving, saved, or why not.
+private struct ShareStatus {
+    /// nil while saving.
+    var symbol: String?
+    var tint = Color.orange
+    let title: String
+    let details: [String]
+    var button = "Close"
 
-/// Thread-safe cancellation shared between the MainActor UI and `NSItemProvider` background callbacks.
-private final class ShareStagingCancellation: @unchecked Sendable {
-    private let state = OSAllocatedUnfairLock<(cancelled: Bool, progresses: [Progress])>(
-        uncheckedState: (false, [])
+    static let saving = ShareStatus(
+        title: "Saving to Afterword…",
+        details: ["Copying audio or video so Afterword can transcribe it privately on your device."]
     )
 
-    var isCancelled: Bool {
-        state.withLockUnchecked { $0.cancelled }
+    static func failed(_ message: String) -> ShareStatus {
+        ShareStatus(symbol: "exclamationmark.triangle.fill", title: "Could Not Import", details: [message])
     }
 
-    func register(_ progress: Progress) {
-        let alreadyCancelled = state.withLockUnchecked { current -> Bool in
-            if !current.cancelled {
-                current.progresses.append(progress)
-            }
-            return current.cancelled
-        }
-        if alreadyCancelled {
-            progress.cancel()
-        }
-    }
-
-    func cancel() {
-        let progresses = state.withLockUnchecked { current -> [Progress] in
-            current.cancelled = true
-            let pending = current.progresses
-            current.progresses = []
-            return pending
-        }
-        progresses.forEach { $0.cancel() }
+    /// `failure` explains the first of the clips that couldn't be saved.
+    static func saved(_ count: Int, failedCount: Int, failure: String?) -> ShareStatus {
+        let title = failedCount > 0 ? "Saved \(count) of \(count + failedCount) Clips to Afterword"
+            : count == 1 ? "Saved to Afterword" : "Saved \(count) Clips to Afterword"
+        return ShareStatus(
+            symbol: failedCount == 0 ? "checkmark.circle.fill" : "exclamationmark.circle.fill",
+            tint: failedCount == 0 ? .green : .orange,
+            title: title,
+            details: [
+                failure.map { "\(failedCount) could not be saved: \($0)" },
+                "Afterword imports it the next time you open the app. You can then transcribe, clean background noise, or identify speakers.",
+            ].compactMap { $0 },
+            button: "Done"
+        )
     }
 }
 
 @MainActor
 private final class ShareExtensionModel: ObservableObject {
-    @Published var state: ShareStagingState = .staging
+    @Published var status = ShareStatus.saving
 }
 
 private struct ShareExtensionSheet: View {
@@ -62,43 +56,31 @@ private struct ShareExtensionSheet: View {
     let onDone: () -> Void
 
     var body: some View {
+        let status = model.status
         NavigationStack {
             VStack(spacing: 18) {
                 Spacer(minLength: 12)
-                switch model.state {
-                case .staging:
+                if let symbol = status.symbol {
+                    Image(systemName: symbol)
+                        .font(.system(size: 52))
+                        .foregroundStyle(status.tint)
+                } else {
                     ProgressView()
                         .controlSize(.large)
-                    Text("Saving to Afterword…")
-                        .font(.headline)
-                    Text("Copying audio or video so Afterword can transcribe it privately on your device.")
+                }
+                Text(status.title)
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                ForEach(status.details, id: \.self) { detail in
+                    Text(detail)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal)
-
-                case .succeeded(let count, let failedCount, let failureMessage):
-                    Image(systemName: failedCount == 0 ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                        .font(.system(size: 52))
-                        .foregroundStyle(failedCount == 0 ? .green : .orange)
-                    Text(Self.successTitle(count: count, failedCount: failedCount))
-                        .font(.headline)
-                        .multilineTextAlignment(.center)
-                    if failedCount > 0, let failureMessage {
-                        Text(failureMessage)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal)
-                    }
-                    Text("Afterword imports it the next time you open the app. You can then transcribe, clean background noise, or identify speakers.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal)
-
+                }
+                if status.symbol != nil {
                     Button(action: onDone) {
-                        Text("Done")
+                        Text(status.button)
                             .font(.headline)
                             .frame(maxWidth: .infinity)
                     }
@@ -106,23 +88,6 @@ private struct ShareExtensionSheet: View {
                     .controlSize(.large)
                     .padding(.top, 8)
                     .padding(.horizontal, 24)
-
-                case .failed(let message):
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 46))
-                        .foregroundStyle(.orange)
-                    Text("Could Not Import")
-                        .font(.headline)
-                    Text(message)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal)
-
-                    Button("Close", action: onDone)
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .padding(.top, 8)
                 }
                 Spacer(minLength: 12)
             }
@@ -136,14 +101,6 @@ private struct ShareExtensionSheet: View {
             }
         }
     }
-
-    private static func successTitle(count: Int, failedCount: Int) -> String {
-        if failedCount > 0 {
-            let total = count + failedCount
-            return "Saved \(count) of \(total) Clips to Afterword"
-        }
-        return count == 1 ? "Saved to Afterword" : "Saved \(count) Clips to Afterword"
-    }
 }
 
 /// Lightweight iOS Share Extension that stages shared audio and video files (Voice Memos, WhatsApp,
@@ -155,7 +112,8 @@ final class ShareViewController: UIViewController {
     private let model = ShareExtensionModel()
     private var didStartStaging = false
     private var stagingTask: Task<Void, Never>?
-    private let cancellation = ShareStagingCancellation()
+    /// Every file being loaded. Cancelling it also cancels the ones added later.
+    private let loading = Progress(totalUnitCount: 1)
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -191,49 +149,39 @@ final class ShareViewController: UIViewController {
 
     private func stageIncomingAttachments() async {
         guard let inboxDir = Self.sharedInboxDirectoryURL() else {
-            model.state = .failed("Shared App Group container is unavailable. Open Afterword once and try again.")
+            model.status = .failed("Shared App Group container is unavailable. Open Afterword once and try again.")
             return
         }
 
         let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
         let providers = items.flatMap { $0.attachments ?? [] }
         guard !providers.isEmpty else {
-            model.state = .failed("No audio or video attachment was shared.")
+            model.status = .failed("No audio or video attachment was shared.")
             return
         }
 
+        loading.totalUnitCount = Int64(providers.count)
         var stagedCount = 0
         var failedCount = 0
         var firstError: String?
 
         for provider in providers {
-            if Task.isCancelled || cancellation.isCancelled { return }
+            if Task.isCancelled || loading.isCancelled { return }
             guard let typeID = Self.preferredMediaTypeIdentifier(for: provider) else { continue }
             do {
-                try await Self.copyAttachment(
-                    provider: provider,
-                    typeIdentifier: typeID,
-                    into: inboxDir,
-                    cancellation: cancellation
-                )
+                try await Self.copyAttachment(provider: provider, typeIdentifier: typeID, into: inboxDir, loading: loading)
                 stagedCount += 1
             } catch {
-                if Task.isCancelled || cancellation.isCancelled { return }
+                if Task.isCancelled || loading.isCancelled { return }
                 failedCount += 1
-                if firstError == nil {
-                    firstError = error.localizedDescription
-                }
+                firstError = firstError ?? error.localizedDescription
             }
         }
 
         if stagedCount > 0 {
-            model.state = .succeeded(
-                count: stagedCount,
-                failedCount: failedCount,
-                failureMessage: firstError.map { "\(failedCount) could not be saved: \($0)" }
-            )
+            model.status = .saved(stagedCount, failedCount: failedCount, failure: firstError)
         } else {
-            model.state = .failed(firstError ?? "No supported audio or video file was found.")
+            model.status = .failed(firstError ?? "No supported audio or video file was found.")
         }
     }
 
@@ -297,13 +245,13 @@ final class ShareViewController: UIViewController {
         provider: NSItemProvider,
         typeIdentifier: String,
         into inboxDir: URL,
-        cancellation: ShareStagingCancellation
+        loading: Progress
     ) async throws {
         let suggestedName = provider.suggestedName
         let fallbackExt = fallbackFilenameExtension(for: typeIdentifier)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let progress = provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { ephemeralURL, error in
-                if cancellation.isCancelled {
+                if loading.isCancelled {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
@@ -338,7 +286,7 @@ final class ShareViewController: UIViewController {
 
                     let destinationURL = payloadDir.appendingPathComponent(safeName)
                     try fm.copyItem(at: ephemeralURL, to: destinationURL)
-                    if cancellation.isCancelled {
+                    if loading.isCancelled {
                         throw CancellationError()
                     }
 
@@ -366,12 +314,12 @@ final class ShareViewController: UIViewController {
                     continuation.resume(throwing: error)
                 }
             }
-            cancellation.register(progress)
+            loading.addChild(progress, withPendingUnitCount: 1)
         }
     }
 
     private func finishExtension() {
-        cancellation.cancel()
+        loading.cancel()
         stagingTask?.cancel()
         stagingTask = nil
         extensionContext?.completeRequest(returningItems: nil, completionHandler: nil)

@@ -66,7 +66,6 @@ public enum KeyboardDictationRoute: Equatable, Sendable {
     ///   - memory: the memory guard's decision for starting a capture now.
     public static func resolve(
         hasFullAccess: Bool,
-        captureMode: KeyboardCaptureMode,
         supportsInKeyboardCapture: Bool,
         inKeyboardUnavailable: Bool,
         isWarmSessionAvailable: Bool,
@@ -74,8 +73,7 @@ public enum KeyboardDictationRoute: Equatable, Sendable {
     ) -> KeyboardDictationRoute {
         guard hasFullAccess else { return .needsFullAccess }
         if isWarmSessionAvailable { return .warmSession }
-        let canDictateInKeyboard = captureMode == .automatic && supportsInKeyboardCapture && !inKeyboardUnavailable
-        guard canDictateInKeyboard else { return .openAppForWarmSession }
+        guard supportsInKeyboardCapture, !inKeyboardUnavailable else { return .openAppForWarmSession }
         return memory.isAllowed ? .inKeyboard : .insufficientMemory
     }
 }

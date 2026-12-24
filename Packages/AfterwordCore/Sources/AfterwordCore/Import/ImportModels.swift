@@ -16,11 +16,6 @@ public struct ImportSourceDescriptor: Codable, Sendable, Equatable, Hashable {
 
     public let kind: Kind
     public let path: String
-
-    public init(kind: Kind, path: String) {
-        self.kind = kind
-        self.path = path
-    }
 }
 
 public enum ImportSkipReason: String, Codable, Sendable, CaseIterable {
@@ -39,15 +34,8 @@ public enum ImportSkipReason: String, Codable, Sendable, CaseIterable {
 public struct ImportTranscriptRef: Codable, Sendable, Equatable, Hashable {
     public let engineID: String
     public let segmentCount: Int
-    public let speakerCount: Int
-    public let namedSpeakerCount: Int
-
-    public init(engineID: String, segmentCount: Int, speakerCount: Int = 0, namedSpeakerCount: Int = 0) {
-        self.engineID = engineID
-        self.segmentCount = segmentCount
-        self.speakerCount = speakerCount
-        self.namedSpeakerCount = namedSpeakerCount
-    }
+    public var speakerCount = 0
+    public var namedSpeakerCount = 0
 }
 
 /// One item found in a source. `title` and `originalFilename` are private and only ever written to the private
@@ -241,11 +229,7 @@ public struct ImportPair: Codable, Sendable, Equatable {
 }
 
 public struct ImportPlanOptions: Codable, Sendable, Equatable {
-    public var includePodcasts: Bool
-
-    public init(includePodcasts: Bool = false) {
-        self.includePodcasts = includePodcasts
-    }
+    public var includePodcasts = false
 }
 
 public struct ImportPlan: Codable, Sendable, Equatable {

@@ -76,7 +76,7 @@ public final class ImportLedger: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard FileManager.default.fileExists(atPath: url.path) else { return [] }
-        return try withFileLock(exclusive: false) {
+        return try withFileLock {
             let data = try Data(contentsOf: url)
             let lines = data.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false)
             let decoder = AfterwordJSONCoding.makeDecoder()
@@ -99,18 +99,14 @@ public final class ImportLedger: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        encoder.dateEncodingStrategy = .custom { date, enc in
-            var c = enc.singleValueContainer()
-            try c.encode(AfterwordJSONCoding.formatMillisecondTimestamp(date))
-        }
+        let encoder = AfterwordJSONCoding.makeEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes] // one line per entry
         var blob = Data()
         for entry in newEntries {
             blob.append(try encoder.encode(entry))
             blob.append(UInt8(ascii: "\n"))
         }
-        try withFileLock(exclusive: true) {
+        try withFileLock {
             let fd = open(url.path, O_WRONLY | O_APPEND | O_CREAT, 0o600)
             guard fd >= 0 else { throw ImportLedgerError.io("open \(errno)") }
             defer { close(fd) }
@@ -143,15 +139,12 @@ public final class ImportLedger: @unchecked Sendable {
         }
     }
 
-    private func withFileLock<T>(exclusive: Bool, _ body: () throws -> T) throws -> T {
-        let lockURL = url.appendingPathExtension("lock")
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let fd = open(lockURL.path, O_RDWR | O_CREAT, 0o600)
-        guard fd >= 0 else { throw ImportLedgerError.io("lock open \(errno)") }
-        defer { close(fd) }
-        guard flock(fd, exclusive ? LOCK_EX : LOCK_SH) == 0 else { throw ImportLedgerError.io("flock \(errno)") }
-        defer { flock(fd, LOCK_UN) }
-        return try body()
+    private func withFileLock<T>(_ body: () throws -> T) throws -> T {
+        switch ExclusiveFileLock.claim(url.appendingPathExtension("lock"), waiting: true) {
+        case .held(let lock): return try withExtendedLifetime(lock, body)
+        case .unavailable(let reason): throw ImportLedgerError.io("lock: \(reason)")
+        case .inUse: throw ImportLedgerError.io("lock in use")
+        }
     }
 }
 

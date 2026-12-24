@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// Hands a key's own touches to UIKit's `handleInputModeList(from:with:)` as its real events, as
 /// Apple documents: a tap switches to the next keyboard, a hold (0.2 s) or a slide up opens the

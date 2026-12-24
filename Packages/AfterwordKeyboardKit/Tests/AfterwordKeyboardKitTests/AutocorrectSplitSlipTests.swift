@@ -7,15 +7,12 @@ import XCTest
 /// letters after a word the keyboard couldn't read.
 @MainActor
 final class AutocorrectSplitSlipTests: XCTestCase {
-    private var keyboard: TypingMissBenchTests.Keyboard!
-    private var touch = 0
+    private var keyboard: MountedKeyboard!
 
-    override func setUp() async throws {
-        keyboard = TypingMissBenchTests.Keyboard()
-    }
+    override func setUp() async throws { keyboard = MountedKeyboard() }
 
     override func tearDown() async throws {
-        keyboard.window.isHidden = true
+        keyboard.close()
         keyboard = nil
     }
 
@@ -23,20 +20,14 @@ final class AutocorrectSplitSlipTests: XCTestCase {
     /// space bar, as a thumb heading for the bar does.
     private func type(_ text: String, low: Set<Int> = [], spacesAtTopEdge: Bool = false) throws -> String {
         keyboard.reset()
-        let layout = keyboard.host.keyboard.engine.layout
         for (i, character) in text.enumerated() {
-            let kind: KeyKind = character == " " ? .space : .character(String(character))
-            let frame = try XCTUnwrap(layout.key(kind)?.frame, "missing key \(character)")
+            let frame = try keyboard.frame(of: KeyKind(typing: character))
             var point = CGPoint(x: frame.midX, y: frame.midY)
             if low.contains(i) { point.y = frame.midY + frame.height * 0.3 }
             if character == " ", spacesAtTopEdge { point.y = frame.minY + 2 }
-            touch += 1
-            keyboard.host.keyboard.plane.began(id: touch, sample: KeyTouchSample(point: point, timestamp: Double(touch) * 0.2))
-            keyboard.host.keyboard.plane.ended(id: touch, sample: KeyTouchSample(point: point, timestamp: Double(touch) * 0.2 + 0.05))
-            if character == " " { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            keyboard.tap(at: point)
         }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
-        return keyboard.buffer.text.trimmingCharacters(in: .whitespaces)
+        return keyboard.text.trimmingCharacters(in: .whitespaces)
     }
 
     // MARK: Option 2: a missed space on the bottom row, with a slip
@@ -97,7 +88,7 @@ final class AutocorrectSplitSlipTests: XCTestCase {
     func testARejoinThatMissesItsMarginDoesNotHideALetterMerge() throws {
         // "ba bing" with the space at the bar's top edge under "c": the space is a letter
         // ("batching"), though reading it away ("babing") alone is no word to take.
-        let model = try XCTUnwrap(TypingDecoderModel.bundled("en"))
+        let model = try XCTUnwrap(TypingDecoderModel.bundled)
         let layout = KeyboardLayout(width: 402)
         let keys = try XCTUnwrap(TypingDecoder.Keys(layout: layout))
         let bar = try XCTUnwrap(layout.key(.space)?.frame)

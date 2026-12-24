@@ -88,9 +88,15 @@ def device(run=_run):
 
 
 def git_state(repo):
+    """The commit the bench scripts ran from. The app may be built from another; `app_binary_sha256` identifies it."""
     sha = _run(["git", "-C", str(repo), "rev-parse", "HEAD"]).strip() or None
     dirty = bool(_run(["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=no"]).strip())
-    return {"git_sha": sha, "git_dirty": dirty}
+    return {"scripts_git_sha": sha, "scripts_git_dirty": dirty}
+
+
+def scripts_commit(run):
+    """`run`'s scripts commit; older runs call it `git_sha`."""
+    return run.get("scripts_git_sha") or run.get("git_sha") or "?"
 
 
 def timing_problems(pre, post, app_meta, failed_clips=0):

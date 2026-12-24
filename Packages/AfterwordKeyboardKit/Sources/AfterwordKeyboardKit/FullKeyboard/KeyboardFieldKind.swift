@@ -1,5 +1,4 @@
 import CoreGraphics
-import AfterwordCore
 
 /// The kind of text field, as far as the key rows care.
 enum KeyboardFieldKind: Equatable, Sendable {
@@ -10,8 +9,8 @@ enum KeyboardFieldKind: Equatable, Sendable {
     case email
     /// A `.webSearch` field (Safari's address bar): text, with Apple's `.` right of space.
     case webSearch
-    /// A number pad field (`.numberPad`, `.asciiCapableNumberPad`): Afterword's own pad on an iPhone
-    /// (`KeyboardNumberPad`), the 123 page on an iPad.
+    /// A number pad field (`.numberPad`, `.asciiCapableNumberPad`): Afterword's own pad
+    /// (`KeyboardNumberPad`).
     case numberPad
     /// A `.decimalPad` field: the number pad with the region's decimal separator.
     case decimalPad
@@ -26,15 +25,13 @@ extension KeyboardFieldKind {
     var isNumberPad: Bool { self == .numberPad || self == .decimalPad }
 
     /// The keys right of the space bar, each `width` wide: Apple's `.` and `/` in a URL field,
-    /// `@` and `.` in an email field, and `.` in a web search field. `includingPeriod` drops `.`
-    /// where joined Dvorak punctuation already puts `.` on row 1.
-    func keysRightOfSpace(width: CGFloat, includingPeriod: Bool = true) -> [(KeyKind, CGFloat, String)] {
-        let keys: [(KeyKind, CGFloat, String)] = switch self {
+    /// `@` and `.` in an email field, and `.` in a web search field.
+    func keysRightOfSpace(width: CGFloat) -> [(KeyKind, CGFloat, String)] {
+        switch self {
         case .text, .numberPad, .decimalPad: []
         case .url: [(.character("."), width, "."), (.character("/"), width, "/")]
         case .email: [(.character("@"), width, "@"), (.character("."), width, ".")]
         case .webSearch: [(.character("."), width, ".")]
         }
-        return includingPeriod ? keys : keys.filter { $0.0 != .character(".") }
     }
 }

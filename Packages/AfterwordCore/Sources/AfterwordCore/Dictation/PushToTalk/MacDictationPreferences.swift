@@ -1,7 +1,5 @@
 import Foundation
 
-// CONTRACT (v2.1 Mac push-to-talk). Owner: Core agent. Public API is frozen; bodies are stubs to implement.
-
 /// The speech engine Mac dictation uses. Explicit choices never silently fall back;
 /// `.automatic` deterministically picks the best local model already installed on this Mac
 /// (Cohere 2.0 2B → Cohere 2.0 Nano → Parakeet → Apple Speech).
@@ -39,16 +37,6 @@ public enum MacDictationEngineChoice: String, Codable, CaseIterable, Sendable, I
         switch self {
         case .cohere2B: CohereModelCatalog.cohere2BID
         case .cohereNano: CohereModelCatalog.cohereNanoID
-        case .automatic, .parakeet, .appleSpeech: nil
-        }
-    }
-
-    /// Live streaming configuration for a **resolved** Cohere dictation engine (`20.0 s` cap for
-    /// Cohere 2.0 2B, `15.0 s` cap for Cohere 2.0 Nano; `nil` for non-Cohere or unresolved `.automatic`).
-    public var cohereLiveDictationConfiguration: LiveTranscriptionSession.Configuration? {
-        switch self {
-        case .cohere2B: .cohere2BDictation
-        case .cohereNano: .cohereNanoDictation
         case .automatic, .parakeet, .appleSpeech: nil
         }
     }
@@ -206,36 +194,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
 
     public init() {}
 
-    private enum CodingKeys: String, CodingKey {
-        case isEnabled
-        case hotkey
-        case activation
-        case holdSpaceToMute
-        case engine
-        case parakeetVariant
-        case localeIdentifier
-        case style
-        case perAppProfiles
-        case appProfiles
-        case insertion
-        case restoreClipboard
-        case keepMicrophoneWarm
-        case tailPaddingMs
-        case historyEnabled
-        case historyRetentionDays
-        case pasteLastShortcutEnabled
-        case showsHUD
-        case vocabulary
-        case pinnedProjectPaths
-        case vocabularyBoostingEnabled
-        case cleanupTier
-        case cloudCleanup
-        case customModes
-        case activeCustomModeID
-        case deniedCloudBundleIDs
-        case editModeEnabled
-    }
-
     public init(from decoder: Decoder) throws {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -275,37 +233,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         if let v: UUID = value(.activeCustomModeID) { activeCustomModeID = v }
         if let v: [String] = value(.deniedCloudBundleIDs) { deniedCloudBundleIDs = v }
         if let v: Bool = value(.editModeEnabled) { editModeEnabled = v }
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(isEnabled, forKey: .isEnabled)
-        try container.encode(hotkey, forKey: .hotkey)
-        try container.encode(activation, forKey: .activation)
-        try container.encode(holdSpaceToMute, forKey: .holdSpaceToMute)
-        try container.encode(engine, forKey: .engine)
-        try container.encode(parakeetVariant, forKey: .parakeetVariant)
-        try container.encode(localeIdentifier, forKey: .localeIdentifier)
-        try container.encode(style, forKey: .style)
-        try container.encode(perAppProfiles, forKey: .perAppProfiles)
-        try container.encode(appProfiles, forKey: .appProfiles)
-        try container.encode(insertion, forKey: .insertion)
-        try container.encode(restoreClipboard, forKey: .restoreClipboard)
-        try container.encode(keepMicrophoneWarm, forKey: .keepMicrophoneWarm)
-        try container.encode(tailPaddingMs, forKey: .tailPaddingMs)
-        try container.encode(historyEnabled, forKey: .historyEnabled)
-        try container.encode(historyRetentionDays, forKey: .historyRetentionDays)
-        try container.encode(pasteLastShortcutEnabled, forKey: .pasteLastShortcutEnabled)
-        try container.encode(showsHUD, forKey: .showsHUD)
-        try container.encode(vocabulary, forKey: .vocabulary)
-        try container.encode(pinnedProjectPaths, forKey: .pinnedProjectPaths)
-        try container.encode(vocabularyBoostingEnabled, forKey: .vocabularyBoostingEnabled)
-        try container.encode(cleanupTier, forKey: .cleanupTier)
-        try container.encode(cloudCleanup, forKey: .cloudCleanup)
-        try container.encode(customModes, forKey: .customModes)
-        try container.encode(activeCustomModeID, forKey: .activeCustomModeID)
-        try container.encode(deniedCloudBundleIDs, forKey: .deniedCloudBundleIDs)
-        try container.encode(editModeEnabled, forKey: .editModeEnabled)
     }
 
     public var activeCustomMode: DictationCustomMode? {

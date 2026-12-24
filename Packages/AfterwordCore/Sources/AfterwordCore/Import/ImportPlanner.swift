@@ -22,7 +22,7 @@ public typealias ImportLibraryStateLookup = @Sendable (UUID) -> RecordingManifes
 /// 7. **Silence** — near-silent recordings never take part in steps 3–6.
 public struct ImportPlanner {
     public let batchID: String
-    public let options: ImportPlanOptions
+    public var options = ImportPlanOptions()
     public let readers: [any ImportSourceReader]
     public let ledger: ImportLedgerIndex
     public let libraryState: ImportLibraryStateLookup
@@ -31,22 +31,6 @@ public struct ImportPlanner {
     public var progress: (@Sendable (String) -> Void)?
 
     public static let maxDateDeltaForFingerprint: TimeInterval = 26 * 3_600
-
-    public init(
-        batchID: String,
-        options: ImportPlanOptions = ImportPlanOptions(),
-        readers: [any ImportSourceReader],
-        ledger: ImportLedgerIndex,
-        libraryState: @escaping ImportLibraryStateLookup,
-        analysisCache: URL?
-    ) {
-        self.batchID = batchID
-        self.options = options
-        self.readers = readers
-        self.ledger = ledger
-        self.libraryState = libraryState
-        self.analysisCache = analysisCache
-    }
 
     public func makePlan() -> ImportPlan {
         var problems: [String] = []

@@ -3,85 +3,7 @@ import AfterwordCore
 import Darwin
 import Foundation
 import Metal
-
-// MARK: - Shared Metal 4 Shader Compiler & Capability Check
-
-/// Compiles and caches `CohereMetalKernels.metal` using Metal 4 (`languageVersion = .version4_0`).
-/// Adapted from BradleyFarquharson/cohere-metal (MIT License).
-@available(macOS 26.0, *)
-private final class CohereMetalLibraryCache: @unchecked Sendable {
-    static let shared = CohereMetalLibraryCache()
-
-    private let lock = NSLock()
-    private var cachedDevice: MTLDevice?
-    private var cachedLibrary: MTLLibrary?
-
-    /// Fast, non-blocking capability check suitable for SwiftUI view bodies (no shader compilation).
-    func isDeviceAndShaderAvailable() -> Bool {
-        lock.lock()
-        let existingDevice = cachedDevice
-        lock.unlock()
-        let device: MTLDevice
-        if let existingDevice {
-            device = existingDevice
-        } else {
-            guard let created = MTLCreateSystemDefaultDevice() else { return false }
-            lock.lock()
-            if cachedDevice == nil { cachedDevice = created }
-            device = cachedDevice ?? created
-            lock.unlock()
-        }
-        guard device.supportsFamily(.metal4), device.supportsFamily(.apple7),
-              Bundle.main.url(forResource: "CohereMetalKernels", withExtension: "metal") != nil else {
-            return false
-        }
-        return true
-    }
-
-    /// Whether this GPU may run INT8 `gemm_q8` / Q4 weights: Apple GPU family 9 (M3) and newer, where the
-    /// Q8/Q4 kernels were validated (M3/M4 upstream, M5 here). M1/M2 stay on FP16 weights.
-    func supportsQuantizedWeights() -> Bool {
-        guard isDeviceAndShaderAvailable() else { return false }
-        lock.lock()
-        let device = cachedDevice
-        lock.unlock()
-        return device?.supportsFamily(.apple9) == true
-    }
-
-    func deviceAndLibrary() throws -> (MTLDevice, MTLLibrary) {
-        lock.lock()
-        if let dev = cachedDevice, let lib = cachedLibrary {
-            lock.unlock()
-            return (dev, lib)
-        }
-        let existingDevice = cachedDevice
-        lock.unlock()
-
-        guard let device = existingDevice ?? MTLCreateSystemDefaultDevice() else {
-            throw CohereMetalError.unavailable("No Metal GPU device available.")
-        }
-        guard let kernelURL = Bundle.main.url(forResource: "CohereMetalKernels", withExtension: "metal") else {
-            throw CohereMetalError.unavailable("CohereMetalKernels.metal is missing from the app bundle.")
-        }
-        let source = try String(contentsOf: kernelURL, encoding: .utf8)
-        let options = MTLCompileOptions()
-        options.languageVersion = .version4_0
-        options.mathMode = .fast
-        let library: MTLLibrary
-        do {
-            library = try device.makeLibrary(source: source, options: options)
-        } catch {
-            // Do not permanently poison the cache on a transient compiler failure.
-            throw CohereMetalError.unavailable("Metal 4 shader compile failed: \(error.localizedDescription)")
-        }
-
-        lock.lock()
-        cachedDevice = device
-        cachedLibrary = library
-        lock.unlock()
-        return (device, library)
-    }
-}
+import os
 
 enum CohereMetalError: LocalizedError, Sendable {
     case unavailable(String)
@@ -97,51 +19,54 @@ enum CohereMetalError: LocalizedError, Sendable {
     }
 }
 
-/// Checks whether the current Mac can run the Metal 4 Cohere GPU backend without stalling on shader compilation.
+// MARK: - Device & Shaders
+
+/// This Mac's GPU, and `CohereMetalKernels.metal` compiled for it (adapted from BradleyFarquharson/cohere-metal, MIT).
 enum CohereMetalAvailability {
+    fileprivate static let device = MTLCreateSystemDefaultDevice()
+    private static let kernelsURL = Bundle.main.url(forResource: "CohereMetalKernels", withExtension: "metal")
+
     /// Fast hardware/bundle capability check safe for SwiftUI view bodies (no shader compilation).
-    static var isSupported: Bool {
-        if #available(macOS 26.0, *) {
-            return CohereMetalLibraryCache.shared.isDeviceAndShaderAvailable()
-        }
-        return false
-    }
+    static let isSupported = device.map { $0.supportsFamily(.metal4) && $0.supportsFamily(.apple7) } == true && kernelsURL != nil
 
     /// Whether this Mac converts and upgrades Cohere Metal 4 weights to INT8 / 4-bit (Q8/Q4) and loads such
-    /// folders: Apple GPU family 9 (M3) and newer. Older GPUs keep FP16 weights, and a Q8/Q4 folder there is
-    /// treated as not installed so a re-download converts FP16 again.
-    static var supportsQuantizedWeights: Bool {
-        if #available(macOS 26.0, *) {
-            return CohereMetalLibraryCache.shared.supportsQuantizedWeights()
-        }
-        return false
-    }
+    /// folders: Apple GPU family 9 (M3) and newer, where those kernels were validated (M3/M4 upstream, M5 here).
+    /// Older GPUs keep FP16 weights.
+    static let supportsQuantizedWeights = isSupported && device?.supportsFamily(.apple9) == true
 
-    /// Full off-main-thread verification that the bundled Metal 4 shaders actually compile on this GPU.
-    /// Call from background/actor contexts (e.g. `CohereModelStore.downloadModel`) before downloading Metal weights.
-    static var canCompileShaders: Bool {
-        guard isSupported else { return false }
-        if #available(macOS 26.0, *) {
-            return (try? CohereMetalLibraryCache.shared.deviceAndLibrary()) != nil
+    /// Whether the bundled shaders compile on this GPU. Call off the main thread, before downloading weights.
+    static var canCompileShaders: Bool { (try? library()) != nil }
+
+    private static let compiled = OSAllocatedUnfairLock<MTLLibrary?>(uncheckedState: nil)
+
+    /// The compiled kernels. A failed compile isn't remembered: a transient one succeeds next time.
+    fileprivate static func library() throws -> MTLLibrary {
+        try compiled.withLockUnchecked { compiled in
+            if let compiled { return compiled }
+            guard isSupported, let device, let kernelsURL else {
+                throw CohereMetalError.unavailable("Cohere needs Metal 4, which this Mac's GPU doesn't support.")
+            }
+            let options = MTLCompileOptions()
+            options.languageVersion = .version4_0
+            options.mathMode = .fast
+            do {
+                let library = try device.makeLibrary(source: String(contentsOf: kernelsURL, encoding: .utf8), options: options)
+                compiled = library
+                return library
+            } catch {
+                throw CohereMetalError.unavailable("Metal 4 shader compile failed: \(error.localizedDescription)")
+            }
         }
-        return false
     }
 }
 
 // MARK: - GPU Pipeline Cache & Mapped Weights
 
-@available(macOS 26.0, *)
 private final class CohereMetalGPU {
     private struct PipelineKey: Hashable {
         let name: String
-        let i0: Int32
-        let hasI0: Bool
-        let b1: Bool
-        let hasB1: Bool
-        let b2: Bool
-        let hasB2: Bool
-        let b4: Bool
-        let hasB4: Bool
+        let epilogue: Int32?
+        let hasBias, gated, norm: Bool?
     }
 
     let device: MTLDevice
@@ -150,23 +75,45 @@ private final class CohereMetalGPU {
     private var pipelines: [PipelineKey: MTLComputePipelineState] = [:]
 
     init() throws {
-        let (device, library) = try CohereMetalLibraryCache.shared.deviceAndLibrary()
-        guard let queue = device.makeCommandQueue() else {
+        library = try CohereMetalAvailability.library()
+        guard let device = CohereMetalAvailability.device, let queue = device.makeCommandQueue() else {
             throw CohereMetalError.unavailable("Failed creating Metal command queue.")
         }
         self.device = device
         self.queue = queue
-        self.library = library
+    }
+
+    func makeBuffer(_ byteCount: Int) throws -> MTLBuffer {
+        guard let buffer = device.makeBuffer(length: max(byteCount, 16), options: .storageModeShared) else {
+            throw CohereMetalError.unavailable("Failed allocating \(byteCount)-byte Metal buffer")
+        }
+        return buffer
+    }
+
+    func makeBuffer(_ values: [Float]) throws -> MTLBuffer {
+        let buffer = try makeBuffer(values.count * MemoryLayout<Float>.stride)
+        values.withUnsafeBytes { buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        return buffer
+    }
+
+    /// Encodes `body` into a new command buffer and starts it.
+    func submit(_ body: (MTLComputeCommandEncoder) throws -> Void) throws -> MTLCommandBuffer {
+        guard let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() else {
+            throw CohereMetalError.unavailable("Failed creating Metal command buffer.")
+        }
+        do {
+            try body(encoder)
+        } catch {
+            encoder.endEncoding() // Metal asserts when an encoder goes away without it
+            throw error
+        }
+        encoder.endEncoding()
+        commands.commit()
+        return commands
     }
 
     func pipeline(_ name: String, epi: Int32? = nil, hasBias: Bool? = nil, gated: Bool? = nil, norm: Bool? = nil) throws -> MTLComputePipelineState {
-        let key = PipelineKey(
-            name: name,
-            i0: epi ?? 0, hasI0: epi != nil,
-            b1: hasBias ?? false, hasB1: hasBias != nil,
-            b2: gated ?? false, hasB2: gated != nil,
-            b4: norm ?? false, hasB4: norm != nil
-        )
+        let key = PipelineKey(name: name, epilogue: epi, hasBias: hasBias, gated: gated, norm: norm)
         if let cached = pipelines[key] { return cached }
         let constants = MTLFunctionConstantValues()
         if var v = epi { constants.setConstantValue(&v, type: .int, index: 0) }
@@ -180,7 +127,6 @@ private final class CohereMetalGPU {
     }
 }
 
-@available(macOS 26.0, *)
 private final class CohereMetalWeights {
     let index: CohereMetalIndex
     let buffer: MTLBuffer
@@ -274,13 +220,6 @@ private final class CohereMetalWeights {
         return entry.offset
     }
 
-    func shape(_ name: String) throws -> [Int] {
-        guard let entry = index.tensors[name] else {
-            throw CohereMetalError.badModel("Missing tensor '\(name)' in index.json")
-        }
-        return entry.shape
-    }
-
     func floats(_ name: String) throws -> [Float] {
         guard let entry = index.tensors[name], entry.dtype == "f32" else {
             throw CohereMetalError.badModel("Expected f32 tensor '\(name)'")
@@ -288,6 +227,61 @@ private final class CohereMetalWeights {
         let count = entry.shape.reduce(1, *)
         let base = buffer.contents().advanced(by: entry.offset).assumingMemoryBound(to: Float.self)
         return Array(UnsafeBufferPointer(start: base, count: count))
+    }
+}
+
+// MARK: - Kernel Dispatch
+
+/// What a kernel reads at one buffer index.
+private enum KernelArgument {
+    case at(MTLBuffer, Int = 0)
+    /// Up to eight packed `int` / `float` values.
+    case words(SIMD8<UInt32>, count: Int)
+
+    static func values(_ values: any KernelValue...) -> KernelArgument {
+        var words = SIMD8<UInt32>()
+        for (i, value) in values.enumerated() { words[i] = value.word }
+        return .words(words, count: values.count)
+    }
+}
+
+private protocol KernelValue {
+    var word: UInt32 { get }
+}
+
+extension Int: KernelValue {
+    fileprivate var word: UInt32 { UInt32(bitPattern: Int32(self)) }
+}
+
+extension Double: KernelValue {
+    fileprivate var word: UInt32 { Float(self).bitPattern }
+}
+
+private func size(_ width: Int, _ height: Int = 1, _ depth: Int = 1) -> MTLSize {
+    MTLSize(width: width, height: height, depth: depth)
+}
+
+extension MTLComputeCommandEncoder {
+    /// Binds `arguments` to buffer indices 0, 1, 2, ... and dispatches `groups` threadgroups of `width` threads.
+    fileprivate func run(_ pipeline: MTLComputePipelineState, _ arguments: KernelArgument..., groups: MTLSize, of width: Int) {
+        bind(pipeline, arguments)
+        dispatchThreadgroups(groups, threadsPerThreadgroup: size(width))
+    }
+
+    /// The same for one call per element of `grid`.
+    fileprivate func run(_ pipeline: MTLComputePipelineState, _ arguments: KernelArgument..., grid: MTLSize, of width: Int) {
+        bind(pipeline, arguments)
+        dispatchThreads(grid, threadsPerThreadgroup: size(width))
+    }
+
+    private func bind(_ pipeline: MTLComputePipelineState, _ arguments: [KernelArgument]) {
+        setComputePipelineState(pipeline)
+        for (index, argument) in arguments.enumerated() {
+            switch argument {
+            case .at(let buffer, let offset): setBuffer(buffer, offset: offset, index: index)
+            case .words(var words, let count): setBytes(&words, length: count * 4, index: index)
+            }
+        }
     }
 }
 
@@ -301,8 +295,7 @@ private final class CohereMetalWeights {
 /// alignment heads on the GPU and delegates alignment to `CohereWordAligner`.
 ///
 /// Not thread-safe by itself; exclusively owned and serialized inside `CohereModelStore`.
-@available(macOS 26.0, *)
-final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
+final class CohereMetalRunner: @unchecked Sendable {
     private static let maxClipSeconds = 35.0
     private static let maxRows = 8
 
@@ -349,8 +342,6 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
         let special: [Int]
     }
 
-    let backend: CohereRuntimeBackend = .metal4
-
     private let gpu: CohereMetalGPU
     private let weights: CohereMetalWeights
     private let cfg: CohereMetalIndex.Config
@@ -359,8 +350,6 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
     private let ctcPieceToID: [String: Int]
 
     private let maxFrames: Int
-    private let maxT1: Int
-    private let maxT2: Int
     private let maxT3: Int
     private let maxLen: Int
     private let encHD: Int
@@ -370,9 +359,8 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
     private let x, xn, h, qkv, ah, g, g2, enc: MTLBuffer
     private let encCos, encSin, decCos, decSin: MTLBuffer
 
-    // Decoder buffers (`packed` is nil when decoder matrices are pre-packed zero-copy in `weights.bin`)
+    // Decoder buffers
     private let crossKV, xd, dqkv, dah, dq, dh, logits, cacheK, cacheV, tokens, state: MTLBuffer
-    private let packed: MTLBuffer?
     private let dec: DecoderRefs
 
     // Lazily allocated alignment head scratch buffers (zero RAM cost for dictation-only instances).
@@ -420,149 +408,92 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
         self.ctcPieceToID = pieceToID
         self.encHD = encHD
 
-        let maxFrames = Int(Self.maxClipSeconds * 16_000) / cfg.mel.hop + 1
-        let maxT1 = (maxFrames - 1) / 2 + 1
-        let maxT2 = (maxT1 - 1) / 2 + 1
-        let maxT3 = (maxT2 - 1) / 2 + 1
-        let maxLen = cfg.max_length
-        self.maxFrames = maxFrames
-        self.maxT1 = maxT1
-        self.maxT2 = maxT2
-        self.maxT3 = maxT3
-        self.maxLen = maxLen
+        maxFrames = Int(Self.maxClipSeconds * 16_000) / cfg.mel.hop + 1
+        maxT3 = Self.subsampled(Self.subsampled(Self.subsampled(maxFrames)))
+        maxLen = cfg.max_length
+        let maxT1 = Self.subsampled(maxFrames), maxT2 = Self.subsampled(maxT1)
+        let D = cfg.encoder.dim, F = cfg.encoder.ffn
+        let decoder = cfg.decoder, DD = decoder.dim, L = decoder.layers, R = Self.maxRows
 
-        let D = cfg.encoder.dim
-        let F = cfg.encoder.ffn
-        let DD = cfg.decoder.dim
-        let L = cfg.decoder.layers
-        let device = gpu.device
-        func makeBuf(_ n: Int) throws -> MTLBuffer {
-            guard let buf = device.makeBuffer(length: max(n, 16), options: .storageModeShared) else {
-                throw CohereMetalError.unavailable("Failed allocating \(n)-byte Metal buffer")
-            }
-            return buf
-        }
+        audioBuf = try gpu.makeBuffer(Int(Self.maxClipSeconds * 16_000 + 16_000) * 4)
+        melBuf = try gpu.makeBuffer(maxFrames * 128 * 4)
+        melStats = try gpu.makeBuffer(128 * 8)
+        (melCos, melSin) = try Self.melTables(gpu, window: weights.floats("mel.window"), nFFT: cfg.mel.n_fft)
 
-        self.audioBuf = try makeBuf(Int(Self.maxClipSeconds * 16_000 + 16_000) * 4)
-        self.melBuf = try makeBuf(maxFrames * 128 * 4)
-        self.melStats = try makeBuf(128 * 8)
+        sub0 = try gpu.makeBuffer(maxT1 * 64 * 256 * 2)
+        sub1 = try gpu.makeBuffer(maxT2 * 32 * 256 * 2)
+        sub1p = try gpu.makeBuffer(maxT2 * 32 * 256 * 2)
+        sub2 = try gpu.makeBuffer(maxT3 * 16 * 256 * 2)
+        sub2p = try gpu.makeBuffer(maxT3 * 16 * 256 * 2)
+        x = try gpu.makeBuffer(maxT3 * D * 4)
+        xn = try gpu.makeBuffer(maxT3 * D * 2)
+        h = try gpu.makeBuffer(maxT3 * F * 2)
+        qkv = try gpu.makeBuffer((maxT3 + 32) * 3 * D * 2)
+        ah = try gpu.makeBuffer(maxT3 * D * 2)
+        g = try gpu.makeBuffer(maxT3 * D * 2)
+        g2 = try gpu.makeBuffer(maxT3 * D * 2)
+        enc = try gpu.makeBuffer(maxT3 * D * 2)
+        crossKV = try gpu.makeBuffer(L * maxT3 * 2 * DD * 2)
 
-        let win = try weights.floats("mel.window")
-        let nb = cfg.mel.n_fft / 2 + 1
-        let left = (cfg.mel.n_fft - win.count) / 2
-        var cosT = [Float](repeating: 0, count: win.count * nb)
-        var sinT = cosT
-        for i in 0..<win.count {
-            for k in 0..<nb {
-                let a = 2.0 * Double.pi * Double(k) * Double(i + left) / Double(cfg.mel.n_fft)
-                cosT[i * nb + k] = Float(Double(win[i]) * cos(a))
-                sinT[i * nb + k] = Float(Double(win[i]) * sin(a))
-            }
-        }
-        guard let melCos = device.makeBuffer(bytes: cosT, length: cosT.count * 4),
-              let melSin = device.makeBuffer(bytes: sinT, length: sinT.count * 4) else {
-            throw CohereMetalError.unavailable("Failed allocating mel DFT buffers")
-        }
-        self.melCos = melCos
-        self.melSin = melSin
-
-        self.sub0 = try makeBuf(maxT1 * 64 * 256 * 2)
-        self.sub1 = try makeBuf(maxT2 * 32 * 256 * 2)
-        self.sub1p = try makeBuf(maxT2 * 32 * 256 * 2)
-        self.sub2 = try makeBuf(maxT3 * 16 * 256 * 2)
-        self.sub2p = try makeBuf(maxT3 * 16 * 256 * 2)
-        self.x = try makeBuf(maxT3 * D * 4)
-        self.xn = try makeBuf(maxT3 * D * 2)
-        self.h = try makeBuf(maxT3 * F * 2)
-        self.qkv = try makeBuf((maxT3 + 32) * 3 * D * 2)
-        self.ah = try makeBuf(maxT3 * D * 2)
-        self.g = try makeBuf(maxT3 * D * 2)
-        self.g2 = try makeBuf(maxT3 * D * 2)
-        self.enc = try makeBuf(maxT3 * D * 2)
-        self.crossKV = try makeBuf(L * maxT3 * 2 * DD * 2)
-
-        let R = Self.maxRows
-        self.xd = try makeBuf(R * DD * 4)
-        self.dqkv = try makeBuf(R * (cfg.decoder.heads + 2 * cfg.decoder.kv_heads) * cfg.decoder.head_dim * 2)
-        self.dah = try makeBuf(R * DD * 2)
-        self.dq = try makeBuf(R * DD * 2)
-        self.dh = try makeBuf(R * cfg.decoder.ffn * 2)
-        self.logits = try makeBuf(cfg.decoder.vocab * 4)
-        self.cacheK = try makeBuf(L * cfg.decoder.kv_heads * maxLen * cfg.decoder.head_dim * 2)
-        self.cacheV = try makeBuf(L * cfg.decoder.kv_heads * maxLen * cfg.decoder.head_dim * 2)
-        self.tokens = try makeBuf(maxLen * 4)
-        self.state = try makeBuf(32)
-
-        func ropeTables(_ positions: Int, _ headDim: Int, _ theta: Double) throws -> (MTLBuffer, MTLBuffer) {
-            let half = headDim / 2
-            var c = [Float](repeating: 0, count: positions * half)
-            var s = c
-            for p in 0..<positions {
-                for i in 0..<half {
-                    let inv = 1.0 / pow(theta, Double(2 * i) / Double(headDim))
-                    let a = Double(p) * Double(Float(inv))
-                    c[p * half + i] = Float(cos(Double(Float(a))))
-                    s[p * half + i] = Float(sin(Double(Float(a))))
-                }
-            }
-            guard let cb = device.makeBuffer(bytes: c, length: c.count * 4),
-                  let sb = device.makeBuffer(bytes: s, length: s.count * 4) else {
-                throw CohereMetalError.unavailable("Failed allocating RoPE tables")
-            }
-            return (cb, sb)
-        }
-        (self.encCos, self.encSin) = try ropeTables(maxT3 + 8, encHD, cfg.encoder.rope_theta)
-        (self.decCos, self.decSin) = try ropeTables(maxLen + 8, cfg.decoder.head_dim, cfg.decoder.rope_theta)
-
-        let (packedBuf, decoderRefs) = try Self.buildQuantizedDecoder(gpu: gpu, weights: weights, cfg: cfg, maxLen: maxLen, maxT3: maxT3)
-        self.packed = packedBuf
-        self.dec = decoderRefs
+        xd = try gpu.makeBuffer(R * DD * 4)
+        dqkv = try gpu.makeBuffer(R * (decoder.heads + 2 * decoder.kv_heads) * decoder.head_dim * 2)
+        dah = try gpu.makeBuffer(R * DD * 2)
+        dq = try gpu.makeBuffer(R * DD * 2)
+        dh = try gpu.makeBuffer(R * decoder.ffn * 2)
+        logits = try gpu.makeBuffer(decoder.vocab * 4)
+        cacheK = try gpu.makeBuffer(L * decoder.kv_heads * maxLen * decoder.head_dim * 2)
+        cacheV = try gpu.makeBuffer(L * decoder.kv_heads * maxLen * decoder.head_dim * 2)
+        tokens = try gpu.makeBuffer(maxLen * 4)
+        state = try gpu.makeBuffer(32)
+        (encCos, encSin) = try Self.ropeTables(gpu, positions: maxT3 + 8, headDim: encHD, theta: cfg.encoder.rope_theta)
+        (decCos, decSin) = try Self.ropeTables(gpu, positions: maxLen + 8, headDim: decoder.head_dim, theta: decoder.rope_theta)
+        dec = try Self.makeDecoder(gpu: gpu, weights: weights, cfg: cfg, maxLen: maxLen, maxT3: maxT3)
 
         try warmPipelines()
     }
 
-    // MARK: - Public CohereWindowRunner API
+    /// Frames left by one of the subsampler's three stride-2 convolutions.
+    private static func subsampled(_ frames: Int) -> Int { (frames - 1) / 2 + 1 }
+
+    /// The windowed DFT basis, `[window, nFFT / 2 + 1]`.
+    private static func melTables(_ gpu: CohereMetalGPU, window: [Float], nFFT: Int) throws -> (MTLBuffer, MTLBuffer) {
+        let bins = nFFT / 2 + 1, left = (nFFT - window.count) / 2
+        var cosines = [Float](repeating: 0, count: window.count * bins)
+        var sines = cosines
+        for i in 0..<window.count {
+            for k in 0..<bins {
+                let angle = 2.0 * Double.pi * Double(k) * Double(i + left) / Double(nFFT)
+                cosines[i * bins + k] = Float(Double(window[i]) * cos(angle))
+                sines[i * bins + k] = Float(Double(window[i]) * sin(angle))
+            }
+        }
+        return (try gpu.makeBuffer(cosines), try gpu.makeBuffer(sines))
+    }
+
+    private static func ropeTables(_ gpu: CohereMetalGPU, positions: Int, headDim: Int, theta: Double) throws -> (MTLBuffer, MTLBuffer) {
+        let half = headDim / 2
+        var cosines = [Float](repeating: 0, count: positions * half)
+        var sines = cosines
+        for i in 0..<half {
+            // Rounded to Float twice, like the reference implementation.
+            let frequency = Double(Float(1.0 / pow(theta, Double(2 * i) / Double(headDim))))
+            for position in 0..<positions {
+                let angle = Double(Float(Double(position) * frequency))
+                cosines[position * half + i] = Float(cos(angle))
+                sines[position * half + i] = Float(sin(angle))
+            }
+        }
+        return (try gpu.makeBuffer(cosines), try gpu.makeBuffer(sines))
+    }
+
+    // MARK: - Transcription
 
     /// Lightweight GPU clock wake (~0.3 ms, mel front-end only — does not stream encoder/decoder weights).
     func wakeGPUClocks() {
-        let wakeSamples = 2_560 // 160 ms -> 16 frames
-        let wakeT = wakeSamples / cfg.mel.hop
-        memset(audioBuf.contents(), 0, wakeSamples * MemoryLayout<Float>.size)
-        guard let cb = gpu.queue.makeCommandBuffer(),
-              let e = cb.makeComputeCommandEncoder(),
-              let melFramesPipe = try? gpu.pipeline("mel_frames"),
-              let melStatsPipe = try? gpu.pipeline("mel_stats"),
-              let melFiltersOffset = try? weights.offset("mel.filters") else {
-            return
-        }
-        e.setComputePipelineState(melFramesPipe)
-        e.setBuffer(audioBuf, offset: 0, index: 0)
-        e.setBuffer(melCos, offset: 0, index: 1)
-        e.setBuffer(melSin, offset: 0, index: 2)
-        e.setBuffer(weights.buffer, offset: melFiltersOffset, index: 3)
-        e.setBuffer(melBuf, offset: 0, index: 4)
-        var nt = SIMD2<Int32>(Int32(wakeSamples), Int32(wakeT))
-        var pg = SIMD2<Float>(Float(cfg.mel.preemphasis), Float(cfg.mel.log_guard))
-        e.setBytes(&nt, length: 8, index: 5)
-        e.setBytes(&pg, length: 8, index: 6)
-        e.dispatchThreadgroups(
-            MTLSize(width: (wakeT + 7) / 8, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
-        )
-
-        e.setComputePipelineState(melStatsPipe)
-        e.setBuffer(melBuf, offset: 0, index: 0)
-        e.setBuffer(melStats, offset: 0, index: 1)
-        var tFrames = Int32(wakeT), normEps = Float(cfg.mel.norm_eps)
-        e.setBytes(&tFrames, length: 4, index: 2)
-        e.setBytes(&normEps, length: 4, index: 3)
-        e.dispatchThreadgroups(
-            MTLSize(width: 128, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
-        )
-        e.endEncoding()
-        cb.commit()
-        cb.waitUntilCompleted()
+        let samples = 2_560 // 160 ms -> 16 frames
+        memset(audioBuf.contents(), 0, samples * MemoryLayout<Float>.size)
+        let commands = try? gpu.submit { try encodeMel($0, samples: samples, T: samples / cfg.mel.hop) }
+        commands?.waitUntilCompleted()
     }
 
     func transcribeWindow(
@@ -572,24 +503,12 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
         offsetMs: Int = 0,
         includeTiming: Bool = true
     ) throws -> CohereWindowResult {
-        guard !audio.isEmpty else {
-            return CohereWindowResult(text: "", words: [], windowSeconds: 0, capped: false)
-        }
-        let maxSamples = Int(Self.maxClipSeconds * 16_000)
-        let clippedCount = min(audio.count, maxSamples)
+        let clippedCount = min(audio.count, Int(Self.maxClipSeconds * 16_000))
         let T = clippedCount / cfg.mel.hop
         guard T >= 2 else {
-            return CohereWindowResult(text: "", words: [], windowSeconds: Double(clippedCount) / 16_000.0, capped: false)
+            return CohereWindowResult(text: "", words: [], capped: false)
         }
-        let T1 = (T - 1) / 2 + 1
-        let T2 = (T1 - 1) / 2 + 1
-        let T3 = (T2 - 1) / 2 + 1
-
-        if includeTiming {
-            guard cfg.alignment != nil, !ctcPieceToID.isEmpty else {
-                throw CohereMetalError.badModel("Cohere Metal 4 model is missing alignment heads required for word timestamps.")
-            }
-        }
+        let T3 = Self.subsampled(Self.subsampled(Self.subsampled(T)))
         let timingBufs = includeTiming ? try ensureAlignmentBuffers() : nil
 
         audio.withUnsafeBytes { raw in
@@ -606,22 +525,10 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
         st[3] = Int32(maxLen)
         st[4] = Int32(cfg.eos)
 
-        guard let encCB = gpu.queue.makeCommandBuffer(),
-              let encEncoder = encCB.makeComputeCommandEncoder() else {
-            throw CohereMetalError.unavailable("Failed creating Metal encoder command buffer.")
+        let encCB = try gpu.submit { e in
+            try encodeEncoder(e, samples: clippedCount, T: T, timingBufs: timingBufs)
+            encodeEmbedding(e, rows: prompt.count)
         }
-        try encodeEncoder(
-            encEncoder,
-            samples: clippedCount,
-            T: T,
-            T1: T1,
-            T2: T2,
-            T3: T3,
-            timingBufs: timingBufs
-        )
-        encodeEmbedding(encEncoder, rows: prompt.count)
-        encEncoder.endEncoding()
-        encCB.commit()
 
         // A decoder that lost the audio runs on to `max_length`; capping the text by the window's length stops it up to
         // about three times sooner, and the capped window goes through `CohereLoopGuard`'s split-and-retry as before.
@@ -642,14 +549,9 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
                 if firstGPUError != nil || st[1] != 0 { break }
             }
             let n = min(encodedSteps < estimate ? min(8, estimate - encodedSteps) : 4, maxSteps - encodedSteps)
-            guard let cbStep = gpu.queue.makeCommandBuffer(),
-                  let stepEncoder = cbStep.makeComputeCommandEncoder() else {
-                throw CohereMetalError.unavailable("Failed creating Metal decoder command buffer.")
-            }
-            encodeSteps(stepEncoder, count: n, S: T3, firstRows: encodedSteps == 0 ? prompt.count : 1)
-            stepEncoder.endEncoding()
-            cbStep.commit()
-            inflight.append(cbStep)
+            inflight.append(try gpu.submit {
+                encodeSteps($0, count: n, S: T3, firstRows: encodedSteps == 0 ? prompt.count : 1)
+            })
             encodedSteps += n
         }
         for cb in inflight {
@@ -658,9 +560,7 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
                 firstGPUError = err
             }
         }
-        if let error = firstGPUError ?? encCB.error {
-            throw error
-        }
+        if let firstGPUError { throw firstGPUError }
 
         let endPos = Int(st[0]) + 1
         let sawEos = (endPos < maxLen) && (Int(tok[endPos]) == cfg.eos)
@@ -670,33 +570,18 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
 
         var words: [TimedTextPiece] = []
         if let timingBufs, let align = cfg.alignment, !decodedText.isEmpty {
-            guard let alignCB = gpu.queue.makeCommandBuffer(),
-                  let alignEnc = alignCB.makeComputeCommandEncoder() else {
-                throw CohereMetalError.unavailable("Failed creating Metal alignment command buffer.")
-            }
-            try encodeAlignmentHeads(alignEnc, T: T, T3: T3, align: align, bufs: timingBufs)
-            alignEnc.endEncoding()
-            alignCB.commit()
+            let alignCB = try gpu.submit { try encodeAlignmentHeads($0, T: T, T3: T3, align: align, bufs: timingBufs) }
             alignCB.waitUntilCompleted()
             if let err = alignCB.error { throw err }
 
-            let ctcPtr = timingBufs.ctcLogits.contents().assumingMemoryBound(to: Float.self)
-            let bndPtr = timingBufs.bndLogits.contents().assumingMemoryBound(to: Float.self)
-            words = CohereWordAligner.decodeWords(
-                decoderText: decodedText,
-                ctcPieceToID: ctcPieceToID,
-                ctcLogits: ctcPtr,
-                ctcRowStride: align.ctc_classes,
-                ctcColStride: 1,
-                ctcClasses: align.ctc_classes,
-                blankID: align.blank,
-                boundaryLogits: bndPtr,
-                boundaryRowStride: 2,
-                boundaryColStride: 1,
-                boundaryWindowFrames: align.boundary_window_frames,
-                boundaryMinDurationFrames: align.boundary_min_duration_frames,
-                validEnc: T3,
-                validMel: T,
+            words = CohereWordAligner.alignWords(
+                in: decodedText,
+                pieceToID: ctcPieceToID,
+                ctcLogits: timingBufs.ctcLogits.contents().assumingMemoryBound(to: Float.self),
+                boundaryLogits: timingBufs.bndLogits.contents().assumingMemoryBound(to: Float.self),
+                alignment: align,
+                encoderFrames: T3,
+                melFrames: T,
                 offsetMs: offsetMs
             )
         } else if !decodedText.isEmpty {
@@ -706,7 +591,6 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
         return CohereWindowResult(
             text: decodedText,
             words: words,
-            windowSeconds: Double(clippedCount) / 16_000.0,
             capped: !sawEos
         )
     }
@@ -724,7 +608,6 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
     }
 
     private func detokenize(_ ids: [Int]) -> String {
-        guard !ids.isEmpty else { return "" }
         var out = ""
         var byteBuf: [UInt8] = []
         func flush() {
@@ -750,106 +633,43 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
         return out.replacingOccurrences(of: "\u{2581}", with: " ").trimmingCharacters(in: .whitespaces)
     }
 
-    // MARK: - Decoder 4-Bit Packing
+    // MARK: - Decoder
 
-    private static func buildQuantizedDecoder(
+    private static func makeDecoder(
         gpu: CohereMetalGPU,
         weights: CohereMetalWeights,
         cfg: CohereMetalIndex.Config,
         maxLen: Int,
         maxT3: Int
-    ) throws -> (MTLBuffer?, DecoderRefs) {
+    ) throws -> DecoderRefs {
         let dc = cfg.decoder
-        enum Role: CaseIterable { case qkv, selfO, crossQ, crossO, gateUp, down, head }
-        let names: [(Role, String)] = [
-            (.qkv, "self.qkv.w"), (.selfO, "self.o.w"),
-            (.crossQ, "cross.q.w"), (.crossO, "cross.o.w"),
-            (.gateUp, "mlp.gu.w"), (.down, "mlp.down.w")
-        ]
         let headName = weights.isQuantized("dec.head.w") ? "dec.head.w" : "dec.embed"
-        var jobs: [(role: Role, name: String)] = [(.head, headName)]
-        for i in 0..<dc.layers { jobs += names.map { ($0.0, "dec.\(i).\($0.1)") } }
+        let suffixes = ["self.qkv.w", "self.o.w", "cross.q.w", "cross.o.w", "mlp.gu.w", "mlp.down.w"]
+        let names = [headName] + (0..<dc.layers).flatMap { i in suffixes.map { "dec.\(i).\($0)" } }
+        let packed = try packMatrices(names, gpu: gpu, weights: weights)
 
-        var runtimeJobs: [(role: Role, name: String)] = []
-        var loc: [String: (buf: MTLBuffer, q: Int, s: Int, four: Bool)] = [:]
-        var at: [String: (q: Int, s: Int)] = [:]
-        var size = 0
-        for job in jobs {
-            let m = try weights.matrix(job.name)
-            if let scaleOffset = m.scaleOffset {
-                loc[job.name] = (weights.buffer, m.offset, scaleOffset, m.dtype == "q4")
-                continue
-            }
-            guard m.shape.count == 2, m.shape[1] % 32 == 0 else {
-                throw CohereMetalError.badModel("Decoder weight '\(job.name)' shape \(m.shape) can't be 4-bit packed")
-            }
-            runtimeJobs.append(job)
-            let rows = m.shape[0], K = m.shape[1]
-            let q = size
-            let sc = q + rows * K / 2
-            size = (sc + rows * K / 32 * 4 + 255) / 256 * 256
-            at[job.name] = (q, sc)
-        }
-
-        let packedBuffer: MTLBuffer?
-        if !runtimeJobs.isEmpty {
-            guard let buffer = gpu.device.makeBuffer(length: max(size, 16), options: .storageModePrivate),
-                  let cb = gpu.queue.makeCommandBuffer(),
-                  let e = cb.makeComputeCommandEncoder() else {
-                throw CohereMetalError.unavailable("Failed creating Metal buffer for 4-bit decoder packing.")
-            }
-            let q4Pipe = try gpu.pipeline("quantize_rows_q4")
-            e.setComputePipelineState(q4Pipe)
-            for job in runtimeJobs {
-                let shape = try weights.shape(job.name)
-                let (q, sc) = at[job.name]!
-                var K = Int32(shape[1])
-                e.setBuffer(weights.buffer, offset: try weights.offset(job.name), index: 0)
-                e.setBuffer(buffer, offset: q, index: 1)
-                e.setBuffer(buffer, offset: sc, index: 2)
-                e.setBytes(&K, length: 4, index: 3)
-                e.dispatchThreads(
-                    MTLSize(width: shape[1] / 32, height: shape[0], depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 32, height: 8, depth: 1)
-                )
-                loc[job.name] = (buffer, q, sc, true)
-            }
-            e.endEncoding()
-            cb.commit()
-            cb.waitUntilCompleted()
-            if let error = cb.error { throw error }
-            packedBuffer = buffer
-        } else {
-            packedBuffer = nil
-        }
-
-        func mat(_ name: String, _ role: Role) throws -> Mat {
-            let (epi, norm): (Epi, Bool) = switch role {
-            case .qkv, .crossQ: (.store, true)
-            case .selfO, .crossO, .down: (.residual, false)
-            case .gateUp: (.swiglu, true)
-            case .head: (.float, true)
-            }
-            guard let info = loc[name] else {
+        func mat(_ name: String, _ epi: Epi, norm: Bool = true, rowsPerSimdgroup: Int = 1) throws -> Mat {
+            guard let (buffer, q, s) = packed[name] else {
                 throw CohereMetalError.badModel("Missing packed decoder tensor '\(name)'")
             }
-            let prefix = info.four ? "gemv_q4" : "gemv_q8"
-            let rows = (role == .head) ? 2 : 1
-            let pipeline = try gpu.pipeline("\(prefix)_r\(rows)", epi: epi.rawValue, gated: true, norm: norm)
-            let multiRow = try gpu.pipeline("\(prefix)_r1_rows", epi: epi.rawValue, gated: true, norm: norm)
-            return Mat(wBuf: info.buf, q: info.q, s: info.s, pipeline: pipeline, rowsPerSimdgroup: rows, multiRow: multiRow)
+            return Mat(
+                wBuf: buffer, q: q, s: s,
+                pipeline: try gpu.pipeline("gemv_q4_r\(rowsPerSimdgroup)", epi: epi.rawValue, gated: true, norm: norm),
+                rowsPerSimdgroup: rowsPerSimdgroup,
+                multiRow: try gpu.pipeline("gemv_q4_r1_rows", epi: epi.rawValue, gated: true, norm: norm)
+            )
         }
 
         let cacheStride = dc.kv_heads * maxLen * dc.head_dim * 2
         let layers = try (0..<dc.layers).map { i -> DecoderRefs.Layer in
             let o = "dec.\(i)."
             return DecoderRefs.Layer(
-                qkv: try mat(o + "self.qkv.w", .qkv),
-                selfO: try mat(o + "self.o.w", .selfO),
-                crossQ: try mat(o + "cross.q.w", .crossQ),
-                crossO: try mat(o + "cross.o.w", .crossO),
-                gateUp: try mat(o + "mlp.gu.w", .gateUp),
-                down: try mat(o + "mlp.down.w", .down),
+                qkv: try mat(o + "self.qkv.w", .store),
+                selfO: try mat(o + "self.o.w", .residual, norm: false),
+                crossQ: try mat(o + "cross.q.w", .store),
+                crossO: try mat(o + "cross.o.w", .residual, norm: false),
+                gateUp: try mat(o + "mlp.gu.w", .swiglu),
+                down: try mat(o + "mlp.down.w", .residual, norm: false),
                 inputNorm: try weights.offset(o + "input_layernorm"),
                 crossNorm: try weights.offset(o + "post_attention_layernorm"),
                 mlpNorm: try weights.offset(o + "final_layernorm"),
@@ -860,9 +680,9 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
                 crossKV: i * maxT3 * 2 * dc.dim * 2
             )
         }
-        let refs = DecoderRefs(
+        return DecoderRefs(
             layers: layers,
-            head: try mat(headName, .head),
+            head: try mat(headName, .float, rowsPerSimdgroup: 2),
             embed: try weights.offset("dec.embed"),
             finalNorm: try weights.offset("dec.norm"),
             prep: try gpu.pipeline("dec_prep"),
@@ -872,7 +692,48 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
             next: try gpu.pipeline("dec_next"),
             embedRow: try gpu.pipeline("dec_embed")
         )
-        return (packedBuffer, refs)
+    }
+
+    /// Where each decoder matrix's 4-bit values and scales are: mapped straight from `weights.bin`, or for an FP16
+    /// folder packed into a private buffer on the GPU now.
+    private static func packMatrices(
+        _ names: [String],
+        gpu: CohereMetalGPU,
+        weights: CohereMetalWeights
+    ) throws -> [String: (buffer: MTLBuffer, q: Int, s: Int)] {
+        var located: [String: (buffer: MTLBuffer, q: Int, s: Int)] = [:]
+        var toPack: [(name: String, source: Int, rows: Int, cols: Int, q: Int, s: Int)] = []
+        var byteCount = 0
+        for name in names {
+            let m = try weights.matrix(name)
+            if m.dtype == "q4", let scaleOffset = m.scaleOffset {
+                located[name] = (weights.buffer, m.offset, scaleOffset)
+                continue
+            }
+            guard m.dtype == "f16", m.shape.count == 2, m.shape[1] % 32 == 0 else {
+                throw CohereMetalError.badModel("Decoder weight '\(name)' (\(m.dtype) \(m.shape)) can't be 4-bit packed")
+            }
+            let (rows, cols) = (m.shape[0], m.shape[1])
+            let scales = byteCount + rows * cols / 2
+            toPack.append((name, m.offset, rows, cols, byteCount, scales))
+            byteCount = (scales + rows * cols / 32 * 4 + 255) / 256 * 256
+        }
+        guard !toPack.isEmpty else { return located }
+
+        guard let buffer = gpu.device.makeBuffer(length: byteCount, options: .storageModePrivate) else {
+            throw CohereMetalError.unavailable("Failed creating Metal buffer for 4-bit decoder packing.")
+        }
+        let pack = try gpu.pipeline("quantize_rows_q4")
+        let commands = try gpu.submit { e in
+            for job in toPack {
+                e.run(pack, .at(weights.buffer, job.source), .at(buffer, job.q), .at(buffer, job.s), .values(job.cols),
+                      grid: size(job.cols / 32, job.rows), of: 32)
+                located[job.name] = (buffer, job.q, job.s)
+            }
+        }
+        commands.waitUntilCompleted()
+        if let error = commands.error { throw error }
+        return located
     }
 
     // MARK: - Kernel Encoding Helpers
@@ -918,44 +779,43 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
         }
     }
 
+    /// The matrix-multiply pipeline for these shapes, and the output tile each of its threadgroups writes.
+    private func gemmPipeline(
+        isQ8: Bool, M: Int, N: Int, K: Int, epi: Epi, hasBias: Bool
+    ) throws -> (pipeline: MTLComputePipelineState, rows: Int, cols: Int, simdgroups: Int) {
+        let (rows, cols, simdgroups) = Self.gemmTile(isQ8: isQ8, M: M, N: N, K: K, paired: epi == .swiglu || epi == .glu)
+        let name = "\(isQ8 ? "gemm_q8" : "gemm")_\(rows)x\(cols)_\(simdgroups)"
+        return (try gpu.pipeline(name, epi: epi.rawValue, hasBias: hasBias), rows, cols, simdgroups)
+    }
+
+    /// `out[M, N] = epilogue(x[M, K] * w[N, K]^T + bias)`. An encoder block's bias sits beside its weight (`.w` -> `.b`).
     private func gemm(
         _ e: MTLComputeCommandEncoder,
-        x: (MTLBuffer, Int),
-        w wt: String,
-        bias: String?,
+        x: MTLBuffer,
+        w name: String,
+        hasBias: Bool = true,
         out: (MTLBuffer, Int),
         M: Int,
         N: Int,
         K: Int,
         epi: Epi,
-        scale: Float = 1
+        scale: Double = 1
     ) throws {
-        let m = try weights.matrix(wt)
-        guard m.dtype == "f16" || m.dtype == "i8" else {
-            throw CohereMetalError.badModel("Encoder weight '\(wt)' is \(m.dtype); gemm takes f16 or i8")
+        let w = try weights.matrix(name)
+        guard w.dtype == "f16" || w.dtype == "i8" else {
+            throw CohereMetalError.badModel("Encoder weight '\(name)' is \(w.dtype); gemm takes f16 or i8")
         }
-        let isQ8 = m.dtype == "i8"
-        let (tm, tn, sgs) = Self.gemmTile(isQ8: isQ8, M: M, N: N, K: K, paired: epi == .swiglu || epi == .glu)
-        let prefix = isQ8 ? "gemm_q8" : "gemm"
-        let p = try gpu.pipeline("\(prefix)_\(tm)x\(tn)_\(sgs)", epi: epi.rawValue, hasBias: bias != nil)
-        e.setComputePipelineState(p)
-        e.setBuffer(x.0, offset: x.1, index: 0)
-        e.setBuffer(weights.buffer, offset: m.offset, index: 1)
-        if let bias {
-            e.setBuffer(weights.buffer, offset: try weights.offset(bias), index: 2)
-        } else {
-            e.setBuffer(weights.buffer, offset: 0, index: 2)
-        }
-        e.setBuffer(out.0, offset: out.1, index: 3)
-        var params = (Int32(M), Int32(N), Int32(K), scale)
-        e.setBytes(&params, length: 16, index: 4)
-        if isQ8, let scaleOffset = m.scaleOffset {
-            e.setBuffer(weights.buffer, offset: scaleOffset, index: 5)
-        }
-        e.dispatchThreadgroups(
-            MTLSize(width: (N + tn - 1) / tn, height: (M + tm - 1) / tm, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 32 * sgs, height: 1, depth: 1)
-        )
+        let tile = try gemmPipeline(isQ8: w.dtype == "i8", M: M, N: N, K: K, epi: epi, hasBias: hasBias)
+        let bias = hasBias ? try weight(String(name.dropLast()) + "b") : .at(weights.buffer)
+        // Kernels for FP16 weights ignore the last argument.
+        e.run(tile.pipeline, .at(x), .at(weights.buffer, w.offset), bias, .at(out.0, out.1), .values(M, N, K, scale),
+              .at(weights.buffer, w.scaleOffset ?? 0),
+              groups: size((N + tile.cols - 1) / tile.cols, (M + tile.rows - 1) / tile.rows), of: 32 * tile.simdgroups)
+    }
+
+    /// A tensor of the model as a kernel argument.
+    private func weight(_ name: String) throws -> KernelArgument {
+        .at(weights.buffer, try weights.offset(name))
     }
 
     private func gemv(
@@ -986,199 +846,85 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
     }
 
     private func rmsnorm(
-        _ e: MTLComputeCommandEncoder,
-        x xin: MTLBuffer,
-        w wt: String,
-        y: MTLBuffer,
-        rows: Int,
-        D: Int,
-        eps: Double
+        _ e: MTLComputeCommandEncoder, x: MTLBuffer, w name: String, y: MTLBuffer, rows: Int, D: Int, eps: Double
     ) throws {
-        e.setComputePipelineState(try gpu.pipeline("rmsnorm_rows"))
-        e.setBuffer(xin, offset: 0, index: 0)
-        e.setBuffer(weights.buffer, offset: try weights.offset(wt), index: 1)
-        e.setBuffer(y, offset: 0, index: 2)
-        var params = (Int32(D), Float(eps))
-        e.setBytes(&params, length: 8, index: 3)
-        e.dispatchThreadgroups(
-            MTLSize(width: rows, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
-        )
+        e.run(try gpu.pipeline("rmsnorm_rows"), .at(x), try weight(name), .at(y), .values(D, eps), groups: size(rows), of: 256)
     }
 
-    private func normRope(
-        _ e: MTLComputeCommandEncoder,
-        buf: (MTLBuffer, Int),
-        hd: Int,
-        isEncoder: Bool,
-        rows: Int,
-        rowStride: Int,
-        qHeads: Int,
-        kHeads: Int,
-        qOff: Int,
-        kOff: Int,
-        qw: String?,
-        kw: String,
-        rope: Bool,
-        eps: Double
-    ) throws {
-        e.setComputePipelineState(try gpu.pipeline("qk_norm_rope\(hd)"))
-        e.setBuffer(buf.0, offset: buf.1, index: 0)
-        e.setBuffer(weights.buffer, offset: try weights.offset(qw ?? kw), index: 1)
-        e.setBuffer(weights.buffer, offset: try weights.offset(kw), index: 2)
-        e.setBuffer(isEncoder ? encCos : decCos, offset: 0, index: 3)
-        e.setBuffer(isEncoder ? encSin : decSin, offset: 0, index: 4)
-        var params = (Int32(rowStride), Int32(qHeads), Int32(kHeads), Int32(qOff), Int32(kOff), Int32(0), Int32(rope ? 1 : 0), Float(eps))
-        e.setBytes(&params, length: 32, index: 5)
-        e.dispatchThreadgroups(
-            MTLSize(width: rows, height: qHeads + kHeads, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
-        )
+    /// Mel features of the first `samples` of `audioBuf`, and their per-bin statistics.
+    private func encodeMel(_ e: MTLComputeCommandEncoder, samples: Int, T: Int) throws {
+        e.run(try gpu.pipeline("mel_frames"), .at(audioBuf), .at(melCos), .at(melSin), try weight("mel.filters"), .at(melBuf),
+              .values(samples, T), .values(cfg.mel.preemphasis, cfg.mel.log_guard), groups: size((T + 7) / 8), of: 256)
+        e.run(try gpu.pipeline("mel_stats"), .at(melBuf), .at(melStats), .values(T), .values(cfg.mel.norm_eps),
+              groups: size(128), of: 256)
     }
 
-    private func encodeCopyF32ToF16(
-        _ e: MTLComputeCommandEncoder,
-        src: MTLBuffer,
-        dst: MTLBuffer,
-        count: Int
-    ) throws {
-        e.setComputePipelineState(try gpu.pipeline("copy_f32_to_f16"))
-        e.setBuffer(src, offset: 0, index: 0)
-        e.setBuffer(dst, offset: 0, index: 1)
-        var c = Int32(count)
-        e.setBytes(&c, length: 4, index: 2)
-        e.dispatchThreads(
-            MTLSize(width: count, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
-        )
-    }
-
-    private func encodeEncoder(
-        _ e: MTLComputeCommandEncoder,
-        samples: Int,
-        T: Int,
-        T1: Int,
-        T2: Int,
-        T3: Int,
-        timingBufs: AlignmentBuffers?
-    ) throws {
+    private func encodeEncoder(_ e: MTLComputeCommandEncoder, samples: Int, T: Int, timingBufs: AlignmentBuffers?) throws {
         let c = cfg.encoder, D = c.dim, F = c.ffn
-        // Mel features
-        e.setComputePipelineState(try gpu.pipeline("mel_frames"))
-        e.setBuffer(audioBuf, offset: 0, index: 0)
-        e.setBuffer(melCos, offset: 0, index: 1)
-        e.setBuffer(melSin, offset: 0, index: 2)
-        e.setBuffer(weights.buffer, offset: try weights.offset("mel.filters"), index: 3)
-        e.setBuffer(melBuf, offset: 0, index: 4)
-        var nt = SIMD2<Int32>(Int32(samples), Int32(T))
-        var pg = SIMD2<Float>(Float(cfg.mel.preemphasis), Float(cfg.mel.log_guard))
-        e.setBytes(&nt, length: 8, index: 5)
-        e.setBytes(&pg, length: 8, index: 6)
-        e.dispatchThreadgroups(MTLSize(width: (T + 7) / 8, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-
-        e.setComputePipelineState(try gpu.pipeline("mel_stats"))
-        e.setBuffer(melBuf, offset: 0, index: 0)
-        e.setBuffer(melStats, offset: 0, index: 1)
-        var tFrames = Int32(T), normEps = Float(cfg.mel.norm_eps)
-        e.setBytes(&tFrames, length: 4, index: 2)
-        e.setBytes(&normEps, length: 4, index: 3)
-        e.dispatchThreadgroups(MTLSize(width: 128, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        let T1 = Self.subsampled(T), T2 = Self.subsampled(T1), T3 = Self.subsampled(T2)
+        try encodeMel(e, samples: samples, T: T)
 
         // Subsampler
-        e.setComputePipelineState(try gpu.pipeline("sub_conv0"))
-        e.setBuffer(melBuf, offset: 0, index: 0)
-        e.setBuffer(weights.buffer, offset: try weights.offset("sub.conv0.w"), index: 1)
-        e.setBuffer(weights.buffer, offset: try weights.offset("sub.conv0.b"), index: 2)
-        e.setBuffer(sub0, offset: 0, index: 3)
-        var d2 = SIMD2<Int32>(Int32(T), Int32(T1))
-        e.setBytes(&d2, length: 8, index: 4)
-        e.setBuffer(melStats, offset: 0, index: 5)
-        e.dispatchThreads(MTLSize(width: 256, height: 64, depth: T1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-
-        func dw(_ input: MTLBuffer, _ output: MTLBuffer, Ti: Int, To: Int, Fi: Int, w: String, b: String) throws {
-            e.setComputePipelineState(try gpu.pipeline("sub_dw"))
-            e.setBuffer(input, offset: 0, index: 0)
-            e.setBuffer(weights.buffer, offset: try weights.offset(w), index: 1)
-            e.setBuffer(weights.buffer, offset: try weights.offset(b), index: 2)
-            e.setBuffer(output, offset: 0, index: 3)
-            var d3 = SIMD3<Int32>(Int32(Ti), Int32(To), Int32(Fi))
-            e.setBytes(&d3, length: 16, index: 4)
-            e.dispatchThreads(MTLSize(width: 256, height: Fi / 2, depth: To), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        func depthwise(_ input: MTLBuffer, _ output: MTLBuffer, Ti: Int, To: Int, Fi: Int, w: String) throws {
+            e.run(try gpu.pipeline("sub_dw"), .at(input), try weight(w + ".w"), try weight(w + ".b"), .at(output),
+                  .values(Ti, To, Fi, 0), grid: size(256, Fi / 2, To), of: 256)
         }
-        try dw(sub0, sub1, Ti: T1, To: T2, Fi: 64, w: "sub.dw1.w", b: "sub.dw1.b")
-        try gemm(e, x: (sub1, 0), w: "sub.pw1.w", bias: "sub.pw1.b", out: (sub1p, 0), M: T2 * 32, N: 256, K: 256, epi: .silu)
-        try dw(sub1p, sub2, Ti: T2, To: T3, Fi: 32, w: "sub.dw2.w", b: "sub.dw2.b")
-        try gemm(e, x: (sub2, 0), w: "sub.pw2.w", bias: "sub.pw2.b", out: (sub2p, 0), M: T3 * 16, N: 256, K: 256, epi: .silu)
-        try gemm(e, x: (sub2p, 0), w: "sub.out.w", bias: "sub.out.b", out: (x, 0), M: T3, N: D, K: 4096, epi: .float)
+        e.run(try gpu.pipeline("sub_conv0"), .at(melBuf), try weight("sub.conv0.w"), try weight("sub.conv0.b"), .at(sub0),
+              .values(T, T1), .at(melStats), grid: size(256, 64, T1), of: 256)
+        try depthwise(sub0, sub1, Ti: T1, To: T2, Fi: 64, w: "sub.dw1")
+        try gemm(e, x: sub1, w: "sub.pw1.w", out: (sub1p, 0), M: T2 * 32, N: 256, K: 256, epi: .silu)
+        try depthwise(sub1p, sub2, Ti: T2, To: T3, Fi: 32, w: "sub.dw2")
+        try gemm(e, x: sub2, w: "sub.pw2.w", out: (sub2p, 0), M: T3 * 16, N: 256, K: 256, epi: .silu)
+        try gemm(e, x: sub2p, w: "sub.out.w", out: (x, 0), M: T3, N: D, K: 4096, epi: .float)
 
-        let tsLayer = cfg.alignment?.timestamp_layer
-        let bndLayer = cfg.alignment?.boundary_layer
-        var tBytes = Int32(T3)
-
+        func feedForward(_ o: String, norm: String) throws {
+            try rmsnorm(e, x: x, w: norm, y: xn, rows: T3, D: D, eps: c.eps)
+            try gemm(e, x: xn, w: o + ".gu.w", out: (h, 0), M: T3, N: F, K: D, epi: .swiglu)
+            try gemm(e, x: h, w: o + ".down.w", out: (x, 0), M: T3, N: D, K: F, epi: .residual, scale: 0.5)
+        }
+        let normRope = try gpu.pipeline("qk_norm_rope\(encHD)"), attention = try gpu.pipeline("attn_enc\(encHD)")
+        let depthwiseConv = try gpu.pipeline("dwconv_silu\(D)"), tap = try gpu.pipeline("copy_f32_to_f16")
         for i in 0..<c.layers {
             let o = "enc.\(i)."
-            try rmsnorm(e, x: x, w: o + "norm_feed_forward1", y: xn, rows: T3, D: D, eps: c.eps)
-            try gemm(e, x: (xn, 0), w: o + "ff1.gu.w", bias: o + "ff1.gu.b", out: (h, 0), M: T3, N: F, K: D, epi: .swiglu)
-            try gemm(e, x: (h, 0), w: o + "ff1.down.w", bias: o + "ff1.down.b", out: (x, 0), M: T3, N: D, K: F, epi: .residual, scale: 0.5)
+            try feedForward(o + "ff1", norm: o + "norm_feed_forward1")
 
             try rmsnorm(e, x: x, w: o + "norm_self_att", y: xn, rows: T3, D: D, eps: c.eps)
-            try gemm(e, x: (xn, 0), w: o + "attn.qkv.w", bias: nil, out: (qkv, 0), M: T3, N: 3 * D, K: D, epi: .store)
-            try normRope(e, buf: (qkv, 0), hd: encHD, isEncoder: true, rows: T3, rowStride: 3 * D, qHeads: c.heads, kHeads: c.heads, qOff: 0, kOff: D,
-                         qw: o + "attn.qn", kw: o + "attn.kn", rope: true, eps: c.eps)
-            e.setComputePipelineState(try gpu.pipeline("attn_enc\(encHD)"))
-            e.setBuffer(qkv, offset: 0, index: 0)
-            e.setBuffer(ah, offset: 0, index: 1)
-            e.setBytes(&tBytes, length: 4, index: 2)
-            e.dispatchThreadgroups(MTLSize(width: (T3 + 31) / 32, height: c.heads, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-            try gemm(e, x: (ah, 0), w: o + "attn.o.w", bias: o + "attn.o.b", out: (x, 0), M: T3, N: D, K: D, epi: .residual)
+            try gemm(e, x: xn, w: o + "attn.qkv.w", hasBias: false, out: (qkv, 0), M: T3, N: 3 * D, K: D, epi: .store)
+            // Row stride, Q and K heads, their offsets in a row, unused, whether to rotate, epsilon.
+            e.run(normRope, .at(qkv), try weight(o + "attn.qn"), try weight(o + "attn.kn"), .at(encCos), .at(encSin),
+                  .values(3 * D, c.heads, c.heads, 0, D, 0, 1, c.eps), groups: size(T3, 2 * c.heads), of: 32)
+            e.run(attention, .at(qkv), .at(ah), .values(T3), groups: size((T3 + 31) / 32, c.heads), of: 128)
+            try gemm(e, x: ah, w: o + "attn.o.w", out: (x, 0), M: T3, N: D, K: D, epi: .residual)
 
             try rmsnorm(e, x: x, w: o + "norm_conv", y: xn, rows: T3, D: D, eps: c.eps)
-            try gemm(e, x: (xn, 0), w: o + "conv.pw1.w", bias: o + "conv.pw1.b", out: (g, 0), M: T3, N: D, K: D, epi: .glu)
-            e.setComputePipelineState(try gpu.pipeline("dwconv_silu\(D)"))
-            e.setBuffer(g, offset: 0, index: 0)
-            e.setBuffer(weights.buffer, offset: try weights.offset(o + "conv.dw.w"), index: 1)
-            e.setBuffer(weights.buffer, offset: try weights.offset(o + "conv.dw.b"), index: 2)
-            e.setBuffer(g2, offset: 0, index: 3)
-            e.setBytes(&tBytes, length: 4, index: 4)
-            e.dispatchThreads(MTLSize(width: D, height: T3, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            try gemm(e, x: (g2, 0), w: o + "conv.pw2.w", bias: o + "conv.pw2.b", out: (x, 0), M: T3, N: D, K: D, epi: .residual)
+            try gemm(e, x: xn, w: o + "conv.pw1.w", out: (g, 0), M: T3, N: D, K: D, epi: .glu)
+            e.run(depthwiseConv, .at(g), try weight(o + "conv.dw.w"), try weight(o + "conv.dw.b"), .at(g2), .values(T3),
+                  grid: size(D, T3), of: 256)
+            try gemm(e, x: g2, w: o + "conv.pw2.w", out: (x, 0), M: T3, N: D, K: D, epi: .residual)
 
-            try rmsnorm(e, x: x, w: o + "norm_feed_forward2", y: xn, rows: T3, D: D, eps: c.eps)
-            try gemm(e, x: (xn, 0), w: o + "ff2.gu.w", bias: o + "ff2.gu.b", out: (h, 0), M: T3, N: F, K: D, epi: .swiglu)
-            try gemm(e, x: (h, 0), w: o + "ff2.down.w", bias: o + "ff2.down.b", out: (x, 0), M: T3, N: D, K: F, epi: .residual, scale: 0.5)
+            try feedForward(o + "ff2", norm: o + "norm_feed_forward2")
 
-            if let timingBufs {
-                if i == tsLayer {
-                    try encodeCopyF32ToF16(e, src: x, dst: timingBufs.tsTap, count: T3 * D)
-                }
-                if i == bndLayer {
-                    try encodeCopyF32ToF16(e, src: x, dst: timingBufs.bndTap, count: T3 * D)
-                }
+            // The alignment heads read two layers' outputs.
+            guard let timingBufs, let alignment = cfg.alignment else { continue }
+            for (layer, buffer) in [(alignment.timestamp_layer, timingBufs.tsTap), (alignment.boundary_layer, timingBufs.bndTap)]
+            where layer == i {
+                e.run(tap, .at(x), .at(buffer), .values(T3 * D), grid: size(T3 * D), of: 256)
             }
         }
         try rmsnorm(e, x: x, w: "enc.out_norm", y: enc, rows: T3, D: D, eps: c.eps)
 
         let dc = cfg.decoder, DD = dc.dim
         for i in 0..<dc.layers {
-            let off = i * maxT3 * 2 * DD * 2
-            try gemm(e, x: (enc, 0), w: "dec.\(i).cross.kv.w", bias: nil, out: (crossKV, off), M: T3, N: 2 * DD, K: D, epi: .store)
-            try normRope(e, buf: (crossKV, off), hd: 128, isEncoder: false, rows: T3, rowStride: 2 * DD, qHeads: 0, kHeads: dc.heads, qOff: 0, kOff: 0,
-                         qw: nil, kw: "dec.\(i).cross.kn", rope: false, eps: dc.eps)
+            let offset = i * maxT3 * 2 * DD * 2, keyNorm = try weight("dec.\(i).cross.kn")
+            try gemm(e, x: enc, w: "dec.\(i).cross.kv.w", hasBias: false, out: (crossKV, offset), M: T3, N: 2 * DD, K: D, epi: .store)
+            e.run(try gpu.pipeline("qk_norm_rope128"), .at(crossKV, offset), keyNorm, keyNorm, .at(decCos), .at(decSin),
+                  .values(2 * DD, 0, dc.heads, 0, 0, 0, 0, dc.eps), groups: size(T3, dc.heads), of: 32)
         }
     }
 
     private func encodeEmbedding(_ e: MTLComputeCommandEncoder, rows: Int) {
-        var M = Int32(rows)
-        e.setComputePipelineState(dec.embedRow)
-        e.setBuffer(weights.buffer, offset: dec.embed, index: 0)
-        e.setBuffer(tokens, offset: 0, index: 1)
-        e.setBuffer(xd, offset: 0, index: 2)
-        e.setBuffer(state, offset: 0, index: 3)
-        e.setBytes(&M, length: 4, index: 4)
-        e.dispatchThreads(
-            MTLSize(width: rows * cfg.decoder.dim, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
-        )
+        e.run(dec.embedRow, .at(weights.buffer, dec.embed), .at(tokens), .at(xd), .at(state), .values(rows),
+              grid: size(rows * cfg.decoder.dim), of: 256)
     }
 
     private func encodeSteps(_ e: MTLComputeCommandEncoder, count: Int, S: Int, firstRows: Int) {
@@ -1255,32 +1001,23 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
 
     private func ensureAlignmentBuffers() throws -> AlignmentBuffers {
         if let alignBuffers { return alignBuffers }
-        guard let align = cfg.alignment else {
-            throw CohereMetalError.badModel("Model does not include alignment head weights.")
+        guard let align = cfg.alignment, !ctcPieceToID.isEmpty else {
+            throw CohereMetalError.badModel("Cohere Metal 4 model is missing alignment heads required for word timestamps.")
         }
-        let device = gpu.device
-        func makeBuf(_ n: Int) throws -> MTLBuffer {
-            guard let b = device.makeBuffer(length: max(n, 16), options: .storageModeShared) else {
-                throw CohereMetalError.unavailable("Failed allocating alignment Metal buffer (\(n) bytes).")
-            }
-            return b
-        }
-        let D = cfg.encoder.dim
-        let bh = align.hidden_size
-        let bk = align.kernel_size
-        let bufs = AlignmentBuffers(
-            tsTap: try makeBuf(maxT3 * D * 2),
-            bndTap: try makeBuf(maxT3 * D * 2),
-            ctcLogits: try makeBuf(maxT3 * align.ctc_classes * 4),
-            bndEncProj: try makeBuf(maxT3 * bh * 4),
-            bndX: try makeBuf(maxFrames * bh * 4),
-            bndNorm: try makeBuf(maxFrames * bh * 2),
-            bndIm2Col: try makeBuf(maxFrames * bk * bh * 2),
-            gnStats: try makeBuf(16),
-            bndLogits: try makeBuf(maxFrames * 2 * 4)
+        let D = cfg.encoder.dim, hidden = align.hidden_size
+        let buffers = AlignmentBuffers(
+            tsTap: try gpu.makeBuffer(maxT3 * D * 2),
+            bndTap: try gpu.makeBuffer(maxT3 * D * 2),
+            ctcLogits: try gpu.makeBuffer(maxT3 * align.ctc_classes * 4),
+            bndEncProj: try gpu.makeBuffer(maxT3 * hidden * 4),
+            bndX: try gpu.makeBuffer(maxFrames * hidden * 4),
+            bndNorm: try gpu.makeBuffer(maxFrames * hidden * 2),
+            bndIm2Col: try gpu.makeBuffer(maxFrames * align.kernel_size * hidden * 2),
+            gnStats: try gpu.makeBuffer(16),
+            bndLogits: try gpu.makeBuffer(maxFrames * 2 * 4)
         )
-        self.alignBuffers = bufs
-        return bufs
+        alignBuffers = buffers
+        return buffers
     }
 
     private func encodeAlignmentHeads(
@@ -1290,92 +1027,40 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
         align: CohereMetalIndex.AlignmentConfig,
         bufs: AlignmentBuffers
     ) throws {
-        let D = cfg.encoder.dim
-        let bh = align.hidden_size
-
+        let D = cfg.encoder.dim, hidden = align.hidden_size
         // 1. Word timestamp CTC head: [T3, D] * [ctc_classes, D]^T + bias -> [T3, ctc_classes] float
-        try gemm(e, x: (bufs.tsTap, 0), w: "align.ctc.w", bias: "align.ctc.b", out: (bufs.ctcLogits, 0),
-                 M: T3, N: align.ctc_classes, K: D, epi: .float)
+        try gemm(e, x: bufs.tsTap, w: "align.ctc.w", out: (bufs.ctcLogits, 0), M: T3, N: align.ctc_classes, K: D, epi: .float)
 
         // 2. Boundary projector: enc_proj + mel_proj + subframe embeddings
-        try gemm(e, x: (bufs.bndTap, 0), w: "align.bnd.enc.w", bias: "align.bnd.enc.b", out: (bufs.bndEncProj, 0),
-                 M: T3, N: bh, K: D, epi: .float)
+        try gemm(e, x: bufs.bndTap, w: "align.bnd.enc.w", out: (bufs.bndEncProj, 0), M: T3, N: hidden, K: D, epi: .float)
+        e.run(try gpu.pipeline("mel_norm_im2col"), .at(melBuf), .at(melStats), .at(bufs.bndIm2Col), .values(T),
+              grid: size(640, T), of: 128)
+        try gemm(e, x: bufs.bndIm2Col, w: "align.bnd.mel.w", out: (bufs.bndX, 0), M: T, N: hidden, K: 640, epi: .float)
+        e.run(try gpu.pipeline("bnd_add_enc_subframe"), .at(bufs.bndX), .at(bufs.bndEncProj), try weight("align.bnd.sub"),
+              .values(T, T3), grid: size(hidden, T), of: 256)
 
-        var t32 = Int32(T)
-        e.setComputePipelineState(try gpu.pipeline("mel_norm_im2col"))
-        e.setBuffer(melBuf, offset: 0, index: 0)
-        e.setBuffer(melStats, offset: 0, index: 1)
-        e.setBuffer(bufs.bndIm2Col, offset: 0, index: 2)
-        e.setBytes(&t32, length: 4, index: 3)
-        e.dispatchThreads(MTLSize(width: 640, height: T, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-
-        try gemm(e, x: (bufs.bndIm2Col, 0), w: "align.bnd.mel.w", bias: "align.bnd.mel.b", out: (bufs.bndX, 0),
-                 M: T, N: bh, K: 640, epi: .float)
-
-        var dims = SIMD2<Int32>(Int32(T), Int32(T3))
-        e.setComputePipelineState(try gpu.pipeline("bnd_add_enc_subframe"))
-        e.setBuffer(bufs.bndX, offset: 0, index: 0)
-        e.setBuffer(bufs.bndEncProj, offset: 0, index: 1)
-        e.setBuffer(weights.buffer, offset: try weights.offset("align.bnd.sub"), index: 2)
-        e.setBytes(&dims, length: 8, index: 3)
-        e.dispatchThreads(MTLSize(width: bh, height: T, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-
-        // 3. 4 dilated residual blocks (GroupNorm(1, 256) -> Conv1d(k=5, dilation) -> GELU -> PW Conv1d -> Residual)
-        var elemCount = Int32(T * bh)
-        let gnMeanPipe = try gpu.pipeline("gn1_mean")
-        let gnVarPipe = try gpu.pipeline("gn1_var")
-        let gnApplyPipe = try gpu.pipeline("gn1_apply")
-        let im2colPipe = try gpu.pipeline("im2col_1d_256")
-
-        for (bi, dilation) in align.dilations.enumerated() {
-            let bo = "align.bnd.\(bi)."
-            e.setComputePipelineState(gnMeanPipe)
-            e.setBuffer(bufs.bndX, offset: 0, index: 0)
-            e.setBuffer(bufs.gnStats, offset: 0, index: 1)
-            e.setBytes(&elemCount, length: 4, index: 2)
-            e.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
-
-            e.setComputePipelineState(gnVarPipe)
-            e.setBuffer(bufs.bndX, offset: 0, index: 0)
-            e.setBuffer(bufs.gnStats, offset: 0, index: 1)
-            e.setBytes(&elemCount, length: 4, index: 2)
-            e.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
-
-            e.setComputePipelineState(gnApplyPipe)
-            e.setBuffer(bufs.bndX, offset: 0, index: 0)
-            e.setBuffer(bufs.gnStats, offset: 0, index: 1)
-            e.setBuffer(weights.buffer, offset: try weights.offset(bo + "norm.w"), index: 2)
-            e.setBuffer(weights.buffer, offset: try weights.offset(bo + "norm.b"), index: 3)
-            e.setBuffer(bufs.bndNorm, offset: 0, index: 4)
-            e.setBytes(&t32, length: 4, index: 5)
-            e.dispatchThreads(MTLSize(width: bh, height: T, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-
-            var imParams = SIMD2<Int32>(Int32(T), Int32(dilation))
-            e.setComputePipelineState(im2colPipe)
-            e.setBuffer(bufs.bndNorm, offset: 0, index: 0)
-            e.setBuffer(bufs.bndIm2Col, offset: 0, index: 1)
-            e.setBytes(&imParams, length: 8, index: 2)
-            e.dispatchThreads(MTLSize(width: 1280, height: T, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-
-            try gemm(e, x: (bufs.bndIm2Col, 0), w: bo + "conv.w", bias: bo + "conv.b", out: (bufs.bndNorm, 0),
-                     M: T, N: bh, K: 1280, epi: .gelu)
-            try gemm(e, x: (bufs.bndNorm, 0), w: bo + "pw.w", bias: bo + "pw.b", out: (bufs.bndX, 0),
-                     M: T, N: bh, K: bh, epi: .residual)
+        // 3. Dilated residual blocks (GroupNorm(1, 256) -> Conv1d(k=5, dilation) -> GELU -> PW Conv1d -> Residual)
+        for (block, dilation) in align.dilations.enumerated() {
+            let o = "align.bnd.\(block)."
+            for statistic in ["gn1_mean", "gn1_var"] {
+                e.run(try gpu.pipeline(statistic), .at(bufs.bndX), .at(bufs.gnStats), .values(T * hidden), groups: size(1), of: 1024)
+            }
+            e.run(try gpu.pipeline("gn1_apply"), .at(bufs.bndX), .at(bufs.gnStats), try weight(o + "norm.w"), try weight(o + "norm.b"),
+                  .at(bufs.bndNorm), .values(T), grid: size(hidden, T), of: 256)
+            e.run(try gpu.pipeline("im2col_1d_256"), .at(bufs.bndNorm), .at(bufs.bndIm2Col), .values(T, dilation),
+                  grid: size(1280, T), of: 256)
+            try gemm(e, x: bufs.bndIm2Col, w: o + "conv.w", out: (bufs.bndNorm, 0), M: T, N: hidden, K: 1280, epi: .gelu)
+            try gemm(e, x: bufs.bndNorm, w: o + "pw.w", out: (bufs.bndX, 0), M: T, N: hidden, K: hidden, epi: .residual)
         }
 
         // 4. Final classifier -> [T, 2] float
-        e.setComputePipelineState(try gpu.pipeline("bnd_out_2"))
-        e.setBuffer(bufs.bndX, offset: 0, index: 0)
-        e.setBuffer(weights.buffer, offset: try weights.offset("align.bnd.out.w"), index: 1)
-        e.setBuffer(weights.buffer, offset: try weights.offset("align.bnd.out.b"), index: 2)
-        e.setBuffer(bufs.bndLogits, offset: 0, index: 3)
-        e.setBytes(&t32, length: 4, index: 4)
-        e.dispatchThreadgroups(MTLSize(width: T, height: 2, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        e.run(try gpu.pipeline("bnd_out_2"), .at(bufs.bndX), try weight("align.bnd.out.w"), try weight("align.bnd.out.b"),
+              .at(bufs.bndLogits), .values(T), groups: size(T, 2), of: 256)
     }
 
+    /// Builds the pipelines a dictation needs now, for every clip-length tier, so the first window doesn't wait for them.
     private func warmPipelines() throws {
         let D = cfg.encoder.dim, F = cfg.encoder.ffn
-        let encIsQ8 = weights.isQuantized("enc.0.ff1.gu.w")
         let fp16Shapes: [(N: Int, K: Int, epi: Epi, bias: Bool)] = [
             (256, 256, .silu, true),
             (D, 4096, .float, true),
@@ -1388,17 +1073,11 @@ final class CohereMetalRunner: CohereWindowRunner, @unchecked Sendable {
             (D, D, .residual, true),
             (D, D, .glu, true),
         ]
-        for shape in fp16Shapes {
-            for M in [32, 80, 160, 400] {
-                let (tm, tn, sgs) = Self.gemmTile(isQ8: false, M: M, N: shape.N, K: shape.K, paired: shape.epi == .swiglu || shape.epi == .glu)
-                _ = try gpu.pipeline("gemm_\(tm)x\(tn)_\(sgs)", epi: shape.epi.rawValue, hasBias: shape.bias)
-            }
-        }
-        let encPrefix = encIsQ8 ? "gemm_q8" : "gemm"
-        for shape in encShapes {
-            for M in [32, 80, 128, 200, 400] {
-                let (tm, tn, sgs) = Self.gemmTile(isQ8: encIsQ8, M: M, N: shape.N, K: shape.K, paired: shape.epi == .swiglu || shape.epi == .glu)
-                _ = try gpu.pipeline("\(encPrefix)_\(tm)x\(tn)_\(sgs)", epi: shape.epi.rawValue, hasBias: shape.bias)
+        for (shapes, isQ8) in [(fp16Shapes, false), (encShapes, weights.isQuantized("enc.0.ff1.gu.w"))] {
+            for shape in shapes {
+                for M in [32, 80, 128, 160, 200, 400] {
+                    _ = try gemmPipeline(isQ8: isQ8, M: M, N: shape.N, K: shape.K, epi: shape.epi, hasBias: shape.bias)
+                }
             }
         }
         for name in [

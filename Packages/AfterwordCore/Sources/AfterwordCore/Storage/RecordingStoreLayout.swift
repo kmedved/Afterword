@@ -7,10 +7,6 @@ public struct RecordingStoreLayout: Sendable, Equatable, Hashable {
 
     public let rootURL: URL
 
-    public init(rootURL: URL) {
-        self.rootURL = rootURL
-    }
-
     public var recordingsDirectoryURL: URL {
         rootURL.appendingPathComponent(Self.recordingsDirectoryName, isDirectory: true)
     }

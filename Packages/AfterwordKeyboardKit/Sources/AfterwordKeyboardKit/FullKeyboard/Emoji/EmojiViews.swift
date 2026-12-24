@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 extension UIColor {
     /// A fill no one can see (0.1% black) that makes the area under it take touches. iOS hands a
@@ -64,7 +63,7 @@ final class EmojiCell: UICollectionViewCell {
         glyphLayer.contentsScale = max(1, scale)
         accessibilityLabel = name
         // The emoji grid is on iOS's glass, so a pressed emoji takes the system's grey.
-        pressedFill = palette.systemPressedFill
+        pressedFill = palette.keyPressedFill
         contentView.backgroundColor = isHighlighted ? pressedFill : .clear
         setNeedsLayout()
     }
@@ -248,12 +247,6 @@ final class EmojiRowView: UIView, UICollectionViewDataSource, UICollectionViewDe
 
     func collectionView(_ collectionView: UICollectionView, didUnhighlightItemAt indexPath: IndexPath) {
         onHighlight?(nil)
-    }
-
-    /// Where an item sits, in this view's coordinates.
-    func frame(ofItem index: Int) -> CGRect? {
-        guard let attributes = collection.layoutAttributesForItem(at: IndexPath(item: index, section: 0)) else { return nil }
-        return collection.convert(attributes.frame, to: self)
     }
 }
 

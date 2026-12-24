@@ -5,7 +5,7 @@ import SwiftUI
 private let waitingTint = Color(red: 1, green: 0.74, blue: 0.28)
 
 struct WatchRootView: View {
-    @ObservedObject var store: AfterwordStore
+    let store: AfterwordStore
 
     private enum Page { case record, outbox }
 
@@ -59,11 +59,13 @@ struct WatchRootView: View {
             recordButton
 
             if isRecording {
-                Text(AfterwordFormatters.duration(seconds: store.capture.elapsedSeconds))
-                    .font(.title2.monospacedDigit().weight(.semibold))
-                    .contentTransition(.numericText())
-                    .accessibilityLabel("Recording elapsed")
-                    .accessibilityValue(AfterwordFormatters.duration(seconds: store.capture.elapsedSeconds))
+                RecordingClock(capture: store.capture) { elapsed in
+                    Text(elapsed)
+                        .font(.title2.monospacedDigit().weight(.semibold))
+                        .contentTransition(.numericText())
+                        .accessibilityLabel("Recording elapsed")
+                        .accessibilityValue(elapsed)
+                }
             } else {
                 if store.capture.lastInterruptedRecordingID != nil {
                     HStack(spacing: 4) {
@@ -118,7 +120,6 @@ struct WatchRootView: View {
     }
 
     private var recordButton: some View {
-        let level = isRecording ? CGFloat(store.capture.normalizedLevel) : 0
         // Conservative ceiling so the button, timer, and outbox capsule fit on the smallest (42 mm) screens.
         let diameter = min(buttonDiameter, 76)
         return Button {
@@ -138,10 +139,13 @@ struct WatchRootView: View {
                 }
                 .padding(7)
                 .background {
-                    Circle()
-                        .strokeBorder(recordTint.opacity(0.34 + level * 0.56), lineWidth: 1 + level * 3)
-                        .padding(3 - level * 3)
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: level)
+                    RecordingLevel(capture: store.capture) { level in
+                        let level = CGFloat(level)
+                        Circle()
+                            .strokeBorder(recordTint.opacity(0.34 + level * 0.56), lineWidth: 1 + level * 3)
+                            .padding(3 - level * 3)
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: level)
+                    }
                 }
                 .contentShape(Circle())
         }
@@ -189,10 +193,12 @@ struct WatchRootView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "circle.fill")
                             .font(.caption2)
-                        Text("Recording · \(AfterwordFormatters.duration(seconds: store.capture.elapsedSeconds))")
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
+                        RecordingClock(capture: store.capture) { elapsed in
+                            Text("Recording · \(elapsed)")
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
                     }
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(.white)

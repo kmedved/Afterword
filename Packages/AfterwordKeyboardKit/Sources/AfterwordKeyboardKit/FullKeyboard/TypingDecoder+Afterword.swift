@@ -66,7 +66,7 @@ extension TypingDecoder {
     /// against the unknown run like its other readings (`affordable`).
     func afterwordBottomRowSplit(_ costs: [[Double]], taps: [CGPoint], letters: [UInt8], keys: Keys, prev: Int?) -> Reading? {
         let n = letters.count
-        guard parameters.bottomRowSlipSplits, model.language == "en", n >= 6, let bar = keys.space, bar.width > 0 else { return nil }
+        guard parameters.bottomRowSlipSplits, n >= 6, let bar = keys.space, bar.width > 0 else { return nil }
         let slack = keys.pitch.width / 2
         let never = neverSuggest
         var best: Reading?

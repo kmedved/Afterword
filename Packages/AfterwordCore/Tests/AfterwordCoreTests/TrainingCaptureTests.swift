@@ -2,22 +2,17 @@ import Foundation
 import Testing
 @testable import AfterwordCore
 
-private func temporaryRoot(_ name: String = "TrainingCaptureTests") -> URL {
-    FileManager.default.temporaryDirectory.appendingPathComponent("\(name)-\(UUID().uuidString)", isDirectory: true)
-}
-
 private let day: TimeInterval = 86_400
 private let now = Date(timeIntervalSince1970: 1_765_560_000) // 2025-12-12T17:20:00Z
 
-private func enrolledStore(retentionDays: Int = TrainingCapture.defaultRetentionDays) -> (TrainingStore, URL) {
-    let root = temporaryRoot()
+private func enrolledStore(at root: URL, retentionDays: Int = TrainingCapture.defaultRetentionDays) -> TrainingStore {
     let store = TrainingStore(root: root)
     store.updateDevice(creating: TrainingDeviceInfo(platform: "ios", name: "iPhone"), {
         $0.enrolled = true
         $0.consentedAt = now.timeIntervalSince1970
         $0.retentionDays = retentionDays
     }, now: now)
-    return (store, root)
+    return store
 }
 
 private func makeWAV(in directory: URL, bytes: Int = 4_000) throws -> URL {
@@ -35,6 +30,8 @@ private func dictation(_ id: String = UUID().uuidString, at time: TimeInterval, 
 
 @Suite("Training Capture: settings and retention")
 struct TrainingCaptureSettingsTests {
+    private let folder = TemporaryFolder()
+
     @Test("Defaults are 21 days, 500 approved test cases and a 500 MB phone cap; values clamp to their ranges")
     func defaults() {
         #expect(TrainingCapture.defaultRetentionDays == 21)
@@ -69,10 +66,8 @@ struct TrainingCaptureSettingsTests {
     func buildGating() throws {
         #expect(TrainingCaptureBuild.isCaptureCompiled)
         #expect(TrainingCaptureBuild.appGroupRelativePath == "Library/Application Support/Training")
-        let parent = temporaryRoot("TrainingLeftovers")
-        defer { try? FileManager.default.removeItem(at: parent) }
-        let leftover = parent.appendingPathComponent("Training", isDirectory: true)
-        let outside = parent.appendingPathComponent("Outside", isDirectory: true)
+        let leftover = folder.url.appendingPathComponent("Training", isDirectory: true)
+        let outside = folder.url.appendingPathComponent("Outside", isDirectory: true)
         try FileManager.default.createDirectory(at: leftover.appendingPathComponent("2025-12-12"), withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
         try Data("keep".utf8).write(to: outside.appendingPathComponent("file"))
@@ -88,10 +83,11 @@ struct TrainingCaptureSettingsTests {
 
 @Suite("Training Capture: store")
 struct TrainingStoreTests {
+    private let folder = TemporaryFolder()
+    private var root: URL { folder.url.appendingPathComponent("Training", isDirectory: true) }
+
     @Test("Nothing is kept, and no folder is created, until the device is enrolled; pausing stops capture")
     func enrollmentGatesCapture() throws {
-        let root = temporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
         let store = TrainingStore(root: root)
         #expect(store.device() == nil)
         #expect(store.appendDictation(dictation(at: now.timeIntervalSince1970), audio: nil) == nil)
@@ -110,8 +106,6 @@ struct TrainingStoreTests {
 
     @Test("Personal builds enroll a new device by default; turning it off, pausing or Delete Everything is never overridden")
     func enrollByDefault() throws {
-        let root = temporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
         let store = TrainingStore(root: root)
         func initial() -> TrainingDeviceInfo { TrainingDeviceInfo(platform: "ios", name: "iPhone", retentionDays: 14) }
         let device = try #require(store.enrollByDefault(initial(), now: now))
@@ -138,10 +132,8 @@ struct TrainingStoreTests {
 
     @Test("A kept dictation's WAV is moved (not copied) into its UTC day folder and stamped with the generation")
     func adoptsAudio() throws {
-        let (store, root) = enrolledStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = enrolledStore(at: root)
         let wav = try makeWAV(in: root.deletingLastPathComponent().appendingPathComponent("capture-\(UUID().uuidString)"))
-        defer { try? FileManager.default.removeItem(at: wav.deletingLastPathComponent()) }
         let kept = try #require(store.appendDictation(dictation("A1", at: now.timeIntervalSince1970), audio: wav))
         #expect(kept.generation == 1)
         #expect(kept.audioFile == "audio/A1.wav")
@@ -162,8 +154,7 @@ struct TrainingStoreTests {
 
     @Test("Outcomes land in the dictation's capture-day folder, only while that dictation is kept")
     func outcomes() throws {
-        let (store, root) = enrolledStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = enrolledStore(at: root)
         let captured = now.addingTimeInterval(-2 * day).timeIntervalSince1970
         store.appendDictation(dictation("B1", at: captured), audio: nil)
         var outcome = TrainingOutcomeRecord(id: "B1", capturedAt: captured, observedAt: now.timeIntervalSince1970, outcome: .edited)
@@ -178,8 +169,7 @@ struct TrainingStoreTests {
 
     @Test("Forget removes the line, its outcomes and audio, and leaves a content-free tombstone")
     func forget() throws {
-        let (store, root) = enrolledStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = enrolledStore(at: root)
         let wav = try makeWAV(in: root.appendingPathComponent("incoming"))
         store.appendDictation(dictation("C1", at: now.timeIntervalSince1970 - 60, text: "first"), audio: wav)
         store.appendDictation(dictation("C2", at: now.timeIntervalSince1970, text: "second secret"), audio: nil)
@@ -196,8 +186,7 @@ struct TrainingStoreTests {
 
     @Test("Delete Everything removes every day, bumps the generation and writes an all tombstone, keeping enrollment")
     func deleteEverything() throws {
-        let (store, root) = enrolledStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = enrolledStore(at: root)
         store.appendDictation(dictation(at: now.timeIntervalSince1970), audio: nil)
         store.deleteEverything(now: now)
         let device = try #require(store.device())
@@ -212,8 +201,7 @@ struct TrainingStoreTests {
 
     @Test("Sweep deletes whole expired days and expired lines of a straddling day (default 21 days)")
     func sweepExpires() throws {
-        let (store, root) = enrolledStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = enrolledStore(at: root)
         let old = now.addingTimeInterval(-30 * day).timeIntervalSince1970
         let straddleExpired = now.addingTimeInterval(-21 * day - 60).timeIntervalSince1970
         let straddleKept = now.addingTimeInterval(-21 * day + 60).timeIntervalSince1970
@@ -238,8 +226,7 @@ struct TrainingStoreTests {
 
     @Test("A shorter configured window, or a shorter Studio window from the receipt, expires sooner")
     func configurableRetention() throws {
-        let (store, root) = enrolledStore(retentionDays: 7)
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = enrolledStore(at: root, retentionDays: 7)
         store.appendDictation(dictation("D8", at: now.addingTimeInterval(-8 * day).timeIntervalSince1970), audio: nil)
         store.appendDictation(dictation("D5", at: now.addingTimeInterval(-5 * day).timeIntervalSince1970), audio: nil)
         store.sweep(now: now)
@@ -256,8 +243,7 @@ struct TrainingStoreTests {
 
     @Test("Collected audio is reclaimed early, only for the same device and generation; purgeBefore deletes older records")
     func receipt() throws {
-        let (store, root) = enrolledStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = enrolledStore(at: root)
         let incoming = root.appendingPathComponent("incoming")
         store.appendDictation(dictation("E1", at: now.timeIntervalSince1970 - 3_600), audio: try makeWAV(in: incoming))
         store.appendDictation(dictation("E2", at: now.timeIntervalSince1970 - 60), audio: try makeWAV(in: incoming))
@@ -289,8 +275,7 @@ struct TrainingStoreTests {
 
     @Test("Past the storage cap, the oldest audio goes first, then the oldest days")
     func storageCap() throws {
-        let (store, root) = enrolledStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = enrolledStore(at: root)
         let incoming = root.appendingPathComponent("incoming")
         store.appendDictation(dictation("F1", at: now.addingTimeInterval(-2 * day).timeIntervalSince1970), audio: try makeWAV(in: incoming, bytes: 50_000))
         store.appendDictation(dictation("F2", at: now.timeIntervalSince1970), audio: try makeWAV(in: incoming, bytes: 50_000))
@@ -306,8 +291,7 @@ struct TrainingStoreTests {
 
     @Test("After Delete Everything, nothing captured before it is kept, even when written later (a buffered batch)")
     func deleteEverythingFencesLateWrites() throws {
-        let (store, root) = enrolledStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = enrolledStore(at: root)
         let before = now.timeIntervalSince1970 - 60
         #expect(store.deleteEverything(now: now))
         #expect(store.appendDictation(dictation("H1", at: before), audio: nil) == nil)
@@ -320,8 +304,7 @@ struct TrainingStoreTests {
 
     @Test("Outcomes are written only while capturing (not paused) and before the dictation expires")
     func outcomesRespectPauseAndExpiry() throws {
-        let (store, root) = enrolledStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = enrolledStore(at: root)
         let captured = now.addingTimeInterval(-2 * day).timeIntervalSince1970
         store.appendDictation(dictation("O1", at: captured), audio: nil)
         let outcome = TrainingOutcomeRecord(id: "O1", capturedAt: captured, observedAt: now.timeIntervalSince1970, outcome: .unchanged)
@@ -334,8 +317,7 @@ struct TrainingStoreTests {
 
     @Test("Sweep finishes a Delete Everything cut short and removes audio with no dictation")
     func sweepReconciles() throws {
-        let (store, root) = enrolledStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = enrolledStore(at: root)
         let incoming = root.appendingPathComponent("incoming")
         store.appendDictation(dictation("R1", at: now.timeIntervalSince1970 - 60), audio: try makeWAV(in: incoming))
         store.appendTyping([TrainingTypingRecord(capturedAt: now.timeIntervalSince1970 - 60, kind: "decision")])
@@ -352,8 +334,7 @@ struct TrainingStoreTests {
 
     @Test("A torn last line is skipped on read and ended before the next append")
     func tornLines() throws {
-        let (store, root) = enrolledStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = enrolledStore(at: root)
         store.appendDictation(dictation("G1", at: now.timeIntervalSince1970), audio: nil)
         let url = root.appendingPathComponent("2025-12-12/dictations.jsonl")
         let handle = try FileHandle(forWritingTo: url)
@@ -369,6 +350,16 @@ struct TrainingStoreTests {
 
 @Suite("Training Capture: keystrokes (DEC-22)")
 struct TrainingKeystrokeStoreTests {
+    private let folder = TemporaryFolder()
+    private var root: URL { folder.url.appendingPathComponent("Training", isDirectory: true) }
+
+    /// Every stretch in the store, oldest day first.
+    private func keystrokes(in store: TrainingStore) -> [TrainingKeystrokeRecord] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: store.root.path)) ?? []).sorted().flatMap { day -> [TrainingKeystrokeRecord] in
+            store.readLines(store.root.appendingPathComponent(day).appendingPathComponent(TrainingStore.keystrokesFileName))
+        }
+    }
+
     private func stretch(_ id: String = UUID().uuidString, at time: TimeInterval, text: String = "hello wrold") -> TrainingKeystrokeRecord {
         var record = TrainingKeystrokeRecord(
             id: id, capturedAt: time, endedAt: time + 3, session: "S", segment: 0, endedBy: "return",
@@ -384,11 +375,10 @@ struct TrainingKeystrokeStoreTests {
 
     @Test("Stretches of keystrokes are kept with every event and the field's text, round-trip, and count in the summary")
     func keepsAndReads() throws {
-        let (store, root) = enrolledStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = enrolledStore(at: root)
         let record = stretch("K1", at: now.timeIntervalSince1970 - 60, text: "my password is hunter2")
         #expect(store.appendKeystrokes([record]))
-        let live = store.liveKeystrokes(now: now)
+        let live = keystrokes(in: store)
         #expect(live.count == 1)
         #expect(live.first?.end?.before == "my password is hunter2")
         #expect(live.first?.events.first?["x"]?.number == 12.5)
@@ -398,14 +388,13 @@ struct TrainingKeystrokeStoreTests {
 
     @Test("Keystrokes follow typing's switch, pause, expiry, Delete Everything and the hub snapshot")
     func followsTheRules() throws {
-        let (store, root) = enrolledStore(retentionDays: 7)
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = enrolledStore(at: root, retentionDays: 7)
         store.updateDevice(creating: TrainingDeviceInfo(platform: "ios", name: "iPhone"), { $0.includeTyping = false }, now: now)
         #expect(!store.appendKeystrokes([stretch(at: now.timeIntervalSince1970)]))
         store.updateDevice(creating: TrainingDeviceInfo(platform: "ios", name: "iPhone"), { $0.includeTyping = true }, now: now)
         #expect(store.appendKeystrokes([stretch("OLD", at: now.timeIntervalSince1970 - 8 * day), stretch("NEW", at: now.timeIntervalSince1970 - day)]))
         store.sweep(now: now)
-        #expect(store.liveKeystrokes(now: now).map(\.id) == ["NEW"])
+        #expect(keystrokes(in: store).map(\.id) == ["NEW"])
         // Kept byte for byte through a sweep that rewrote the day's file.
         let snapshot = root.appendingPathComponent("snapshot")
         #expect(store.exportSnapshot(to: snapshot))
@@ -417,7 +406,7 @@ struct TrainingKeystrokeStoreTests {
         store.appendKeystrokes([stretch(at: before)])
         #expect(store.summary(now: now).keystrokes == 0)
         store.appendKeystrokes([stretch(at: now.timeIntervalSince1970 + 1)])
-        #expect(store.liveKeystrokes(now: now.addingTimeInterval(2)).first?.generation == 2)
+        #expect(keystrokes(in: store).first?.generation == 2)
     }
 
     @Test("Any JSON value round-trips, and Swift values convert without turning numbers into bools")
@@ -436,8 +425,7 @@ struct TrainingKeystrokeStoreTests {
 
     @Test("A sweep with nothing to expire leaves the keystrokes file as it was; a torn line goes")
     func sweepStreams() throws {
-        let (store, root) = enrolledStore()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = enrolledStore(at: root)
         #expect(store.appendKeystrokes([stretch("A", at: now.timeIntervalSince1970 - 60), stretch("B", at: now.timeIntervalSince1970 - 30)]))
         let file = root.appendingPathComponent("\(TrainingCapture.dayFolderName(for: now))/\(TrainingStore.keystrokesFileName)")
         let before = try Data(contentsOf: file)
@@ -449,7 +437,7 @@ struct TrainingKeystrokeStoreTests {
         try handle.close()
         store.sweep(now: now)
         #expect(try Data(contentsOf: file) == before)
-        #expect(store.liveKeystrokes(now: now).map(\.id) == ["A", "B"])
+        #expect(keystrokes(in: store).map(\.id) == ["A", "B"])
         let leftovers = try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path).filter { $0.hasSuffix(".sweep") }
         #expect(leftovers.isEmpty)
     }
@@ -457,10 +445,11 @@ struct TrainingKeystrokeStoreTests {
 
 @Suite("Training Capture: Mac vault")
 struct TrainingVaultTests {
+    private let folder = TemporaryFolder()
+    private var root: URL { folder.url.appendingPathComponent("Training", isDirectory: true) }
+
     @Test("Approved test cases keep the newest under the cap (default 500; 0 keeps none) and are deletable")
     func fixtureCap() throws {
-        let root = temporaryRoot("TrainingVault")
-        defer { try? FileManager.default.removeItem(at: root) }
         let vault = TrainingVault(root: root)
         #expect(vault.settings().fixtureCap == 500)
         for index in 0..<505 {
@@ -480,8 +469,6 @@ struct TrainingVaultTests {
 
     @Test("Vault sweep expires every device under the shorter window; Delete Everything purges and refuses older captures")
     func vaultSweepAndDelete() throws {
-        let root = temporaryRoot("TrainingVault")
-        defer { try? FileManager.default.removeItem(at: root) }
         let vault = TrainingVault(root: root)
         vault.updateSettings { $0.retentionDays = 14 }
         let local = vault.localStore()
@@ -513,8 +500,6 @@ struct TrainingVaultTests {
 
     @Test("A phone's folder in the vault keeps its audio although it holds the Studio's own receipt")
     func vaultKeepsCollectedAudio() throws {
-        let root = temporaryRoot("TrainingVault")
-        defer { try? FileManager.default.removeItem(at: root) }
         let vault = TrainingVault(root: root)
         let phone = vault.store(deviceID: UUID().uuidString)
         phone.updateDevice(creating: TrainingDeviceInfo(platform: "ios", name: "iPhone"), { $0.enrolled = true }, now: now)
@@ -529,8 +514,6 @@ struct TrainingVaultTests {
 
     @Test("Delete Everything also removes a pull's leftover copy")
     func deleteEverythingRemovesStaging() throws {
-        let root = temporaryRoot("TrainingVault")
-        defer { try? FileManager.default.removeItem(at: root) }
         let vault = TrainingVault(root: root)
         let staging = root.appendingPathComponent(".staging/tmp1/Training", isDirectory: true)
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
@@ -539,30 +522,15 @@ struct TrainingVaultTests {
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".staging").path))
         #expect(vault.settings().purgeBefore == now.timeIntervalSince1970)
     }
-
-    @Test("Pull log lines from the pull tool decode, and unknown fields are ignored")
-    func pulls() throws {
-        let root = temporaryRoot("TrainingVault")
-        defer { try? FileManager.default.removeItem(at: root) }
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let lines = """
-        {"at": 10.5, "ok": true, "deviceID": "D", "transport": "localNetwork", "counts": {"dictation": 2}}
-        {"at": 11, "ok": false, "device": "iPhone", "error": "locked"}
-
-        """
-        try Data(lines.utf8).write(to: root.appendingPathComponent("pulls.jsonl"))
-        let pulls = TrainingVault(root: root).pulls()
-        #expect(pulls.count == 2)
-        #expect(pulls[0].ok && pulls[0].deviceID == "D")
-        #expect(pulls[1].error == "locked")
-    }
 }
 
 @Suite("Training Capture: handing a Mac's dictations to the hub")
 struct TrainingHandoffTests {
+    private let folder = TemporaryFolder()
+    private var root: URL { folder.url.appendingPathComponent("Training", isDirectory: true) }
+
     /// A Mac's vault whose own folder is named for its device id, as `MacTrainingCapture` makes it.
-    private func macVault() -> (TrainingVault, TrainingStore, URL) {
-        let root = temporaryRoot("TrainingHandoff")
+    private func macVault() -> (TrainingVault, TrainingStore) {
         let vault = TrainingVault(root: root)
         let local = vault.localStore()
         local.updateDevice(
@@ -570,7 +538,7 @@ struct TrainingHandoffTests {
             { $0.enrolled = true },
             now: now
         )
-        return (vault, local, root)
+        return (vault, local)
     }
 
     private func macDictation(_ id: String, at time: TimeInterval) -> TrainingDictationRecord {
@@ -579,8 +547,7 @@ struct TrainingHandoffTests {
 
     @Test("The snapshot holds the records, tombstones and audio the hub collects, never derived files, the receipt or the lock")
     func snapshot() throws {
-        let (_, local, root) = macVault()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let (_, local) = macVault()
         let at = now.timeIntervalSince1970 - 60
         local.appendDictation(macDictation("A1", at: at), audio: try makeWAV(in: root.appendingPathComponent("incoming")))
         local.appendDictation(macDictation("A2", at: at), audio: nil)
@@ -603,8 +570,7 @@ struct TrainingHandoffTests {
 
     @Test("A Mac deletes its audio only once the hub's receipt lists it (same device and generation, not its own vault)")
     func receiptGatesAudioDeletion() throws {
-        let (vault, local, root) = macVault()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let (vault, local) = macVault()
         let at = now.timeIntervalSince1970 - 60
         for id in ["A1", "A2"] {
             local.appendDictation(macDictation(id, at: at), audio: try makeWAV(in: root.appendingPathComponent("incoming")))
@@ -643,8 +609,7 @@ struct TrainingHandoffTests {
 
     @Test("A hub's purge in the receipt deletes everything captured before it on the Mac")
     func receiptPurge() throws {
-        let (vault, local, root) = macVault()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let (vault, local) = macVault()
         local.appendDictation(macDictation("OLD", at: now.timeIntervalSince1970 - 3_600), audio: nil)
         local.appendDictation(macDictation("NEW", at: now.timeIntervalSince1970 - 60), audio: nil)
         let device = try #require(local.device())
@@ -658,8 +623,6 @@ struct TrainingHandoffTests {
 
     @Test("An older build's Mac folder is renamed to its device id, once, and only when that name is free")
     func alignsLocalFolder() throws {
-        let root = temporaryRoot("TrainingHandoff")
-        defer { try? FileManager.default.removeItem(at: root) }
         let vault = TrainingVault(root: root)
         let local = vault.localStore()
         let folderID = local.root.lastPathComponent
@@ -685,8 +648,7 @@ struct TrainingHandoffTests {
 
     @Test("Sweep empties a pull's leftover copy and handoffs cut short over an hour ago, never one under way")
     func sweepCleansLandingFolders() throws {
-        let (vault, _, root) = macVault()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let (vault, _) = macVault()
         let staging = root.appendingPathComponent(".staging/tmp1", isDirectory: true)
         let stale = root.appendingPathComponent(".handoff/old", isDirectory: true)
         let fresh = root.appendingPathComponent(".handoff/new", isDirectory: true)
@@ -703,8 +665,7 @@ struct TrainingHandoffTests {
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".handoff").path))
 
         // A `.staging` that is a symlink is never followed.
-        let outside = temporaryRoot("TrainingOutside")
-        defer { try? FileManager.default.removeItem(at: outside) }
+        let outside = folder.url.appendingPathComponent("Outside", isDirectory: true)
         try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
         try Data("keep".utf8).write(to: outside.appendingPathComponent("file"))
         try FileManager.default.createSymbolicLink(at: root.appendingPathComponent(".staging"), withDestinationURL: outside)
@@ -714,8 +675,7 @@ struct TrainingHandoffTests {
 
     @Test("Delete Everything that can't write its tombstone still deletes, and keeps the owner's setting")
     func deleteEverythingFallbackKeepsSetting() throws {
-        let (vault, local, root) = macVault()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let (vault, local) = macVault()
         local.updateDevice(creating: TrainingDeviceInfo(platform: "macos", name: "Mac"), { $0.paused = true }, now: now)
         let tombstones = local.root.appendingPathComponent("tombstones.jsonl")
         try? FileManager.default.removeItem(at: tombstones)
@@ -730,8 +690,7 @@ struct TrainingHandoffTests {
 
     @Test("Disconnecting drops the hub's receipt, so its window stops applying")
     func removeReceipt() throws {
-        let (_, local, root) = macVault()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let (_, local) = macVault()
         let deviceID = try #require(local.device()?.deviceID)
         #expect(local.saveReceipt(TrainingCollectionReceipt(collectedAt: now.timeIntervalSince1970, deviceID: deviceID, generation: 0,
                                                             audioIDs: [], studioRetentionDays: 7)))
@@ -749,8 +708,6 @@ struct TrainingHandoffTests {
         let new = #"{"schema":"afterword.training.receipt","v":1,"collectedAt":5,"deviceID":"D","generation":1,"audioIDs":[],"collectorID":"H","collectorName":"M5 Hub","purgeBefore":null,"studioRetentionDays":21}"#
         #expect(try JSONDecoder().decode(TrainingCollectionReceipt.self, from: Data(new.utf8)).collectorName == "M5 Hub")
 
-        let root = temporaryRoot("TrainingHandoff")
-        defer { try? FileManager.default.removeItem(at: root) }
         let vault = TrainingVault(root: root)
         #expect(vault.settings().hubHost == nil)
         vault.updateSettings { $0.hubHost = "m5max" }

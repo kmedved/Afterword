@@ -7,17 +7,10 @@ public struct TrainingSourceRef: Codable, Hashable, Sendable {
         case dictation, typing
     }
 
-    public var kind: Kind
+    public var kind: Kind = .dictation
     public var deviceID: String
     public var id: String
     public var capturedAt: Double
-
-    public init(kind: Kind = .dictation, deviceID: String, id: String, capturedAt: Double) {
-        self.kind = kind
-        self.deviceID = deviceID
-        self.id = id
-        self.capturedAt = capturedAt
-    }
 }
 
 /// How a proposal fared on one suite: cases it moved closer to what was wanted, and cases it
@@ -26,12 +19,6 @@ public struct TrainingScore: Codable, Equatable, Sendable {
     public var cases = 0
     public var fixes = 0
     public var breaks = 0
-
-    public init(cases: Int = 0, fixes: Int = 0, breaks: Int = 0) {
-        self.cases = cases
-        self.fixes = fixes
-        self.breaks = breaks
-    }
 }
 
 /// A proposed fix. Nothing applies it: the report lists it with its score for the owner to try.
@@ -76,12 +63,6 @@ public struct TrainingScoringCase: Sendable, Equatable {
     public var suite: String
     public var input: String
     public var expected: String
-
-    public init(suite: String, input: String, expected: String) {
-        self.suite = suite
-        self.input = input
-        self.expected = expected
-    }
 }
 
 /// A dictation as the analysis sees it.
@@ -122,7 +103,6 @@ public struct TrainingAnalyzedDictation: Sendable {
         self.microphone = microphone
         self.callBandDropDB = callBandDropDB ?? record.callBandDropDB
     }
-
     public var ref: TrainingSourceRef { TrainingSourceRef(deviceID: deviceID, id: record.id, capturedAt: record.capturedAt) }
     public var inserted: String { record.insertedText ?? record.cleanedText ?? record.formattedText ?? record.rawText }
 
@@ -141,11 +121,6 @@ public struct TrainingAnalyzedDictation: Sendable {
 public struct TrainingAnalyzedTyping: Sendable {
     public var deviceID: String
     public var record: TrainingTypingRecord
-
-    public init(deviceID: String, record: TrainingTypingRecord) {
-        self.deviceID = deviceID
-        self.record = record
-    }
 }
 
 /// Builds and scores proposals ("fixes N / breaks M").
@@ -266,13 +241,6 @@ public enum TrainingCandidates {
         var source: String?
         var seen = 0
         var sources: Set<TrainingSourceRef> = []
-
-        init(kind: TrainingCandidate.Kind, from: String?, to: String?, source: String? = nil) {
-            self.kind = kind
-            self.from = from
-            self.to = to
-            self.source = source
-        }
 
         var key: String { [kind.rawValue, from ?? "", to ?? "", source ?? ""].joined(separator: "\u{1F}") }
     }

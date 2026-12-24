@@ -8,15 +8,17 @@ import Testing
 /// 1. nothing lost, doubled, or resurrected across interrupted and repeated runs (including trash/purge replays);
 /// 2. zero destructive false merges on re-wrapped files, trims, silence, and simultaneous captures;
 /// 3. zero unapproved uploads, automatic transcription jobs, or iPhone audio downloads in a pilot.
-final class ImportScenario {
+///
+/// The sources are written and encoded once; each scenario works on its own copy of them.
+final class ImportScenario: Sendable {
     let root: URL
-    let library: URL
-    let staging: URL
-    let jprDir: URL
-    let memosDir: URL
-    let snapshot: ImportSourceFixtures.MacWhisperSnapshot
-    let existingID = UUID()
-    var keys: [String: String] = [:]   // role → source key
+    let existingID: UUID
+
+    var library: URL { root.appendingPathComponent("Library", isDirectory: true) }
+    var staging: URL { root.appendingPathComponent("ImportStaging", isDirectory: true) }
+    var jprDir: URL { root.appendingPathComponent("JPR", isDirectory: true) }
+    var memosDir: URL { root.appendingPathComponent("VoiceMemosExport", isDirectory: true) }
+    var snapshotDirectory: URL { root.appendingPathComponent("MacWhisperSnapshot", isDirectory: true) }
 
     /// The UTC start of a Just Press Record folder recorded on a device at UTC-5 (folder = local wall clock).
     static func jprStart(_ folder: String) -> Date {
@@ -29,14 +31,32 @@ final class ImportScenario {
 
     static let t1 = jprStart("2025-03-03/09-40-12")
 
-    init() throws {
-        root = ImportFixtures.tempDirectory("ImportScenario")
-        library = root.appendingPathComponent("Library", isDirectory: true)
-        staging = root.appendingPathComponent("ImportStaging", isDirectory: true)
-        jprDir = root.appendingPathComponent("JPR", isDirectory: true)
-        memosDir = root.appendingPathComponent("VoiceMemosExport", isDirectory: true)
+    private static func newRoot() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("ImportScenario-\(UUID().uuidString)", isDirectory: true)
+    }
+
+    private static let template: Result<ImportScenario, any Error> = Result {
+        atexit { try? FileManager.default.removeItem(at: ImportScenario.template.get().root) }
+        let scenario = ImportScenario(root: newRoot(), existingID: UUID())
+        try scenario.writeSources()
+        return scenario
+    }
+
+    private init(root: URL, existingID: UUID) {
+        self.root = root
+        self.existingID = existingID
+    }
+
+    convenience init() throws {
+        let template = try Self.template.get()
+        let copy = Self.newRoot()
+        try FileManager.default.copyItem(at: template.root, to: copy)
+        self.init(root: copy, existingID: template.existingID)
+    }
+
+    private func writeSources() throws {
         try FileManager.default.createDirectory(at: memosDir, withIntermediateDirectories: true)
-        snapshot = try ImportSourceFixtures.MacWhisperSnapshot(directory: root.appendingPathComponent("MacWhisperSnapshot"))
+        let snapshot = try ImportSourceFixtures.MacWhisperSnapshot(directory: snapshotDirectory)
         let scratch = root.appendingPathComponent("scratch", isDirectory: true)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         let hour: TimeInterval = 3_600
@@ -120,7 +140,7 @@ final class ImportScenario {
         return [
             AfterwordLibrarySource(libraryRoot: library),
             JustPressRecordSource(path: jprDir, stagingDirectory: sources),
-            MacWhisperSource(snapshotDirectory: snapshot.directory),
+            MacWhisperSource(snapshotDirectory: snapshotDirectory),
             VoiceMemosSource(path: memosDir, stagingDirectory: sources)
         ]
     }
@@ -412,10 +432,11 @@ struct ImportPipelineTests {
 
 @Suite("Import sources and ledger")
 struct ImportSourceTests {
+    private let folder = TemporaryFolder()
+    private var dir: URL { folder.url }
+
     @Test("Ledger: append-only, survives torn last line, rejects corrupt history, indexes states and hashes")
     func ledger() throws {
-        let dir = ImportFixtures.tempDirectory("Ledger")
-        defer { try? FileManager.default.removeItem(at: dir) }
         let ledger = ImportLedger(url: dir.appendingPathComponent("ledger.jsonl"))
         let id = UUID()
         try ledger.append([ImportLedgerEntry(event: .reserved, batchID: "b", sourceKey: "jpr:x", recordingID: id, originalSHA256: "AA")])
@@ -443,8 +464,6 @@ struct ImportSourceTests {
 
     @Test("Just Press Record: zip and folder layouts, resource forks skipped, Watch flag, mvhd time zone, transcript")
     func justPressRecordZip() throws {
-        let dir = ImportFixtures.tempDirectory("JPR")
-        defer { try? FileManager.default.removeItem(at: dir) }
         let content = dir.appendingPathComponent("content", isDirectory: true)
         let recorded = Date(timeIntervalSince1970: 1_741_014_012)   // 2025-03-03 15:00:12 UTC
         try ImportSourceFixtures.writeJPR(root: content, relative: "2025-03-03/10-00-12", samples: ImportFixtures.speechLike(seconds: 20, seed: 11),
@@ -483,8 +502,6 @@ struct ImportSourceTests {
 
     @Test("Just Press Record audio under any other name is counted, printed and fails verify; a plan without the count says so")
     func justPressRecordUnlistedAudio() async throws {
-        let dir = ImportFixtures.tempDirectory("JPRUnlisted")
-        defer { try? FileManager.default.removeItem(at: dir) }
         let content = dir.appendingPathComponent("content", isDirectory: true)
         func add(_ relative: String) throws {
             let url = content.appendingPathComponent(relative)
@@ -553,13 +570,9 @@ struct ImportSourceTests {
 
     @Test("Voice Memos without privacy access reports 'needs Full Disk Access or an export folder' without hanging")
     func voiceMemosDenied() throws {
-        let dir = ImportFixtures.tempDirectory("VM")
-        defer {
-            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.appendingPathComponent("locked").path)
-            try? FileManager.default.removeItem(at: dir)
-        }
         let locked = dir.appendingPathComponent("locked", isDirectory: true)
         try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path) }
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
         let started = Date()
         let planner = ImportPlanner(batchID: "b", readers: [VoiceMemosSource(path: locked, stagingDirectory: dir)],
@@ -575,7 +588,7 @@ struct ImportSourceTests {
         let env = ["AFTERWORD_DATA_DIR": scenario.library.path]
         let planOutput = await AfterwordImportCLI.run(arguments: [
             "plan", "--library-root", scenario.library.path, "--jpr", scenario.jprDir.path,
-            "--macwhisper", scenario.snapshot.directory.path, "--voice-memos", scenario.memosDir.path,
+            "--macwhisper", scenario.snapshotDirectory.path, "--voice-memos", scenario.memosDir.path,
             "--staging", scenario.staging.path, "--batch", "cli-batch"
         ], environment: env)
         #expect(planOutput.exitCode == 0)

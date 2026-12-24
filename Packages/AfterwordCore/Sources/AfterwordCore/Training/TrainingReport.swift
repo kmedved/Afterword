@@ -203,13 +203,6 @@ public struct TrainingTrendPoint: Codable, Equatable, Sendable {
     public var sources: [String: TrainingReportGroup]
     public var typing: TrainingTypingSummary
 
-    public init(day: String, updatedAt: Double, sources: [String: TrainingReportGroup], typing: TrainingTypingSummary) {
-        self.day = day
-        self.updatedAt = updatedAt
-        self.sources = sources
-        self.typing = typing
-    }
-
     /// Dictations and typing records counted.
     public var recordCount: Int {
         sources.values.reduce(0) { $0 + $1.dictations }
@@ -239,14 +232,6 @@ public struct TrainingReportDevice: Codable, Equatable, Sendable {
     /// The vault's own Mac (its captures are never collected; they are already here).
     public var isLocal: Bool
     public var lastCollectedAt: Double?
-
-    public init(deviceID: String, name: String, platform: String, isLocal: Bool, lastCollectedAt: Double?) {
-        self.deviceID = deviceID
-        self.name = name
-        self.platform = platform
-        self.isLocal = isLocal
-        self.lastCollectedAt = lastCollectedAt
-    }
 
     /// Not collected for longer than `TrainingCapture.staleCollectionSeconds` before `now`.
     public func isStale(now: Double) -> Bool {
@@ -395,8 +380,20 @@ public enum TrainingReportBuilder {
 
     public static func markdown(_ report: TrainingReport) -> String {
         var lines: [String] = []
-        let title = report.kind == "weekly" ? "Weekly" : "Daily"
-        lines.append("# Afterword Training \(title) Report, \(stamp(report.generatedAt))")
+        /// `## title`, its lines and a blank line; nothing when it has no lines.
+        func section(_ title: String, _ body: [String]) {
+            if !body.isEmpty { lines += ["## \(title)", ""] + body + [""] }
+        }
+        /// Each source's group that `isShown` picks, by source.
+        func groups(_ isShown: (TrainingReportGroup) -> Bool = { _ in true }) -> [(source: String, group: TrainingReportGroup)] {
+            report.groups.filter { isShown($0.value) }.sorted { $0.key < $1.key }.map { (sourceName($0.key), $0.value) }
+        }
+        /// `name ×count`, the most first.
+        func counted(_ counts: [String: Int]) -> String {
+            counts.sorted { ($0.value, $1.key) > ($1.value, $0.key) }.map { "\($0.key) ×\($0.value)" }.joined(separator: ", ")
+        }
+
+        lines.append("# Afterword Training \(report.kind == "weekly" ? "Weekly" : "Daily") Report, \(stamp(report.generatedAt))")
         lines.append("")
         lines.append("Captured \(stamp(report.periodStart)) to \(stamp(report.periodEnd)) (UTC).")
         if let expiresAt = report.expiresAt {
@@ -405,217 +402,172 @@ public enum TrainingReportBuilder {
         lines.append("Nothing here is applied automatically.")
         for note in report.notes { lines.append("- \(note)") }
         lines.append("")
-        if let summary = report.summary {
-            lines.append("**\(summary)**")
-            lines.append("")
-        }
+        if let summary = report.summary { lines += ["**\(summary)**", ""] }
 
-        if let devices = report.devices, !devices.isEmpty {
-            lines.append("## Devices")
-            lines.append("")
-            for device in devices.sorted(by: { ($0.isLocal ? 0 : 1, $0.name) < ($1.isLocal ? 0 : 1, $1.name) }) {
-                let collected: String
-                if device.isLocal {
-                    collected = "this hub's own dictations"
-                } else if let at = device.lastCollectedAt {
-                    let hours = Int(((report.generatedAt - at) / 3_600).rounded(.down))
-                    collected = "last collected \(stamp(at))" + (device.isStale(now: report.generatedAt) ? " (**not collected for \(hours) hours**)" : "")
-                } else {
-                    collected = "**never collected**"
-                }
-                lines.append("- \(device.name) (\(device.platform)): \(collected)")
+        section("Devices", (report.devices ?? []).sorted { ($0.isLocal ? 0 : 1, $0.name) < ($1.isLocal ? 0 : 1, $1.name) }.map { device in
+            let collected: String
+            if device.isLocal {
+                collected = "this hub's own dictations"
+            } else if let at = device.lastCollectedAt {
+                let hours = Int(((report.generatedAt - at) / 3_600).rounded(.down))
+                collected = "last collected \(stamp(at))" + (device.isStale(now: report.generatedAt) ? " (**not collected for \(hours) hours**)" : "")
+            } else {
+                collected = "**never collected**"
             }
-            lines.append("")
-        }
+            return "- \(device.name) (\(device.platform)): \(collected)"
+        })
 
-        lines.append("## Summary")
-        lines.append("")
-        lines.append("| Source | Dictations | Edited | Kept | Undone | Re-dictated | No outcome | Error rate (reviewed) | ASR | Formatting / sound-alike | Cleanup | Reworded (excluded) |")
-        lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-        for (source, group) in report.groups.sorted(by: { $0.key < $1.key }) {
+        let summaryRows = groups().map { source, group in
             func words(_ buckets: [TrainingErrorBucket]) -> Int { buckets.reduce(0) { $0 + group.bucketWords[$1.rawValue, default: 0] } }
-            lines.append("| \(sourceName(source)) | \(group.dictations) | \(group.outcomes["edited", default: 0]) | \(group.outcomes["unchanged", default: 0]) | \(group.outcomes["undone", default: 0]) | \(group.outcomes["redictated", default: 0]) | \(group.unknown) | \(percent(group.errorRate)) | \(words([.asrMiss])) | \(words([.formatting, .soundAlike])) | \(words([.cleanupOverEdit, .cleanupUnderEdit])) | \(words([.rewording])) |")
+            return "| \(source) | \(group.dictations) | \(group.outcomes["edited", default: 0]) | \(group.outcomes["unchanged", default: 0]) | \(group.outcomes["undone", default: 0]) | \(group.outcomes["redictated", default: 0]) | \(group.unknown) | \(percent(group.errorRate)) | \(words([.asrMiss])) | \(words([.formatting, .soundAlike])) | \(words([.cleanupOverEdit, .cleanupUnderEdit])) | \(words([.rewording])) |"
         }
-        if report.groups.isEmpty { lines.append("| (no dictations) | 0 | | | | | | | | | | |") }
-        lines.append("")
-        lines.append("Mistake columns count words. The error rate covers only dictations whose outcome is known (edited or kept as typed); a dictation kept as typed that the Studio's engines agree was misheard counts its misheard words. Mac dictations have no outcome.")
-        lines.append("")
+        section("Summary", [
+            "| Source | Dictations | Edited | Kept | Undone | Re-dictated | No outcome | Error rate (reviewed) | ASR | Formatting / sound-alike | Cleanup | Reworded (excluded) |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ] + (summaryRows.isEmpty ? ["| (no dictations) | 0 | | | | | | | | | | |"] : summaryRows) + [
+            "",
+            "Mistake columns count words. The error rate covers only dictations whose outcome is known (edited or kept as typed); a dictation kept as typed that the Studio's engines agree was misheard counts its misheard words. Mac dictations have no outcome.",
+        ])
 
-        let health = report.groups.filter { group in
-            [group.value.fellBack, group.value.noisy, group.value.incomplete, group.value.keptProbableMisses, group.value.gaps,
-             group.value.microphones?["bluetooth"], group.value.hfpClips].contains { ($0 ?? 0) > 0 }
-        }
-        if !health.isEmpty {
-            lines.append("## Clip Health")
-            lines.append("")
-            for (source, group) in health.sorted(by: { $0.key < $1.key }) {
-                var parts: [String] = []
-                if let fellBack = group.fellBack, fellBack > 0 {
-                    let reasons = (group.fallbackReasons ?? [:]).sorted { ($0.value, $1.key) > ($1.value, $0.key) }.map { "\($0.key) ×\($0.value)" }
-                    let used = group.engines.sorted { ($0.value, $1.key) > ($1.value, $0.key) }.map { "\($0.key) ×\($0.value)" }
-                    parts.append("\(fellBack) of \(group.dictations) didn't run on the chosen engine (\(reasons.joined(separator: ", "))); engines used: \(used.joined(separator: ", "))")
-                }
-                if let kept = group.keptProbableMisses, kept > 0 { parts.append("\(kept) kept as typed but probably misheard") }
-                if let noisy = group.noisy, noisy > 0 { parts.append("\(noisy) noisy (noise floor above \(Int(TrainingClipHealth.noisyFloorDBFS)) dBFS)") }
-                if let incomplete = group.incomplete, incomplete > 0 { parts.append("\(incomplete) captured short (dropped chunks or incomplete)") }
-                if let gaps = group.gaps, gaps > 0 { parts.append("\(gaps) with audio lost mid-clip (digital silence inside the clip, or time the capture never recorded, whatever the chunk count says)") }
-                if let microphones = group.microphones, !microphones.isEmpty {
-                    let names = microphones.sorted { $0.key < $1.key }.map { "\($0.key == "bluetooth" ? "Bluetooth headset" : "built-in") ×\($0.value)" }
-                    parts.append("microphone by its sound: \(names.joined(separator: ", "))")
-                }
-                if let hfp = group.hfpClips, hfp > 0 {
-                    let low = group.hfpLowSNR ?? 0
-                    var part = "\(hfp) on a headset call link (10.7 kHz cliff) with no audio lost; \(low) of them at low SNR "
-                        + "(noise floor above \(Int(TrainingClipHealth.noisyFloorDBFS)) dBFS, speech \(Int(TrainingClipHealth.noisyMaxSNRDB)) dB or less over it), "
-                        + "\(group.hfpLowSNRRejected ?? 0) of those undone or re-dictated"
-                    let trial = ["on", "off"].compactMap { key in
-                        group.voiceProcessing?[key].map { "\(key) ×\($0) (\(group.voiceProcessingRejected?[key] ?? 0) undone or re-dictated)" }
-                    }
-                    if !trial.isEmpty { part += "; voice processing requested on those call-link clips: \(trial.joined(separator: ", "))" }
-                    parts.append(part)
-                }
-                lines.append("- \(sourceName(source)): \(parts.joined(separator: "; ")).")
+        section("Clip Health", groups {
+            [$0.fellBack, $0.noisy, $0.incomplete, $0.keptProbableMisses, $0.gaps, $0.microphones?["bluetooth"], $0.hfpClips].contains { ($0 ?? 0) > 0 }
+        }.map { source, group in
+            var parts: [String] = []
+            if let fellBack = group.fellBack, fellBack > 0 {
+                parts.append("\(fellBack) of \(group.dictations) didn't run on the chosen engine (\(counted(group.fallbackReasons ?? [:]))); engines used: \(counted(group.engines))")
             }
-            lines.append("")
-        }
+            if let kept = group.keptProbableMisses, kept > 0 { parts.append("\(kept) kept as typed but probably misheard") }
+            if let noisy = group.noisy, noisy > 0 { parts.append("\(noisy) noisy (noise floor above \(Int(TrainingClipHealth.noisyFloorDBFS)) dBFS)") }
+            if let incomplete = group.incomplete, incomplete > 0 { parts.append("\(incomplete) captured short (dropped chunks or incomplete)") }
+            if let gaps = group.gaps, gaps > 0 { parts.append("\(gaps) with audio lost mid-clip (digital silence inside the clip, or time the capture never recorded, whatever the chunk count says)") }
+            if let microphones = group.microphones, !microphones.isEmpty {
+                let names = microphones.sorted { $0.key < $1.key }.map { "\($0.key == "bluetooth" ? "Bluetooth headset" : "built-in") ×\($0.value)" }
+                parts.append("microphone by its sound: \(names.joined(separator: ", "))")
+            }
+            if let hfp = group.hfpClips, hfp > 0 {
+                let low = group.hfpLowSNR ?? 0
+                var part = "\(hfp) on a headset call link (10.7 kHz cliff) with no audio lost; \(low) of them at low SNR "
+                    + "(noise floor above \(Int(TrainingClipHealth.noisyFloorDBFS)) dBFS, speech \(Int(TrainingClipHealth.noisyMaxSNRDB)) dB or less over it), "
+                    + "\(group.hfpLowSNRRejected ?? 0) of those undone or re-dictated"
+                let trial = ["on", "off"].compactMap { key in
+                    group.voiceProcessing?[key].map { "\(key) ×\($0) (\(group.voiceProcessingRejected?[key] ?? 0) undone or re-dictated)" }
+                }
+                if !trial.isEmpty { part += "; voice processing requested on those call-link clips: \(trial.joined(separator: ", "))" }
+                parts.append(part)
+            }
+            return "- \(source): \(parts.joined(separator: "; "))."
+        })
 
-        if let listened = report.listened, !listened.isEmpty {
-            lines.append("## Listened (Blind)")
-            lines.append("")
-            lines.append("An agent listened to these clips before seeing any engine's text, your edits or what you remember. Engines are scored only on the words it heard for certain; uncertain words and inaudible stretches count for nothing.")
-            lines.append("")
-            var pooled: [String: TrainingAudibleScore] = [:]
-            for clip in listened {
-                for (engine, score) in clip.scores {
-                    pooled[engine, default: TrainingAudibleScore(errors: 0, words: 0)].errors += score.errors
-                    pooled[engine, default: TrainingAudibleScore(errors: 0, words: 0)].words += score.words
-                }
-            }
-            let order = ["used", "inserted"] + pooled.keys.filter { $0 != "used" && $0 != "inserted" }.sorted()
-            lines.append("| Engine | Errors / audible words | Word error rate (audible) |")
-            lines.append("| --- | ---: | ---: |")
-            for engine in order {
-                guard let score = pooled[engine] else { continue }
-                let name = engine == "used" ? "What ran (before cleanup)" : engine == "inserted" ? "What went in (after cleanup)" : engine
-                lines.append("| \(name) | \(score.errors) / \(score.words) | \(percent(score.rate)) |")
-            }
-            let uncertain = listened.reduce(0) { $0 + $1.uncertainWords }
-            let inaudible = listened.reduce(0) { $0 + $1.inaudibleStretches }
-            let audible = listened.reduce(0) { $0 + $1.audibleWords }
-            lines.append("")
-            lines.append("Unscorable: \(uncertain) uncertain word\(uncertain == 1 ? "" : "s") and \(inaudible) inaudible stretch\(inaudible == 1 ? "" : "es"), against \(audible) words heard for certain.")
-            lines.append("")
-            for clip in listened {
-                let scores = clip.scores.sorted { $0.key < $1.key }.map { "\($0.key) \(percent($0.value.rate))" }
-                var line = "- \(sourceName(clip.source)) · \(clip.engine ?? "?") · \(stamp(clip.ref.capturedAt)) · \(clip.kinds.isEmpty ? "no trouble heard" : clip.kinds.joined(separator: ", "))"
-                line += " · \(clip.audibleWords) audible words, \(clip.uncertainWords) uncertain, \(clip.inaudibleStretches) inaudible: \(scores.joined(separator: ", "))"
-                if let gap = clip.gapSeconds { line += String(format: " · %.1f s of digital silence inside", gap) }
-                if let cliff = clip.callBandDropDB { line += String(format: " · cliff %.1f dB", cliff) }
-                if let snr = clip.snrDB { line += String(format: " · SNR %.1f dB", snr) }
-                if let requested = clip.voiceProcessingRequested { line += " · voiceProcessing \(requested ? "on" : "off")" }
-                if !clip.defects.isEmpty { line += " · heard: \(clip.defects.joined(separator: "; "))" }
-                if let reason = clip.fallbackReason { line += " · fell back: \(reason)" }
-                lines.append(line)
-            }
-            lines.append("")
-        }
+        section("Listened (Blind)", listenedLines(report.listened ?? []))
 
-        let unknown = report.groups.filter { $0.value.unknown > 0 || $0.value.rejectedProbableMisses > 0 }
-        if !unknown.isEmpty {
-            lines.append("## No Outcome")
-            lines.append("")
-            for (source, group) in unknown.sorted(by: { $0.key < $1.key }) {
-                lines.append("- \(sourceName(source)): \(group.unknown) without an outcome, \(group.probableMisses) of them probably misheard; \(group.rejectedProbableMisses) undone or re-dictated and probably misheard.")
-            }
-            lines.append("")
-        }
+        section("No Outcome", groups { $0.unknown > 0 || $0.rejectedProbableMisses > 0 }.map { source, group in
+            "- \(source): \(group.unknown) without an outcome, \(group.probableMisses) of them probably misheard; \(group.rejectedProbableMisses) undone or re-dictated and probably misheard."
+        })
 
-        let rates = report.groups.filter { !$0.value.referenceErrorRate.isEmpty }
-        if !rates.isEmpty {
-            lines.append("## Engine Disagreement")
-            lines.append("")
-            lines.append("Word error rate of what was used against the Studio's own transcripts (not ground truth).")
-            lines.append("")
-            for (source, group) in rates.sorted(by: { $0.key < $1.key }) {
-                let parts = group.referenceErrorRate.sorted { $0.key < $1.key }.map { "\($0.key) \(percent($0.value))" }
-                let engines = group.engines.sorted { $0.value > $1.value }.map { "\($0.key) ×\($0.value)" }
-                lines.append("- \(sourceName(source)) (used: \(engines.joined(separator: ", "))): \(parts.joined(separator: ", "))")
-            }
-            lines.append("")
+        let rates = groups { !$0.referenceErrorRate.isEmpty }.map { source, group in
+            let parts = group.referenceErrorRate.sorted { $0.key < $1.key }.map { "\($0.key) \(percent($0.value))" }
+            return "- \(source) (used: \(counted(group.engines))): \(parts.joined(separator: ", "))"
         }
+        section("Engine Disagreement", rates.isEmpty ? [] : [
+            "Word error rate of what was used against the Studio's own transcripts (not ground truth).", "",
+        ] + rates)
 
         if !report.typing.decisions.isEmpty || !report.typing.corrections.isEmpty {
-            lines.append("## Typing")
-            lines.append("")
-            let corrections = report.typing.corrections.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }
-            let decisions = report.typing.decisions.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }
-            lines.append("- Corrections: \(corrections.isEmpty ? "none" : corrections.joined(separator: ", ")); autocorrect undo rate \(percent(report.typing.undoRate)).")
-            lines.append("- Word decisions: \(decisions.isEmpty ? "none" : decisions.joined(separator: ", ")) (\"plain\" is every other word; \"sample\" was a 5% sample in older builds).")
-            lines.append("")
+            func listed(_ counts: [String: Int]) -> String {
+                counts.isEmpty ? "none" : counts.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: ", ")
+            }
+            section("Typing", [
+                "- Corrections: \(listed(report.typing.corrections)); autocorrect undo rate \(percent(report.typing.undoRate)).",
+                "- Word decisions: \(listed(report.typing.decisions)) (\"plain\" is every other word; \"sample\" was a 5% sample in older builds).",
+            ])
         }
 
-        if !report.trend.isEmpty {
-            lines.append("## Trend")
-            lines.append("")
-            lines.append("| Day (UTC) | Keyboard dictations | Keyboard error rate | Warm Session dictations | Warm Session error rate | Mac dictations | Mac probably misheard | Autocorrections | Undone |")
-            lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-            for point in report.trend.suffix(28) {
-                let keyboard = point.sources[TrainingSource.iosKeyboard.rawValue] ?? TrainingReportGroup()
-                let warm = point.sources[TrainingSource.iosWarmSession.rawValue] ?? TrainingReportGroup()
-                let mac = point.sources[TrainingSource.macPushToTalk.rawValue] ?? TrainingReportGroup()
-                lines.append("| \(point.day) | \(keyboard.dictations) | \(percent(keyboard.errorRate)) | \(warm.dictations) | \(percent(warm.errorRate)) | \(mac.dictations) | \(mac.probableMisses) | \(point.typing.corrections["autocorrect", default: 0]) | \(point.typing.corrections["autocorrect_undo", default: 0]) |")
-            }
-            lines.append("")
-        }
+        section("Trend", report.trend.isEmpty ? [] : [
+            "| Day (UTC) | Keyboard dictations | Keyboard error rate | Warm Session dictations | Warm Session error rate | Mac dictations | Mac probably misheard | Autocorrections | Undone |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ] + report.trend.suffix(28).map { point in
+            func group(_ source: TrainingSource) -> TrainingReportGroup { point.sources[source.rawValue] ?? TrainingReportGroup() }
+            let keyboard = group(.iosKeyboard), warm = group(.iosWarmSession), mac = group(.macPushToTalk)
+            return "| \(point.day) | \(keyboard.dictations) | \(percent(keyboard.errorRate)) | \(warm.dictations) | \(percent(warm.errorRate)) | \(mac.dictations) | \(mac.probableMisses) | \(point.typing.corrections["autocorrect", default: 0]) | \(point.typing.corrections["autocorrect_undo", default: 0]) |"
+        })
 
-        if !report.misses.isEmpty {
-            lines.append("## Worst Misses")
-            lines.append("")
-            for miss in report.misses {
-                lines.append("- **\(bucketName(miss.bucket))** · \(sourceName(miss.source)) · \(miss.engine ?? "?")\(miss.cleanupEngine.map { " + \($0)" } ?? "") · \(stamp(miss.ref.capturedAt))")
-                lines.append("  went in “\(miss.produced)”, should have been “\(miss.expected)”\(miss.evidence.map { " (\($0))" } ?? "")")
-                lines.append("  promote: `training-pull.py promote --id \(miss.ref.id)`")
-            }
-            lines.append("")
-        }
+        section("Worst Misses", report.misses.flatMap { miss in [
+            "- **\(bucketName(miss.bucket))** · \(sourceName(miss.source)) · \(miss.engine ?? "?")\(miss.cleanupEngine.map { " + \($0)" } ?? "") · \(stamp(miss.ref.capturedAt))",
+            "  went in “\(miss.produced)”, should have been “\(miss.expected)”\(miss.evidence.map { " (\($0))" } ?? "")",
+            "  promote: `training-pull.py promote --id \(miss.ref.id)`",
+        ] })
 
-        if !report.probableMisses.isEmpty {
-            lines.append("## Probably Misheard (No Edit to Go By)")
-            lines.append("")
-            for miss in report.probableMisses {
-                lines.append("- \(sourceName(miss.source)) · \(miss.engine ?? "?") · \(miss.outcome) · \(stamp(miss.ref.capturedAt))")
-                lines.append("  heard “\(miss.produced)”; the Studio heard “\(miss.expected)” (\(miss.evidence ?? "reference"))")
-            }
-            lines.append("")
-        }
+        section("Probably Misheard (No Edit to Go By)", report.probableMisses.flatMap { miss in [
+            "- \(sourceName(miss.source)) · \(miss.engine ?? "?") · \(miss.outcome) · \(stamp(miss.ref.capturedAt))",
+            "  heard “\(miss.produced)”; the Studio heard “\(miss.expected)” (\(miss.evidence ?? "reference"))",
+        ] })
 
-        lines.append("## Proposals")
-        lines.append("")
-        if report.candidates.isEmpty {
-            lines.append("None yet: proposals need edited dictations or undone autocorrections.")
-        } else {
-            lines.append("Scored against your edits, the dictations you kept as typed (must not change, unless probably misheard), the approved test cases, and the G2 bench's reference sentences (must not change). Nothing is applied.")
-            lines.append("")
-            lines.append("| Proposal | Seen | Fixes | Breaks | By suite |")
-            lines.append("| --- | ---: | ---: | ---: | --- |")
-            for candidate in report.candidates {
-                let suites = candidate.suites.sorted { $0.key < $1.key }
-                    .filter { $0.value.fixes > 0 || $0.value.breaks > 0 }
-                    .map { "\($0.key) +\($0.value.fixes)/−\($0.value.breaks) of \($0.value.cases)" }
-                let warning = candidate.commonWords ? " ⚠ ordinary words" : ""
-                lines.append("| \(candidate.title.replacingOccurrences(of: "|", with: "\\|"))\(warning) | \(candidate.seen) | \(candidate.fixes) | \(candidate.breaks) | \(suites.isEmpty ? "no change" : suites.joined(separator: "; ")) |")
-            }
-        }
-        lines.append("")
+        section("Proposals", report.candidates.isEmpty ? ["None yet: proposals need edited dictations or undone autocorrections."] : [
+            "Scored against your edits, the dictations you kept as typed (must not change, unless probably misheard), the approved test cases, and the G2 bench's reference sentences (must not change). Nothing is applied.",
+            "",
+            "| Proposal | Seen | Fixes | Breaks | By suite |",
+            "| --- | ---: | ---: | ---: | --- |",
+        ] + report.candidates.map { candidate in
+            let suites = candidate.suites.sorted { $0.key < $1.key }
+                .filter { $0.value.fixes > 0 || $0.value.breaks > 0 }
+                .map { "\($0.key) +\($0.value.fixes)/−\($0.value.breaks) of \($0.value.cases)" }
+            let warning = candidate.commonWords ? " ⚠ ordinary words" : ""
+            return "| \(candidate.title.replacingOccurrences(of: "|", with: "\\|"))\(warning) | \(candidate.seen) | \(candidate.fixes) | \(candidate.breaks) | \(suites.isEmpty ? "no change" : suites.joined(separator: "; ")) |"
+        })
         return lines.joined(separator: "\n")
     }
 
-    private static func stamp(_ seconds: Double) -> String {
+    private static func listenedLines(_ listened: [TrainingListenedClip]) -> [String] {
+        guard !listened.isEmpty else { return [] }
+        var pooled: [String: TrainingAudibleScore] = [:]
+        for clip in listened {
+            for (engine, score) in clip.scores {
+                pooled[engine, default: TrainingAudibleScore(errors: 0, words: 0)].errors += score.errors
+                pooled[engine]!.words += score.words
+            }
+        }
+        let order = ["used", "inserted"] + pooled.keys.filter { $0 != "used" && $0 != "inserted" }.sorted()
+        let uncertain = listened.reduce(0) { $0 + $1.uncertainWords }
+        let inaudible = listened.reduce(0) { $0 + $1.inaudibleStretches }
+        let audible = listened.reduce(0) { $0 + $1.audibleWords }
+        return [
+            "An agent listened to these clips before seeing any engine's text, your edits or what you remember. Engines are scored only on the words it heard for certain; uncertain words and inaudible stretches count for nothing.",
+            "",
+            "| Engine | Errors / audible words | Word error rate (audible) |",
+            "| --- | ---: | ---: |",
+        ] + order.compactMap { engine in
+            pooled[engine].map { score in
+                let name = engine == "used" ? "What ran (before cleanup)" : engine == "inserted" ? "What went in (after cleanup)" : engine
+                return "| \(name) | \(score.errors) / \(score.words) | \(percent(score.rate)) |"
+            }
+        } + [
+            "",
+            "Unscorable: \(uncertain) uncertain word\(uncertain == 1 ? "" : "s") and \(inaudible) inaudible stretch\(inaudible == 1 ? "" : "es"), against \(audible) words heard for certain.",
+            "",
+        ] + listened.map { clip in
+            let scores = clip.scores.sorted { $0.key < $1.key }.map { "\($0.key) \(percent($0.value.rate))" }
+            var line = "- \(sourceName(clip.source)) · \(clip.engine ?? "?") · \(stamp(clip.ref.capturedAt)) · \(clip.kinds.isEmpty ? "no trouble heard" : clip.kinds.joined(separator: ", "))"
+            line += " · \(clip.audibleWords) audible words, \(clip.uncertainWords) uncertain, \(clip.inaudibleStretches) inaudible: \(scores.joined(separator: ", "))"
+            if let gap = clip.gapSeconds { line += String(format: " · %.1f s of digital silence inside", gap) }
+            if let cliff = clip.callBandDropDB { line += String(format: " · cliff %.1f dB", cliff) }
+            if let snr = clip.snrDB { line += String(format: " · SNR %.1f dB", snr) }
+            if let requested = clip.voiceProcessingRequested { line += " · voiceProcessing \(requested ? "on" : "off")" }
+            if !clip.defects.isEmpty { line += " · heard: \(clip.defects.joined(separator: "; "))" }
+            if let reason = clip.fallbackReason { line += " · fell back: \(reason)" }
+            return line
+        }
+    }
+
+    private static let stampFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(identifier: "UTC")
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        return formatter.string(from: Date(timeIntervalSince1970: seconds))
+        return formatter
+    }()
+
+    private static func stamp(_ seconds: Double) -> String {
+        stampFormatter.string(from: Date(timeIntervalSince1970: seconds))
     }
 
     private static func percent(_ value: Double?) -> String {
@@ -713,25 +665,34 @@ extension TrainingVault {
         return written
     }
 
+    /// The newest report that may still be read.
+    public func latestReport(now: Date = Date()) -> TrainingReport? {
+        var latest: TrainingReport?
+        // Newest day first, so this stops after that day's daily and weekly reports.
+        for report in readableReports(now: now) {
+            guard let known = latest else { latest = report; continue }
+            guard report.fileStem.suffix(10) == known.fileStem.suffix(10) else { break }
+            if report.generatedAt > known.generatedAt { latest = report }
+        }
+        return latest
+    }
+
     /// Reports that may still be read, newest first: not expired, inside the window, and quoting
     /// only what is still kept (whether or not a sweep has run since).
     public func reports(now: Date = Date()) -> [TrainingReport] {
+        readableReports(now: now).sorted { $0.generatedAt > $1.generatedAt }
+    }
+
+    private func readableReports(now: Date) -> some Sequence<TrainingReport> {
         let folder = root.appendingPathComponent(Self.reportsFolderName, isDirectory: true)
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-        let reports = names.filter { $0.hasSuffix(".json") }.compactMap { name in
-            (try? Data(contentsOf: folder.appendingPathComponent(name))).flatMap { try? JSONDecoder().decode(TrainingReport.self, from: $0) }
-        }
-        guard !reports.isEmpty else { return [] }
-        let settings = settings()
-        let cutoff = TrainingCapture.cutoff(now: now, retentionDays: settings.retentionDays).timeIntervalSince1970
-        let live = liveSourceKeys(now: now)
-        return reports.filter { report in
-            report.schema == TrainingReport.schemaName
-                && report.expiresAt.map { $0 > now.timeIntervalSince1970 } ?? true
-                && report.generatedAt > cutoff
-                && report.generatedAt > (settings.purgeBefore ?? -.infinity)
-                && report.sources.allSatisfy { live.contains(Self.sourceKey($0)) }
-        }.sorted { $0.generatedAt > $1.generatedAt }
+        let decoder = JSONDecoder()
+        let isLive = liveReportCheck(now: now)
+        // `<kind>-<day>.json`: the day in the name is the day it was written.
+        return ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasSuffix(".json") }
+            .sorted { $0.suffix(15) > $1.suffix(15) }.lazy
+            .compactMap { try? Data(contentsOf: folder.appendingPathComponent($0)) }
+            .filter { (try? decoder.decode(ReportManifest.self, from: $0)).map(isLive) ?? false }
+            .compactMap { try? decoder.decode(TrainingReport.self, from: $0) }
     }
 
     /// Every device folder, for a report's Devices section (names and collection times only).
@@ -783,8 +744,7 @@ extension TrainingVault {
         let folder = root.appendingPathComponent(Self.reportsFolderName, isDirectory: true)
         let cutoff = TrainingCapture.cutoff(now: now, retentionDays: settings.retentionDays)
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-        guard !names.isEmpty else { return }
-        let live = liveSourceKeys(now: now)
+        let isLive = liveReportCheck(now: now)
         for name in names where name != Self.trendsFileName {
             let url = folder.appendingPathComponent(name)
             let ext = (name as NSString).pathExtension
@@ -796,13 +756,7 @@ extension TrainingVault {
             let stem = (name as NSString).deletingPathExtension
             let manifest = (try? Data(contentsOf: folder.appendingPathComponent("\(stem).json")))
                 .flatMap { try? JSONDecoder().decode(ReportManifest.self, from: $0) }
-            let keep = manifest.map { manifest in
-                manifest.schema == TrainingReport.schemaName
-                    && manifest.expiresAt.map { $0 > now.timeIntervalSince1970 } ?? true
-                    && manifest.generatedAt > cutoff.timeIntervalSince1970
-                    && manifest.generatedAt > (settings.purgeBefore ?? -.infinity)
-                    && manifest.sources.allSatisfy { live.contains(Self.sourceKey($0)) }
-            } ?? false
+            let keep = manifest.map(isLive) ?? false
             if !keep { try? FileManager.default.removeItem(at: url) }
         }
     }
@@ -814,24 +768,38 @@ extension TrainingVault {
         var sources: [TrainingSourceRef]
     }
 
-    static func sourceKey(_ ref: TrainingSourceRef) -> String {
-        "\(ref.kind.rawValue)/\(ref.deviceID)/\(ref.id)"
+    /// Whether a report may still be read: not expired, inside the window, quoting only what is kept.
+    private func liveReportCheck(now: Date) -> (ReportManifest) -> Bool {
+        let settings = settings(), sources = LiveSources(vault: self, now: now)
+        let floor = max(TrainingCapture.cutoff(now: now, retentionDays: settings.retentionDays).timeIntervalSince1970, settings.purgeBefore ?? -.infinity)
+        return { report in
+            report.schema == TrainingReport.schemaName && report.generatedAt > floor
+                && report.expiresAt.map { $0 > now.timeIntervalSince1970 } ?? true
+                && report.sources.allSatisfy(sources.contains)
+        }
     }
 
-    private func liveSourceKeys(now: Date) -> Set<String> {
-        var keys = Set(liveDictations(now: now).map {
-            Self.sourceKey(TrainingSourceRef(kind: .dictation, deviceID: $0.deviceID, id: $0.item.record.id, capturedAt: $0.item.record.capturedAt))
-        })
-        for item in liveTyping(now: now) {
-            keys.insert(Self.sourceKey(TrainingSourceRef(kind: .typing, deviceID: item.deviceID, id: item.record.id, capturedAt: item.record.capturedAt)))
+    /// Whether what a report quotes is still kept, reading only the days its sources were captured in.
+    private final class LiveSources {
+        private let vault: TrainingVault, settings: TrainingVaultSettings, now: Date
+        private var days: [String: Set<String>] = [:]
+
+        init(vault: TrainingVault, now: Date) {
+            (self.vault, self.settings, self.now) = (vault, vault.settings(), now)
         }
-        return keys
+
+        func contains(_ ref: TrainingSourceRef) -> Bool {
+            let day = "\(ref.kind.rawValue)/\(ref.deviceID)/\(TrainingCapture.dayFolderName(for: Date(timeIntervalSince1970: ref.capturedAt)))"
+            if days[day] == nil {
+                days[day] = !TrainingCapture.isValidID(ref.deviceID) ? [] : vault.store(deviceID: ref.deviceID)
+                    .liveIDs(ref.kind, day: ref.capturedAt, now: now, retentionDays: settings.retentionDays, purgeBefore: settings.purgeBefore)
+            }
+            return days[day]!.contains(ref.id)
+        }
     }
 
     private func sourcesLive(_ sources: [TrainingSourceRef], now: Date) -> Bool {
-        guard !sources.isEmpty else { return true }
-        let live = liveSourceKeys(now: now)
-        return sources.allSatisfy { live.contains(Self.sourceKey($0)) }
+        sources.allSatisfy(LiveSources(vault: self, now: now).contains)
     }
 }
 #endif

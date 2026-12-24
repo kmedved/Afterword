@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 import UniformTypeIdentifiers
 
 /// What the strip offers from the clipboard. Deciding to offer reads only what is there
@@ -66,13 +65,8 @@ enum KeyboardInputModes {
         var className: String
     }
 
-    @MainActor
-    static func hasAppleKeyboard(_ modes: [UITextInputMode] = UITextInputMode.activeInputModes) -> Bool {
-        hasAppleKeyboard(modes.map { Mode(primaryLanguage: $0.primaryLanguage, className: NSStringFromClass(type(of: $0))) })
-    }
-
     /// Apple's own keyboard for a language: not Emoji or dictation, and not an extension.
-    static func hasAppleKeyboard(_ modes: [Mode]) -> Bool {
+    private static func hasAppleKeyboard(_ modes: [Mode]) -> Bool {
         modes.contains { mode in
             !["emoji", "dictation"].contains(mode.primaryLanguage) && !mode.className.contains("Extension")
         }
@@ -113,11 +107,6 @@ struct KeyboardClipboardTracker {
     /// How many pastes that asked point to the setting; one refused always does.
     static let allowPasteHintLimit = 3
 
-    /// The strip's pointer to the setting that stops Allow Paste.
-    static var allowPasteHint: String {
-        String(localized: "Settings › Apps › Afterword › Paste from Other Apps › Allow")
-    }
-
     /// The two-line tappable strip notice after iOS asks Allow Paste or refuses a read:
     /// names the exact row in Settings and offers a button that jumps straight there.
     static var allowPasteNotice: KeyboardStripNotice {
@@ -136,9 +125,7 @@ struct KeyboardClipboardTracker {
         static let seenChange = "keyboard.clipboard.seenChange"
         static let seenAt = "keyboard.clipboard.seenAt"
         static let usedChange = "keyboard.clipboard.usedChange"
-        static let ownedChange = "keyboard.clipboard.ownedChange"
         static let allowPasteHints = "keyboard.clipboard.allowPasteHints"
-        static let allowPastePrompted = "keyboard.clipboard.allowPastePrompted"
     }
 
     private let defaults: UserDefaults?
@@ -255,56 +242,23 @@ struct KeyboardClipboardTracker {
         return nil
     }
 
-    /// Whether the keyboard has seen iOS prompt or refuse a cross-app paste and has not yet
-    /// seen a fast cross-app paste since (or been dismissed in Afterword). Because iOS creates the
-    /// Paste from Other Apps row only after a cross-app read, true also means the row exists.
-    var needsAllowPasteSetting: Bool {
-        defaults?.bool(forKey: Key.allowPastePrompted) ?? false
-    }
-
     /// After the chip's read: whether to show the strip's Settings notice. A refused read
     /// (Don't Allow, or Deny) always shows it, since the chip did nothing; one that waited
     /// `askedReadDuration` for Allow Paste shows it the first `allowPasteHintLimit` times,
-    /// then leaves the strip alone while keeping `needsAllowPasteSetting` true for Afterword.
+    /// then leaves the strip alone.
     func shouldPointToAllowPaste(readDuration: TimeInterval, refused: Bool) -> Bool {
-        if refused {
-            defaults?.set(true, forKey: Key.allowPastePrompted)
-            return true
-        }
+        if refused { return true }
         guard readDuration >= Self.askedReadDuration else { return false }
-        defaults?.set(true, forKey: Key.allowPastePrompted)
         let shown = defaults?.integer(forKey: Key.allowPasteHints) ?? 0
         guard shown < Self.allowPasteHintLimit else { return false }
         defaults?.set(shown + 1, forKey: Key.allowPasteHints)
         return true
     }
 
-    /// Records a copy written by Afterword itself (keyboard Copy/Cut or the app's transcript copy)
-    /// so a later fast paste of our own text does not clear `needsAllowPasteSetting`.
-    func markOwnedCopy(pasteboard: UIPasteboard = .general) {
-        defaults?.set(pasteboard.changeCount, forKey: Key.ownedChange)
-    }
-
-    /// True when `changeCount` matches a copy written by Afterword itself.
-    func isOwnedCopy(changeCount: Int) -> Bool {
-        guard let owned = defaults?.object(forKey: Key.ownedChange) as? Int else { return false }
-        return owned == changeCount
-    }
-
-    /// A paste that returned immediately without prompting: if the clipboard came from another
-    /// app, Paste from Other Apps is Allow, so clear the app-side banner and reset the counter.
-    func recordSilentPaste(pasteboard: UIPasteboard = .general) {
-        guard let defaults else { return }
-        if let owned = defaults.object(forKey: Key.ownedChange) as? Int, owned == pasteboard.changeCount {
-            return
-        }
-        defaults.set(false, forKey: Key.allowPastePrompted)
-        defaults.set(0, forKey: Key.allowPasteHints)
-    }
-
-    /// Dismisses the app-side banner until iOS prompts again.
-    func dismissAllowPasteSetting() {
-        defaults?.set(false, forKey: Key.allowPastePrompted)
+    /// A paste that returned immediately without prompting: Paste from Other Apps is Allow, so
+    /// the notice's counter starts over.
+    func recordSilentPaste() {
+        defaults?.set(0, forKey: Key.allowPasteHints)
     }
 
     func markPasted(pasteboard: UIPasteboard = .general) {
@@ -332,4 +286,3 @@ struct KeyboardClipboardTracker {
         return now.timeIntervalSince1970 - defaults.double(forKey: Key.seenAt) < Self.freshness
     }
 }
-

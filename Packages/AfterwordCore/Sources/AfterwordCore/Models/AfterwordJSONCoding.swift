@@ -61,3 +61,33 @@ public enum AfterwordJSONCoding {
         return String(base.dropLast()) + String(format: ".%03dZ", Int(fraction))
     }
 }
+
+/// A stored value that decodes as empty (`[]`, `[:]`, `false`, `0`) when an older build's file doesn't have it.
+@propertyWrapper
+public struct OrEmpty<Value: Codable & EmptyByDefault>: Codable {
+    public var wrappedValue: Value
+
+    public init(wrappedValue: Value = Value()) { self.wrappedValue = wrappedValue }
+    public init(from decoder: Decoder) throws { wrappedValue = try Value(from: decoder) }
+    public func encode(to encoder: Encoder) throws { try wrappedValue.encode(to: encoder) }
+}
+
+extension OrEmpty: Sendable where Value: Sendable {}
+
+public protocol EmptyByDefault { init() }
+extension Set: EmptyByDefault {}
+extension Dictionary: EmptyByDefault {}
+extension Bool: EmptyByDefault {}
+extension Int: EmptyByDefault {}
+
+extension KeyedDecodingContainer {
+    /// Reads a saved setting into `value`, which keeps what it has (its default) when the key is missing or holds
+    /// something this build can't read. So neither an older file nor a newer one loses the other settings.
+    func read<Value: Decodable>(_ key: Key, into value: inout Value) {
+        if let saved = try? decodeIfPresent(Value.self, forKey: key) { value = saved }
+    }
+
+    public func decode<Value>(_: OrEmpty<Value>.Type, forKey key: Key) throws -> OrEmpty<Value> {
+        try decodeIfPresent(OrEmpty<Value>.self, forKey: key) ?? OrEmpty()
+    }
+}

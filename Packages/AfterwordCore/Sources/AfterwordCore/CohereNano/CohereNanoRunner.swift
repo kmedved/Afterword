@@ -107,11 +107,8 @@ public final class CohereNanoRunner: @unchecked Sendable {
     /// recording of any length holds about one window of audio (2.5 MB) and memory stays flat
     /// across a multi-minute dictation. Silent windows give nothing, a silent recording "".
     public func transcribe(audioURL: URL, languageTokenID: Int32 = englishTokenID, verbatim: Bool = false) throws -> String {
-        let reader = try CohereNanoFrontend.AudioReader(url: audioURL)
         var parts: [String] = []
-        try CohereNanoFrontend.forEachChunk(read: { window in
-            try autoreleasepool { try reader.readBlock(into: &window) }
-        }) { chunk in
+        try CohereNanoFrontend.forEachChunk(of: audioURL) { chunk in
             try Task.checkCancellation()
             guard !CohereNanoFrontend.isSilent(chunk) else { return }
             let text = try autoreleasepool {

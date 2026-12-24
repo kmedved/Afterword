@@ -25,14 +25,6 @@ final class KeyboardTests: XCTestCase {
         runDictation(requireInKeyboard: true, sequence: ["silence"])
     }
 
-    @MainActor
-    func testLivePreviewInKeyboard() {
-        guard prepareAutomatic() else { return }
-        guard setLivePreview(enabled: true) else { return }
-        defer { _ = setLivePreview(enabled: false) }
-        runDictation(requireInKeyboard: true, sequence: ["quick-message"])
-    }
-
     /// Fast Local in the keyboard: picks the tier (the app downloads the model on the phone),
     /// then warm-up clips (Cohere Nano, the typing model and the cleanup model load) and the
     /// self-correction clip, graded against the cleaned sentence. Restores the tier after.
@@ -55,30 +47,6 @@ final class KeyboardTests: XCTestCase {
         }
         // Four warm-ups: Cohere Nano compiles after an install (about 27 s), and Fast Local loads
         // only after a dictation Nano transcribed, never while the microphone opens.
-        runDictation(requireInKeyboard: true, sequence: [
-            "quick-message", "quick-message", "quick-message", "quick-message", "fast-local-correction",
-        ])
-    }
-
-    /// Fast Local + Live Word Preview concurrently in the keyboard: proves both features coexist
-    /// with Cohere Nano and TypingLM inside the 177 MB extension limit without Jetsam.
-    @MainActor
-    func testFastLocalWithLivePreviewInKeyboard() {
-        guard prepareAutomatic() else { return }
-        guard setLivePreview(enabled: true) else { return }
-        defer { _ = setLivePreview(enabled: false) }
-        let fastLocal = "Fast Local (On-Device · ~3 ms)"
-        guard let found = setCleanupTier(fastLocal) else { return }
-        let previous = found == fastLocal ? "Rules Only (Fastest)" : found
-        defer { _ = setCleanupTier(previous) }
-        let settings = XCUIApplication(bundleIdentifier: "com.kmedved.afterword")
-        let ready = settings.descendants(matching: .any).matching(NSPredicate(
-            format: "label CONTAINS 'Ready (On-Device)'"
-        )).firstMatch
-        guard ready.waitForExistence(timeout: 240) else {
-            XCTFail("The Fast Local model did not become ready in the app.")
-            return
-        }
         runDictation(requireInKeyboard: true, sequence: [
             "quick-message", "quick-message", "quick-message", "quick-message", "fast-local-correction",
         ])
@@ -267,13 +235,6 @@ final class KeyboardTests: XCTestCase {
             }
         }
         return true
-    }
-
-    @MainActor
-    /// Live preview is automatic since CBT-86 (on whenever the keyboard has the memory): there is
-    /// no switch to set, so the tests that asked for it run as they are.
-    private func setLivePreview(enabled: Bool) -> Bool {
-        true
     }
 
     @MainActor
@@ -512,19 +473,15 @@ final class KeyboardTests: XCTestCase {
     }
 
     private func wordEditDistance(_ reference: [String], _ hypothesis: [String]) -> Int {
-        if reference.isEmpty { return hypothesis.count }
-        if hypothesis.isEmpty { return reference.count }
-        var prev = Array(0...hypothesis.count)
-        var curr = [Int](repeating: 0, count: hypothesis.count + 1)
-        for i in 1...reference.count {
-            curr[0] = i
-            for j in 1...hypothesis.count {
-                let cost = reference[i - 1] == hypothesis[j - 1] ? 0 : 1
-                curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+        var previous = Array(0...hypothesis.count)
+        for (i, word) in reference.enumerated() {
+            var current = [i + 1]
+            for (j, other) in hypothesis.enumerated() {
+                current.append(min(previous[j + 1] + 1, current[j] + 1, previous[j] + (word == other ? 0 : 1)))
             }
-            swap(&prev, &curr)
+            previous = current
         }
-        return prev[hypothesis.count]
+        return previous[hypothesis.count]
     }
 
     @MainActor

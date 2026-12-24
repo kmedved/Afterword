@@ -1,3 +1,4 @@
+import AVFoundation
 import AfterwordCore
 import Foundation
 import UIKit
@@ -9,7 +10,7 @@ import XCTest
 @MainActor
 final class AfterwordTypingFixesTests: XCTestCase {
     private func makeEngine(width: CGFloat = 402) throws -> (AutocorrectEngine, TypingDecoderModel, TypingDecoder.Keys) {
-        let model = try XCTUnwrap(TypingDecoderModel.bundled("en"))
+        let model = try XCTUnwrap(TypingDecoderModel.bundled)
         let keys = try XCTUnwrap(TypingDecoder.Keys(layout: KeyboardLayout(width: width)))
         let ac = AutocorrectEngine(checker: SystemTextChecker(), learnedWords: LearnedWordsStore(defaults: nil))
         ac.decoder = TypingDecoder(model: model)
@@ -126,20 +127,15 @@ final class AfterwordTypingFixesTests: XCTestCase {
         }
     }
 
-    func testNaturalAdjacentPairSplitRecallAcrossPolicyCorpus() throws {
-        struct Item: Decodable { let expected: String }
-        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("TypingPolicySuites", isDirectory: true)
-        let model = try XCTUnwrap(TypingDecoderModel.bundled("en"))
+    func testNaturalAdjacentPairSplitRecallAcrossPolicyCorpus() async throws {
+        let model = try XCTUnwrap(TypingDecoderModel.bundled)
         let keys = try XCTUnwrap(TypingDecoder.Keys(layout: KeyboardLayout(width: 402)))
         let checker = SystemTextChecker()
 
         var pairs: [(prev: String?, left: String, right: String)] = []
         var seen = Set<String>()
         for suite in ["false-correction-traps-en", "missed-space-en", "contested-context-en"] {
-            let text = try String(contentsOf: folder.appendingPathComponent(suite + ".jsonl"), encoding: .utf8)
-            for line in text.split(separator: "\n") {
-                let item = try JSONDecoder().decode(Item.self, from: Data(line.utf8))
+            for item in try TypingPolicyItem.suite(suite) {
                 let words = item.expected.split(separator: " ").map(String.init)
                 for i in 0..<(words.count - 1) {
                     let a = words[i].lowercased()
@@ -159,18 +155,26 @@ final class AfterwordTypingFixesTests: XCTestCase {
             }
         }
         let decoder = TypingDecoder(model: model)
+        // Side by side: one after another the 3,401 decisions take 13 s in a debug build.
         var autoSplit = 0
         var stripOffered = 0
-        for p in pairs {
-            let joined = p.left + p.right
-            let want = p.left + " " + p.right
-            let taps = joined.compactMap { keys.centres[$0] }
-            guard taps.count == joined.count,
-                  let decision = decoder.decide(taps: taps, typed: joined, previous: p.prev, literalIsValid: false, keys: keys) else {
-                continue
+        await withTaskGroup(of: (auto: Bool, offered: Bool).self) { group in
+            for p in pairs {
+                group.addTask {
+                    let joined = p.left + p.right
+                    let want = p.left + " " + p.right
+                    let taps = joined.compactMap { keys.centres[$0] }
+                    guard taps.count == joined.count,
+                          let decision = decoder.decide(taps: taps, typed: joined, previous: p.prev, literalIsValid: false, keys: keys) else {
+                        return (false, false)
+                    }
+                    return (decision.replacement?.lowercased() == want, decision.readings.contains { $0.text.lowercased() == want })
+                }
             }
-            if decision.replacement?.lowercased() == want { autoSplit += 1 }
-            if decision.readings.contains(where: { $0.text.lowercased() == want }) { stripOffered += 1 }
+            for await pair in group {
+                if pair.auto { autoSplit += 1 }
+                if pair.offered { stripOffered += 1 }
+            }
         }
         let autoPct = 100.0 * Double(autoSplit) / Double(max(1, pairs.count))
         let stripPct = 100.0 * Double(stripOffered) / Double(max(1, pairs.count))
@@ -183,7 +187,7 @@ final class AfterwordTypingFixesTests: XCTestCase {
     // MARK: - Duo Unfolded Metrics (#3764), Split Spacebar Gap Hit Frame, & Lift-Time Slide-to-Space
 
     func testDuoUnfoldedMetricsMatchHexPR3764() {
-        let tall = KeyboardLayout(width: 669, orientation: .portrait, posture: .unfoldedTall, joinsUnfoldedKeyboard: true)
+        let tall = KeyboardLayout(width: 669, orientation: .portrait, posture: .unfoldedTall)
         XCTAssertEqual(tall.metrics.keyHeight, 49.6, accuracy: 0.01)
         XCTAssertEqual(tall.metrics.rowGap, 14.1, accuracy: 0.01)
         XCTAssertEqual(tall.metrics.gap, 9.0, accuracy: 0.01)
@@ -210,50 +214,22 @@ final class AfterwordTypingFixesTests: XCTestCase {
     }
 
     func testFastRowTwoSlideToSpaceWithoutIntermediateMoveCommitsSpace() throws {
-        let buffer = KeyboardTextBuffer()
-        let dictation = KeyboardDictationModel()
-        dictation.hasFullAccess = true
-        let host = AfterwordKeyboardHost(buffer: buffer, model: dictation)
-        host.prepareForField()
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: max(host.preferredHeight, 260)))
-        host.view.frame = window.bounds
-        window.addSubview(host.view)
-        window.makeKeyAndVisible()
-        host.keyboardDidAppear()
-        host.view.layoutIfNeeded()
-        defer { window.isHidden = true }
-
-        let engine = host.keyboard.engine
-        engine.autoCapitalizes = false
-        let plane = host.keyboard.plane
-        let bFrame = try XCTUnwrap(engine.layout.key(.character("b"))?.frame)
-        let spaceFrame = try XCTUnwrap(engine.layout.key(.space)?.frame)
-
+        let keyboard = MountedKeyboard()
+        defer { keyboard.close() }
         // Type "hi" first so a space is unmistakable.
-        for (idx, ch) in ["h", "i"].enumerated() {
-            let f = try XCTUnwrap(engine.layout.key(.character(ch))?.frame)
-            let pt = CGPoint(x: f.midX, y: f.midY)
-            plane.began(id: idx + 1, sample: KeyTouchSample(point: pt, timestamp: Double(idx) * 0.05))
-            plane.ended(id: idx + 1, sample: KeyTouchSample(point: pt, timestamp: Double(idx) * 0.05 + 0.02))
-        }
+        try keyboard.type("hi")
         // Fast thumb gesture: touches down on bottom-row 'b', lifts inside Space with ZERO moved events.
-        let down = CGPoint(x: bFrame.midX, y: bFrame.maxY - 2)
-        let up = CGPoint(x: bFrame.midX, y: spaceFrame.midY)
-        plane.began(id: 99, sample: KeyTouchSample(point: down, timestamp: 0.20))
-        plane.ended(id: 99, sample: KeyTouchSample(point: up, timestamp: 0.24))
+        let b = try keyboard.frame(of: .character("b"))
+        keyboard.tap(at: CGPoint(x: b.midX, y: b.maxY - 2), lift: CGPoint(x: b.midX, y: try keyboard.frame(of: .space).midY))
 
-        XCTAssertEqual(buffer.text, "hi ", "Fast b->Space lift without touchesMoved must commit Space, not 'b'")
+        XCTAssertEqual(keyboard.text, "hi ", "Fast b->Space lift without touchesMoved must commit Space, not 'b'")
     }
 
     // MARK: - Opt-In Local Diagnostic Capture & Runtime Model Telemetry
 
     func testDiagnosticCapturePrivacyFirewallExpiryAndWAVRing() throws {
-        let scratch = FileManager.default.temporaryDirectory
-            .appendingPathComponent("diag-capture-test-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: scratch) }
-        let suite = "AfterwordDiagTest-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let scratch = try temporaryFolder()
+        let defaults = try temporaryDefaults()
 
         let capture = KeyboardDiagnosticCapture(rootDirectory: scratch, defaults: defaults)
         // 1. Off by default
@@ -261,29 +237,17 @@ final class AfterwordTypingFixesTests: XCTestCase {
         XCTAssertFalse(capture.savesAudio)
 
         // 2. Privacy firewall blocks sensitive and literal fields, allows normal text
-        let plainTarget = MockDiagnosticTarget(isSecureTextEntry: false, keyboardType: .default, textContentType: nil)
-        XCTAssertTrue(KeyboardDiagnosticCapture.allowsTypingCapture(field: .text, target: plainTarget))
-
-        let secureTarget = MockDiagnosticTarget(isSecureTextEntry: true, keyboardType: .default, textContentType: nil)
-        XCTAssertFalse(KeyboardDiagnosticCapture.allowsTypingCapture(field: .text, target: secureTarget))
-
-        let passwordTarget = MockDiagnosticTarget(isSecureTextEntry: false, keyboardType: .default, textContentType: .password)
-        XCTAssertFalse(KeyboardDiagnosticCapture.allowsTypingCapture(field: .text, target: passwordTarget))
-
-        let otpTarget = MockDiagnosticTarget(isSecureTextEntry: false, keyboardType: .default, textContentType: .oneTimeCode)
-        XCTAssertFalse(KeyboardDiagnosticCapture.allowsTypingCapture(field: .text, target: otpTarget))
-
-        let cardTarget = MockDiagnosticTarget(isSecureTextEntry: false, keyboardType: .default, textContentType: .creditCardNumber)
-        XCTAssertFalse(KeyboardDiagnosticCapture.allowsTypingCapture(field: .text, target: cardTarget))
-
-        let addressTarget = MockDiagnosticTarget(isSecureTextEntry: false, keyboardType: .default, textContentType: .fullStreetAddress)
-        XCTAssertFalse(KeyboardDiagnosticCapture.allowsTypingCapture(field: .text, target: addressTarget))
-
-        let emailTarget = MockDiagnosticTarget(isSecureTextEntry: false, keyboardType: .emailAddress, textContentType: .emailAddress)
-        XCTAssertFalse(KeyboardDiagnosticCapture.allowsTypingCapture(field: .email, target: emailTarget))
-
-        let urlTarget = MockDiagnosticTarget(isSecureTextEntry: false, keyboardType: .URL, textContentType: .URL)
-        XCTAssertFalse(KeyboardDiagnosticCapture.allowsTypingCapture(field: .url, target: urlTarget))
+        func allows(_ field: KeyboardFieldKind, _ target: TestField) -> Bool {
+            KeyboardDiagnosticCapture.allowsTypingCapture(field: field, target: target)
+        }
+        XCTAssertTrue(allows(.text, TestField()))
+        XCTAssertFalse(allows(.text, TestField(secure: true)))
+        XCTAssertFalse(allows(.text, TestField(contentType: .password)))
+        XCTAssertFalse(allows(.text, TestField(contentType: .oneTimeCode)))
+        XCTAssertFalse(allows(.text, TestField(contentType: .creditCardNumber)))
+        XCTAssertFalse(allows(.text, TestField(contentType: .fullStreetAddress)))
+        XCTAssertFalse(allows(.email, TestField(contentType: .emailAddress, keyboardType: .emailAddress)))
+        XCTAssertFalse(allows(.url, TestField(contentType: .URL, keyboardType: .URL)))
 
         // 3. Opt-in writes JSONL & retains WAV (skipping literal/sensitive fields)
         capture.setEnabled(true)
@@ -320,6 +284,7 @@ final class AfterwordTypingFixesTests: XCTestCase {
         XCTAssertGreaterThan(summary.typingBytes, 0)
         XCTAssertGreaterThan(summary.dictationBytes, 0)
         XCTAssertEqual(summary.audioFileCount, 1)
+        let export = try XCTUnwrap(capture.exportZipURL())
 
         // 4. 7-day auto-expiry turns capture off automatically
         capture.setEnabled(true, now: Date().addingTimeInterval(-(KeyboardDiagnosticCapture.defaultDuration + 60)))
@@ -330,12 +295,11 @@ final class AfterwordTypingFixesTests: XCTestCase {
         let cleared = capture.summary()
         XCTAssertEqual(cleared.totalBytes, 0)
         XCTAssertEqual(cleared.audioFileCount, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: export.path))
     }
 
     func testTypingModelRuntimeTelemetryRoundTripAndStatusLine() throws {
-        let scratch = FileManager.default.temporaryDirectory
-            .appendingPathComponent("typing-telemetry-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: scratch) }
+        let scratch = try temporaryFolder()
 
         TypingModelRuntimeTelemetry.record(state: "loaded", footprintMB: 31, root: scratch)
         let readBack = try XCTUnwrap(TypingModelRuntimeTelemetry.read(root: scratch))
@@ -350,37 +314,34 @@ final class AfterwordTypingFixesTests: XCTestCase {
             SmartContextAutocorrectSection.line(eligible: true, state: .idle, installed: true, downloadBytes: 70_000_000, runtime: nil),
             "Ready · Open keyboard to load"
         )
+        // Why it isn't loaded, as the keyboard writes it.
+        let interrupted = TypingModelRuntimeSnapshot(state: KeyboardNeuralLM.Status.unavailable(.loadInterrupted).logName)
+        XCTAssertTrue(interrupted.displayDetail.contains("off and on"))
+    }
+
+    func testLevelsCoverAWholeLongClip() throws {
+        let url = try temporaryFolder().appendingPathComponent("levels.wav")
+        // 45 s at 48 kHz: 10 s of near silence, then a tone, loudest in the last second.
+        let samples: [Float] = (0..<45 * 48_000).map { i in
+            let loudness: Float = i < 10 * 48_000 ? 0.001 : (i < 44 * 48_000 ? 0.1 : 0.5)
+            return loudness * sin(Float(i % 48_000) * 0.05)
+        }
+        do {
+            let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)))
+            buffer.frameLength = buffer.frameCapacity
+            buffer.floatChannelData?[0].update(from: samples, count: samples.count)
+            try AVAudioFile(forWriting: url, settings: format.settings).write(from: buffer)
+        }
+        let levels = try XCTUnwrap(DictationAudioLevels.measure(audioURL: url))
+        let whole = try XCTUnwrap(DictationAudioLevels.measure(samples: samples, sampleRate: 48_000))
+        XCTAssertEqual(levels.peakDBFS, -6.02, accuracy: 0.05)
+        XCTAssertEqual(levels.rmsDBFS, whole.rmsDBFS, accuracy: 0.05)
+        XCTAssertEqual(levels.activeP90DBFS, whole.activeP90DBFS, accuracy: 0.05)
+        XCTAssertEqual(levels.noiseFloorDBFS, -63, accuracy: 0.5)
     }
 
     func testOutOfBoxKeyboardLivePreviewAndStyleDefaults() {
         XCTAssertEqual(KeyboardDictationModel().style, .clean)
-        XCTAssertTrue(KeyboardLivePreviewSetting.defaultValue(physicalMemory: 8_000_000_000))
-        XCTAssertFalse(KeyboardLivePreviewSetting.defaultValue(physicalMemory: 6_000_000_000))
     }
-}
-
-@MainActor
-private final class MockDiagnosticTarget: KeyboardTextTarget {
-    var documentContextBeforeInput: String?
-    var documentContextAfterInput: String?
-    var selectedText: String?
-    var hasText: Bool = false
-    var documentIdentifier: UUID? = UUID()
-    var keyboardType: UIKeyboardType?
-    var textContentType: UITextContentType?
-    var isSecureTextEntry: Bool?
-    var autocorrectionType: UITextAutocorrectionType?
-    var autocapitalizationType: UITextAutocapitalizationType?
-    var returnKeyType: UIReturnKeyType?
-    var keyboardAppearance: UIKeyboardAppearance?
-
-    init(isSecureTextEntry: Bool?, keyboardType: UIKeyboardType?, textContentType: UITextContentType?) {
-        self.isSecureTextEntry = isSecureTextEntry
-        self.keyboardType = keyboardType
-        self.textContentType = textContentType
-    }
-
-    func insertText(_ text: String) {}
-    func deleteBackward() {}
-    func adjustTextPosition(byCharacterOffset offset: Int) {}
 }

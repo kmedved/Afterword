@@ -69,8 +69,8 @@ public enum WhisperUtteranceDecoder {
             return windows
         }
 
-        public mutating func takeTail() -> [Float]? {
-            defer { pending = [] }
+        /// The incomplete window so far, overlap included; nil when it holds nothing new.
+        public var openWindow: [Float]? {
             // If the last sample ended a full window, the remaining overlap is already decoded.
             let alreadyDecoded = totalSamples >= configuration.maxWindowSamples ? configuration.overlapSamples : 0
             return pending.count > alreadyDecoded ? pending : nil

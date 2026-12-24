@@ -1,77 +1,28 @@
-import Foundation
-#if canImport(Accelerate)
+#if os(macOS)
 import Accelerate
-#endif
+import Foundation
 
 // MARK: - Mel Filterbank & Window
 
 /// Pure-Swift Slaney mel filterbank and Hann window matching HuggingFace's
 /// `CohereAsrFeatureExtractor` (`norm="slaney"`, `mel_scale="slaney"`, `periodic=False`).
 public enum CohereMelFilterbank {
-    /// Generates the `[numMels, nFFT/2 + 1]` row-major FP32 Slaney mel filterbank.
-    public static func slaney(
-        sampleRate: Int = 16_000,
-        nFFT: Int = 512,
-        numMels: Int = 128,
-        minFrequency: Double = 0.0,
-        maxFrequency: Double? = nil
-    ) -> [Float] {
-        let numBins = nFFT / 2 + 1
-        let maxFreq = maxFrequency ?? Double(sampleRate) / 2.0
+    /// Generates the `[numMels, nFFT/2 + 1]` row-major FP32 Slaney mel filterbank for 0 Hz to half the sample rate.
+    public static func slaney(sampleRate: Int = 16_000, nFFT: Int = 512, numMels: Int = 128) -> [Float] {
+        // Slaney's scale: linear to 1 kHz (mel 15), logarithmic above.
+        func hzToMel(_ hz: Double) -> Double { hz >= 1000 ? 15 + log(hz / 1000) * (27 / log(6.4)) : 3 * hz / 200 }
+        func melToHz(_ mel: Double) -> Double { mel >= 15 ? 1000 * exp((log(6.4) / 27) * (mel - 15)) : 200 * mel / 3 }
 
-        func hzToMel(_ freq: Double) -> Double {
-            let minLogHz = 1000.0
-            let minLogMel = 15.0
-            let logStep = 27.0 / log(6.4)
-            if freq >= minLogHz {
-                return minLogMel + log(freq / minLogHz) * logStep
-            }
-            return 3.0 * freq / 200.0
+        let nyquist = Double(sampleRate) / 2
+        let melMax = hzToMel(nyquist)
+        // Filter m rises from edge m to m + 1 and falls to m + 2.
+        let edges = (0..<(numMels + 2)).map { melToHz(melMax * (Double($0) / Double(numMels + 1))) }
+        let bins = (0...(nFFT / 2)).map { nyquist * Double($0) / Double(nFFT / 2) }
+        return (0..<numMels).flatMap { m -> [Float] in
+            let (left, center, right) = (edges[m], edges[m + 1], edges[m + 2])
+            let area = Float(2 / (right - left))
+            return bins.map { Float(max(0, min(($0 - left) / (center - left), (right - $0) / (right - center)))) * area }
         }
-
-        func melToHz(_ mel: Double) -> Double {
-            let minLogHz = 1000.0
-            let minLogMel = 15.0
-            let logStep = log(6.4) / 27.0
-            if mel >= minLogMel {
-                return minLogHz * exp(logStep * (mel - minLogMel))
-            }
-            return 200.0 * mel / 3.0
-        }
-
-        let melMin = hzToMel(minFrequency)
-        let melMax = hzToMel(maxFreq)
-        let filterCount = numMels + 2
-        var filterFreqs = [Double](repeating: 0, count: filterCount)
-        for i in 0..<filterCount {
-            let t = Double(i) / Double(filterCount - 1)
-            filterFreqs[i] = melToHz(melMin + (melMax - melMin) * t)
-        }
-
-        var fftFreqs = [Double](repeating: 0, count: numBins)
-        let nyquist = Double(sampleRate / 2)
-        for b in 0..<numBins {
-            fftFreqs[b] = nyquist * Double(b) / Double(numBins - 1)
-        }
-
-        // Row-major [numMels, numBins], matching `mel_filter_bank(...).T`.
-        var out = [Float](repeating: 0, count: numMels * numBins)
-        for m in 0..<numMels {
-            let fLeft = filterFreqs[m]
-            let fCenter = filterFreqs[m + 1]
-            let fRight = filterFreqs[m + 2]
-            let downDenom = fCenter - fLeft
-            let upDenom = fRight - fCenter
-            let enorm = Float(2.0 / (fRight - fLeft))
-            for b in 0..<numBins {
-                let f = fftFreqs[b]
-                let lower = downDenom > 0 ? (f - fLeft) / downDenom : 0
-                let upper = upDenom > 0 ? (fRight - f) / upDenom : 0
-                let tri = Float(max(0.0, min(lower, upper)))
-                out[m * numBins + b] = tri * enorm
-            }
-        }
-        return out
     }
 
     /// Generates a symmetric (`periodic=False`) Hann window matching `torch.hann_window(length, periodic=False)`.
@@ -125,13 +76,7 @@ public final class SafetensorsFile: @unchecked Sendable {
     public init(url: URL) throws {
         let mapped = try Data(contentsOf: url, options: .mappedIfSafe)
         guard mapped.count >= 8 else { throw SafetensorsError.truncatedHeader }
-        let headerLen = mapped.withUnsafeBytes { raw -> UInt64 in
-            var v: UInt64 = 0
-            withUnsafeMutableBytes(of: &v) { dst in
-                dst.copyMemory(from: UnsafeRawBufferPointer(start: raw.baseAddress, count: 8))
-            }
-            return UInt64(littleEndian: v)
-        }
+        let headerLen = UInt64(littleEndian: mapped.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) })
         guard headerLen <= Self.maxHeaderBytes else { throw SafetensorsError.headerTooLarge(headerLen) }
         guard headerLen <= UInt64(mapped.count - 8) else { throw SafetensorsError.truncatedHeader }
         let headerEnd = 8 + Int(headerLen)
@@ -192,67 +137,26 @@ public final class SafetensorsFile: @unchecked Sendable {
     }
 
     public func readFloats(_ name: String) throws -> [Float] {
-        let m = try meta(name)
-        let count = m.elementCount
-        let byteCount = m.endOffset - m.startOffset
-        let elemBytes: Int
-        switch m.dtype {
-        case "BF16", "F16": elemBytes = 2
-        case "F32": elemBytes = 4
-        default: throw SafetensorsError.unsupportedDType(name, m.dtype)
-        }
-        let (expectedBytes, byteOverflow) = count.multipliedReportingOverflow(by: elemBytes)
-        guard !byteOverflow, byteCount == expectedBytes else {
-            throw SafetensorsError.outOfBounds(name)
-        }
-        var out = [Float](repeating: 0, count: count)
-        let absStart = dataBaseOffset + m.startOffset
-
-        switch m.dtype {
-        case "BF16":
-            data.withUnsafeBytes { raw in
-                let srcBase = raw.baseAddress!.advanced(by: absStart)
-                out.withUnsafeMutableBytes { dstRaw in
-                    let dstU32 = dstRaw.bindMemory(to: UInt32.self)
-                    if Int(bitPattern: srcBase) % 2 == 0 {
-                        let srcU16 = UnsafeBufferPointer(
-                            start: srcBase.assumingMemoryBound(to: UInt16.self),
-                            count: count
-                        )
-                        for i in 0..<count {
-                            dstU32[i] = UInt32(UInt16(littleEndian: srcU16[i])) << 16
-                        }
-                    } else {
-                        let srcU8 = srcBase.assumingMemoryBound(to: UInt8.self)
-                        for i in 0..<count {
-                            let lo = UInt32(srcU8[i * 2])
-                            let hi = UInt32(srcU8[i * 2 + 1])
-                            dstU32[i] = (lo | (hi << 8)) << 16
-                        }
+        let tensor = try meta(name)
+        let count = tensor.elementCount
+        guard ["BF16", "F16", "F32"].contains(tensor.dtype) else { throw SafetensorsError.unsupportedDType(name, tensor.dtype) }
+        let (byteCount, overflow) = count.multipliedReportingOverflow(by: tensor.dtype == "F32" ? 4 : 2)
+        guard !overflow, tensor.endOffset - tensor.startOffset == byteCount else { throw SafetensorsError.outOfBounds(name) }
+        return data.withUnsafeBytes { raw in
+            let source = raw.baseAddress! + dataBaseOffset + tensor.startOffset
+            if tensor.dtype == "F16" { return CohereMetalModelConverter.float16ToFloat32(source, count: count) }
+            return [Float](unsafeUninitializedCapacity: count) { floats, initialized in
+                if tensor.dtype == "F32" {
+                    UnsafeMutableRawBufferPointer(floats).copyMemory(from: UnsafeRawBufferPointer(start: source, count: byteCount))
+                } else {
+                    for i in 0..<count { // BF16 is the upper half of a Float
+                        let bits = UInt16(littleEndian: source.loadUnaligned(fromByteOffset: i * 2, as: UInt16.self))
+                        floats[i] = Float(bitPattern: UInt32(bits) << 16)
                     }
                 }
+                initialized = count
             }
-        case "F32":
-            data.withUnsafeBytes { raw in
-                let src = raw.baseAddress!.advanced(by: absStart)
-                out.withUnsafeMutableBytes { dst in
-                    dst.copyMemory(from: UnsafeRawBufferPointer(start: src, count: byteCount))
-                }
-            }
-        case "F16":
-            data.withUnsafeBytes { raw in
-                let src = raw.baseAddress!.advanced(by: absStart).assumingMemoryBound(to: UInt8.self)
-                out.withUnsafeMutableBufferPointer { dst in
-                    for i in 0..<count {
-                        let bits = UInt16(src[i * 2]) | (UInt16(src[i * 2 + 1]) << 8)
-                        dst[i] = CohereMetalModelConverter.float16BitsToFloat(bits)
-                    }
-                }
-            }
-        default:
-            throw SafetensorsError.unsupportedDType(name, m.dtype)
         }
-        return out
     }
 }
 
@@ -375,6 +279,64 @@ public enum CohereMetalModelConverter {
         }
     }
 
+    /// A new `weights.bin`: every tensor starts on a page, so Metal can map the file without copying.
+    private struct WeightsWriter {
+        private let file: FileHandle
+        private(set) var byteCount = 0
+        private(set) var tensors: [String: CohereMetalIndex.TensorEntry] = [:]
+
+        init(_ url: URL) throws {
+            guard FileManager.default.createFile(atPath: url.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+            file = try FileHandle(forWritingTo: url)
+        }
+
+        private mutating func padToPage() throws {
+            let padding = (pageAlignment - byteCount % pageAlignment) % pageAlignment
+            try file.write(contentsOf: Data(count: padding))
+            byteCount += padding
+        }
+
+        mutating func write(_ name: String, _ bytes: Data, shape: [Int], dtype: String) throws {
+            try padToPage()
+            tensors[name] = CohereMetalIndex.TensorEntry(offset: byteCount, shape: shape, dtype: dtype)
+            try file.write(contentsOf: bytes)
+            byteCount += bytes.count
+        }
+
+        private mutating func write(_ name: String, _ values: [some BitwiseCopyable], shape: [Int], dtype: String) throws {
+            try write(name, values.withUnsafeBytes { Data($0) }, shape: shape, dtype: dtype)
+        }
+
+        mutating func writeF32(_ name: String, _ values: [Float], shape: [Int]) throws {
+            try write(name, values, shape: shape, dtype: "f32")
+        }
+
+        mutating func writeF16(_ name: String, _ values: [Float], shape: [Int]) throws {
+            try write(name, float32ToFloat16(values, name: name), shape: shape, dtype: "f16")
+        }
+
+        /// Per-row INT8 as `<name>.i8`, its scales as `<name>.i8.s`.
+        mutating func writeInt8(_ name: String, _ values: [Float], shape: [Int]) throws {
+            let (quantized, scales) = quantizeInt8PerRow(values, rows: shape[0], cols: shape[1])
+            try write(name + int8Suffix, quantized, shape: shape, dtype: "i8")
+            try writeF32(name + int8Suffix + scaleSuffix, scales, shape: [shape[0]])
+        }
+
+        /// Group-32 4-bit as `<name>.q4`, its scale/offset pairs as `<name>.q4.s`.
+        mutating func writeQ4(_ name: String, _ values: [Float], shape: [Int]) throws {
+            let (packed, scalesAndOffsets) = try quantizeQ4Group32(values, rows: shape[0], cols: shape[1])
+            try write(name + q4Suffix, packed, shape: shape, dtype: "q4")
+            try write(name + q4Suffix + scaleSuffix, scalesAndOffsets, shape: [shape[0], shape[1] / 32, 2], dtype: "f16")
+        }
+
+        /// The file's length is a whole number of pages too.
+        mutating func finish() throws {
+            try padToPage()
+            try file.synchronize()
+            try file.close()
+        }
+    }
+
     /// Converts a HuggingFace Cohere Transcribe 2.0 / 2.0 Nano snapshot directory into a Metal 4 directory.
     public static func convert(
         sourceDirectory: URL,
@@ -383,424 +345,212 @@ public enum CohereMetalModelConverter {
         quantization: QuantizationMode = .fp16,
         progressHandler: (@Sendable (Double) -> Void)? = nil
     ) throws -> CohereMetalIndex {
-        let fm = FileManager.default
-        try fm.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
 
-        let rawConfig = try parseHFConfig(at: sourceDirectory.appendingPathComponent("config.json"))
-        let procConfig = try parseProcessorConfig(at: sourceDirectory.appendingPathComponent("processor_config.json"))
-        let maxLength = parseMaxLength(at: sourceDirectory.appendingPathComponent("generation_config.json")) ?? 512
-
-        let (vocabPieces, specialIDs, tokensConfig) = try parseTokenizer(
-            at: sourceDirectory.appendingPathComponent("tokenizer.json")
-        )
-        let alignmentTokenizerURL = sourceDirectory
-            .appendingPathComponent("alignment_tokenizer", isDirectory: true)
-            .appendingPathComponent("tokenizer.json")
+        let config = try parseHFConfig(at: sourceDirectory.appendingPathComponent("config.json"))
+        let mel = parseProcessorConfig(at: sourceDirectory.appendingPathComponent("processor_config.json"))
+        let (vocabPieces, specialIDs, tokensConfig) = try parseTokenizer(at: sourceDirectory.appendingPathComponent("tokenizer.json"))
         let (ctcVocab, ctcBlankID) = try parseAlignmentTokenizer(
-            at: alignmentTokenizerURL,
-            fallbackVocabSize: rawConfig.alignment?.vocab_size ?? 14_965
+            at: sourceDirectory.appendingPathComponent("alignment_tokenizer/tokenizer.json"),
+            fallbackVocabSize: config.alignment_head_config?.vocab_size ?? 14_965
         )
-
         progressHandler?(0.05)
 
-        let sf = try SafetensorsFile(url: sourceDirectory.appendingPathComponent("model.safetensors"))
-        let encLayers = rawConfig.encoder_config.num_hidden_layers
-        let encDim = rawConfig.encoder_config.hidden_size
-        let encFFN = rawConfig.encoder_config.intermediate_size
-        let decLayers = rawConfig.decoder_config.num_hidden_layers
-        let decDim = rawConfig.decoder_config.hidden_size
+        let source = try SafetensorsFile(url: sourceDirectory.appendingPathComponent("model.safetensors"))
+        var output = try WeightsWriter(outputDirectory.appendingPathComponent("weights.bin"))
 
-        let weightsURL = outputDirectory.appendingPathComponent("weights.bin")
-        fm.createFile(atPath: weightsURL.path, contents: nil)
-        let fh = try FileHandle(forWritingTo: weightsURL)
-        defer { try? fh.close() }
-
-        var offset = 0
-        var entries: [String: CohereMetalIndex.TensorEntry] = [:]
-        let zeroPadChunk = Data(count: pageAlignment)
-
-        func writeAligned(name: String, bytes: Data, shape: [Int], dtype: String) throws {
-            let pad = (pageAlignment - (offset % pageAlignment)) % pageAlignment
-            if pad > 0 {
-                try fh.write(contentsOf: zeroPadChunk.prefix(pad))
-                offset += pad
+        enum Format { case f32, f16, encoderLinear, decoderLinear }
+        func put(_ name: String, _ shape: [Int], _ values: [Float], as format: Format = .f32) throws {
+            guard values.count == shape.reduce(1, *) else {
+                throw ConversionError.shapeMismatch(name, expected: shape, actual: [values.count])
             }
-            entries[name] = CohereMetalIndex.TensorEntry(offset: offset, shape: shape, dtype: dtype)
-            try fh.write(contentsOf: bytes)
-            offset += bytes.count
-        }
-
-        func putF32(_ name: String, _ values: [Float], shape: [Int]) throws {
-            let bytes = values.withUnsafeBufferPointer { buf in
-                Data(bytes: buf.baseAddress!, count: buf.count * MemoryLayout<Float>.size)
-            }
-            try writeAligned(name: name, bytes: bytes, shape: shape, dtype: "f32")
-        }
-
-        func putF16(_ name: String, _ values: [Float], shape: [Int]) throws {
-            let count = values.count
-            var halfBits = [UInt16](repeating: 0, count: count)
-            #if canImport(Accelerate)
-            if count > 0 {
-                var maxAbs: Float = 0
-                vDSP_maxmgv(values, 1, &maxAbs, vDSP_Length(count))
-                guard maxAbs.isFinite, maxAbs <= 65_504.0 else {
-                    throw ConversionError.fp16Overflow(name)
-                }
-                let status: vImage_Error = values.withUnsafeBufferPointer { src in
-                    halfBits.withUnsafeMutableBufferPointer { dst in
-                        var sBuf = vImage_Buffer(
-                            data: UnsafeMutableRawPointer(mutating: src.baseAddress!),
-                            height: 1,
-                            width: vImagePixelCount(count),
-                            rowBytes: count * MemoryLayout<Float>.size
-                        )
-                        var dBuf = vImage_Buffer(
-                            data: UnsafeMutableRawPointer(dst.baseAddress!),
-                            height: 1,
-                            width: vImagePixelCount(count),
-                            rowBytes: count * MemoryLayout<UInt16>.size
-                        )
-                        return vImageConvert_PlanarFtoPlanar16F(&sBuf, &dBuf, 0)
-                    }
-                }
-                guard status == kvImageNoError else {
-                    throw ConversionError.fp16Overflow(name)
-                }
-            }
-            #else
-            var overflowed = false
-            values.withUnsafeBufferPointer { src in
-                halfBits.withUnsafeMutableBufferPointer { dst in
-                    guard let s = src.baseAddress, let d = dst.baseAddress else { return }
-                    for i in 0..<count {
-                        let v = s[i]
-                        if !v.isFinite || abs(v) > 65_504.0 {
-                            overflowed = true
-                            return
-                        }
-                        d[i] = Self.floatToFloat16Bits(v)
-                    }
-                }
-            }
-            if overflowed {
-                throw ConversionError.fp16Overflow(name)
-            }
-            #endif
-            let bytes = halfBits.withUnsafeBufferPointer { buf in
-                Data(bytes: buf.baseAddress!, count: buf.count * MemoryLayout<UInt16>.size)
-            }
-            try writeAligned(name: name, bytes: bytes, shape: shape, dtype: "f16")
-        }
-
-        func putI8(_ name: String, _ values: [Float], shape: [Int]) throws {
-            guard shape.count == 2 else {
-                throw ConversionError.shapeMismatch(name, expected: [0, 0], actual: shape)
-            }
-            let (rows, cols) = (shape[0], shape[1])
-            let (quantized, scales) = Self.quantizeInt8PerRow(values, rows: rows, cols: cols)
-            let qBytes = quantized.withUnsafeBufferPointer { buf in
-                Data(bytes: buf.baseAddress!, count: buf.count)
-            }
-            let stored = name + Self.int8Suffix
-            try writeAligned(name: stored, bytes: qBytes, shape: shape, dtype: "i8")
-            try putF32(stored + Self.scaleSuffix, scales, shape: [rows])
-        }
-
-        func putQ4(_ name: String, _ values: [Float], shape: [Int]) throws {
-            guard shape.count == 2 else {
-                throw ConversionError.shapeMismatch(name, expected: [0, 0], actual: shape)
-            }
-            let (rows, cols) = (shape[0], shape[1])
-            guard cols % 32 == 0 else {
-                try putF16(name, values, shape: shape)
-                return
-            }
-            let (packed, scalesAndOffsets) = try Self.quantizeQ4Group32(values, rows: rows, cols: cols)
-            let qBytes = packed.withUnsafeBufferPointer { buf in
-                Data(bytes: buf.baseAddress!, count: buf.count)
-            }
-            let sBytes = scalesAndOffsets.withUnsafeBufferPointer { buf in
-                Data(bytes: buf.baseAddress!, count: buf.count * MemoryLayout<UInt16>.size)
-            }
-            let stored = name + Self.q4Suffix
-            try writeAligned(name: stored, bytes: qBytes, shape: shape, dtype: "q4")
-            try writeAligned(name: stored + Self.scaleSuffix, bytes: sBytes, shape: [rows, cols / 32, 2], dtype: "f16")
-        }
-
-        func putEncLinear(_ name: String, _ values: [Float], shape: [Int]) throws {
-            switch quantization {
-            case .q8q4: try putI8(name, values, shape: shape)
-            case .fp16: try putF16(name, values, shape: shape)
+            switch format {
+            case .f32: try output.writeF32(name, values, shape: shape)
+            case .encoderLinear where quantization == .q8q4: try output.writeInt8(name, values, shape: shape)
+            case .decoderLinear where quantization == .q8q4 && shape[1] % 32 == 0: try output.writeQ4(name, values, shape: shape)
+            case .f16, .encoderLinear, .decoderLinear: try output.writeF16(name, values, shape: shape)
             }
         }
-
-        func putDecLinear(_ name: String, _ values: [Float], shape: [Int]) throws {
-            switch quantization {
-            case .q8q4: try putQ4(name, values, shape: shape)
-            case .fp16: try putF16(name, values, shape: shape)
-            }
+        /// Copies one tensor, or several stacked on top of each other.
+        func copy(_ name: String, _ shape: [Int], from sources: String..., as format: Format = .f32) throws {
+            try put(name, shape, sources.flatMap { try source.readFloats($0) }, as: format)
         }
 
         // 1. Mel front end (exact FP32 Slaney filterbank + symmetric Hann window)
-        let melFilters = CohereMelFilterbank.slaney(
-            sampleRate: 16_000,
-            nFFT: procConfig.nFFT,
-            numMels: procConfig.bins
-        )
-        let melWindow = CohereMelFilterbank.hannWindow(length: procConfig.win)
-        try putF32("mel.filters", melFilters, shape: [procConfig.bins, procConfig.nFFT / 2 + 1])
-        try putF32("mel.window", melWindow, shape: [procConfig.win])
+        try put("mel.filters", [mel.bins, mel.n_fft / 2 + 1], CohereMelFilterbank.slaney(nFFT: mel.n_fft, numMels: mel.bins))
+        try put("mel.window", [mel.win], CohereMelFilterbank.hannWindow(length: mel.win))
 
         // 2. Subsampler
-        try putF32("sub.conv0.w", try sf.readFloats("encoder.pre_encode.conv.0.weight"), shape: [256, 9])
-        try putF32("sub.conv0.b", try sf.readFloats("encoder.pre_encode.conv.0.bias"), shape: [256])
-        try putF32("sub.dw1.w", try sf.readFloats("encoder.pre_encode.conv.2.weight"), shape: [256, 9])
-        try putF32("sub.dw1.b", try sf.readFloats("encoder.pre_encode.conv.2.bias"), shape: [256])
-        try putF16("sub.pw1.w", try sf.readFloats("encoder.pre_encode.conv.3.weight"), shape: [256, 256])
-        try putF32("sub.pw1.b", try sf.readFloats("encoder.pre_encode.conv.3.bias"), shape: [256])
-        try putF32("sub.dw2.w", try sf.readFloats("encoder.pre_encode.conv.5.weight"), shape: [256, 9])
-        try putF32("sub.dw2.b", try sf.readFloats("encoder.pre_encode.conv.5.bias"), shape: [256])
-        try putF16("sub.pw2.w", try sf.readFloats("encoder.pre_encode.conv.6.weight"), shape: [256, 256])
-        try putF32("sub.pw2.b", try sf.readFloats("encoder.pre_encode.conv.6.bias"), shape: [256])
-
-        // Reorder [D, 256, 16] -> [D, 16, 256] -> [D, 4096] for channel-last activations.
-        let rawSubOut = try sf.readFloats("encoder.pre_encode.out.weight")
-        guard rawSubOut.count == encDim * 4096 else {
-            throw ConversionError.shapeMismatch("encoder.pre_encode.out.weight", expected: [encDim, 4096], actual: [rawSubOut.count])
+        let encoder = config.encoder_config, D = encoder.hidden_size, F = encoder.intermediate_size
+        for (name, layer) in [("conv0", 0), ("dw1", 2), ("pw1", 3), ("dw2", 5), ("pw2", 6)] {
+            let isPointwise = name.hasPrefix("pw")
+            let p = "encoder.pre_encode.conv.\(layer)."
+            try copy("sub.\(name).w", [256, isPointwise ? 256 : 9], from: p + "weight", as: isPointwise ? .f16 : .f32)
+            try copy("sub.\(name).b", [256], from: p + "bias")
         }
-        var subOutReordered = [Float](repeating: 0, count: encDim * 4096)
-        for d in 0..<encDim {
-            let base = d * 4096
-            for ch in 0..<256 {
-                for bin in 0..<16 {
-                    subOutReordered[base + bin * 256 + ch] = rawSubOut[base + ch * 16 + bin]
-                }
-            }
-        }
-        try putF16("sub.out.w", subOutReordered, shape: [encDim, 4096])
-        try putF32("sub.out.b", try sf.readFloats("encoder.pre_encode.out.bias"), shape: [encDim])
-
+        // Reorder [D, 256 channels, 16 bins] -> [D, 16, 256] for channel-last activations.
+        try put("sub.out.w", [D, 4096], transposed(source.readFloats("encoder.pre_encode.out.weight"), blocks: D, rows: 256, cols: 16), as: .f16)
+        try copy("sub.out.b", [D], from: "encoder.pre_encode.out.bias")
         progressHandler?(0.12)
 
         // 3. Encoder blocks (fold BatchNorm1d into depthwise conv, fuse gate|up and Q|K|V)
-        let bnEps: Float = 1e-5
-        for i in 0..<encLayers {
-            let p = "encoder.layers.\(i)."
-            let o = "enc.\(i)."
-
+        for i in 0..<encoder.num_hidden_layers {
+            let p = "encoder.layers.\(i).", o = "enc.\(i)."
             for (ff, short) in [("feed_forward1", "ff1"), ("feed_forward2", "ff2")] {
-                let gateW = try sf.readFloats(p + ff + ".gate_proj.weight")
-                let upW = try sf.readFloats(p + ff + ".up_proj.weight")
-                try putEncLinear(o + short + ".gu.w", gateW + upW, shape: [2 * encFFN, encDim])
-                let gateB = try sf.readFloats(p + ff + ".gate_proj.bias")
-                let upB = try sf.readFloats(p + ff + ".up_proj.bias")
-                try putF32(o + short + ".gu.b", gateB + upB, shape: [2 * encFFN])
-                try putEncLinear(o + short + ".down.w", try sf.readFloats(p + ff + ".down_proj.weight"), shape: [encDim, encFFN])
-                try putF32(o + short + ".down.b", try sf.readFloats(p + ff + ".down_proj.bias"), shape: [encDim])
+                let p = p + ff + ".", o = o + short + "."
+                try copy(o + "gu.w", [2 * F, D], from: p + "gate_proj.weight", p + "up_proj.weight", as: .encoderLinear)
+                try copy(o + "gu.b", [2 * F], from: p + "gate_proj.bias", p + "up_proj.bias")
+                try copy(o + "down.w", [D, F], from: p + "down_proj.weight", as: .encoderLinear)
+                try copy(o + "down.b", [D], from: p + "down_proj.bias")
             }
 
-            let a = p + "self_attn."
-            let qW = try sf.readFloats(a + "linear_q.weight")
-            let kW = try sf.readFloats(a + "linear_k.weight")
-            let vW = try sf.readFloats(a + "linear_v.weight")
-            try putEncLinear(o + "attn.qkv.w", qW + kW + vW, shape: [3 * encDim, encDim])
-            try putEncLinear(o + "attn.o.w", try sf.readFloats(a + "linear_out.weight"), shape: [encDim, encDim])
-            try putF32(o + "attn.o.b", try sf.readFloats(a + "linear_out.bias"), shape: [encDim])
-            let encHD = encDim / rawConfig.encoder_config.num_attention_heads
-            try putF32(o + "attn.qn", try sf.readFloats(a + "q_norm.weight"), shape: [encHD])
-            try putF32(o + "attn.kn", try sf.readFloats(a + "k_norm.weight"), shape: [encHD])
+            let a = p + "self_attn.", headDim = D / encoder.num_attention_heads
+            try copy(o + "attn.qkv.w", [3 * D, D], from: a + "linear_q.weight", a + "linear_k.weight", a + "linear_v.weight", as: .encoderLinear)
+            try copy(o + "attn.o.w", [D, D], from: a + "linear_out.weight", as: .encoderLinear)
+            try copy(o + "attn.o.b", [D], from: a + "linear_out.bias")
+            try copy(o + "attn.qn", [headDim], from: a + "q_norm.weight")
+            try copy(o + "attn.kn", [headDim], from: a + "k_norm.weight")
 
             let c = p + "conv."
-            try putEncLinear(o + "conv.pw1.w", try sf.readFloats(c + "pointwise_conv1.weight"), shape: [2 * encDim, encDim])
-            try putF32(o + "conv.pw1.b", try sf.readFloats(c + "pointwise_conv1.bias"), shape: [2 * encDim])
-
-            let dwW = try sf.readFloats(c + "depthwise_conv.weight")
-            let dwB = try sf.readFloats(c + "depthwise_conv.bias")
-            let bnW = try sf.readFloats(c + "batch_norm.weight")
-            let bnB = try sf.readFloats(c + "batch_norm.bias")
-            let bnMean = try sf.readFloats(c + "batch_norm.running_mean")
-            let bnVar = try sf.readFloats(c + "batch_norm.running_var")
-            let ks = rawConfig.encoder_config.conv_kernel_size
-            var foldedW = [Float](repeating: 0, count: encDim * ks)
-            var foldedB = [Float](repeating: 0, count: encDim)
-            for ch in 0..<encDim {
-                let scale = bnW[ch] / sqrt(bnVar[ch] + bnEps)
-                for k in 0..<ks {
-                    foldedW[ch * ks + k] = dwW[ch * ks + k] * scale
-                }
-                foldedB[ch] = (dwB[ch] - bnMean[ch]) * scale + bnB[ch]
+            try copy(o + "conv.pw1.w", [2 * D, D], from: c + "pointwise_conv1.weight", as: .encoderLinear)
+            try copy(o + "conv.pw1.b", [2 * D], from: c + "pointwise_conv1.bias")
+            let kernel = encoder.conv_kernel_size
+            var weight = try source.readFloats(c + "depthwise_conv.weight")
+            var bias = try source.readFloats(c + "depthwise_conv.bias")
+            let normWeight = try source.readFloats(c + "batch_norm.weight"), normBias = try source.readFloats(c + "batch_norm.bias")
+            let mean = try source.readFloats(c + "batch_norm.running_mean"), variance = try source.readFloats(c + "batch_norm.running_var")
+            for channel in 0..<D {
+                let scale = normWeight[channel] / sqrt(variance[channel] + 1e-5)
+                for k in 0..<kernel { weight[channel * kernel + k] *= scale }
+                bias[channel] = (bias[channel] - mean[channel]) * scale + normBias[channel]
             }
-            try putF32(o + "conv.dw.w", foldedW, shape: [encDim, ks])
-            try putF32(o + "conv.dw.b", foldedB, shape: [encDim])
-            try putEncLinear(o + "conv.pw2.w", try sf.readFloats(c + "pointwise_conv2.weight"), shape: [encDim, encDim])
-            try putF32(o + "conv.pw2.b", try sf.readFloats(c + "pointwise_conv2.bias"), shape: [encDim])
+            try put(o + "conv.dw.w", [D, kernel], weight)
+            try put(o + "conv.dw.b", [D], bias)
+            try copy(o + "conv.pw2.w", [D, D], from: c + "pointwise_conv2.weight", as: .encoderLinear)
+            try copy(o + "conv.pw2.b", [D], from: c + "pointwise_conv2.bias")
 
             for norm in ["norm_feed_forward1", "norm_self_att", "norm_conv", "norm_feed_forward2"] {
-                try putF32(o + norm, try sf.readFloats(p + norm + ".weight"), shape: [encDim])
+                try copy(o + norm, [D], from: p + norm + ".weight")
             }
-            progressHandler?(0.12 + 0.63 * Double(i + 1) / Double(max(1, encLayers)))
+            progressHandler?(0.12 + 0.63 * Double(i + 1) / Double(encoder.num_hidden_layers))
         }
-        try putF32("enc.out_norm", try sf.readFloats("encoder.final_norm.weight"), shape: [encDim])
+        try copy("enc.out_norm", [D], from: "encoder.final_norm.weight")
 
         // 4. Decoder (absorb encoder_bridge into cross K/V)
-        let bridge = try sf.readFloats("transf_decoder._decoder.encoder_bridge.weight") // [decDim, encDim]
-        let decVocab = rawConfig.decoder_config.vocab_size
-        let decFFN = rawConfig.decoder_config.intermediate_size
-        let decHD = rawConfig.decoder_config.head_dim
-        let decKVDim = rawConfig.decoder_config.num_key_value_heads * decHD
-        let embedFloats = try sf.readFloats("transf_decoder._decoder.embedding.token_embedding.weight")
-        try putF16("dec.embed", embedFloats, shape: [decVocab, decDim])
-        if quantization == .q8q4, decDim % 32 == 0 {
-            try putQ4("dec.head.w", embedFloats, shape: [decVocab, decDim])
+        let decoder = config.decoder_config, DD = decoder.hidden_size, DF = decoder.intermediate_size, headDim = decoder.head_dim
+        let bridge = try source.readFloats("transf_decoder._decoder.encoder_bridge.weight") // [DD, D]
+        let embedding = "transf_decoder._decoder.embedding.token_embedding.weight"
+        try copy("dec.embed", [decoder.vocab_size, DD], from: embedding, as: .f16)
+        if quantization == .q8q4, DD % 32 == 0 {
+            try copy("dec.head.w", [decoder.vocab_size, DD], from: embedding, as: .decoderLinear)
         }
-
-        for i in 0..<decLayers {
-            let p = "transf_decoder._decoder.layers.\(i)."
-            let o = "dec.\(i)."
+        for i in 0..<decoder.num_hidden_layers {
+            let p = "transf_decoder._decoder.layers.\(i).", o = "dec.\(i)."
 
             let sa = p + "self_attention."
-            let sq = try sf.readFloats(sa + "q_proj.weight")
-            let sk = try sf.readFloats(sa + "k_proj.weight")
-            let sv = try sf.readFloats(sa + "v_proj.weight")
-            try putDecLinear(o + "self.qkv.w", sq + sk + sv, shape: [decDim + 2 * decKVDim, decDim])
-            try putDecLinear(o + "self.o.w", try sf.readFloats(sa + "o_proj.weight"), shape: [decDim, decDim])
-            try putF32(o + "self.qn", try sf.readFloats(sa + "q_norm.weight"), shape: [decHD])
-            try putF32(o + "self.kn", try sf.readFloats(sa + "k_norm.weight"), shape: [decHD])
+            try copy(o + "self.qkv.w", [DD + 2 * decoder.num_key_value_heads * headDim, DD],
+                     from: sa + "q_proj.weight", sa + "k_proj.weight", sa + "v_proj.weight", as: .decoderLinear)
+            try copy(o + "self.o.w", [DD, DD], from: sa + "o_proj.weight", as: .decoderLinear)
+            try copy(o + "self.qn", [headDim], from: sa + "q_norm.weight")
+            try copy(o + "self.kn", [headDim], from: sa + "k_norm.weight")
 
             let ca = p + "cross_attention."
-            try putDecLinear(o + "cross.q.w", try sf.readFloats(ca + "q_proj.weight"), shape: [decDim, decDim])
-            let ck = try sf.readFloats(ca + "k_proj.weight") // [decDim, decDim]
-            let cv = try sf.readFloats(ca + "v_proj.weight") // [decDim, decDim]
-            let ckFolded = Self.matMul(a: ck, b: bridge, m: decDim, k: decDim, n: encDim)
-            let cvFolded = Self.matMul(a: cv, b: bridge, m: decDim, k: decDim, n: encDim)
-            try putF16(o + "cross.kv.w", ckFolded + cvFolded, shape: [2 * decDim, encDim])
-            try putDecLinear(o + "cross.o.w", try sf.readFloats(ca + "o_proj.weight"), shape: [decDim, decDim])
-            try putF32(o + "cross.qn", try sf.readFloats(ca + "q_norm.weight"), shape: [decHD])
-            try putF32(o + "cross.kn", try sf.readFloats(ca + "k_norm.weight"), shape: [decHD])
+            try copy(o + "cross.q.w", [DD, DD], from: ca + "q_proj.weight", as: .decoderLinear)
+            let keysAndValues = try source.readFloats(ca + "k_proj.weight") + source.readFloats(ca + "v_proj.weight") // [2 * DD, DD]
+            try put(o + "cross.kv.w", [2 * DD, D], matMul(a: keysAndValues, b: bridge, m: 2 * DD, k: DD, n: D), as: .f16)
+            try copy(o + "cross.o.w", [DD, DD], from: ca + "o_proj.weight", as: .decoderLinear)
+            try copy(o + "cross.qn", [headDim], from: ca + "q_norm.weight")
+            try copy(o + "cross.kn", [headDim], from: ca + "k_norm.weight")
 
-            let mlp = p + "ffn."
-            let mg = try sf.readFloats(mlp + "gate_proj.weight")
-            let mu = try sf.readFloats(mlp + "up_proj.weight")
-            try putDecLinear(o + "mlp.gu.w", mg + mu, shape: [2 * decFFN, decDim])
-            try putDecLinear(o + "mlp.down.w", try sf.readFloats(mlp + "down_proj.weight"), shape: [decDim, decFFN])
+            try copy(o + "mlp.gu.w", [2 * DF, DD], from: p + "ffn.gate_proj.weight", p + "ffn.up_proj.weight", as: .decoderLinear)
+            try copy(o + "mlp.down.w", [DD, DF], from: p + "ffn.down_proj.weight", as: .decoderLinear)
 
-            try putF32(o + "input_layernorm", try sf.readFloats(p + "self_norm.weight"), shape: [decDim])
-            try putF32(o + "post_attention_layernorm", try sf.readFloats(p + "cross_norm.weight"), shape: [decDim])
-            try putF32(o + "final_layernorm", try sf.readFloats(p + "ffn_norm.weight"), shape: [decDim])
-            progressHandler?(0.75 + 0.15 * Double(i + 1) / Double(max(1, decLayers)))
+            try copy(o + "input_layernorm", [DD], from: p + "self_norm.weight")
+            try copy(o + "post_attention_layernorm", [DD], from: p + "cross_norm.weight")
+            try copy(o + "final_layernorm", [DD], from: p + "ffn_norm.weight")
+            progressHandler?(0.75 + 0.15 * Double(i + 1) / Double(decoder.num_hidden_layers))
         }
-        try putF32("dec.norm", try sf.readFloats("transf_decoder._decoder.final_norm.weight"), shape: [decDim])
+        try copy("dec.norm", [DD], from: "transf_decoder._decoder.final_norm.weight")
 
         // 5. Optional native 10 ms alignment heads (CTC + dilated conv word boundary head)
-        var alignmentConfig: CohereMetalIndex.AlignmentConfig?
-        if let align = rawConfig.alignment {
-            let tsLayer = align.word_timestamp_layer
-            let ctcWKey = "aux_ctc.heads.\(tsLayer).net.1.weight"
-            let ctcBKey = "aux_ctc.heads.\(tsLayer).net.1.bias"
-            if sf.contains(ctcWKey), sf.contains("aux_ctc.boundary_head.out.weight") {
-                let ctcClasses = align.vocab_size
-                let bh = align.hidden_size
-                let bk = align.kernel_size
+        var alignment: CohereMetalIndex.AlignmentConfig?
+        if let align = config.alignment_head_config,
+           source.contains("aux_ctc.heads.\(align.word_timestamp_layer).net.1.weight"),
+           source.contains("aux_ctc.boundary_head.out.weight") {
+            let ctc = "aux_ctc.heads.\(align.word_timestamp_layer).net.1.", b = "aux_ctc.boundary_head."
+            let hidden = align.hidden_size, kernel = align.kernel_size
+            try copy("align.ctc.w", [align.vocab_size, D], from: ctc + "weight", as: .f16)
+            try copy("align.ctc.b", [align.vocab_size], from: ctc + "bias")
+            try copy("align.bnd.enc.w", [hidden, D], from: b + "enc_proj.weight", as: .f16)
+            try copy("align.bnd.enc.b", [hidden], from: b + "enc_proj.bias")
+            try copy("align.bnd.sub", [8, hidden], from: b + "sub")
 
-                try putF16("align.ctc.w", try sf.readFloats(ctcWKey), shape: [ctcClasses, encDim])
-                try putF32("align.ctc.b", try sf.readFloats(ctcBKey), shape: [ctcClasses])
-
-                try putF16("align.bnd.enc.w", try sf.readFloats("aux_ctc.boundary_head.enc_proj.weight"), shape: [bh, encDim])
-                try putF32("align.bnd.enc.b", try sf.readFloats("aux_ctc.boundary_head.enc_proj.bias"), shape: [bh])
-                try putF32("align.bnd.sub", try sf.readFloats("aux_ctc.boundary_head.sub"), shape: [8, bh])
-
-                // Transpose [outC, inC, K] -> [outC, K, inC] so im2col rows are [tap0_inC, tap1_inC, ...].
-                let rawMelProj = try sf.readFloats("aux_ctc.boundary_head.mel_proj.weight")
-                let melProjPermuted = Self.transposeConv1DWeight(rawMelProj, outC: bh, inC: procConfig.bins, kernel: bk)
-                try putF16("align.bnd.mel.w", melProjPermuted, shape: [bh, bk * procConfig.bins])
-                try putF32("align.bnd.mel.b", try sf.readFloats("aux_ctc.boundary_head.mel_proj.bias"), shape: [bh])
-
-                for bi in 0..<align.word_boundary_dilations.count {
-                    let bp = "aux_ctc.boundary_head.blocks.\(bi)."
-                    let bo = "align.bnd.\(bi)."
-                    try putF32(bo + "norm.w", try sf.readFloats(bp + "norm.weight"), shape: [bh])
-                    try putF32(bo + "norm.b", try sf.readFloats(bp + "norm.bias"), shape: [bh])
-                    let rawConv = try sf.readFloats(bp + "conv.weight")
-                    let convPermuted = Self.transposeConv1DWeight(rawConv, outC: bh, inC: bh, kernel: bk)
-                    try putF16(bo + "conv.w", convPermuted, shape: [bh, bk * bh])
-                    try putF32(bo + "conv.b", try sf.readFloats(bp + "conv.bias"), shape: [bh])
-                    try putF16(bo + "pw.w", try sf.readFloats(bp + "pw.weight"), shape: [bh, bh])
-                    try putF32(bo + "pw.b", try sf.readFloats(bp + "pw.bias"), shape: [bh])
-                }
-
-                try putF32("align.bnd.out.w", try sf.readFloats("aux_ctc.boundary_head.out.weight"), shape: [2, bh])
-                try putF32("align.bnd.out.b", try sf.readFloats("aux_ctc.boundary_head.out.bias"), shape: [2])
-
-                alignmentConfig = CohereMetalIndex.AlignmentConfig(
-                    timestamp_layer: tsLayer,
-                    boundary_layer: align.word_boundary_layer,
-                    ctc_classes: ctcClasses,
-                    blank: ctcBlankID,
-                    hidden_size: bh,
-                    kernel_size: bk,
-                    dilations: align.word_boundary_dilations,
-                    boundary_window_frames: 48,
-                    boundary_min_duration_frames: 6
-                )
+            // Conv1d weights [out, in, kernel] -> [out, kernel, in], so im2col rows are [tap0_in, tap1_in, ...].
+            func putConv(_ name: String, from p: String, inputs: Int) throws {
+                let weight = try transposed(source.readFloats(p + "weight"), blocks: hidden, rows: inputs, cols: kernel)
+                try put(name + ".w", [hidden, kernel * inputs], weight, as: .f16)
+                try copy(name + ".b", [hidden], from: p + "bias")
             }
-        }
+            try putConv("align.bnd.mel", from: b + "mel_proj.", inputs: mel.bins)
+            for block in align.word_boundary_dilations.indices {
+                let p = b + "blocks.\(block).", o = "align.bnd.\(block)."
+                try copy(o + "norm.w", [hidden], from: p + "norm.weight")
+                try copy(o + "norm.b", [hidden], from: p + "norm.bias")
+                try putConv(o + "conv", from: p + "conv.", inputs: hidden)
+                try copy(o + "pw.w", [hidden, hidden], from: p + "pw.weight", as: .f16)
+                try copy(o + "pw.b", [hidden], from: p + "pw.bias")
+            }
+            try copy("align.bnd.out.w", [2, hidden], from: b + "out.weight")
+            try copy("align.bnd.out.b", [2], from: b + "out.bias")
 
-        // Pad final weights.bin length to a page boundary for mmap alignment.
-        let tailPad = (pageAlignment - (offset % pageAlignment)) % pageAlignment
-        if tailPad > 0 {
-            try fh.write(contentsOf: zeroPadChunk.prefix(tailPad))
-            offset += tailPad
+            alignment = CohereMetalIndex.AlignmentConfig(
+                timestamp_layer: align.word_timestamp_layer,
+                boundary_layer: align.word_boundary_layer,
+                ctc_classes: align.vocab_size,
+                blank: ctcBlankID,
+                hidden_size: hidden,
+                kernel_size: kernel,
+                dilations: align.word_boundary_dilations,
+                boundary_window_frames: 48,
+                boundary_min_duration_frames: 6
+            )
         }
+        try output.finish()
 
         let index = CohereMetalIndex(
             format_version: currentFormatVersion,
             config: CohereMetalIndex.Config(
                 model: modelID,
-                mel: CohereMetalIndex.MelConfig(
-                    n_fft: procConfig.nFFT,
-                    hop: procConfig.hop,
-                    win: procConfig.win,
-                    bins: procConfig.bins,
-                    preemphasis: procConfig.preemphasis,
-                    log_guard: pow(2.0, -24.0),
-                    norm_eps: 1e-5,
-                    max_clip_s: procConfig.maxClipS,
-                    overlap_s: procConfig.overlapS,
-                    min_energy_window: procConfig.minEnergyWindow
-                ),
+                mel: mel,
                 encoder: CohereMetalIndex.EncoderConfig(
-                    layers: encLayers,
-                    dim: encDim,
-                    heads: rawConfig.encoder_config.num_attention_heads,
-                    ffn: encFFN,
-                    conv_kernel: rawConfig.encoder_config.conv_kernel_size,
-                    eps: rawConfig.encoder_config.rms_norm_eps,
-                    rope_theta: rawConfig.encoder_config.rope_parameters.rope_theta
+                    layers: encoder.num_hidden_layers,
+                    dim: D,
+                    heads: encoder.num_attention_heads,
+                    ffn: F,
+                    conv_kernel: encoder.conv_kernel_size,
+                    eps: encoder.rms_norm_eps,
+                    rope_theta: encoder.rope_parameters.rope_theta
                 ),
                 decoder: CohereMetalIndex.DecoderConfig(
-                    layers: decLayers,
-                    dim: decDim,
-                    heads: rawConfig.decoder_config.num_attention_heads,
-                    kv_heads: rawConfig.decoder_config.num_key_value_heads,
-                    head_dim: decHD,
-                    ffn: decFFN,
-                    vocab: decVocab,
-                    eps: rawConfig.decoder_config.rms_norm_eps,
-                    rope_theta: rawConfig.decoder_config.rope_parameters.rope_theta,
-                    max_positions: rawConfig.decoder_config.max_position_embeddings
+                    layers: decoder.num_hidden_layers,
+                    dim: DD,
+                    heads: decoder.num_attention_heads,
+                    kv_heads: decoder.num_key_value_heads,
+                    head_dim: headDim,
+                    ffn: DF,
+                    vocab: decoder.vocab_size,
+                    eps: decoder.rms_norm_eps,
+                    rope_theta: decoder.rope_parameters.rope_theta,
+                    max_positions: decoder.max_position_embeddings
                 ),
-                alignment: alignmentConfig,
-                eos: rawConfig.eos_token_id,
-                max_length: maxLength,
+                alignment: alignment,
+                eos: config.eos_token_id,
+                max_length: parseMaxLength(at: sourceDirectory.appendingPathComponent("generation_config.json")) ?? 512,
                 tokens: tokensConfig
             ),
-            tensors: entries
+            tensors: output.tensors
         )
-
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(index).write(to: outputDirectory.appendingPathComponent("index.json"), options: .atomic)
+        try encodeIndex(index).write(to: outputDirectory.appendingPathComponent("index.json"), options: .atomic)
 
         struct VocabFile: Encodable {
             let pieces: [String]
@@ -808,10 +558,8 @@ public enum CohereMetalModelConverter {
         }
         try JSONEncoder().encode(VocabFile(pieces: vocabPieces, special: specialIDs))
             .write(to: outputDirectory.appendingPathComponent("vocab.json"), options: .atomic)
-
         try JSONEncoder().encode(ctcVocab)
             .write(to: outputDirectory.appendingPathComponent("ctc_vocab.json"), options: .atomic)
-
         progressHandler?(1.0)
         return index
     }
@@ -948,17 +696,6 @@ public enum CohereMetalModelConverter {
         return .mixed
     }
 
-    /// True when an installed Metal 4 model index stores every encoder linear as `.i8` and every decoder
-    /// linear + `dec.head.w` (when widths are multiples of 32) as `.q4`, each with its scales.
-    public static func isQuantizedQ8Q4(_ index: CohereMetalIndex) -> Bool {
-        weightLayout(index) == .q8q4
-    }
-
-    /// Whether any tensor in the index is INT8 or 4-bit (either naming).
-    public static func containsQuantizedTensors(_ index: CohereMetalIndex) -> Bool {
-        index.tensors.values.contains { $0.dtype == "i8" || $0.dtype == "q4" }
-    }
-
     /// Why an index cannot be trusted against a `weights.bin` of `weightsByteCount` bytes, or nil when every
     /// tensor lies inside the file and every INT8 / 4-bit tensor has a scale tensor of the right dtype and shape.
     public static func validationFailure(_ index: CohereMetalIndex, weightsByteCount: Int) -> String? {
@@ -991,78 +728,15 @@ public enum CohereMetalModelConverter {
         return nil
     }
 
-    /// `index` with every unsuffixed `0a2d1c2` INT8 / 4-bit tensor (and its `.s` scales) renamed to the
-    /// `.i8` / `.q4` layout. Offsets are unchanged, so the same `weights.bin` serves the result.
-    public static func rekeyedLegacyQuantizedIndex(_ index: CohereMetalIndex) -> CohereMetalIndex {
-        var renamedBases: [String: String] = [:]
+    /// The `.i8` / `.q4` names of an index's unsuffixed `0a2d1c2` INT8 / 4-bit tensors and their `.s` scales.
+    private static func legacyRenames(in index: CohereMetalIndex) -> [String: String] {
+        var renames: [String: String] = [:]
         for (name, entry) in index.tensors {
-            if entry.dtype == "i8", !name.hasSuffix(int8Suffix) { renamedBases[name] = name + int8Suffix }
-            if entry.dtype == "q4", !name.hasSuffix(q4Suffix) { renamedBases[name] = name + q4Suffix }
+            guard let suffix = ["i8": int8Suffix, "q4": q4Suffix][entry.dtype], !name.hasSuffix(suffix) else { continue }
+            renames[name] = name + suffix
+            renames[name + scaleSuffix] = name + suffix + scaleSuffix
         }
-        guard !renamedBases.isEmpty else { return index }
-        var tensors: [String: CohereMetalIndex.TensorEntry] = [:]
-        for (name, entry) in index.tensors {
-            if let renamed = renamedBases[name] {
-                tensors[renamed] = entry
-            } else if name.hasSuffix(scaleSuffix),
-                      let renamedBase = renamedBases[String(name.dropLast(scaleSuffix.count))] {
-                tensors[renamedBase + scaleSuffix] = entry
-            } else {
-                tensors[name] = entry
-            }
-        }
-        return CohereMetalIndex(format_version: index.format_version, config: index.config, tensors: tensors)
-    }
-
-    // MARK: Staging folder names
-
-    /// `<prefix><folder>-p<pid>-<UUID>`: the staging name `CohereModelStore` sweeps once `pid` has exited.
-    public static func stagingName(
-        prefix: String = ".staging-",
-        folderName: String,
-        pid: Int32 = ProcessInfo.processInfo.processIdentifier,
-        uuid: UUID = UUID()
-    ) -> String {
-        "\(prefix)\(folderName)-p\(pid)-\(uuid.uuidString)"
-    }
-
-    /// The owning PID in a `stagingName(...)` folder name, or nil.
-    public static func owningPID(fromStagingName name: String) -> Int32? {
-        // UUID suffix is 36 chars (8-4-4-4-12), preceded by "-p<pid>-".
-        guard name.count > 40 else { return nil }
-        let beforeUUID = name.dropLast(37)
-        guard let marker = beforeUUID.range(of: "-p", options: .backwards) else { return nil }
-        let pidText = beforeUUID[marker.upperBound...]
-        guard !pidText.isEmpty, pidText.allSatisfy(\.isNumber), let pid = Int32(pidText), pid > 0 else {
-            return nil
-        }
-        return pid
-    }
-
-    /// Whether a hidden folder left in a models root is abandoned staging that may be deleted:
-    /// - `.staging-` / `.raw-` folders not in use by this process whose owning process has exited
-    ///   (or that are this process's own and no longer registered as active);
-    /// - `0a2d1c2`'s `.<folder>.q8upgrade-<UUID>` upgrade staging, which carries no PID, once untouched for an hour.
-    public static func isAbandonedStaging(
-        name: String,
-        modifiedAt: Date?,
-        now: Date = Date(),
-        selfPID: Int32 = ProcessInfo.processInfo.processIdentifier,
-        isActiveInThisProcess: Bool,
-        isProcessAlive: (Int32) -> Bool
-    ) -> Bool {
-        if name.hasPrefix(".staging-") || name.hasPrefix(".raw-") {
-            guard !isActiveInThisProcess else { return false }
-            if let owner = owningPID(fromStagingName: name), owner != selfPID, isProcessAlive(owner) {
-                return false
-            }
-            return true
-        }
-        if name.hasPrefix("."), name.contains(".q8upgrade-") {
-            guard let modifiedAt else { return false }
-            return now.timeIntervalSince(modifiedAt) > 3_600
-        }
-        return false
+        return renames
     }
 
     /// Per-row symmetric INT8 quantization matching `cohere-metal` `export.py:quantize_i8` and
@@ -1075,55 +749,34 @@ public enum CohereMetalModelConverter {
         guard rows > 0, cols > 0, values.count == rows * cols else { return ([], []) }
         var quantized = [Int8](repeating: 0, count: rows * cols)
         var scales = [Float](repeating: 0, count: rows)
-        values.withUnsafeBufferPointer { srcBuf in
-            quantized.withUnsafeMutableBufferPointer { dstBuf in
-                scales.withUnsafeMutableBufferPointer { scaleBuf in
-                    guard let src = srcBuf.baseAddress,
-                          let dst = dstBuf.baseAddress,
-                          let scl = scaleBuf.baseAddress else { return }
-                    let srcAddr = Int(bitPattern: src)
-                    let dstAddr = Int(bitPattern: dst)
-                    let sclAddr = Int(bitPattern: scl)
-                    let chunkCount = rows * cols >= 65_536 ? min(rows, 16) : 1
-                    let rowsPerChunk = (rows + chunkCount - 1) / chunkCount
-                    let processChunk: @Sendable (Int) -> Void = { chunk in
-                        let rStart = chunk * rowsPerChunk
-                        let rEnd = min(rows, rStart + rowsPerChunk)
-                        guard rStart < rEnd else { return }
-                        let sPtr = UnsafePointer<Float>(bitPattern: srcAddr)!
-                        let dPtr = UnsafeMutablePointer<Int8>(bitPattern: dstAddr)!
-                        let cPtr = UnsafeMutablePointer<Float>(bitPattern: sclAddr)!
-                        for r in rStart..<rEnd {
-                            let rowBase = r * cols
-                            let rowPtr = sPtr.advanced(by: rowBase)
-                            var maxAbs: Float = 0
-                            #if canImport(Accelerate)
-                            vDSP_maxmgv(rowPtr, 1, &maxAbs, vDSP_Length(cols))
-                            #else
-                            for c in 0..<cols {
-                                let a = abs(rowPtr[c])
-                                if a > maxAbs { maxAbs = a }
-                            }
-                            #endif
-                            cPtr[r] = maxAbs / 127.0
-                            let inv: Float = maxAbs > 0 ? (127.0 / maxAbs) : 0
-                            let outPtr = dPtr.advanced(by: rowBase)
-                            for c in 0..<cols {
-                                let rounded = (rowPtr[c] * inv).rounded(.toNearestOrEven)
-                                let clamped = min(127.0, max(-127.0, rounded))
-                                outPtr[c] = Int8(clamped)
-                            }
+        values.withUnsafeBufferPointer { values in
+            quantized.withUnsafeMutableBufferPointer { quantized in
+                scales.withUnsafeMutableBufferPointer { scales in
+                    forEachRow(rows, cols: cols) { r in
+                        let row = values.baseAddress! + r * cols
+                        var maxAbs: Float = 0
+                        vDSP_maxmgv(row, 1, &maxAbs, vDSP_Length(cols))
+                        scales[r] = maxAbs / 127
+                        let inverse = maxAbs > 0 ? 127 / maxAbs : 0
+                        for c in 0..<cols {
+                            quantized[r * cols + c] = Int8(min(127, max(-127, (row[c] * inverse).rounded(.toNearestOrEven))))
                         }
-                    }
-                    if chunkCount > 1 {
-                        DispatchQueue.concurrentPerform(iterations: chunkCount, execute: processChunk)
-                    } else {
-                        processChunk(0)
                     }
                 }
             }
         }
         return (quantized, scales)
+    }
+
+    /// Calls `body` for every row, on several cores for a large matrix. Each row must write only its own output.
+    private static func forEachRow(_ rows: Int, cols: Int, _ body: (Int) -> Void) {
+        let chunks = rows * cols >= 65_536 ? min(rows, 16) : 1
+        withoutActuallyEscaping(body) { body in
+            nonisolated(unsafe) let body = body
+            DispatchQueue.concurrentPerform(iterations: chunks) { chunk in
+                for row in (rows * chunk / chunks)..<(rows * (chunk + 1) / chunks) { body(row) }
+            }
+        }
     }
 
     /// Group-32 asymmetric 4-bit quantization matching `cohere-metal` `export.py:quantize_q4`
@@ -1138,62 +791,34 @@ public enum CohereMetalModelConverter {
         }
         let groups = cols / 32
         var packed = [UInt8](repeating: 0, count: rows * groups * 16)
-        var sm = [UInt16](repeating: 0, count: rows * groups * 2)
-        values.withUnsafeBufferPointer { srcBuf in
-            packed.withUnsafeMutableBufferPointer { qBuf in
-                sm.withUnsafeMutableBufferPointer { smBuf in
-                    guard let src = srcBuf.baseAddress,
-                          let qDst = qBuf.baseAddress,
-                          let smDst = smBuf.baseAddress else { return }
-                    let srcAddr = Int(bitPattern: src)
-                    let qAddr = Int(bitPattern: qDst)
-                    let smAddr = Int(bitPattern: smDst)
-                    let chunkCount = rows * cols >= 65_536 ? min(rows, 16) : 1
-                    let rowsPerChunk = (rows + chunkCount - 1) / chunkCount
-                    let processChunk: @Sendable (Int) -> Void = { chunk in
-                        let rStart = chunk * rowsPerChunk
-                        let rEnd = min(rows, rStart + rowsPerChunk)
-                        guard rStart < rEnd else { return }
-                        let sPtr = UnsafePointer<Float>(bitPattern: srcAddr)!
-                        let qPtr = UnsafeMutablePointer<UInt8>(bitPattern: qAddr)!
-                        let mPtr = UnsafeMutablePointer<UInt16>(bitPattern: smAddr)!
-                        for r in rStart..<rEnd {
-                            let rowPtr = sPtr.advanced(by: r * cols)
-                            for g in 0..<groups {
-                                let grp = rowPtr.advanced(by: g * 32)
-                                var lo: Float = 65_504.0
-                                var hi: Float = -65_504.0
-                                for j in 0..<32 {
-                                    let v = grp[j]
-                                    if v < lo { lo = v }
-                                    if v > hi { hi = v }
-                                }
-                                let scaleBits = Self.floatToFloat16Bits((hi - lo) / 15.0)
-                                let offsetBits = Self.floatToFloat16Bits(lo)
-                                let scaleF = Self.float16BitsToFloat(scaleBits)
-                                let offsetF = Self.float16BitsToFloat(offsetBits)
-                                let inv: Float = scaleF > 0 ? (1.0 / scaleF) : 0
-                                let grpIdx = r * groups + g
-                                mPtr[grpIdx * 2] = scaleBits
-                                mPtr[grpIdx * 2 + 1] = offsetBits
-                                let out = qPtr.advanced(by: grpIdx * 16)
-                                for j in 0..<16 {
-                                    let a = UInt8(min(15.0, max(0.0, ((grp[j] - offsetF) * inv).rounded(.toNearestOrEven))))
-                                    let b = UInt8(min(15.0, max(0.0, ((grp[j + 16] - offsetF) * inv).rounded(.toNearestOrEven))))
-                                    out[j] = a | (b << 4)
-                                }
+        var scalesAndOffsets = [UInt16](repeating: 0, count: rows * groups * 2)
+        values.withUnsafeBufferPointer { values in
+            packed.withUnsafeMutableBufferPointer { packed in
+                scalesAndOffsets.withUnsafeMutableBufferPointer { scalesAndOffsets in
+                    forEachRow(rows, cols: cols) { r in
+                        for group in (r * groups)..<((r + 1) * groups) {
+                            let source = values.baseAddress! + group * 32
+                            var low: Float = 65_504, high: Float = -65_504
+                            for j in 0..<32 {
+                                low = min(low, source[j])
+                                high = max(high, source[j])
                             }
+                            // Quantize with the FP16 scale and offset the GPU will read, not the exact ones.
+                            let scaleBits = floatToFloat16Bits((high - low) / 15), offsetBits = floatToFloat16Bits(low)
+                            let scale = float16BitsToFloat(scaleBits), offset = float16BitsToFloat(offsetBits)
+                            let inverse = scale > 0 ? 1 / scale : 0
+                            scalesAndOffsets[group * 2] = scaleBits
+                            scalesAndOffsets[group * 2 + 1] = offsetBits
+                            func nibble(_ j: Int) -> UInt8 {
+                                UInt8(min(15, max(0, ((source[j] - offset) * inverse).rounded(.toNearestOrEven))))
+                            }
+                            for j in 0..<16 { packed[group * 16 + j] = nibble(j) | (nibble(j + 16) << 4) }
                         }
-                    }
-                    if chunkCount > 1 {
-                        DispatchQueue.concurrentPerform(iterations: chunkCount, execute: processChunk)
-                    } else {
-                        processChunk(0)
                     }
                 }
             }
         }
-        return (packed, sm)
+        return (packed, scalesAndOffsets)
     }
 
     // MARK: In-place FP16 → Q8/Q4 upgrade
@@ -1243,26 +868,24 @@ public enum CohereMetalModelConverter {
     /// - Holds an exclusive `flock` on `upgradeLockURL(for:)` for the whole upgrade, so app stores, verifiers,
     ///   and other processes never upgrade the same folder at once.
     /// - A `0a2d1c2` folder only gets `index.json` re-keyed (atomic `rename`).
-    /// - An FP16 folder is quantized into `stagingDirectory` (default `.staging-<folder>-p<pid>-<UUID>` next to it,
-    ///   which `CohereModelStore` sweeps if this process dies), `fsync`ed, then swapped with the original by one
+    /// - An FP16 folder is quantized into a temporary folder on the same volume (`URL.replacementDirectory`, which
+    ///   macOS deletes if this process dies), `fsync`ed, then swapped with the original by one
     ///   `renamex_np(RENAME_SWAP)`. The swap fails rather than resurrect a folder deleted mid-upgrade, and the
     ///   upgrade aborts if `index.json` or `weights.bin` changed since it started. The old FP16 files are deleted
     ///   after the swap; a runner that already mapped them keeps reading them until it lets go.
     @discardableResult
     public static func upgradeInstalledDirectory(
         _ modelDirectory: URL,
-        stagingDirectory: URL? = nil,
         lockMode: UpgradeLockMode = .wait
     ) throws -> UpgradeOutcome {
-        try upgradeInstalledDirectory(modelDirectory, stagingDirectory: stagingDirectory, lockMode: lockMode, beforeSwap: nil)
+        try upgradeInstalledDirectory(modelDirectory, lockMode: lockMode, beforeSwap: { _ in })
     }
 
-    /// `beforeSwap` runs after staging is complete and before the source check + swap (tests only).
+    /// `beforeSwap` gets the staging folder once it is complete, before the source check + swap (tests only).
     static func upgradeInstalledDirectory(
         _ modelDirectory: URL,
-        stagingDirectory: URL?,
         lockMode: UpgradeLockMode,
-        beforeSwap: (() throws -> Void)?
+        beforeSwap: (URL) throws -> Void
     ) throws -> UpgradeOutcome {
         let fm = FileManager.default
         let lockFD = open(upgradeLockURL(for: modelDirectory).path, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
@@ -1287,11 +910,13 @@ public enum CohereMetalModelConverter {
         case .q8q4:
             return .alreadyQuantized
         case .legacyUnsuffixedQ8Q4:
-            let rekeyed = rekeyedLegacyQuantizedIndex(oldIndex)
+            let renames = legacyRenames(in: oldIndex)
+            let tensors = Dictionary(uniqueKeysWithValues: oldIndex.tensors.map { (renames[$0.key] ?? $0.key, $0.value) })
+            let rekeyed = CohereMetalIndex(format_version: oldIndex.format_version, config: oldIndex.config, tensors: tensors)
             let tmpURL = modelDirectory.appendingPathComponent(".index.json.rekey-\(UUID().uuidString)")
             defer { try? fm.removeItem(at: tmpURL) }
             try writeSynced(encodeIndex(rekeyed), to: tmpURL)
-            try beforeSwap?()
+            try beforeSwap(modelDirectory)
             guard try SourceIdentity(modelDirectory) == sourceBefore else {
                 throw UpgradeError.sourceChanged("index.json or weights.bin was replaced")
             }
@@ -1307,9 +932,7 @@ public enum CohereMetalModelConverter {
         guard mapped.count == sourceBefore.weightsSize else {
             throw UpgradeError.sourceChanged("weights.bin changed size while opening it")
         }
-        let stagingDir = stagingDirectory ?? modelDirectory.deletingLastPathComponent()
-            .appendingPathComponent(stagingName(folderName: modelDirectory.lastPathComponent), isDirectory: true)
-        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        let stagingDir = try modelDirectory.replacementDirectory()
         // After a successful swap this path holds the old FP16 folder, so this also deletes it.
         defer { try? fm.removeItem(at: stagingDir) }
 
@@ -1321,153 +944,56 @@ public enum CohereMetalModelConverter {
             }
         }
 
-        let outWeightsURL = stagingDir.appendingPathComponent("weights.bin")
-        guard fm.createFile(atPath: outWeightsURL.path, contents: nil) else {
-            throw UpgradeError.invalidModel("could not create \(outWeightsURL.path)")
-        }
-        let fh = try FileHandle(forWritingTo: outWeightsURL)
-        defer { try? fh.close() }
+        var output = try WeightsWriter(stagingDir.appendingPathComponent("weights.bin"))
 
-        var offset = 0
-        var newEntries: [String: CohereMetalIndex.TensorEntry] = [:]
-        let zeroPadChunk = Data(count: pageAlignment)
-
-        func writeAligned(name: String, bytes: Data, shape: [Int], dtype: String) throws {
-            let pad = (pageAlignment - (offset % pageAlignment)) % pageAlignment
-            if pad > 0 {
-                try fh.write(contentsOf: zeroPadChunk.prefix(pad))
-                offset += pad
-            }
-            newEntries[name] = CohereMetalIndex.TensorEntry(offset: offset, shape: shape, dtype: dtype)
-            try fh.write(contentsOf: bytes)
-            offset += bytes.count
-        }
-
+        // `validationFailure` already proved every entry lies inside `mapped`.
         func bytes(of entry: CohereMetalIndex.TensorEntry) -> Data {
-            // `validationFailure` already proved every entry lies inside `mapped`.
             mapped.subdata(in: entry.offset..<(entry.offset + byteCount(for: entry)!))
         }
-
-        func floats(of entry: CohereMetalIndex.TensorEntry, name: String) throws -> [Float] {
-            guard entry.dtype == "f16" else {
-                throw UpgradeError.invalidModel("expected f16 tensor '\(name)', found \(entry.dtype)")
-            }
-            return mapped.withUnsafeBytes { raw in
-                float16ToFloat32(raw.baseAddress!.advanced(by: entry.offset), count: byteCount(for: entry)! / 2)
-            }
+        func floats(of entry: CohereMetalIndex.TensorEntry) -> [Float] {
+            mapped.withUnsafeBytes { float16ToFloat32($0.baseAddress! + entry.offset, count: byteCount(for: entry)! / 2) }
         }
 
-        func writeQ4(_ storedName: String, _ values: [Float], shape: [Int]) throws {
-            let (packed, sm) = try quantizeQ4Group32(values, rows: shape[0], cols: shape[1])
-            try writeAligned(name: storedName, bytes: Data(packed), shape: shape, dtype: "q4")
-            let sBytes = sm.withUnsafeBufferPointer { Data(buffer: $0) }
-            try writeAligned(name: storedName + scaleSuffix, bytes: sBytes, shape: [shape[0], shape[1] / 32, 2], dtype: "f16")
-        }
-
-        // Unsuffixed INT8 / 4-bit tensors (`0a2d1c2`, in a mixed folder) move to `.i8` / `.q4` with their scales.
-        var legacyRenames: [String: String] = [:]
-        for (name, entry) in oldIndex.tensors {
-            if entry.dtype == "i8", !name.hasSuffix(int8Suffix) { legacyRenames[name] = name + int8Suffix }
-            if entry.dtype == "q4", !name.hasSuffix(q4Suffix) { legacyRenames[name] = name + q4Suffix }
-        }
+        let renames = legacyRenames(in: oldIndex)
         let hasHead = storedTensor("dec.head.w", in: oldIndex.tensors) != nil
-
         // Preserve original file order so layout stays deterministic and streaming-friendly.
         for (name, entry) in oldIndex.tensors.sorted(by: { $0.value.offset < $1.value.offset }) {
-            if name.hasSuffix(scaleSuffix), legacyRenames[String(name.dropLast(scaleSuffix.count))] != nil {
-                continue // written next to its weight below
-            }
-            if let renamed = legacyRenames[name] {
-                try writeAligned(name: renamed, bytes: bytes(of: entry), shape: entry.shape, dtype: entry.dtype)
-                let scale = oldIndex.tensors[name + scaleSuffix]!
-                try writeAligned(name: renamed + scaleSuffix, bytes: bytes(of: scale), shape: scale.shape, dtype: scale.dtype)
-            } else if isEncoderLinearWeight(name), entry.dtype == "f16", entry.shape.count == 2 {
-                let values = try floats(of: entry, name: name)
-                let (q, s) = quantizeInt8PerRow(values, rows: entry.shape[0], cols: entry.shape[1])
-                let qBytes = q.withUnsafeBufferPointer { Data(buffer: $0) }
-                let sBytes = s.withUnsafeBufferPointer { Data(buffer: $0) }
-                try writeAligned(name: name + int8Suffix, bytes: qBytes, shape: entry.shape, dtype: "i8")
-                try writeAligned(name: name + int8Suffix + scaleSuffix, bytes: sBytes, shape: [entry.shape[0]], dtype: "f32")
-            } else if isDecoderLinearWeight(name), entry.dtype == "f16", entry.shape.count == 2, entry.shape[1] % 32 == 0 {
-                try writeQ4(name + q4Suffix, try floats(of: entry, name: name), shape: entry.shape)
+            let isMatrix = entry.dtype == "f16" && entry.shape.count == 2
+            let canPack = isMatrix && entry.shape[1] % 32 == 0
+            if isEncoderLinearWeight(name), isMatrix {
+                try output.writeInt8(name, floats(of: entry), shape: entry.shape)
+            } else if isDecoderLinearWeight(name), canPack {
+                try output.writeQ4(name, floats(of: entry), shape: entry.shape)
             } else {
-                try writeAligned(name: name, bytes: bytes(of: entry), shape: entry.shape, dtype: entry.dtype)
-                if name == "dec.embed", !hasHead, entry.dtype == "f16", entry.shape.count == 2, entry.shape[1] % 32 == 0 {
-                    try writeQ4("dec.head.w" + q4Suffix, try floats(of: entry, name: name), shape: entry.shape)
+                try output.write(renames[name] ?? name, bytes(of: entry), shape: entry.shape, dtype: entry.dtype)
+                if name == "dec.embed", !hasHead, canPack {
+                    try output.writeQ4("dec.head.w", floats(of: entry), shape: entry.shape)
                 }
             }
         }
+        try output.finish()
 
-        let tailPad = (pageAlignment - (offset % pageAlignment)) % pageAlignment
-        if tailPad > 0 {
-            try fh.write(contentsOf: zeroPadChunk.prefix(tailPad))
-            offset += tailPad
-        }
-        try fh.synchronize()
-        try fh.close()
-
-        let newIndex = CohereMetalIndex(format_version: oldIndex.format_version, config: oldIndex.config, tensors: newEntries)
-        if let failure = validationFailure(newIndex, weightsByteCount: offset) {
+        let newIndex = CohereMetalIndex(format_version: oldIndex.format_version, config: oldIndex.config, tensors: output.tensors)
+        if let failure = validationFailure(newIndex, weightsByteCount: output.byteCount) {
             throw UpgradeError.invalidModel("upgraded index failed validation: \(failure)")
         }
         try writeSynced(encodeIndex(newIndex), to: stagingDir.appendingPathComponent("index.json"))
-        var excluded = URLResourceValues()
-        excluded.isExcludedFromBackup = true
-        var mutableStaging = stagingDir
-        try? mutableStaging.setResourceValues(excluded)
+        stagingDir.excludeFromBackup()
 
-        try beforeSwap?()
+        try beforeSwap(stagingDir)
         guard try SourceIdentity(modelDirectory) == sourceBefore else {
             throw UpgradeError.sourceChanged("index.json or weights.bin was replaced")
         }
-        #if canImport(Darwin)
         guard renamex_np(stagingDir.path, modelDirectory.path, UInt32(RENAME_SWAP)) == 0 else {
             let code = errno
             if code == ENOENT { throw UpgradeError.sourceChanged("the model folder was removed") }
             throw UpgradeError.sourceChanged("swap failed: \(String(cString: strerror(code)))")
         }
-        #else
-        _ = try fm.replaceItemAt(modelDirectory, withItemAt: stagingDir, backupItemName: nil, options: [])
-        #endif
         return .quantized
     }
 
-    /// FP16 → FP32 with vImage (falls back to `float16ToFloat32Scalar` if vImage fails or is unavailable).
-    static func float16ToFloat32(_ source: UnsafeRawPointer, count: Int) -> [Float] {
-        guard count > 0 else { return [] }
-        #if canImport(Accelerate)
-        var out = [Float](repeating: 0, count: count)
-        let status: vImage_Error = out.withUnsafeMutableBufferPointer { dst in
-            var sBuf = vImage_Buffer(
-                data: UnsafeMutableRawPointer(mutating: source),
-                height: 1,
-                width: vImagePixelCount(count),
-                rowBytes: count * MemoryLayout<UInt16>.size
-            )
-            var dBuf = vImage_Buffer(
-                data: UnsafeMutableRawPointer(dst.baseAddress!),
-                height: 1,
-                width: vImagePixelCount(count),
-                rowBytes: count * MemoryLayout<Float>.size
-            )
-            return vImageConvert_Planar16FtoPlanarF(&sBuf, &dBuf, 0)
-        }
-        if status == kvImageNoError { return out }
-        #endif
-        return float16ToFloat32Scalar(source, count: count)
-    }
-
-    /// Portable scalar FP16 → FP32 (little-endian source).
-    static func float16ToFloat32Scalar(_ source: UnsafeRawPointer, count: Int) -> [Float] {
-        (0..<count).map { i in
-            float16BitsToFloat(UInt16(littleEndian: source.loadUnaligned(fromByteOffset: i * 2, as: UInt16.self)))
-        }
-    }
-
     private static func encodeIndex(_ index: CohereMetalIndex) throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try encoder.encode(index)
+        try JSONEncoder([.prettyPrinted, .sortedKeys]).encode(index)
     }
 
     /// Writes `data` to a new file at `url` and `fsync`s it before returning.
@@ -1506,92 +1032,67 @@ public enum CohereMetalModelConverter {
 
     // MARK: - Numeric Helpers
 
-    /// Converts IEEE-754 binary32 to binary16 (round-to-nearest-even) portably across architectures.
+    /// One value to FP16 (round-to-nearest-even). `Float16` doesn't exist on Intel, where nothing gets this far: Cohere
+    /// needs a Metal 4 GPU.
     public static func floatToFloat16Bits(_ value: Float) -> UInt16 {
         #if arch(arm64)
         return Float16(value).bitPattern
         #else
-        let bits = value.bitPattern
-        let sign = UInt16((bits >> 16) & 0x8000)
-        let exp = Int((bits >> 23) & 0xFF) - 127
-        let mant = bits & 0x007F_FFFF
-        if exp == 128 {
-            return sign | 0x7C00 | (mant != 0 ? 0x0200 : 0)
-        }
-        if exp > 15 {
-            return sign | 0x7C00
-        }
-        if exp < -14 {
-            if exp < -24 { return sign }
-            let m = mant | 0x0080_0000
-            let shift = UInt32(-14 - exp + 13)
-            let halfMant = m >> shift
-            let rem = m & ((UInt32(1) << shift) - 1)
-            let halfBit = UInt32(1) << (shift - 1)
-            let rounded = (rem > halfBit || (rem == halfBit && (halfMant & 1) == 1)) ? (halfMant + 1) : halfMant
-            return sign | UInt16(rounded)
-        }
-        let biasedExp = UInt16(exp + 15) << 10
-        let halfMant = UInt16(mant >> 13)
-        let rem = mant & 0x1FFF
-        let rounded = (rem > 0x1000 || (rem == 0x1000 && (halfMant & 1) == 1)) ? (halfMant + 1) : halfMant
-        return sign | (biasedExp + rounded)
+        fatalError("Cohere conversion needs Apple silicon")
         #endif
     }
 
-    /// Converts IEEE-754 binary16 bit pattern to binary32 portably across architectures.
     public static func float16BitsToFloat(_ bits: UInt16) -> Float {
         #if arch(arm64)
         return Float(Float16(bitPattern: bits))
         #else
-        let sign = UInt32(bits & 0x8000) << 16
-        let exp = Int((bits >> 10) & 0x1F)
-        let mant = UInt32(bits & 0x03FF)
-        if exp == 0 {
-            if mant == 0 { return Float(bitPattern: sign) }
-            var m = mant
-            var e = -14
-            while (m & 0x0400) == 0 { m <<= 1; e -= 1 }
-            m &= 0x03FF
-            let fExp = UInt32(e + 127) << 23
-            return Float(bitPattern: sign | fExp | (m << 13))
-        }
-        if exp == 31 {
-            let fExp: UInt32 = 0xFF << 23
-            return Float(bitPattern: sign | fExp | (mant << 13))
-        }
-        let fExp = UInt32(exp - 15 + 127) << 23
-        return Float(bitPattern: sign | fExp | (mant << 13))
+        fatalError("Cohere conversion needs Apple silicon")
         #endif
     }
 
-    static func matMul(a: [Float], b: [Float], m: Int, k: Int, n: Int) -> [Float] {
-        var out = [Float](repeating: 0, count: m * n)
-        #if canImport(Accelerate)
-        vDSP_mmul(a, 1, b, 1, &out, 1, vDSP_Length(m), vDSP_Length(n), vDSP_Length(k))
-        #else
-        for r in 0..<m {
-            for c in 0..<n {
-                var sum: Float = 0
-                for p in 0..<k {
-                    sum += a[r * k + p] * b[p * n + c]
-                }
-                out[r * n + c] = sum
+    private static func float32ToFloat16(_ values: [Float], name: String) throws -> [UInt16] {
+        var maxAbs: Float = 0
+        vDSP_maxmgv(values, 1, &maxAbs, vDSP_Length(values.count))
+        guard maxAbs.isFinite, maxAbs <= 65_504 else { throw ConversionError.fp16Overflow(name) }
+        return values.withUnsafeBytes { source in
+            [UInt16](unsafeUninitializedCapacity: values.count) { halves, initialized in
+                var input = vImageRow(UnsafeMutableRawPointer(mutating: source.baseAddress!), count: values.count, elementSize: 4)
+                var output = vImageRow(halves.baseAddress!, count: values.count, elementSize: 2)
+                vImageConvert_PlanarFtoPlanar16F(&input, &output, 0)
+                initialized = values.count
             }
         }
-        #endif
+    }
+
+    static func float16ToFloat32(_ source: UnsafeRawPointer, count: Int) -> [Float] {
+        [Float](unsafeUninitializedCapacity: count) { floats, initialized in
+            guard count > 0 else { return }
+            var input = vImageRow(UnsafeMutableRawPointer(mutating: source), count: count, elementSize: 2)
+            var output = vImageRow(floats.baseAddress!, count: count, elementSize: 4)
+            vImageConvert_Planar16FtoPlanarF(&input, &output, 0)
+            initialized = count
+        }
+    }
+
+    private static func vImageRow(_ data: UnsafeMutableRawPointer, count: Int, elementSize: Int) -> vImage_Buffer {
+        vImage_Buffer(data: data, height: 1, width: vImagePixelCount(count), rowBytes: count * elementSize)
+    }
+
+    private static func matMul(a: [Float], b: [Float], m: Int, k: Int, n: Int) -> [Float] {
+        var out = [Float](repeating: 0, count: m * n)
+        vDSP_mmul(a, 1, b, 1, &out, 1, vDSP_Length(m), vDSP_Length(n), vDSP_Length(k))
         return out
     }
 
-    static func transposeConv1DWeight(_ raw: [Float], outC: Int, inC: Int, kernel: Int) -> [Float] {
-        var out = [Float](repeating: 0, count: outC * kernel * inC)
-        for o in 0..<outC {
-            let srcBase = o * inC * kernel
-            let dstBase = o * kernel * inC
-            for i in 0..<inC {
-                for k in 0..<kernel {
-                    out[dstBase + k * inC + i] = raw[srcBase + i * kernel + k]
-                }
+    /// `[blocks, rows, cols]` as `[blocks, cols, rows]`.
+    private static func transposed(_ values: [Float], blocks: Int, rows: Int, cols: Int) throws -> [Float] {
+        guard values.count == blocks * rows * cols else {
+            throw ConversionError.shapeMismatch("transpose", expected: [blocks, rows, cols], actual: [values.count])
+        }
+        var out = [Float](repeating: 0, count: values.count)
+        for block in stride(from: 0, to: values.count, by: rows * cols) {
+            for row in 0..<rows {
+                for col in 0..<cols { out[block + col * rows + row] = values[block + row * cols + col] }
             }
         }
         return out
@@ -1634,18 +1135,6 @@ public enum CohereMetalModelConverter {
         let decoder_config: Dec
         let alignment_head_config: Align?
         let eos_token_id: Int
-        var alignment: Align? { alignment_head_config }
-    }
-
-    private struct RawProcConfig {
-        let nFFT: Int
-        let hop: Int
-        let win: Int
-        let bins: Int
-        let preemphasis: Double
-        let maxClipS: Double
-        let overlapS: Double
-        let minEnergyWindow: Int
     }
 
     private static func parseHFConfig(at url: URL) throws -> RawHFConfig {
@@ -1656,27 +1145,50 @@ public enum CohereMetalModelConverter {
         }
     }
 
-    private static func parseProcessorConfig(at url: URL) throws -> RawProcConfig {
-        let obj = (try? JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]) ?? [:]
-        let fe = (obj["feature_extractor"] as? [String: Any]) ?? obj
-        return RawProcConfig(
-            nFFT: (fe["n_fft"] as? Int) ?? 512,
-            hop: (fe["hop_length"] as? Int) ?? 160,
-            win: (fe["win_length"] as? Int) ?? 400,
-            bins: (fe["feature_size"] as? Int) ?? 128,
-            preemphasis: (fe["preemphasis"] as? Double) ?? 0.97,
-            maxClipS: (fe["max_audio_clip_s"] as? Double) ?? 35.0,
-            overlapS: (fe["overlap_chunk_second"] as? Double) ?? 5.0,
-            minEnergyWindow: (fe["min_energy_window_samples"] as? Int) ?? 1600
+    private static func parseProcessorConfig(at url: URL) -> CohereMetalIndex.MelConfig {
+        let config = (try? JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]) ?? [:]
+        let extractor = config["feature_extractor"] as? [String: Any] ?? config
+        func value<Value>(_ key: String, _ fallback: Value) -> Value { extractor[key] as? Value ?? fallback }
+        return CohereMetalIndex.MelConfig(
+            n_fft: value("n_fft", 512),
+            hop: value("hop_length", 160),
+            win: value("win_length", 400),
+            bins: value("feature_size", 128),
+            preemphasis: value("preemphasis", 0.97),
+            log_guard: pow(2.0, -24.0),
+            norm_eps: 1e-5,
+            max_clip_s: value("max_audio_clip_s", 35.0),
+            overlap_s: value("overlap_chunk_second", 5.0),
+            min_energy_window: value("min_energy_window_samples", 1_600)
         )
     }
 
     private static func parseMaxLength(at url: URL) -> Int? {
-        guard let data = try? Data(contentsOf: url),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
+        let config = try? JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
+        return config?["max_length"] as? Int
+    }
+
+    /// A `tokenizer.json`'s vocabulary, and its added tokens (which win over a vocabulary piece with the same ID).
+    private static func readTokenizer(at url: URL) throws -> (vocab: [String: Int], added: [String: Int]) {
+        guard let tokenizer = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any],
+              let vocab = (tokenizer["model"] as? [String: Any])?["vocab"] as? [String: Int] else {
+            throw ConversionError.invalidTokenizer("missing model.vocab in \(url.path)")
         }
-        return obj["max_length"] as? Int
+        var added: [String: Int] = [:]
+        for token in tokenizer["added_tokens"] as? [[String: Any]] ?? [] {
+            if let id = token["id"] as? Int, let content = token["content"] as? String { added[content] = id }
+        }
+        return (vocab, added)
+    }
+
+    /// Token texts by ID, empty where an ID has none, for at least `count` IDs.
+    private static func pieceTable(vocab: [String: Int], added: [String: Int], count: Int = 0) -> [String] {
+        let highest = max(vocab.values.max() ?? 0, added.values.max() ?? 0)
+        var pieces = [String](repeating: "", count: max(count, highest + 1))
+        for tokens in [vocab, added] {
+            for (piece, id) in tokens where id >= 0 { pieces[id] = piece }
+        }
+        return pieces
     }
 
     private static func parseTokenizer(at url: URL) throws -> (
@@ -1684,51 +1196,21 @@ public enum CohereMetalModelConverter {
         specialIDs: [Int],
         tokens: CohereMetalIndex.TokensConfig
     ) {
-        let data = try Data(contentsOf: url)
-        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let model = obj["model"] as? [String: Any],
-              let vocab = model["vocab"] as? [String: Int] else {
-            throw ConversionError.invalidTokenizer("missing model.vocab in tokenizer.json")
-        }
-
-        var tokenToID = vocab
-        var maxID = vocab.values.max() ?? 0
-        var specialSet = Set<Int>()
-        if let added = obj["added_tokens"] as? [[String: Any]] {
-            for item in added {
-                guard let id = item["id"] as? Int, let content = item["content"] as? String else { continue }
-                tokenToID[content] = id
-                if id > maxID { maxID = id }
-                specialSet.insert(id)
-            }
-        }
-
-        var pieces = [String](repeating: "", count: maxID + 1)
-        for (piece, id) in tokenToID where id >= 0 && id < pieces.count {
-            pieces[id] = piece
-        }
-
-        let spaceID = tokenToID["\u{2581}"] ?? 13_764
-        let startCtx = tokenToID["<|startofcontext|>"] ?? 7
-        let startTx = tokenToID["<|startoftranscript|>"] ?? 4
-        let pnc = tokenToID["<|pnc|>"] ?? 5
-        let verbatim = tokenToID["<|verbatim|>"] ?? 221
-        let clean = tokenToID["<|clean|>"] ?? 222
-        let unklang = tokenToID["<|unklang|>"] ?? 21
-
-        var languages: [String: Int] = ["auto": unklang]
-        for code in CohereModelCatalog.supportedLanguageCodes.sorted() {
-            if let tid = tokenToID["<|\(code)|>"] {
-                languages[code] = tid
-            }
-        }
-
+        let (vocab, added) = try readTokenizer(at: url)
+        func id(_ token: String) -> Int? { added[token] ?? vocab[token] }
+        var languages = ["auto": id("<|unklang|>") ?? 21]
+        for code in CohereModelCatalog.supportedLanguageCodes { languages[code] = id("<|\(code)|>") }
         let tokens = CohereMetalIndex.TokensConfig(
-            prompt_prefix: [spaceID, startCtx, startTx, pnc],
+            prompt_prefix: [
+                id("\u{2581}") ?? 13_764,
+                id("<|startofcontext|>") ?? 7,
+                id("<|startoftranscript|>") ?? 4,
+                id("<|pnc|>") ?? 5,
+            ],
             languages: languages,
-            modes: ["verbatim": verbatim, "clean": clean]
+            modes: ["verbatim": id("<|verbatim|>") ?? 221, "clean": id("<|clean|>") ?? 222]
         )
-        return (pieces, specialSet.sorted(), tokens)
+        return (pieceTable(vocab: vocab, added: added), Set(added.values).sorted(), tokens)
     }
 
     private static func parseAlignmentTokenizer(
@@ -1738,32 +1220,8 @@ public enum CohereMetalModelConverter {
         guard FileManager.default.fileExists(atPath: url.path) else {
             return ([], max(0, fallbackVocabSize - 1))
         }
-        let data = try Data(contentsOf: url)
-        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let model = obj["model"] as? [String: Any],
-              let vocab = model["vocab"] as? [String: Int] else {
-            throw ConversionError.invalidTokenizer("missing model.vocab in alignment_tokenizer/tokenizer.json")
-        }
-
-        var idToPiece: [Int: String] = [:]
-        var maxID = fallbackVocabSize - 1
-        for (piece, id) in vocab {
-            idToPiece[id] = piece
-            if id > maxID { maxID = id }
-        }
-        if let added = obj["added_tokens"] as? [[String: Any]] {
-            for item in added {
-                if let id = item["id"] as? Int, let content = item["content"] as? String {
-                    idToPiece[id] = content
-                    if id > maxID { maxID = id }
-                }
-            }
-        }
-        let blankID = vocab["\u{2581}"] ?? (fallbackVocabSize - 1)
-        var arr = [String](repeating: "", count: maxID + 1)
-        for (id, piece) in idToPiece where id >= 0 && id < arr.count {
-            arr[id] = piece
-        }
-        return (arr, blankID)
+        let (vocab, added) = try readTokenizer(at: url)
+        return (pieceTable(vocab: vocab, added: added, count: fallbackVocabSize), vocab["\u{2581}"] ?? fallbackVocabSize - 1)
     }
 }
+#endif

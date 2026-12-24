@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// English words chosen by the words around them rather than as typos: the same letters
 /// with and without an apostrophe ("id" or "I'd", "were" or "we're", "well" or "we'll",
@@ -158,19 +157,18 @@ extension AutocorrectEngine {
     private static let trustedApostropheLean = 1.0
 
     /// The word of `word`'s group (`contextGroups`) that the words around it make clearly
-    /// likelier, cased as `word` is, or nil to keep it. English only, with the layout's
-    /// model, and never a word you kept or Afterword learned not to change. Your own fixes between
+    /// likelier, cased as `word` is, or nil to keep it. Never a word you kept or
+    /// Afterword learned not to change. Your own fixes between
     /// a word and its apostrophe spelling ("its" and "it's") lean the choice their way
     /// (`TypingLearning.apostropheLean`); one keep there no longer blocks the word for good.
     func contextChoice(for word: String, previous: String?, next: String?, startsSentence: Bool = false) -> String? {
-        guard isEnabled, language.usesEnglishFixes, let model = contextModel ?? decoder?.model,
-              model.language == language.rawValue,
+        guard isEnabled, let model = contextModel ?? decoder?.model,
               let group = Self.contextGroupOf[word.lowercased()] else { return nil }
         let lower = word.lowercased()
         let leansByHistory = TypingLearning.apostropheKey(lower) != nil
         guard !suppressedInSession.contains(lower), !learning.rejected.contains(lower),
               leansByHistory || !learnedWords.contains(lower),
-              !lexiconTerms.contains(where: { $0.lowercased() == lower }), vocabularyTerm(for: word) == nil else { return nil }
+              !lexiconWords.contains(lower), vocabularyTerm(for: word) == nil else { return nil }
 
         if let next {
             var bestChoice: (word: String, gain: Double)?
@@ -235,13 +233,10 @@ extension AutocorrectEngine {
     /// see" becomes "we'll see", as Apple's keyboard decides at the next word. `before` is
     /// the text up to the end of `word`. Nil to leave it.
     func revision(of word: String, before: String, next: String, field: KeyboardFieldKind, autocorrectionType: UITextAutocorrectionType?) -> String? {
-        guard field.takesWords, autocorrectionType != .no, hasWords, word.count >= 2 else { return nil }
+        guard field.takesWords, autocorrectionType != .no, word.count >= 2 else { return nil }
         let isAllCaps = word == word.uppercased() && word != word.lowercased() && !word.hasPrefix("I'")
         guard !isAllCaps, let nextWord = next.split(separator: " ").first.map(String.init) else { return nil }
         let previous = Self.previousWord(before, token: word)
-        lastRevisionLanguage = language
-        if let fixed = bilingualRevision(of: word, before: before, next: nextWord) { return fixed }
-        if let (fixed, into) = accentRevision(of: word, before: before, next: nextWord) { lastRevisionLanguage = into; return fixed }
         guard let choice = contextChoice(
             for: word, previous: previous, next: nextWord.lowercased(),
             startsSentence: Self.startsSentence(before: before, token: word)

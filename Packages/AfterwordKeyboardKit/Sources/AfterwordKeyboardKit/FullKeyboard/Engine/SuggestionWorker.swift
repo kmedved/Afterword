@@ -1,5 +1,4 @@
 import Foundation
-import AfterwordCore
 
 /// Immutable work handed to the strip's serial queue. UIKit dictionaries, user defaults
 /// and the live word buffer stay on the main actor. Space builds the same snapshot and
@@ -12,26 +11,24 @@ struct SuggestionSearch: Sendable {
     var token: String
     var previous: String?
     var valid: Bool
-    var needsPartnerDecision: Bool
     var vocabularySpellings: Set<String>
     var model: TypingDecoderModel?
     /// The boundary's odds for the word being typed, when they are ready (Labs › Smart
     /// context autocorrect): the worker reranks completions with them, as the keys do.
     var neural: TypingLMSnapshot?
     var offensive: OffensiveWords
-    var swearing: Bool
-    var ownTerms: [String]
+    /// Your own words, lowercased: offered even when offensive (`AutocorrectEngine.mayOffer`).
+    var lexiconWords: Set<String>
+    var shortcutWords: Set<String>
 
     struct Result: Sendable {
         var decision: TypingDecoder.Decision?
-        var partnerDecision: TypingDecoder.Decision?
         var completions: [String]
     }
 
     func run() -> Result {
         Result(
             decision: decide(valid: valid),
-            partnerDecision: needsPartnerDecision && !valid ? decide(valid: true) : nil,
             completions: completions
         )
     }
@@ -45,8 +42,9 @@ struct SuggestionSearch: Sendable {
     }
 
     func allows(_ word: String) -> Bool {
-        !offensive.blocks(word, allowSwearing: swearing, after: previous)
-            || ownTerms.contains { $0.caseInsensitiveCompare(word) == .orderedSame }
+        guard offensive.blocks(word, after: previous) else { return true }
+        let lower = word.lowercased()
+        return lexiconWords.contains(lower) || shortcutWords.contains(lower)
     }
 
     func decide(valid: Bool) -> TypingDecoder.Decision? {
@@ -88,7 +86,6 @@ struct SuggestionSearch: Sendable {
                 result?.replacement = decision(at: baseline)?.replacement
             }
         }
-        if let chosen = result?.replacement { result?.neuralDiagnostic?.chosen = chosen } else { result?.neuralDiagnostic?.chosen = nil }
         return result
     }
 
@@ -165,24 +162,25 @@ final class SuggestionWorker: @unchecked Sendable {
 struct SuggestionStripState {
     private var contextPrefix: String?
     private var layoutRevision = -1
-    var language: KeyboardLanguage?
     private var staleTail: [KeyboardSuggestion] = []
 
-    mutating func clear(contextPrefix: String?, layoutRevision: Int, language: KeyboardLanguage) {
+    mutating func clear(contextPrefix: String?, layoutRevision: Int) {
         staleTail = []
         self.contextPrefix = contextPrefix
         self.layoutRevision = layoutRevision
-        self.language = language
     }
 
-    mutating func recordFresh(before: String?, layoutRevision: Int, language: KeyboardLanguage) {
+    /// The keys read other words now: nothing on the strip carries over.
+    mutating func forget() { contextPrefix = nil }
+
+    mutating func recordFresh(before: String?, layoutRevision: Int) {
         let prefix: String
         if let before, let token = AutocorrectEngine.currentToken(in: before), before.hasSuffix(token) {
             prefix = String(before.dropLast(token.count))
         } else {
             prefix = before ?? ""
         }
-        clear(contextPrefix: prefix, layoutRevision: layoutRevision, language: language)
+        clear(contextPrefix: prefix, layoutRevision: layoutRevision)
     }
 
     mutating func carriedTail(
@@ -190,7 +188,6 @@ struct SuggestionStripState {
         token: String,
         current: [KeyboardSuggestion],
         layoutRevision: Int,
-        language: KeyboardLanguage,
         display: ([KeyboardSuggestion]) -> [KeyboardSuggestion]
     ) -> [KeyboardSuggestion] {
         let prefix = before.flatMap { $0.hasSuffix(token) ? String($0.dropLast(token.count)) : nil }
@@ -203,13 +200,11 @@ struct SuggestionStripState {
         let sameContext = prefix != nil
             && contextPrefix == prefix
             && self.layoutRevision == layoutRevision
-            && self.language == language
         for item in display(previousTail) where !staleTail.contains(item) {
             staleTail.append(item)
         }
         contextPrefix = prefix
         self.layoutRevision = layoutRevision
-        self.language = language
         return sameContext ? previousTail : []
     }
 

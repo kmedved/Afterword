@@ -4,12 +4,13 @@ import Testing
 
 @Suite("Cohere Model Catalog, Quality Ranking, and CLI Extensions")
 struct CohereAndCLITests {
+    private let folder = TemporaryFolder()
+    private var tmp: URL { folder.url }
+
     @Test("Cohere catalog defines 2B GPU and 2.0 Nano ANE presets and 14 supported languages")
     func catalogPresetsAndLanguages() {
         #expect(CohereModelCatalog.engineID == "cohere")
         #expect(CohereModelCatalog.presets.count == 2)
-        #expect(CohereModelCatalog.preset(for: CohereModelCatalog.cohere2BID)?.isNano == false)
-        #expect(CohereModelCatalog.preset(for: CohereModelCatalog.cohereNanoID)?.isNano == true)
         #expect(CohereModelCatalog.supportedLanguageCodes.count == 14)
 
         #expect(CohereModelCatalog.supportsLocale(nil))
@@ -23,34 +24,6 @@ struct CohereAndCLITests {
         #expect(CohereModelCatalog.languageKey(for: Locale(identifier: "sv_SE")) == "auto")
     }
 
-    @Test("SHA256SUMS parser validates digests and rejects path traversal")
-    func sha256SumsParser() throws {
-        let validDigestA = String(repeating: "a", count: 64)
-        let validDigestB = String(repeating: "0123456789abcdef", count: 4)
-        let manifest = """
-        # comment line
-        \(validDigestA)  cohere_v2.json
-        \(validDigestB)  CohereEncoder1.mlmodelc/weights/weight.bin
-        """
-        let entries = try CohereModelCatalog.parseSHA256Sums(manifest)
-        #expect(entries.count == 2)
-        #expect(entries[0] == .init(sha256: validDigestA, relativePath: "cohere_v2.json"))
-        #expect(entries[1] == .init(sha256: validDigestB, relativePath: "CohereEncoder1.mlmodelc/weights/weight.bin"))
-
-        #expect(throws: CohereModelCatalog.ChecksumManifestError.self) {
-            _ = try CohereModelCatalog.parseSHA256Sums("\(validDigestA)  ../escape.bin")
-        }
-        #expect(throws: CohereModelCatalog.ChecksumManifestError.self) {
-            _ = try CohereModelCatalog.parseSHA256Sums("\(validDigestA)  /etc/passwd")
-        }
-        #expect(throws: CohereModelCatalog.ChecksumManifestError.self) {
-            _ = try CohereModelCatalog.parseSHA256Sums("not-a-sha256  cohere_v2.json")
-        }
-        #expect(throws: CohereModelCatalog.ChecksumManifestError.self) {
-            _ = try CohereModelCatalog.parseSHA256Sums("   \n# only comment\n")
-        }
-    }
-
     @Test("TranscriptModelQuality ranks Cohere 2B above Cohere 2.0 Nano")
     func qualityRanking() {
         let twoB = TranscriptModelQuality.rank(engine: CohereModelCatalog.engineID, model: CohereModelCatalog.cohere2BID)
@@ -61,36 +34,18 @@ struct CohereAndCLITests {
 
     @Test("AfterwordCLI supports --engine cohere and `dictation last`")
     func cliCohereAndDictationLast() async throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("afterword-cli-cohere-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-
+        let root = tmp
         let repo = FileRecordingRepository(rootURL: root)
         let id = UUID()
         let created = Date(timeIntervalSince1970: 1_760_000_000)
         let audioTmp = root.appendingPathComponent("clip.aac")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let sampleBytes = Data([0xFF, 0xF1, 0x50, 0x80])
         try sampleBytes.write(to: audioTmp)
-        let digest = AudioDigest.sha256Hex(data: sampleBytes)
-        let manifest = RecordingManifest(
-            id: id,
-            createdAt: created,
-            sourceDevice: .mac,
-            audioFilename: "audio.aac",
-            durationMs: 4_000,
-            audioByteCount: 4,
-            audioSHA256: digest,
-            title: "Architecture Chat"
-        )
+        let manifest = RecordingManifest.sample(of: sampleBytes, id: id, at: created, from: .mac, durationMs: 4_000, title: "Architecture Chat")
         _ = try await repo.saveRecording(manifest: manifest, audioSourceURL: audioTmp)
-        let transcript = Transcript(
-            recordingId: id,
-            engine: CohereModelCatalog.engineID,
-            model: CohereModelCatalog.cohere2BID,
-            localeIdentifier: "en_US",
-            completedAt: created.addingTimeInterval(5),
-            segments: [TranscriptSegment(startMs: 0, endMs: 4_000, text: "Cohere Transcribe two works offline.")]
+        let transcript = Transcript.sample(
+            "Cohere Transcribe two works offline.", of: id, engine: CohereModelCatalog.engineID,
+            model: CohereModelCatalog.cohere2BID, at: created.addingTimeInterval(5), endMs: 4_000
         )
         try await repo.saveTranscript(transcript)
 
@@ -159,10 +114,8 @@ struct CohereAndCLITests {
     func metalCatalogAndDictationChoice() throws {
         let twoB = try #require(CohereModelCatalog.preset(for: CohereModelCatalog.cohere2BID))
         let nano = try #require(CohereModelCatalog.preset(for: CohereModelCatalog.cohereNanoID))
-        #expect(twoB.hfRepoID == "CohereLabs/cohere-transcribe-2.0")
-        #expect(nano.hfRepoID == "CohereLabs/cohere-transcribe-2.0-nano")
-        #expect(CohereRuntimeBackend.metal4.displayName == "Metal 4 GPU")
-        #expect(CohereRuntimeBackend.coreML.displayName == "Core ML")
+        #expect(twoB.repository == "CohereLabs/cohere-transcribe-2.0")
+        #expect(nano.repository == "CohereLabs/cohere-transcribe-2.0-nano")
 
         #expect(MacDictationEngineChoice.cohere2B.engineID == CohereModelCatalog.engineID)
         #expect(MacDictationEngineChoice.cohere2B.cohereVariantID == CohereModelCatalog.cohere2BID)
@@ -174,8 +127,6 @@ struct CohereAndCLITests {
         let encoded = try JSONEncoder().encode(prefs)
         let decoded = try JSONDecoder().decode(MacDictationPreferences.self, from: encoded)
         #expect(decoded.engine == .cohere2B)
-        #expect(LiveTranscriptionSession.Configuration.cohere2BDictation.maxSegmentSeconds == 20.0)
-        #expect(!LiveTranscriptionSession.Configuration.cohere2BDictation.emitTimingsOnFinalCommit)
     }
 
     @Test("Slaney mel filterbank and Hann window match HuggingFace CohereAsrFeatureExtractor reference")
@@ -198,126 +149,11 @@ struct CohereAndCLITests {
 
     @Test("Pure-Swift SafetensorsFile and CohereMetalModelConverter convert mini checkpoint with BatchNorm fold and alignment heads")
     func safetensorsAndMetalConverterRoundTrip() throws {
-        let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("afterword-cohere-metal-conv-\(UUID().uuidString)", isDirectory: true)
         let srcDir = tmp.appendingPathComponent("src", isDirectory: true)
         let outDir = tmp.appendingPathComponent("out", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: srcDir.appendingPathComponent("alignment_tokenizer", isDirectory: true),
-            withIntermediateDirectories: true
-        )
-        defer { try? FileManager.default.removeItem(at: tmp) }
 
-        // Mini Cohere-like config (D=8, F=16, heads=2, decDim=8, kvHeads=1, headDim=4, decFFN=16, vocab=16, ctc=8, bndH=4)
-        let D = 8, F = 16, DD = 8, decFFN = 16, vocab = 16, ctc = 8, bh = 4, bk = 5, ks = 3
-        let configJSON = """
-        {
-          "encoder_config": {
-            "hidden_size": \(D),
-            "num_hidden_layers": 1,
-            "num_attention_heads": 2,
-            "intermediate_size": \(F),
-            "conv_kernel_size": \(ks),
-            "rms_norm_eps": 1e-6,
-            "rope_parameters": { "rope_theta": 10000.0 }
-          },
-          "decoder_config": {
-            "vocab_size": \(vocab),
-            "hidden_size": \(DD),
-            "num_hidden_layers": 1,
-            "num_attention_heads": 2,
-            "num_key_value_heads": 1,
-            "head_dim": 4,
-            "intermediate_size": \(decFFN),
-            "rms_norm_eps": 1e-6,
-            "rope_parameters": { "rope_theta": 10000.0 },
-            "max_position_embeddings": 128
-          },
-          "alignment_head_config": {
-            "word_timestamp_layer": 0,
-            "vocab_size": \(ctc),
-            "word_boundary_layer": 0,
-            "hidden_size": \(bh),
-            "kernel_size": \(bk),
-            "word_boundary_dilations": [1]
-          },
-          "eos_token_id": 3
-        }
-        """
-        try Data(configJSON.utf8).write(to: srcDir.appendingPathComponent("config.json"))
-        try Data("{\"feature_size\":128,\"n_fft\":512,\"hop_length\":160,\"win_length\":400}".utf8)
-            .write(to: srcDir.appendingPathComponent("processor_config.json"))
-        try Data("{\"max_length\":128}".utf8)
-            .write(to: srcDir.appendingPathComponent("generation_config.json"))
-
-        let tokJSON = """
-        {
-          "model": { "vocab": { "▁": 13, "<|en|>": 6, "<|fr|>": 7, "<|unklang|>": 5, "<|verbatim|>": 8, "<|clean|>": 9, "▁hi": 10 } },
-          "added_tokens": [
-            { "id": 3, "content": "<|endoftext|>" },
-            { "id": 4, "content": "<|startoftranscript|>" },
-            { "id": 5, "content": "<|unklang|>" },
-            { "id": 6, "content": "<|en|>" },
-            { "id": 7, "content": "<|fr|>" },
-            { "id": 8, "content": "<|verbatim|>" },
-            { "id": 9, "content": "<|clean|>" }
-          ]
-        }
-        """
-        try Data(tokJSON.utf8).write(to: srcDir.appendingPathComponent("tokenizer.json"))
-        // Use a non-fallback blank ID (3 != ctc - 1) so alignment_tokenizer lookup is genuinely exercised.
-        let alignTokJSON = """
-        { "model": { "vocab": { "▁hi": 1, "▁": 3 } }, "added_tokens": [] }
-        """
-        try Data(alignTokJSON.utf8).write(
-            to: srcDir.appendingPathComponent("alignment_tokenizer/tokenizer.json")
-        )
-
-        // Build synthetic BF16 safetensors file with known values to test BatchNorm fold and bridge matmul.
-        var payload = Data()
-        var header: [String: Any] = [:]
-        func addBF16(_ name: String, shape: [Int], values: [Float]) {
-            let start = payload.count
-            for v in values {
-                let u = v.bitPattern >> 16
-                var le = UInt16(u & 0xFFFF).littleEndian
-                withUnsafeBytes(of: &le) { payload.append(contentsOf: $0) }
-            }
-            header[name] = ["dtype": "BF16", "shape": shape, "data_offsets": [start, payload.count]]
-        }
-        func zeros(_ n: Int) -> [Float] { [Float](repeating: 0, count: n) }
-        func ones(_ n: Int) -> [Float] { [Float](repeating: 1, count: n) }
-
-        addBF16("encoder.pre_encode.conv.0.weight", shape: [256, 1, 3, 3], values: zeros(256 * 9))
-        addBF16("encoder.pre_encode.conv.0.bias", shape: [256], values: zeros(256))
-        addBF16("encoder.pre_encode.conv.2.weight", shape: [256, 1, 3, 3], values: zeros(256 * 9))
-        addBF16("encoder.pre_encode.conv.2.bias", shape: [256], values: zeros(256))
-        addBF16("encoder.pre_encode.conv.3.weight", shape: [256, 256, 1, 1], values: zeros(256 * 256))
-        addBF16("encoder.pre_encode.conv.3.bias", shape: [256], values: zeros(256))
-        addBF16("encoder.pre_encode.conv.5.weight", shape: [256, 1, 3, 3], values: zeros(256 * 9))
-        addBF16("encoder.pre_encode.conv.5.bias", shape: [256], values: zeros(256))
-        addBF16("encoder.pre_encode.conv.6.weight", shape: [256, 256, 1, 1], values: zeros(256 * 256))
-        addBF16("encoder.pre_encode.conv.6.bias", shape: [256], values: zeros(256))
-        addBF16("encoder.pre_encode.out.weight", shape: [D, 4096], values: zeros(D * 4096))
-        addBF16("encoder.pre_encode.out.bias", shape: [D], values: zeros(D))
-
-        for ff in ["feed_forward1", "feed_forward2"] {
-            addBF16("encoder.layers.0.\(ff).gate_proj.weight", shape: [F, D], values: zeros(F * D))
-            addBF16("encoder.layers.0.\(ff).gate_proj.bias", shape: [F], values: zeros(F))
-            addBF16("encoder.layers.0.\(ff).up_proj.weight", shape: [F, D], values: zeros(F * D))
-            addBF16("encoder.layers.0.\(ff).up_proj.bias", shape: [F], values: zeros(F))
-            addBF16("encoder.layers.0.\(ff).down_proj.weight", shape: [D, F], values: zeros(D * F))
-            addBF16("encoder.layers.0.\(ff).down_proj.bias", shape: [D], values: zeros(D))
-        }
-        addBF16("encoder.layers.0.self_attn.linear_q.weight", shape: [D, D], values: zeros(D * D))
-        addBF16("encoder.layers.0.self_attn.linear_k.weight", shape: [D, D], values: zeros(D * D))
-        addBF16("encoder.layers.0.self_attn.linear_v.weight", shape: [D, D], values: zeros(D * D))
-        addBF16("encoder.layers.0.self_attn.linear_out.weight", shape: [D, D], values: zeros(D * D))
-        addBF16("encoder.layers.0.self_attn.linear_out.bias", shape: [D], values: zeros(D))
-        addBF16("encoder.layers.0.self_attn.q_norm.weight", shape: [D / 2], values: ones(D / 2))
-        addBF16("encoder.layers.0.self_attn.k_norm.weight", shape: [D / 2], values: ones(D / 2))
-        addBF16("encoder.layers.0.conv.pointwise_conv1.weight", shape: [2 * D, D, 1], values: zeros(2 * D * D))
-        addBF16("encoder.layers.0.conv.pointwise_conv1.bias", shape: [2 * D], values: zeros(2 * D))
+        // Known values to test the BatchNorm fold and the bridge matmul.
+        let D = 8, ks = CohereMiniSnapshot.kernel
         // Distinct per-channel BatchNorm fold values: verify every channel & kernel tap.
         var dwW = [Float](repeating: 0, count: D * ks)
         var dwB = [Float](repeating: 0, count: D)
@@ -335,76 +171,23 @@ struct CohereAndCLITests {
             bnMean[ch] = Float(ch) * 0.5
             bnVar[ch] = Float((ch + 1) * (ch + 1)) // exact integer sqrt
         }
-        addBF16("encoder.layers.0.conv.depthwise_conv.weight", shape: [D, 1, ks], values: dwW)
-        addBF16("encoder.layers.0.conv.depthwise_conv.bias", shape: [D], values: dwB)
-        addBF16("encoder.layers.0.conv.batch_norm.weight", shape: [D], values: bnW)
-        addBF16("encoder.layers.0.conv.batch_norm.bias", shape: [D], values: bnB)
-        addBF16("encoder.layers.0.conv.batch_norm.running_mean", shape: [D], values: bnMean)
-        addBF16("encoder.layers.0.conv.batch_norm.running_var", shape: [D], values: bnVar)
-        addBF16("encoder.layers.0.conv.pointwise_conv2.weight", shape: [D, D, 1], values: zeros(D * D))
-        addBF16("encoder.layers.0.conv.pointwise_conv2.bias", shape: [D], values: zeros(D))
-        for n in ["norm_feed_forward1", "norm_self_att", "norm_conv", "norm_feed_forward2"] {
-            addBF16("encoder.layers.0.\(n).weight", shape: [D], values: ones(D))
-        }
-        addBF16("encoder.final_norm.weight", shape: [D], values: ones(D))
-
-        addBF16("transf_decoder._decoder.embedding.token_embedding.weight", shape: [vocab, DD], values: zeros(vocab * DD))
         // Non-symmetric, non-commuting matrices so transpose or swapped order (`bridge @ crossK`) fails.
-        var bridge = zeros(DD * D)
-        var crossK = zeros(DD * DD)
-        for r in 0..<DD {
+        var bridge = [Float](repeating: 0, count: D * D)
+        var crossK = bridge
+        for r in 0..<D {
             for c in 0..<D {
                 bridge[r * D + c] = Float(((r + 1) * 3 + c) % 7) * 0.25 - 0.5
-            }
-            for c in 0..<DD {
-                crossK[r * DD + c] = Float(((r * 2 + c * 5 + 1) % 9)) * 0.25 - 1.0
+                crossK[r * D + c] = Float(((r * 2 + c * 5 + 1) % 9)) * 0.25 - 1.0
             }
         }
-        addBF16("transf_decoder._decoder.encoder_bridge.weight", shape: [DD, D], values: bridge)
-        addBF16("transf_decoder._decoder.final_norm.weight", shape: [DD], values: ones(DD))
-        addBF16("transf_decoder._decoder.layers.0.self_attention.q_proj.weight", shape: [DD, DD], values: zeros(DD * DD))
-        addBF16("transf_decoder._decoder.layers.0.self_attention.k_proj.weight", shape: [4, DD], values: zeros(4 * DD))
-        addBF16("transf_decoder._decoder.layers.0.self_attention.v_proj.weight", shape: [4, DD], values: zeros(4 * DD))
-        addBF16("transf_decoder._decoder.layers.0.self_attention.o_proj.weight", shape: [DD, DD], values: zeros(DD * DD))
-        addBF16("transf_decoder._decoder.layers.0.self_attention.q_norm.weight", shape: [4], values: ones(4))
-        addBF16("transf_decoder._decoder.layers.0.self_attention.k_norm.weight", shape: [4], values: ones(4))
-        addBF16("transf_decoder._decoder.layers.0.cross_attention.q_proj.weight", shape: [DD, DD], values: zeros(DD * DD))
-        addBF16("transf_decoder._decoder.layers.0.cross_attention.k_proj.weight", shape: [DD, DD], values: crossK)
-        addBF16("transf_decoder._decoder.layers.0.cross_attention.v_proj.weight", shape: [DD, DD], values: zeros(DD * DD))
-        addBF16("transf_decoder._decoder.layers.0.cross_attention.o_proj.weight", shape: [DD, DD], values: zeros(DD * DD))
-        addBF16("transf_decoder._decoder.layers.0.cross_attention.q_norm.weight", shape: [4], values: ones(4))
-        addBF16("transf_decoder._decoder.layers.0.cross_attention.k_norm.weight", shape: [4], values: ones(4))
-        addBF16("transf_decoder._decoder.layers.0.ffn.gate_proj.weight", shape: [decFFN, DD], values: zeros(decFFN * DD))
-        addBF16("transf_decoder._decoder.layers.0.ffn.up_proj.weight", shape: [decFFN, DD], values: zeros(decFFN * DD))
-        addBF16("transf_decoder._decoder.layers.0.ffn.down_proj.weight", shape: [DD, decFFN], values: zeros(DD * decFFN))
-        addBF16("transf_decoder._decoder.layers.0.self_norm.weight", shape: [DD], values: ones(DD))
-        addBF16("transf_decoder._decoder.layers.0.cross_norm.weight", shape: [DD], values: ones(DD))
-        addBF16("transf_decoder._decoder.layers.0.ffn_norm.weight", shape: [DD], values: ones(DD))
-
-        // Alignment head tensors
-        addBF16("aux_ctc.heads.0.net.1.weight", shape: [ctc, D, 1], values: zeros(ctc * D))
-        addBF16("aux_ctc.heads.0.net.1.bias", shape: [ctc], values: zeros(ctc))
-        addBF16("aux_ctc.boundary_head.enc_proj.weight", shape: [bh, D], values: zeros(bh * D))
-        addBF16("aux_ctc.boundary_head.enc_proj.bias", shape: [bh], values: zeros(bh))
-        addBF16("aux_ctc.boundary_head.sub", shape: [8, bh], values: zeros(8 * bh))
-        addBF16("aux_ctc.boundary_head.mel_proj.weight", shape: [bh, 128, bk], values: zeros(bh * 128 * bk))
-        addBF16("aux_ctc.boundary_head.mel_proj.bias", shape: [bh], values: zeros(bh))
-        addBF16("aux_ctc.boundary_head.blocks.0.norm.weight", shape: [bh], values: ones(bh))
-        addBF16("aux_ctc.boundary_head.blocks.0.norm.bias", shape: [bh], values: zeros(bh))
-        addBF16("aux_ctc.boundary_head.blocks.0.conv.weight", shape: [bh, bh, bk], values: zeros(bh * bh * bk))
-        addBF16("aux_ctc.boundary_head.blocks.0.conv.bias", shape: [bh], values: zeros(bh))
-        addBF16("aux_ctc.boundary_head.blocks.0.pw.weight", shape: [bh, bh, 1], values: zeros(bh * bh))
-        addBF16("aux_ctc.boundary_head.blocks.0.pw.bias", shape: [bh], values: zeros(bh))
-        addBF16("aux_ctc.boundary_head.out.weight", shape: [2, bh, 1], values: zeros(2 * bh))
-        addBF16("aux_ctc.boundary_head.out.bias", shape: [2], values: zeros(2))
-
-        let headerBytes = try JSONSerialization.data(withJSONObject: header)
-        var sfData = Data()
-        var headerLenLE = UInt64(headerBytes.count).littleEndian
-        withUnsafeBytes(of: &headerLenLE) { sfData.append(contentsOf: $0) }
-        sfData.append(headerBytes)
-        sfData.append(payload)
-        try sfData.write(to: srcDir.appendingPathComponent("model.safetensors"))
+        let conv = "encoder.layers.0.conv", decoder = "transf_decoder._decoder"
+        try CohereMiniSnapshot.write(to: srcDir, width: D, bf16: true, values: [
+            "\(conv).depthwise_conv.weight": dwW, "\(conv).depthwise_conv.bias": dwB,
+            "\(conv).batch_norm.weight": bnW, "\(conv).batch_norm.bias": bnB,
+            "\(conv).batch_norm.running_mean": bnMean, "\(conv).batch_norm.running_var": bnVar,
+            "\(decoder).encoder_bridge.weight": bridge,
+            "\(decoder).layers.0.cross_attention.k_proj.weight": crossK,
+        ])
 
         let index = try CohereMetalModelConverter.convert(
             sourceDirectory: srcDir,
@@ -412,7 +195,8 @@ struct CohereAndCLITests {
             modelID: "CohereLabs/cohere-transcribe-test"
         )
         #expect(index.format_version == CohereMetalModelConverter.currentFormatVersion)
-        #expect(index.config.alignment?.ctc_classes == ctc)
+        #expect(index.config.alignment?.ctc_classes == 8)
+        // Not the fallback (the last class), so the alignment tokenizer is what supplied it.
         #expect(index.config.alignment?.blank == 3)
         #expect(index.config.tokens.languages["en"] == 6)
         #expect(index.config.tokens.languages["fr"] == 7)
@@ -448,11 +232,11 @@ struct CohereAndCLITests {
 
         // Verify every element of non-commuting `crossK @ bridge` in `dec.0.cross.kv.w`.
         let crossEntry = try #require(index.tensors["dec.0.cross.kv.w"])
-        for r in 0..<DD {
+        for r in 0..<D {
             for c in 0..<D {
                 var expected: Float = 0
-                for p in 0..<DD {
-                    expected += crossK[r * DD + p] * bridge[p * D + c]
+                for p in 0..<D {
+                    expected += crossK[r * D + p] * bridge[p * D + c]
                 }
                 let bits = weightsData.withUnsafeBytes { raw in
                     raw.baseAddress!.advanced(by: crossEntry.offset).assumingMemoryBound(to: UInt16.self)[r * D + c]
@@ -465,11 +249,6 @@ struct CohereAndCLITests {
 
     @Test("SafetensorsFile throws cleanly on malformed headers, negative/overflowing shapes, bounds, and dtypes")
     func safetensorsErrorPaths() throws {
-        let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("afterword-sf-err-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmp) }
-
         func writeRaw(_ name: String, headerLen: UInt64, body: Data = Data()) throws -> URL {
             let url = tmp.appendingPathComponent(name)
             var data = Data()
@@ -576,11 +355,8 @@ struct CohereAndCLITests {
         for j in 0..<16 { #expect(packed[16 + j] == 0) }
 
         // 3. Full FP16 -> Q8/Q4 atomic directory upgrade (DD = 32 so Q4 decoder + dec.head.w are exercised)
-        let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("afterword-cohere-q8q4-upgrade-\(UUID().uuidString)", isDirectory: true)
         let srcDir = tmp.appendingPathComponent("src", isDirectory: true)
         let fp16Dir = tmp.appendingPathComponent("fp16", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmp) }
         try CohereMiniSnapshot.write(to: srcDir)
 
         let fp16Index = try CohereMetalModelConverter.convert(
@@ -589,7 +365,7 @@ struct CohereAndCLITests {
             modelID: "CohereLabs/cohere-transcribe-test",
             quantization: .fp16
         )
-        #expect(!CohereMetalModelConverter.isQuantizedQ8Q4(fp16Index))
+        #expect(CohereMetalModelConverter.weightLayout(fp16Index) == .fp16)
         #expect(fp16Index.tensors["enc.0.ff1.gu.w"]?.dtype == "f16")
         #expect(fp16Index.tensors["dec.head.w"] == nil)
 
@@ -602,7 +378,7 @@ struct CohereAndCLITests {
             CohereMetalIndex.self,
             from: Data(contentsOf: fp16Dir.appendingPathComponent("index.json"))
         )
-        #expect(CohereMetalModelConverter.isQuantizedQ8Q4(upgraded))
+        #expect(CohereMetalModelConverter.weightLayout(upgraded) == .q8q4)
         #expect(upgraded.tensors["enc.0.ff1.gu.w.i8"]?.dtype == "i8")
         #expect(upgraded.tensors["enc.0.ff1.gu.w.i8.s"]?.dtype == "f32")
         #expect(upgraded.tensors["dec.0.self.qkv.w.q4"]?.dtype == "q4")

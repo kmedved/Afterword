@@ -38,15 +38,15 @@ let package = Package(
                 .copy("Resources/en.names"),
                 .copy("Resources/emoji-index-en.txt"),
                 .copy("Resources/never-suggest.tsv"),
-                // A copy of the repository's THIRD_PARTY_NOTICES.md, shipped with the data it
-                // credits (a unit test keeps the two identical).
+                // The repository's only copy (THIRD_PARTY_NOTICES.md at its root links here), shipped
+                // with the data it credits.
                 .copy("Resources/THIRD_PARTY_NOTICES.md")
             ]
         ),
         .testTarget(
             name: "AfterwordKeyboardKitTests",
             dependencies: ["AfterwordKeyboardKit"],
-            // Hex's CC0 typing-policy suites, read in place by `SmartAutocorrectTests`.
+            // Hex's CC0 typing-policy suites, read in place by `TypingPolicyItem`.
             exclude: ["TypingPolicySuites"]
         )
     ]

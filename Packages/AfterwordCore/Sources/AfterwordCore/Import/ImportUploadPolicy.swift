@@ -4,14 +4,9 @@ import Foundation
 /// transcripts stay on the hub until their batch is approved here (`afterword-import approve-upload <batch>`), so a
 /// commit — or a pilot run — never uploads anything by itself.
 public struct ImportUploadApprovals: Codable, Sendable, Equatable {
-    public var approvedBatches: [String: Date]
+    public var approvedBatches: [String: Date] = [:]
     /// While set, approved imported audio is still held (e.g. after iCloud reported it is full).
     public var pausedUntil: Date?
-
-    public init(approvedBatches: [String: Date] = [:], pausedUntil: Date? = nil) {
-        self.approvedBatches = approvedBatches
-        self.pausedUntil = pausedUntil
-    }
 
     public static func url(libraryRoot: URL) -> URL {
         libraryRoot.appendingPathComponent("Imports", isDirectory: true).appendingPathComponent("upload-approvals.json")

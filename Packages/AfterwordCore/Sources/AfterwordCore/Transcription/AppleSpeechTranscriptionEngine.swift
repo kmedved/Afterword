@@ -23,14 +23,8 @@ public struct AppleSpeechTranscriptionEngine: TranscriptionEngine, Sendable {
         TranscriptionEngineDescriptor(
             id: Self.engineID,
             displayName: "Apple Speech",
-            kind: .appleSpeech,
-            supportsOffline: true,
             supportsAutomaticLanguageDetection: false
         )
-    }
-
-    public func isAvailable() async -> Bool {
-        SpeechTranscriber.isAvailable
     }
 
     /// Whether the speech model for a locale is on the device, checked before anything records.
@@ -73,7 +67,8 @@ public struct AppleSpeechTranscriptionEngine: TranscriptionEngine, Sendable {
     public func transcribe(
         recordingId: UUID,
         audioURL: URL,
-        locale: Locale?
+        locale: Locale?,
+        diarizedTurns: [DiarizedTurn]?
     ) async throws -> Transcript {
         guard SpeechTranscriber.isAvailable else {
             throw TranscriptionError.engineUnavailable(
@@ -159,10 +154,7 @@ public struct AppleSpeechTranscriptionEngine: TranscriptionEngine, Sendable {
         } catch {
             await analyzer.cancelAndFinishNow()
             collectTask.cancel()
-            if error is CancellationError || Task.isCancelled {
-                throw TranscriptionError.cancelled
-            }
-            throw TranscriptionError.failed(reason: error.localizedDescription)
+            throw TranscriptionError.wrapping(error)
         }
         if Task.isCancelled {
             throw TranscriptionError.cancelled

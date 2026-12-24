@@ -1,8 +1,7 @@
 import UIKit
-import AfterwordCore
 
 /// Recording in and out: the Dictate key hands its spot to the recording panel, and the words and
-/// the dots trade places behind one soft edge. Moved out of FullKeyboardView.swift unchanged.
+/// the dots trade places behind one soft edge.
 @MainActor
 extension FullKeyboardView {
     /// Recording in and out with no shape between: the Dictate key hands its spot to ✓ (the key
@@ -13,9 +12,9 @@ extension FullKeyboardView {
     func setRecording(_ recording: Bool) {
         showsRecording = recording
         dismissStyleMenu()
-        if recording { closeEmojiPanel(); closeClipboardPanel(); hideModelNotice(); endTranslationCompose() }
+        if recording { closeEmojiPanel(); endTranslationCompose() }
         let animated = window != nil
-        let travels = animated && !StripMotion.reduced && engine.layout.key(.dictate).map { $0.row < 0 } == true
+        let travels = animated && !StripMotion.reduced
         stripView.holdsStill = recording || recordingPanel != nil
         if recording {
             plane.cancelAllTouches()
@@ -68,6 +67,8 @@ extension FullKeyboardView {
             }
             guard travels else {
                 endReveal(panel)
+                // The bar may have opened with the key tucked, and closes out of sight.
+                dictateKey.transform = .identity
                 fade(in: [stripView, dictateKey], out: [panel], duration: animated ? StripMotion.reducedFade : 0, after: finish)
                 return
             }
@@ -104,12 +105,11 @@ extension FullKeyboardView {
     /// Masks the words and the dots on the two sides of one soft edge. True when they were
     /// unmasked, so the edge starts at home in the Dictate key; false mid-flight, where it carries on.
     private func beginReveal(_ panel: DictateRecordingPanel) -> Bool {
-        let dotsAfter = !engine.layout.dictateOnLeading
-        if let wordsMask, wordsMask.opaqueAfter == !dotsAfter, panel.dotsMask?.opaqueAfter == dotsAfter {
+        if let wordsMask, !wordsMask.opaqueAfter, panel.dotsMask?.opaqueAfter == true {
             return false
         }
-        let words = StripRevealMask(opaqueAfter: !dotsAfter)
-        let dots = StripRevealMask(opaqueAfter: dotsAfter)
+        let words = StripRevealMask(opaqueAfter: false)
+        let dots = StripRevealMask(opaqueAfter: true)
         stripView.mask = words
         wordsMask = words
         panel.dotsMask = dots
@@ -129,11 +129,7 @@ extension FullKeyboardView {
         let well = panel.convert(panel.wellFrame, to: self)
         let words = stripView.frame
         let feather = StripRevealMask.feather
-        let band: CGFloat = if engine.layout.dictateOnLeading {
-            open ? max(well.maxX, words.maxX) : min(well.minX, words.minX) - feather
-        } else {
-            open ? min(well.minX, words.minX) - feather : max(well.maxX, words.maxX)
-        }
+        let band = open ? min(well.minX, words.minX) - feather : max(well.maxX, words.maxX)
         wordsMask?.place(bandStart: band - words.minX)
         panel.dotsMask?.place(bandStart: band - well.minX)
     }
@@ -148,8 +144,7 @@ extension FullKeyboardView {
     private func fade(
         in shown: [UIView],
         out hidden: [UIView],
-        duration requested: TimeInterval = 0.2,
-        delay: TimeInterval = 0,
+        duration requested: TimeInterval,
         after: (() -> Void)? = nil
     ) {
         shown.forEach { $0.isHidden = false }
@@ -167,7 +162,7 @@ extension FullKeyboardView {
             after?()
             return
         }
-        UIView.animate(springDuration: duration, bounce: 0, initialSpringVelocity: 0, delay: delay * MotionDebug.slow, options: [.beginFromCurrentState, .allowUserInteraction]) {
+        UIView.animate(springDuration: duration, bounce: 0, initialSpringVelocity: 0, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
             shown.forEach { $0.alpha = 1 }
             hidden.forEach { $0.alpha = 0 }
         } completion: { _ in

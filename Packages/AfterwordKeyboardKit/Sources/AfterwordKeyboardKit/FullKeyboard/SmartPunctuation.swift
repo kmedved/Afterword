@@ -1,17 +1,9 @@
 import UIKit
-import AfterwordCore
 
 /// Smart quotes and dashes as Apple's keyboard types them (black box, iOS 27.2 simulator, in a
 /// UITextView with each trait on and off, and in a text field):
 /// - The ' and " keys type an opening quote at the start, after a space or a new line, after
 ///   ( [ { or after an opening quote (‘Hi’, (“ok”), ‘“b”’), else a closing one (it’s, 5’9”).
-/// - The keys' language picks the marks (`SmartQuotes.forLanguage`), as each of Apple's
-///   keyboards does: „ “ and ‚ ‘ in German (Swiss too, the apostrophe key typing ‘ even in a
-///   word), « » with no-break spaces inside in French (France, Canada and Switzerland), „ ”
-///   and ‚ ’ in Polish, « » without spaces in Norwegian, Russian and Ukrainian, ” and ’ both
-///   opening and closing in Swedish (”Hej” sa hon, ’ok’), and “ ” and
-///   ‘ ’ in English, Spanish, Italian, Portuguese and Romanian. Serbian, which the simulator
-///   has no keyboard for, gets those too.
 /// - Autocorrect's and suggestions' apostrophes (don’t, I’d) are ’.
 /// - A hyphen typed after a hyphen makes the two an em dash (a--b is a—b, a third stays a hyphen:
 ///   a—-b); delete then takes the dash whole.
@@ -19,31 +11,6 @@ import AfterwordCore
 /// `.default` follows Smart Punctuation, which a keyboard can't read, so it counts as on, its
 /// default. `smartInsertDeleteType` changed nothing Apple's keyboard types: a suggestion's
 /// space went before , . ? ! ; : ) with it off too.
-struct SmartQuotes: Equatable, Sendable {
-    let openDouble: String
-    let closeDouble: String
-    let openSingle: String
-    let closeSingle: String
-
-    static let english = SmartQuotes(openDouble: "\u{201C}", closeDouble: "\u{201D}", openSingle: "\u{2018}", closeSingle: "\u{2019}")
-    static let german = SmartQuotes(openDouble: "\u{201E}", closeDouble: "\u{201C}", openSingle: "\u{201A}", closeSingle: "\u{2018}")
-    static let french = SmartQuotes(openDouble: "\u{00AB}\u{00A0}", closeDouble: "\u{00A0}\u{00BB}", openSingle: "\u{2018}", closeSingle: "\u{2019}")
-    static let polish = SmartQuotes(openDouble: "\u{201E}", closeDouble: "\u{201D}", openSingle: "\u{201A}", closeSingle: "\u{2019}")
-    static let swedish = SmartQuotes(openDouble: "\u{201D}", closeDouble: "\u{201D}", openSingle: "\u{2019}", closeSingle: "\u{2019}")
-    static let guillemets = SmartQuotes(openDouble: "\u{00AB}", closeDouble: "\u{00BB}", openSingle: "\u{2018}", closeSingle: "\u{2019}")
-
-    static func forLanguage(_ language: KeyboardLanguage) -> SmartQuotes {
-        switch language {
-        case .german: .german
-        case .french, .frenchCanadian, .frenchSwiss: .french
-        case .polish: .polish
-        case .swedish: .swedish
-        case .norwegian, .russian, .ukrainian: .guillemets
-        default: .english
-        }
-    }
-}
-
 enum SmartPunctuation {
     static let apostrophe = "\u{2019}"
     static let emDash = "\u{2014}"
@@ -95,17 +62,16 @@ enum SmartPunctuation {
     }
 
     /// Whether a quote after `previous` opens: at the start, after a space or a new line, a
-    /// bracket, or the language's own opening quotes (German's closing “ is English's opening).
-    static func opens(after previous: Character?, quotes: SmartQuotes) -> Bool {
+    /// bracket, or another opening quote.
+    static func opens(after previous: Character?) -> Bool {
         guard let previous else { return true }
-        return previous.isWhitespace || "([{".contains(previous)
-            || previous == quotes.openDouble.first || previous == quotes.openSingle.first
+        return previous.isWhitespace || "([{\u{201C}\u{2018}".contains(previous)
     }
 
     /// `text` with its straight quotes curled, `previous` being the character before it: an
     /// apostrophe between letters is ’ (`apostrophe`), any other quote opens or closes by
     /// what comes before it.
-    static func curled(_ text: String, after previous: Character?, quotes: SmartQuotes) -> String {
+    static func curled(_ text: String, after previous: Character?) -> String {
         guard text.contains(where: { $0 == "'" || $0 == "\"" }) else { return text }
         var out = ""
         var last = previous
@@ -118,10 +84,10 @@ enum SmartPunctuation {
                 if characters.count > 1, last?.isLetter == true, next?.isLetter == true {
                     piece = apostrophe
                 } else {
-                    piece = opens(after: last, quotes: quotes) ? quotes.openSingle : quotes.closeSingle
+                    piece = opens(after: last) ? "\u{2018}" : "\u{2019}"
                 }
             case "\"":
-                piece = opens(after: last, quotes: quotes) ? quotes.openDouble : quotes.closeDouble
+                piece = opens(after: last) ? "\u{201C}" : "\u{201D}"
             default:
                 piece = String(character)
             }
@@ -178,17 +144,16 @@ extension FullKeyboardEngine {
     func smartened(_ text: String, after previous: Character?? = .none) -> String {
         guard smartQuotes else { return text }
         let before = previous ?? rawLastCharacterBeforeCursor
-        return SmartPunctuation.curled(text, after: before, quotes: SmartQuotes.forLanguage(layoutLanguage ?? language))
+        return SmartPunctuation.curled(text, after: before)
     }
 
     /// The strip's words as they'd go in: with smart quotes, an apostrophe shows as ’ ("I’m"),
     /// as on Apple's strip.
     func displayed(_ suggestions: [KeyboardSuggestion]) -> [KeyboardSuggestion] {
         guard smartQuotes, suggestions.contains(where: { $0.displayText.contains("'") }) else { return suggestions }
-        let quotes = SmartQuotes.forLanguage(layoutLanguage ?? language)
         return suggestions.map {
             guard $0.kind != .emoji, $0.displayText.contains("'") else { return $0 }
-            return KeyboardSuggestion(displayText: SmartPunctuation.curled($0.displayText, after: nil, quotes: quotes), replacement: $0.replacement, kind: $0.kind)
+            return KeyboardSuggestion(displayText: SmartPunctuation.curled($0.displayText, after: nil), replacement: $0.replacement, kind: $0.kind)
         }
     }
 

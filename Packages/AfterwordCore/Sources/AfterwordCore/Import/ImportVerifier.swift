@@ -9,6 +9,12 @@ public struct ImportVerificationReport: Codable, Sendable, Equatable {
     public var skipped: [String: Int] = [:]
     public var suppressed = 0
     public var trashedSinceImport = 0
+    /// Imported (or merged), then permanently deleted: gone from the library, on purpose or not.
+    public var deletedSinceImport = 0
+    /// Items whose audio couldn't be decoded, so their transcript wasn't imported either.
+    public var transcriptsWithoutAudio = 0
+    /// `ImportPlan.sourceProblems`: sources the plan couldn't read, so nothing here speaks for them.
+    public var sourcesNotRead: [String] = []
     public var audioVerified = 0
     public var transcriptsVerified = 0
     public var failures: [String: Int] = [:]
@@ -20,8 +26,6 @@ public struct ImportVerificationReport: Codable, Sendable, Equatable {
 
     public var passed: Bool { failures.isEmpty }
 
-    public init() {}
-
     public func renderText() -> String {
         var lines = [
             "Source items: \(sourceItems)",
@@ -30,9 +34,16 @@ public struct ImportVerificationReport: Codable, Sendable, Equatable {
             "  suppressed (deleted earlier): \(suppressed)",
             "  skipped: \(skipped.values.reduce(0, +))" + (skipped.isEmpty ? "" : " (" + skipped.keys.sorted().map { "\($0) \(skipped[$0]!)" }.joined(separator: ", ") + ")"),
             "Recordings trashed since import: \(trashedSinceImport)",
+            "Recordings permanently deleted since import: \(deletedSinceImport)",
             "Audio verified (SHA-256 on disk): \(audioVerified)",
             "Imported transcripts verified: \(transcriptsVerified)"
         ]
+        if transcriptsWithoutAudio > 0 {
+            lines.append("Not imported, with a transcript, because the audio couldn't be read: \(transcriptsWithoutAudio) (keep the source)")
+        }
+        if !sourcesNotRead.isEmpty {
+            lines.append("Not read when planning: " + sourcesNotRead.joined(separator: "; ") + " (keep these sources)")
+        }
         if let unlistedAudioFiles {
             lines.append("Just Press Record audio files not listed: \(unlistedAudioFiles)"
                 + (unlistedAudioFiles > 0 ? " (named other than YYYY-MM-DD/HH-MM-SS.m4a, so never imported; keep the archive)" : ""))
@@ -41,7 +52,7 @@ public struct ImportVerificationReport: Codable, Sendable, Equatable {
                 + "Run `afterword-import plan` on the same archive again; its summary says how many there are.")
         }
         if failures.isEmpty {
-            lines.append("PASSED: every source item maps to exactly one recording or an explained skip.")
+            lines.append("PASSED: every source item \(sourcesNotRead.isEmpty ? "" : "that was read ")maps to exactly one recording or an explained skip.")
         } else {
             lines.append("FAILED: " + failures.keys.sorted().map { "\($0) \(failures[$0]!)" }.joined(separator: ", "))
         }
@@ -59,12 +70,6 @@ public struct ImportVerifier {
     /// Re-hash audio files on disk (slow for long archives, but the real proof).
     public var hashAudio = true
 
-    public init(plan: ImportPlan, repository: FileRecordingRepository, ledger: ImportLedger) {
-        self.plan = plan
-        self.repository = repository
-        self.ledger = ledger
-    }
-
     public func verify() async throws -> ImportVerificationReport {
         var report = ImportVerificationReport()
         let index = ImportLedgerIndex(entries: try ledger.entries())
@@ -72,6 +77,7 @@ public struct ImportVerifier {
         var winners: [UUID: String] = [:]
         var audioChecked: [UUID: Bool] = [:]
 
+        report.sourcesNotRead = plan.sourceProblems
         report.unlistedAudioFiles = plan.unlistedAudioFiles
         if let unlisted = plan.unlistedAudioFiles {
             // Audio nobody listed is not an explained skip, and the archive must not be deleted.
@@ -94,6 +100,7 @@ public struct ImportVerifier {
                     report.failures["sourceAudioNotCopied", default: 0] += 1
                 default:
                     report.skipped[action.skipReason?.rawValue ?? "unknown", default: 0] += 1
+                    if action.skipReason == .unreadableAudio, !candidate.transcripts.isEmpty { report.transcriptsWithoutAudio += 1 }
                 }
                 continue
             }
@@ -105,8 +112,11 @@ public struct ImportVerifier {
                     report.failures["mergedTargetMissing", default: 0] += 1
                     continue
                 }
+                if stored.manifest.isTombstoned {
+                    report.deletedSinceImport += 1
+                    continue
+                }
                 report.mergedCopies += 1
-                if stored.manifest.isTombstoned { continue }
                 checkAudio(stored, &audioChecked, &report)
                 checkTranscripts(candidate, stored, &report)
             case .committed(let id):
@@ -118,9 +128,12 @@ public struct ImportVerifier {
                     report.failures["recordingMissing", default: 0] += 1
                     continue
                 }
-                report.recordings += 1
                 let manifest = stored.manifest
-                if manifest.isTombstoned { continue }
+                if manifest.isTombstoned {
+                    report.deletedSinceImport += 1
+                    continue
+                }
+                report.recordings += 1
                 if manifest.isTrashed { report.trashedSinceImport += 1 }
                 if manifest.audioSHA256 != candidate.fileSHA256 || manifest.origin?.originalSHA256 != candidate.fileSHA256 {
                     report.failures["audioHashMismatch", default: 0] += 1
@@ -176,10 +189,11 @@ public struct ImportVerifier {
                 continue
             }
             used.insert(transcript.engine)
+            // Naming or renaming a speaker since the import is no loss.
+            let lostNames = transcript.speakerNamesModifiedAt == nil && (transcript.speakerNames?.count ?? 0) < ref.namedSpeakerCount
             if transcript.segments.count != ref.segmentCount {
                 report.failures["transcriptIncomplete", default: 0] += 1
-            } else if transcript.orderedSpeakers.count != ref.speakerCount
-                        || (transcript.speakerNames?.count ?? 0) != ref.namedSpeakerCount {
+            } else if transcript.orderedSpeakers.count != ref.speakerCount || lostNames {
                 report.failures["transcriptSpeakersMismatch", default: 0] += 1
             } else {
                 report.transcriptsVerified += 1

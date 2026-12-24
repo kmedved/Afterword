@@ -3,8 +3,20 @@ import AfterwordCore
 import AppKit
 import SwiftUI
 
+/// The menu bar item: a view of its own, so only it is redrawn when a recording starts or stops.
+struct MacMenuBarLabel: View {
+    let capture: AudioCaptureService
+
+    var body: some View {
+        Label(
+            capture.isRecording ? "Recording" : "Afterword",
+            systemImage: capture.isRecording ? "record.circle.fill" : "waveform"
+        )
+    }
+}
+
 struct MacMenuBarView: View {
-    @ObservedObject var store: AfterwordStore
+    let store: AfterwordStore
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
 
@@ -65,11 +77,13 @@ struct MacMenuBarView: View {
                     Text("Recording")
                         .font(.callout.weight(.medium))
                     Spacer()
-                    Text(AfterwordFormatters.duration(seconds: store.capture.elapsedSeconds))
-                        .font(.system(.title3, design: .monospaced).weight(.medium))
-                        .contentTransition(.numericText())
+                    RecordingClock(capture: store.capture) { elapsed in
+                        Text(elapsed)
+                            .font(.system(.title3, design: .monospaced).weight(.medium))
+                            .contentTransition(.numericText())
+                    }
                 }
-                MacLevelMeter(level: store.capture.normalizedLevel)
+                RecordingLevel(capture: store.capture) { MacLevelMeter(level: $0) }
                     .frame(height: 6)
                 Button {
                     Task { await store.stopRecording() }
@@ -91,19 +105,8 @@ struct MacMenuBarView: View {
             )
             .transition(.opacity)
         } else {
-            Button {
-                Task { await store.startRecording() }
-            } label: {
-                Label("Record", systemImage: "record.circle")
-                    .font(.body.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.red)
-            .controlSize(.large)
-            .disabled(store.capture.isTransitioning)
-            .help("Start recording on this Mac")
-            .transition(.opacity)
+            MacRecordButton(store: store)
+                .help("Start recording on this Mac")
         }
     }
 
@@ -114,47 +117,39 @@ struct MacMenuBarView: View {
     @ViewBuilder
     private var captureNotices: some View {
         if let error = store.capture.lastError {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.red)
-                Text(error)
-                    .font(.caption)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 4)
-                Button {
-                    store.capture.clearLastError()
-                } label: {
-                    Image(systemName: "xmark")
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Dismiss")
-            }
-            .padding(8)
-            .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            notice(error, symbol: "exclamationmark.triangle.fill", tint: .red, dismiss: store.capture.clearLastError)
         }
         if store.capture.lastInterruptedRecordingID != nil, !store.capture.isRecording {
-            HStack(spacing: 8) {
-                Image(systemName: "waveform.badge.exclamationmark")
-                    .foregroundStyle(.orange)
-                Text("Last recording was interrupted.")
-                    .font(.caption)
-                Spacer(minLength: 4)
+            notice("Last recording was interrupted.", symbol: "waveform.badge.exclamationmark", tint: .orange) {
+                store.capture.dismissInterruptionBanner()
+            } action: {
                 Button("Follow-up") {
                     Task { await store.startFollowUpAfterInterruption() }
                 }
                 .controlSize(.small)
                 .disabled(store.capture.isTransitioning)
-                Button {
-                    store.capture.dismissInterruptionBanner()
-                } label: {
-                    Image(systemName: "xmark")
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Dismiss")
             }
-            .padding(8)
-            .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
+    }
+
+    private func notice(
+        _ message: String, symbol: String, tint: Color, dismiss: @escaping () -> Void,
+        @ViewBuilder action: () -> some View = { EmptyView() }
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: symbol)
+                .foregroundStyle(tint)
+            Text(message)
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            action()
+            Button("Dismiss", systemImage: "xmark", action: dismiss)
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+        }
+        .padding(8)
+        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     // MARK: Transcription queue
@@ -197,9 +192,6 @@ struct MacMenuBarView: View {
         } else if store.transcription?.isDownloadingAnyModel == true {
             Text("Preparing Model")
                 .font(.callout.weight(.medium))
-        } else if store.transcription == nil {
-            Text("Transcription unavailable")
-                .font(.callout.weight(.medium))
         } else {
             Text("Queue idle")
                 .font(.callout.weight(.medium))
@@ -209,12 +201,7 @@ struct MacMenuBarView: View {
     @ViewBuilder
     private var queueSubtitle: some View {
         let parts = subtitleParts
-        if !parts.isEmpty {
-            Text(parts.joined(separator: " · "))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
+        if !parts.isEmpty { Text(parts.joined(separator: " · ")).caption() }
     }
 
     private var subtitleParts: [String] {
@@ -228,18 +215,13 @@ struct MacMenuBarView: View {
                 parts.append("Transcribing with \(AfterwordFormatters.engineDisplayName(for: attempt.key.engineId))")
             }
 
-            if let quality = transcription.downloadingDenoiseQuality {
-                let pct = Int((transcription.denoiseDownloadProgress * 100).rounded())
-                parts.append("Downloading noise cleaner (\(quality.shortLabel), \(pct)%)")
-            } else if transcription.isDownloadingDiarizer {
-                let pct = Int((transcription.diarizerDownloadProgress * 100).rounded())
-                parts.append("Downloading speaker model (\(pct)%)")
-            } else if let downloading = transcription.downloadingParakeetVariant {
-                let pct = Int((transcription.parakeetDownloadProgress * 100).rounded())
-                parts.append("Downloading \(ParakeetModelCatalog.displayName(for: downloading)) (\(pct)%)")
-            } else if let downloading = transcription.downloadingWhisperVariant {
-                let pct = Int((transcription.whisperDownloadProgress * 100).rounded())
-                parts.append("Downloading \(WhisperModelCatalog.displayName(for: downloading)) (\(pct)%)")
+            if let model = transcription.downloadingModel {
+                let percent = "\(Int((transcription.downloadProgress * 100).rounded()))%"
+                switch model {
+                case .speech(let ref): parts.append("Downloading \(ref.displayName) (\(percent))")
+                case .noiseCleaner(let quality): parts.append("Downloading noise cleaner (\(quality.shortLabel), \(percent))")
+                case .speakers: parts.append("Downloading speaker model (\(percent))")
+                }
             }
         }
         let queued = store.transcription?.pendingManualRetries.count ?? 0
@@ -249,15 +231,10 @@ struct MacMenuBarView: View {
         if failureCount > 0 {
             parts.append(failureCount == 1 ? "1 failed" : "\(failureCount) failed")
         }
-        if parts.isEmpty, store.transcription != nil {
-            parts.append(store.settings.autoTranscribeOnThisMac ? "Waiting for new recordings" : "Auto-transcribe is off")
-        }
         return parts
     }
 
-    private var failureCount: Int {
-        store.transcription?.failures.count ?? 0
-    }
+    private var failureCount: Int { store.failedRecordingCount }
 
     private func title(for recordingID: UUID) -> String {
         let all = store.liveRecordings + store.trashedRecordings

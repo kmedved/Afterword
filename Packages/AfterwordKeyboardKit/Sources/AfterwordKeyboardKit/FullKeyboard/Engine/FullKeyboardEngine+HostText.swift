@@ -1,6 +1,5 @@
 import Foundation
 import UIKit
-import AfterwordCore
 
 /// The text field the keys type into. `UITextDocumentProxy` in the keyboard; a fake in tests.
 @MainActor
@@ -13,7 +12,6 @@ protocol KeyboardTextTarget: AnyObject {
     var keyboardType: UIKeyboardType? { get }
     var returnKeyType: UIReturnKeyType? { get }
     var enablesReturnKeyAutomatically: Bool? { get }
-    var keyboardAppearance: UIKeyboardAppearance? { get }
     var textContentType: UITextContentType? { get }
     var isSecureTextEntry: Bool? { get }
     var smartQuotesType: UITextSmartQuotesType? { get }
@@ -63,7 +61,6 @@ final class DocumentProxyTextTarget: KeyboardTextTarget {
     var keyboardType: UIKeyboardType? { proxy()?.keyboardType }
     var returnKeyType: UIReturnKeyType? { proxy()?.returnKeyType }
     var enablesReturnKeyAutomatically: Bool? { proxy()?.enablesReturnKeyAutomatically }
-    var keyboardAppearance: UIKeyboardAppearance? { proxy()?.keyboardAppearance }
     var textContentType: UITextContentType? { proxy()?.textContentType ?? nil }
     var isSecureTextEntry: Bool? { proxy()?.isSecureTextEntry }
     var selectedText: String? { proxy()?.selectedText }
@@ -72,7 +69,6 @@ final class DocumentProxyTextTarget: KeyboardTextTarget {
     func deleteBackward() { proxy()?.deleteBackward() }
     func adjustTextPosition(byCharacterOffset offset: Int) { proxy()?.adjustTextPosition(byCharacterOffset: offset) }
 }
-
 
 /// Unified shadow tracker (`HostShadowText`) around Afterword's own `insertText` and `deleteBackward`
 /// calls. UIKit delivers `UIInputViewController.textDidChange` asynchronously after Afterword's own
@@ -99,6 +95,9 @@ extension FullKeyboardEngine {
         var document: UUID?
         /// Deadline past which a lagging host is no longer assumed to be catching up.
         var until: TimeInterval
+        /// What the edits before this one left, until their own deadlines: a host more than one
+        /// edit behind may report any of them.
+        var earlier: [(text: String, until: TimeInterval)] = []
         /// Whether `target.hasText` has been observed as `true` after this edit (distinguishes a
         /// lagging empty-field proxy whose `hasText` stays `false` from a field cleared on Send).
         var sawHasText: Bool
@@ -121,6 +120,13 @@ extension FullKeyboardEngine {
         return body()
     }
 
+    /// Whether the host's `reported` is of `text`: all of it, or its end, from a host that shows only the last
+    /// few hundred characters. Fewer than 64 could end any text.
+    func isReport(_ reported: String?, of text: String) -> Bool {
+        guard let reported else { return false }
+        return reported == text || reported.count >= 64 && text.hasSuffix(reported)
+    }
+
     /// Whether the host proxy is still behind Afterword's most recent edit.
     var hostIsBehind: Bool {
         guard let shadow = hostShadow, !shadow.sawExpected, clock() <= shadow.until,
@@ -137,8 +143,9 @@ extension FullKeyboardEngine {
             }
         }
         guard let reported = textBefore else { return !shadow.expected.isEmpty }
-        if reported == shadow.expected { return false }
-        if reported == shadow.reported { return true }
+        if isReport(reported, of: shadow.expected) { return false }
+        let now = clock()
+        if reported == shadow.reported || shadow.earlier.contains(where: { $0.until >= now && isReport(reported, of: $0.text) }) { return true }
         let baseCount = shadow.reported?.count ?? 0
         if shadow.expected.count >= baseCount {
             return reported.count >= baseCount && shadow.expected.hasPrefix(reported)
@@ -152,14 +159,14 @@ extension FullKeyboardEngine {
     /// Whether `target.documentContextBeforeInput` has not yet caught up to Afterword's own recent edit.
     var isHostLagging: Bool {
         guard let shadow = hostShadow, clock() <= shadow.until else { return false }
-        return textBefore != shadow.expected
+        return !isReport(textBefore, of: shadow.expected)
     }
 
     /// Whether a `textDidChange()` notification is the host echoing (or still catching up to)
     /// Afterword's own `insertText` / `deleteBackward`, rather than an external edit, selection, clear,
     /// or cursor movement.
     var isOwnEditEcho: Bool {
-        if ownEditDepth > 0 || korean.isUpdating { return true }
+        if ownEditDepth > 0 { return true }
         guard let shadow = hostShadow,
               (target.selectedText ?? "").isEmpty,
               target.documentContextAfterInput == shadow.after,
@@ -170,8 +177,10 @@ extension FullKeyboardEngine {
         if shadow.expected.isEmpty {
             return !target.hasText || (textBefore ?? "").isEmpty
         }
-        guard target.hasText else { return false }
-        return (textBefore ?? "") == shadow.expected
+        guard target.hasText, let reported = textBefore, !reported.isEmpty else { return false }
+        // The whole of it, or its end: a host that shows only the last few hundred characters
+        // drops the front of a long text as it grows. Once it has shown the edit, a short end is someone else's.
+        return isReport(reported, of: shadow.expected) || !shadow.sawExpected && shadow.expected.hasSuffix(reported)
     }
 
     /// The text before the cursor as word boundaries, suggestions, and casing read it: the host's,
@@ -201,28 +210,30 @@ extension FullKeyboardEngine {
         } else {
             rawLastCharacterBeforeCursor ?? before?.last
         }
+        remember(expected, rawLast: rawLast)
+    }
+
+    /// Records what Afterword's own `deleteBackward()` of `count` characters from `before` leaves.
+    func rememberShadowDelete(before: String?, count: Int) {
+        let remaining = String((before ?? "").dropLast(max(0, count)))
+        remember(remaining, rawLast: remaining.last)
+    }
+
+    private func remember(_ expected: String, rawLast: Character?) {
+        let now = clock()
+        var earlier: [(text: String, until: TimeInterval)] = []
+        if let last = hostShadow, !last.sawExpected {
+            earlier = last.earlier.filter { $0.until >= now }
+            earlier += [last.reported, last.expected].compactMap { text in text.map { ($0, last.until) } }
+        }
         hostShadow = HostShadowText(
             reported: textBefore,
             expected: expected,
             rawLast: rawLast,
             after: target.documentContextAfterInput,
             document: target.documentIdentifier,
-            until: clock() + Self.typingContextLifetime,
-            sawHasText: false
-        )
-    }
-
-    /// Records what Afterword's own `deleteBackward()` of `count` characters from `before` leaves.
-    func rememberShadowDelete(before: String?, count: Int) {
-        let current = before ?? ""
-        let remaining = String(current.dropLast(min(current.count, max(0, count))))
-        hostShadow = HostShadowText(
-            reported: textBefore,
-            expected: remaining,
-            rawLast: remaining.last,
-            after: target.documentContextAfterInput,
-            document: target.documentIdentifier,
-            until: clock() + Self.typingContextLifetime,
+            until: now + Self.typingContextLifetime,
+            earlier: earlier,
             sawHasText: false
         )
     }
@@ -245,45 +256,11 @@ extension FullKeyboardEngine {
     }
 
     /// Marks `hostShadow` settled once the host catches up, keeping it so duplicate UIKit
-    /// `textDidChange()` notifications for the same edit remain recognized as echoes.
+    /// `textDidChange()` notifications for the same report remain recognized as echoes.
     func settleTypingContext() {
         guard hostShadow != nil, !hostIsBehind else { return }
         if target.hasText { hostShadow?.sawHasText = true }
         hostShadow?.sawExpected = true
-    }
-
-    // MARK: - Emoji shortcodes (Settings › Labs; EmojiShortcode)
-
-    /// A closing ":" that finishes an emoji shortcode (":pizza") types the emoji instead of
-    /// the colon, taking the whole token back. False when no shortcode ends here or the
-    /// experiment is off (the keyboard leaves `emojiShortcode` nil).
-    func typeEmojiShortcode(_ text: String) -> Bool {
-        guard text == ":", let emojiShortcode,
-              let replacement = emojiShortcode(typingContext ?? textBefore) else { return false }
-        return replaceWithEmojiShortcode(replacement.emoji, token: replacement.token)
-    }
-
-    /// A shortcode chip's emoji in place of the token it named, when the host still shows it.
-    @discardableResult
-    func replaceEmojiShortcode(_ emoji: String, token: EmojiShortcode.Token) -> Bool {
-        replaceWithEmojiShortcode(emoji, token: token.text)
-    }
-
-    /// Takes `token` (":name", as typed) back and types `emoji`, with no space or autocorrect
-    /// around it. False when the host no longer shows the token, so the key types as usual.
-    @discardableResult
-    private func replaceWithEmojiShortcode(_ emoji: String, token: String) -> Bool {
-        guard let before = textBefore, before.hasSuffix(token) else { return false }
-        typingLog?.edit("delete", [
-            TypingLogField("deleted", .string(token)),
-            TypingLogField("src", .string("emoji_shortcode")),
-        ])
-        withOwnEdit {
-            for _ in 0..<token.count {
-                target.deleteBackward()
-            }
-        }
-        insert(emoji, source: "emoji_shortcode")
-        return true
+        hostShadow?.expected = textBefore ?? ""
     }
 }

@@ -189,6 +189,23 @@ class BuildTests(unittest.TestCase):
         self.assertNotIn("secret-engine", frontier.render_markdown(doc))
         self.assertEqual(len(frontier.build(runs, fake_scores, draws=100, include_private=True)["frontiers"]), 1)
 
+    def test_public_frontier_never_uses_private_timing(self):
+        runs = [run("acc", "accuracy", "e", errors=5), run("lat-private", "latency", "e", 100.0, privacy="private")]
+        doc = frontier.build(runs, fake_scores, draws=100, include_private=True)
+        self.assertEqual(doc["frontiers"], [])
+        self.assertTrue(doc["accuracy_without_timing"])
+        runs.append(run("lat-public", "latency", "e", 120.0))
+        doc = frontier.build(runs, fake_scores, draws=100, include_private=True)
+        self.assertEqual(only(doc)["points"][0]["latency_run"], "lat-public")
+
+    def test_private_timing_must_match_the_private_suite_version(self):
+        acc = run("acc", "accuracy", "e", errors=5, privacy="private", suite_sha="a" * 64)
+        other = run("lat-other", "latency", "e", 100.0, privacy="private", suite_sha="b" * 64)
+        same = run("lat-same", "latency", "e", 100.0, privacy="private", suite_sha="a" * 64)
+        self.assertEqual(frontier.build([acc, other], fake_scores, draws=100, include_private=True)["frontiers"], [])
+        doc = frontier.build([acc, other, same], fake_scores, draws=100, include_private=True)
+        self.assertEqual(only(doc)["points"][0]["latency_run"], "lat-same")
+
     def test_markdown_block_rewrite(self):
         text = f"intro\n{frontier.BEGIN}\nold\n{frontier.END}\nouter\n"
         self.assertEqual(frontier.rewrite_block(text, "new\n"), f"intro\n{frontier.BEGIN}\nnew\n{frontier.END}\nouter\n")

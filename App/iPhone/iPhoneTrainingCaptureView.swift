@@ -56,7 +56,7 @@ struct iPhoneTrainingCaptureView: View {
                 }
                 .disabled(device == nil)
             } footer: {
-                Text("On by default in this personal build: it keeps your own keyboard dictations (audio and text), whether you kept, edited or undid them, and everything you type with these keys on this iPhone (every tap, every word and correction, and the text in the field), for your Mac Studio to collect over your network and tune Afterword. That includes passwords, codes and keys typed in any field the keys type in. Nothing goes anywhere else. Everything is deleted \(days) days after it's captured, here and on the Mac. Dictations are never kept from password, code, email, phone, address, card, or search fields. Tap the tray while dictating to leave one out; turning this off or pausing it stays that way.")
+                Text("On by default in this personal build: it keeps your own keyboard dictations (audio and text), whether you kept, edited or undid them, and everything you type with these keys on this iPhone (every tap, every word and correction, and the text in the field), for your Mac Studio to collect over your network and tune Afterword. That includes passwords, codes and keys typed in any field the keys type in. The Mac sends the clips it flags as troubled to OpenAI to be listened to, unless you uninstall its listening agent; nothing else goes anywhere. Everything is deleted \(days) days after it's captured, here and on the Mac. Dictations are never kept from password, code, email, phone, address, card, or search fields. Tap the tray while dictating to leave one out; turning this off or pausing it stays that way.")
             }
 
             if device != nil {

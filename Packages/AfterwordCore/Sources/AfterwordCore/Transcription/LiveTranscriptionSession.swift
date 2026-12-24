@@ -26,12 +26,6 @@ public struct LiveTranscriptionSummary: Sendable, Equatable {
     public let fullText: String
     public let words: [TimedTextPiece]
     public let segments: [TranscriptSegment]
-
-    public init(fullText: String, words: [TimedTextPiece], segments: [TranscriptSegment]) {
-        self.fullText = fullText
-        self.words = words
-        self.segments = segments
-    }
 }
 
 /// Engine-agnostic live transcription state machine (`16 kHz` mono Float32 PCM).
@@ -43,64 +37,30 @@ public struct LiveTranscriptionSummary: Sendable, Equatable {
 /// or `20.0 s` for general/Parakeet), and punctuation-aware cross-boundary stitching.
 public actor LiveTranscriptionSession {
     public struct Configuration: Sendable, Equatable {
-        public var sampleRate: Int
-        public var frameSize: Int
-        public var prerollFrames: Int
-        public var partialCadenceSeconds: Double
-        public var minSpeechSeconds: Double
-        public var endSilenceSeconds: Double
-        public var commitHoldbackSeconds: Double
-        public var maxSegmentSeconds: Double
-        public var speechFloorRMS: Float
-        public var noiseMultiplier: Float
+        var sampleRate = 16_000
+        var frameSize = 480
+        var prerollFrames = 17
+        var partialCadenceSeconds = 0.3
+        var minSpeechSeconds = 0.25
+        var endSilenceSeconds = 1.0
+        var commitHoldbackSeconds = 2.0
+        var maxSegmentSeconds: Double
+        var speechFloorRMS: Float = 0.006
+        var noiseMultiplier: Float = 3.0
         /// Upper cap on noise-floor adaptation during initial frames so speaking immediately on
         /// Record / hotkey press does not pull the threshold up into speech energy.
-        public var initialNoiseFloorCap: Float
+        var initialNoiseFloorCap: Float = 0.008
         /// Number of frames covered by the cold-start noise floor guard (~1.5 s at 30 ms/frame).
-        public var coldStartGuardFrames: Int
-        /// Whether pause / `finish()` commits request word timestamps (`true` for library live
-        /// recording segments; `false` for push-to-talk dictation where timestamps are only needed
-        /// on forced holdback splits).
-        public var emitTimingsOnFinalCommit: Bool
-
-        public init(
-            sampleRate: Int = 16_000,
-            frameSize: Int = 480,
-            prerollFrames: Int = 17,
-            partialCadenceSeconds: Double = 0.3,
-            minSpeechSeconds: Double = 0.25,
-            endSilenceSeconds: Double = 1.0,
-            commitHoldbackSeconds: Double = 2.0,
-            maxSegmentSeconds: Double = 15.0,
-            speechFloorRMS: Float = 0.006,
-            noiseMultiplier: Float = 3.0,
-            initialNoiseFloorCap: Float = 0.008,
-            coldStartGuardFrames: Int = 50,
-            emitTimingsOnFinalCommit: Bool = true
-        ) {
-            self.sampleRate = max(8_000, sampleRate)
-            self.frameSize = max(160, frameSize)
-            self.prerollFrames = max(0, prerollFrames)
-            self.partialCadenceSeconds = max(0.05, partialCadenceSeconds)
-            self.minSpeechSeconds = max(0.05, minSpeechSeconds)
-            self.endSilenceSeconds = max(0.2, endSilenceSeconds)
-            self.commitHoldbackSeconds = max(0.5, commitHoldbackSeconds)
-            self.maxSegmentSeconds = max(self.commitHoldbackSeconds + 1.0, maxSegmentSeconds)
-            self.speechFloorRMS = max(0.0005, speechFloorRMS)
-            self.noiseMultiplier = max(1.5, noiseMultiplier)
-            self.initialNoiseFloorCap = max(0.001, initialNoiseFloorCap)
-            self.coldStartGuardFrames = max(0, coldStartGuardFrames)
-            self.emitTimingsOnFinalCommit = emitTimingsOnFinalCommit
-        }
+        var coldStartGuardFrames = 50
 
         /// Tuned for Cohere Transcribe 2.0 Nano live library recording (`5 s / 15 s` ANE shapes + word timings).
-        public static let cohereNano = Configuration(maxSegmentSeconds: 15.0, emitTimingsOnFinalCommit: true)
-        /// Tuned for Cohere Transcribe 2.0 Nano push-to-talk dictation (skips timing heads except on 15 s holdback splits).
-        public static let cohereNanoDictation = Configuration(maxSegmentSeconds: 15.0, emitTimingsOnFinalCommit: false)
-        /// Tuned for Cohere Transcribe 2 (2B) push-to-talk dictation on Metal 4 GPU.
-        public static let cohere2BDictation = Configuration(maxSegmentSeconds: 20.0, emitTimingsOnFinalCommit: false)
+        public static let cohereNano = Configuration(maxSegmentSeconds: 15)
         /// Tuned for Fluid Speech Pro / Parakeet, Metal 4 Cohere Transcribe 2 (2B), and general engines.
-        public static let general = Configuration(maxSegmentSeconds: 20.0, emitTimingsOnFinalCommit: true)
+        public static let general = Configuration(maxSegmentSeconds: 20)
+        /// Parakeet's push-to-talk preview: fewer decodes, inside its 15 s window.
+        public static let parakeetDictation = Configuration(partialCadenceSeconds: 0.8, maxSegmentSeconds: 15)
+
+        func samples(_ seconds: Double) -> Int { Int((seconds * Double(sampleRate)).rounded()) }
     }
 
     public typealias Decoder = @Sendable (_ samples: [Float], _ includeTiming: Bool) async throws -> LiveTranscriptionDecodeResult
@@ -122,6 +82,8 @@ public actor LiveTranscriptionSession {
     private var speechSamples: Int = 0
     private var silenceSamples: Int = 0
     private var samplesSinceLastPartial: Int = 0
+    /// The frames appended since the last partial call for another one.
+    private var isPartialDue = false
 
     private var continuing = false
     private var committedTexts: [String] = []
@@ -148,105 +110,23 @@ public actor LiveTranscriptionSession {
     public func append(samples: [Float], emitPartial: Bool = true) async throws {
         guard !finished, !samples.isEmpty else { return }
         frameRemainder.append(contentsOf: samples)
-
-        let frameSize = config.frameSize
-        let minSpeechSamples = Int((config.minSpeechSeconds * Double(config.sampleRate)).rounded())
-        let endSilenceSamples = Int((config.endSilenceSeconds * Double(config.sampleRate)).rounded())
-        let maxSegmentSamples = Int((config.maxSegmentSeconds * Double(config.sampleRate)).rounded())
-        let partialCadenceSamples = Int((config.partialCadenceSeconds * Double(config.sampleRate)).rounded())
-
+        isPartialDue = false
         var cursor = 0
         // Frames the loop processed are consumed even when a commit decode throws; otherwise the next
         // append (or `finish()`) would process them again and the transcript would repeat speech.
-        defer {
-            if cursor > 0 {
-                frameRemainder.removeFirst(cursor)
-            }
+        defer { frameRemainder.removeFirst(cursor) }
+        while cursor + config.frameSize <= frameRemainder.count {
+            let frame = Array(frameRemainder[cursor..<(cursor + config.frameSize)])
+            cursor += config.frameSize
+            totalProcessedSamples += config.frameSize
+            try await process(frame)
         }
-        var shouldEmitPartialAtBatchEnd = false
-
-        while cursor + frameSize <= frameRemainder.count {
-            let frame = Array(frameRemainder[cursor..<(cursor + frameSize)])
-            let frameStartSample = totalProcessedSamples
-            cursor += frameSize
-            totalProcessedSamples += frameSize
-            framesSeen += 1
-
-            let rms = Self.rms(of: frame)
-            let effectiveNoise = (framesSeen <= config.coldStartGuardFrames)
-                ? min(noiseEMA, config.initialNoiseFloorCap)
-                : noiseEMA
-            let speechThreshold = max(config.speechFloorRMS, effectiveNoise * config.noiseMultiplier)
-            let isSpeechFrame = rms > speechThreshold
-
-            if !inSpeech {
-                // Only adapt noise floor on non-speech frames (or capped during cold start).
-                if !isSpeechFrame {
-                    let target = (framesSeen <= config.coldStartGuardFrames)
-                        ? min(rms, config.initialNoiseFloorCap)
-                        : rms
-                    noiseEMA = noiseEMA * 0.92 + target * 0.08
-                }
-                if isSpeechFrame {
-                    inSpeech = true
-                    let prerollCount = preroll.reduce(0) { $0 + $1.count }
-                    segmentStartSample = max(0, frameStartSample - prerollCount)
-                    openPCM.removeAll(keepingCapacity: true)
-                    for prev in preroll {
-                        openPCM.append(contentsOf: prev)
-                    }
-                    preroll.removeAll(keepingCapacity: true)
-                    openPCM.append(contentsOf: frame)
-                    speechSamples = frameSize
-                    silenceSamples = 0
-                    samplesSinceLastPartial = frameSize
-                } else if config.prerollFrames > 0 {
-                    preroll.append(frame)
-                    if preroll.count > config.prerollFrames {
-                        preroll.removeFirst()
-                    }
-                }
-            } else {
-                // Keep trailing silent frames inside openPCM so quiet final syllables are not clipped.
-                openPCM.append(contentsOf: frame)
-                samplesSinceLastPartial += frameSize
-                if isSpeechFrame {
-                    speechSamples += frameSize
-                    silenceSamples = 0
-                } else {
-                    silenceSamples += frameSize
-                    // Slowly track rising ambient noise during pauses without distorting cold start.
-                    if framesSeen > config.coldStartGuardFrames {
-                        noiseEMA = noiseEMA * 0.98 + min(rms, speechThreshold) * 0.02
-                    }
-                }
-
-                if openPCM.count >= maxSegmentSamples {
-                    try await performForcedWordBoundaryCommit()
-                    shouldEmitPartialAtBatchEnd = false
-                } else if silenceSamples >= endSilenceSamples {
-                    if speechSamples >= minSpeechSamples {
-                        try await performPauseCommit()
-                    } else {
-                        // Drop short non-speech burst (< 0.25 s).
-                        resetOpenSegment()
-                    }
-                    shouldEmitPartialAtBatchEnd = false
-                } else if speechSamples >= minSpeechSamples && samplesSinceLastPartial >= partialCadenceSamples {
-                    shouldEmitPartialAtBatchEnd = true
-                }
-            }
-        }
-
-        // Consume the processed frames before the partial decode suspends this actor (the `defer` above
-        // covers a commit that throws inside the loop).
-        if cursor > 0 {
-            frameRemainder.removeFirst(cursor)
-            cursor = 0
-        }
+        // Consumed before the partial decode suspends this actor (the `defer` covers a commit that throws above).
+        frameRemainder.removeFirst(cursor)
+        cursor = 0
 
         // Coalesce rolling partial decodes to at most one decode per batch at the latest audio edge.
-        if emitPartial, shouldEmitPartialAtBatchEnd, inSpeech, !openPCM.isEmpty {
+        if emitPartial, isPartialDue, inSpeech, !openPCM.isEmpty {
             samplesSinceLastPartial = 0
             let decoded = try await decoder(openPCM, false)
             let stitched = Self.applyContinuation(text: decoded.text, words: [], continuing: continuing).text
@@ -256,34 +136,77 @@ public actor LiveTranscriptionSession {
         }
     }
 
+    /// Takes in one frame, and commits the segment it ends.
+    private func process(_ frame: [Float]) async throws {
+        framesSeen += 1
+        let isColdStart = framesSeen <= config.coldStartGuardFrames
+        let rms = Self.rms(of: frame)
+        let threshold = speechThreshold(noise: isColdStart ? min(noiseEMA, config.initialNoiseFloorCap) : noiseEMA)
+        let isSpeech = rms > threshold
+
+        guard inSpeech else {
+            if isSpeech {
+                openSegment(with: frame, at: totalProcessedSamples - frame.count)
+            } else {
+                // Only adapt the noise floor on non-speech frames (capped during cold start).
+                noiseEMA = noiseEMA * 0.92 + (isColdStart ? min(rms, config.initialNoiseFloorCap) : rms) * 0.08
+                preroll.append(frame)
+                if preroll.count > config.prerollFrames { preroll.removeFirst() }
+            }
+            return
+        }
+
+        // Keep trailing silent frames inside openPCM so quiet final syllables are not clipped.
+        openPCM.append(contentsOf: frame)
+        samplesSinceLastPartial += frame.count
+        if isSpeech {
+            speechSamples += frame.count
+            silenceSamples = 0
+        } else {
+            silenceSamples += frame.count
+            // Slowly track rising ambient noise during pauses without distorting cold start.
+            if !isColdStart { noiseEMA = noiseEMA * 0.98 + min(rms, threshold) * 0.02 }
+        }
+
+        if openPCM.count >= config.samples(config.maxSegmentSeconds) {
+            try await performForcedWordBoundaryCommit()
+        } else if silenceSamples >= config.samples(config.endSilenceSeconds) {
+            // A burst too short to be speech (< 0.25 s) is dropped.
+            if hasEnoughSpeech { try await performPauseCommit() } else { resetOpenSegment() }
+        } else if hasEnoughSpeech, samplesSinceLastPartial >= config.samples(config.partialCadenceSeconds) {
+            isPartialDue = true
+        }
+    }
+
+    private var hasEnoughSpeech: Bool { speechSamples >= config.samples(config.minSpeechSeconds) }
+
+    private func speechThreshold(noise: Float) -> Float { max(config.speechFloorRMS, noise * config.noiseMultiplier) }
+
+    /// Starts a segment with the audio just before it and `samples`, which began at `start`.
+    private func openSegment(with samples: [Float], at start: Int) {
+        openPCM = preroll.flatMap { $0 }
+        segmentStartSample = max(0, start - openPCM.count)
+        openPCM += samples
+        preroll.removeAll(keepingCapacity: true)
+        inSpeech = true
+        speechSamples = samples.count
+        silenceSamples = 0
+        samplesSinceLastPartial = samples.count
+    }
+
     /// Commits any remaining open speech (including buffered sub-frame tail) and returns the full
     /// accumulated transcript and segments.
     public func finish() async throws -> LiveTranscriptionSummary {
-        guard !finished else {
-            return buildSummary()
-        }
+        guard !finished else { return buildSummary() }
         finished = true
-        if !frameRemainder.isEmpty {
-            if inSpeech {
-                openPCM.append(contentsOf: frameRemainder)
-            } else {
-                let rms = Self.rms(of: frameRemainder)
-                let threshold = max(config.speechFloorRMS, noiseEMA * config.noiseMultiplier)
-                if rms > threshold {
-                    inSpeech = true
-                    let prerollCount = preroll.reduce(0) { $0 + $1.count }
-                    segmentStartSample = max(0, totalProcessedSamples - prerollCount)
-                    for prev in preroll { openPCM.append(contentsOf: prev) }
-                    openPCM.append(contentsOf: frameRemainder)
-                    speechSamples = frameRemainder.count
-                }
-            }
-            totalProcessedSamples += frameRemainder.count
-            frameRemainder.removeAll()
+        if inSpeech {
+            openPCM += frameRemainder
+        } else if !frameRemainder.isEmpty, Self.rms(of: frameRemainder) > speechThreshold(noise: noiseEMA) {
+            openSegment(with: frameRemainder, at: totalProcessedSamples)
         }
+        frameRemainder.removeAll()
 
-        let minSpeechSamples = Int((config.minSpeechSeconds * Double(config.sampleRate)).rounded())
-        if inSpeech, !openPCM.isEmpty, speechSamples >= minSpeechSamples {
+        if inSpeech, !openPCM.isEmpty, hasEnoughSpeech {
             try await performPauseCommit()
         } else {
             resetOpenSegment()
@@ -293,24 +216,24 @@ public actor LiveTranscriptionSession {
 
     // MARK: - Commits & Stitching
 
-    private func performPauseCommit() async throws {
-        let pcm = openPCM
-        let startMs = samplesToMs(segmentStartSample)
-        let endMs = startMs + samplesToMs(pcm.count)
-        let decoded = try await decoder(pcm, config.emitTimingsOnFinalCommit)
-        let stitched = Self.applyContinuation(text: decoded.text, words: decoded.words, continuing: continuing)
-        if !stitched.text.isEmpty {
-            let absoluteWords = Self.offsetWords(
-                stitched.words,
-                fallbackText: stitched.text,
-                offsetMs: startMs,
-                fallbackEndMs: endMs
-            )
-            committedTexts.append(stitched.text)
-            committedWords.append(contentsOf: absoluteWords)
-            continuing = !Self.endsWithTerminalPunctuation(stitched.text)
-            onEvent(.final(text: stitched.text, words: absoluteWords, startMs: startMs, endMs: endMs))
+    /// Commits what was heard from `startMs` to `endMs`; `words` are timed from `startMs`.
+    private func commit(_ heard: String, _ heardWords: [TimedTextPiece], startMs: Int, endMs: Int) {
+        let (text, relative) = Self.applyContinuation(text: heard, words: heardWords, continuing: continuing)
+        guard !text.isEmpty else { return }
+        let words = relative.isEmpty ? [TimedTextPiece(startMs: startMs, endMs: endMs, text: text)] : relative.map {
+            TimedTextPiece(startMs: startMs + $0.startMs, endMs: startMs + $0.endMs, text: $0.text, speaker: $0.speaker)
         }
+        committedTexts.append(text)
+        committedWords += words
+        continuing = !Self.endsWithTerminalPunctuation(text)
+        onEvent(.final(text: text, words: words, startMs: startMs, endMs: endMs))
+    }
+
+    private func performPauseCommit() async throws {
+        let startMs = samplesToMs(segmentStartSample)
+        let endMs = startMs + samplesToMs(openPCM.count)
+        let decoded = try await decoder(openPCM, true)
+        commit(decoded.text, decoded.words, startMs: startMs, endMs: endMs)
         onEvent(.partial(text: "", startMs: endMs))
         resetOpenSegment()
     }
@@ -318,50 +241,25 @@ public actor LiveTranscriptionSession {
     private func performForcedWordBoundaryCommit() async throws {
         let pcm = openPCM
         let startMs = samplesToMs(segmentStartSample)
-        let durationMs = samplesToMs(pcm.count)
         let holdbackMs = Int((config.commitHoldbackSeconds * 1_000.0).rounded())
-        let cutoffMs = max(0, durationMs - holdbackMs)
-
         let decoded = try await decoder(pcm, true)
-        let keptWords = decoded.words.filter { $0.endMs <= cutoffMs }
+        let kept = decoded.words.filter { $0.endMs <= max(0, samplesToMs(pcm.count) - holdbackMs) }
 
-        if let lastKept = keptWords.last {
-            let rawKeptText = Self.joinPieces(keptWords.map(\.text))
-            let stitched = Self.applyContinuation(text: rawKeptText, words: keptWords, continuing: continuing)
-            let cutSample = max(config.frameSize, min(pcm.count, (lastKept.endMs * config.sampleRate) / 1_000))
-            let absoluteWords = Self.offsetWords(
-                stitched.words,
-                fallbackText: stitched.text,
-                offsetMs: startMs,
-                fallbackEndMs: startMs + lastKept.endMs
-            )
-            if !stitched.text.isEmpty {
-                committedTexts.append(stitched.text)
-                committedWords.append(contentsOf: absoluteWords)
-                continuing = !Self.endsWithTerminalPunctuation(stitched.text)
-                onEvent(.final(
-                    text: stitched.text,
-                    words: absoluteWords,
-                    startMs: startMs,
-                    endMs: startMs + lastKept.endMs
-                ))
-            }
-            // Carry only the trailing audio after `lastKept.endMs` into the next open segment.
-            openPCM = Array(pcm[cutSample...])
-            segmentStartSample += cutSample
-            silenceSamples = 0
-            speechSamples = openPCM.count
-            samplesSinceLastPartial = 0
+        // Carry only the audio after the last kept word into the next segment, or the trailing holdback when no word
+        // ended before the cutoff.
+        let cut: Int
+        if let last = kept.last {
+            commit(Self.joinSegments(kept.map(\.text)), kept, startMs: startMs, endMs: startMs + last.endMs)
+            cut = max(config.frameSize, min(pcm.count, (last.endMs * config.sampleRate) / 1_000))
         } else {
-            // No recognizable word ended before the holdback cutoff: drop all but the trailing holdback.
-            let keepSamples = min(pcm.count, (holdbackMs * config.sampleRate) / 1_000)
-            let dropSamples = max(0, pcm.count - keepSamples)
-            openPCM = Array(pcm[dropSamples...])
-            segmentStartSample += dropSamples
-            silenceSamples = 0
-            speechSamples = min(speechSamples, openPCM.count)
-            samplesSinceLastPartial = 0
+            cut = max(0, pcm.count - (holdbackMs * config.sampleRate) / 1_000)
         }
+        openPCM = Array(pcm[cut...])
+        segmentStartSample += cut
+        silenceSamples = 0
+        speechSamples = kept.isEmpty ? min(speechSamples, openPCM.count) : openPCM.count
+        samplesSinceLastPartial = 0
+        isPartialDue = false
     }
 
     private func resetOpenSegment() {
@@ -371,12 +269,15 @@ public actor LiveTranscriptionSession {
         speechSamples = 0
         silenceSamples = 0
         samplesSinceLastPartial = 0
+        isPartialDue = false
     }
 
     private func buildSummary() -> LiveTranscriptionSummary {
-        let fullText = Self.joinSegments(committedTexts)
-        let segments = TranscriptSegmentBuilder.buildSegments(from: committedWords)
-        return LiveTranscriptionSummary(fullText: fullText, words: committedWords, segments: segments)
+        LiveTranscriptionSummary(
+            fullText: Self.joinSegments(committedTexts),
+            words: committedWords,
+            segments: TranscriptSegmentBuilder.buildSegments(from: committedWords)
+        )
     }
 
     private func samplesToMs(_ samples: Int) -> Int {
@@ -388,25 +289,6 @@ public actor LiveTranscriptionSession {
         var sumSq: Float = 0
         for s in frame { sumSq += s * s }
         return sqrt(sumSq / Float(frame.count))
-    }
-
-    private static func offsetWords(
-        _ words: [TimedTextPiece],
-        fallbackText: String,
-        offsetMs: Int,
-        fallbackEndMs: Int
-    ) -> [TimedTextPiece] {
-        if words.isEmpty {
-            return [TimedTextPiece(startMs: offsetMs, endMs: max(offsetMs, fallbackEndMs), text: fallbackText)]
-        }
-        return words.map { w in
-            TimedTextPiece(
-                startMs: offsetMs + w.startMs,
-                endMs: offsetMs + w.endMs,
-                text: w.text,
-                speaker: w.speaker
-            )
-        }
     }
 
     // MARK: - Cross-Boundary Stitching (Public for Unit Testing)
@@ -427,17 +309,9 @@ public actor LiveTranscriptionSession {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard continuing, !trimmed.isEmpty else { return (trimmed, words) }
 
-        let updatedText = lowercaseLeadingWordIfAppropriate(trimmed)
-        guard !words.isEmpty else { return (updatedText, words) }
-        var updatedWords = words
-        let firstWord = updatedWords[0]
-        updatedWords[0] = TimedTextPiece(
-            startMs: firstWord.startMs,
-            endMs: firstWord.endMs,
-            text: lowercaseLeadingWordIfAppropriate(firstWord.text),
-            speaker: firstWord.speaker
-        )
-        return (updatedText, updatedWords)
+        var words = words
+        if !words.isEmpty { words[0].text = lowercaseLeadingWordIfAppropriate(words[0].text) }
+        return (lowercaseLeadingWordIfAppropriate(trimmed), words)
     }
 
     private static func lowercaseLeadingWordIfAppropriate(_ text: String) -> String {
@@ -449,54 +323,30 @@ public actor LiveTranscriptionSession {
         guard chars[0].isUppercase && chars[1].isLowercase else { return text }
         // Preserve CamelCase / PascalCase code identifiers (e.g., AfterwordCore, CloudKit).
         if chars.dropFirst().contains(where: \.isUppercase) { return text }
-        var result = text
-        let lowered = String(chars[0]).lowercased()
-        result.replaceSubrange(result.startIndex..<result.index(after: result.startIndex), with: lowered)
-        return result
+        return text.prefix(1).lowercased() + text.dropFirst()
     }
 
-    /// Joins committed segments cleanly, omitting spaces between adjacent CJK characters.
+    /// Joins committed segments or words with spaces, except where Chinese, Japanese or Korean needs none.
     public static func joinSegments(_ segments: [String]) -> String {
-        joinPieces(segments)
-    }
-
-    public static func joinPieces(_ pieces: [String]) -> String {
-        var result = ""
-        for raw in pieces {
+        segments.reduce(into: "") { result, raw in
             let piece = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !piece.isEmpty else { continue }
-            if result.isEmpty {
-                result = piece
-            } else if let prev = result.last, let next = piece.first,
-                      isCJK(prev) && isCJK(next) {
-                result += piece
-            } else {
-                result += " " + piece
+            guard let next = piece.first else { return }
+            if let last = result.last, !TranscriptSegmentBuilder.joinsWithoutSpace(result, next), !(isCJK(last) && isCJK(next)) {
+                result += " "
             }
+            result += piece
         }
-        return result
     }
 
     private static func isCJK(_ character: Character) -> Bool {
-        guard let scalar = character.unicodeScalars.first else { return false }
-        switch scalar.value {
-        case 0x3040...0x30FF, // Hiragana & Katakana
-             0x3400...0x4DBF, // CJK Ext A
-             0x4E00...0x9FFF, // CJK Unified Ideographs
-             0xF900...0xFAFF, // CJK Compatibility Ideographs
-             0xAC00...0xD7AF: // Hangul Syllables
-            return true
-        default:
-            return false
-        }
+        character.isHanOrKana || (0xAC00...0xD7AF).contains(character.unicodeScalars.first!.value) // Hangul
     }
 }
 
 /// Pure model-selection decision for Mac live recording transcription.
 ///
-/// Picks an already-installed fast local engine without downloading mid-recording:
-/// Metal 4 `Cohere 2.0 (2B)` (`20.0 s` cap), `Cohere 2.0 Nano` (`15.0 s` cap), or Parakeet
-/// (`20.0 s` cap). Slow 8-bit Core ML 2B fallback is intentionally skipped for `0.3 s` live partials.
+/// Picks an already-installed local engine without downloading mid-recording: `Cohere 2.0 (2B)` (`20.0 s` cap),
+/// `Cohere 2.0 Nano` (`15.0 s` cap), or Parakeet (`20.0 s` cap).
 public enum MacLiveRecordingModel: Equatable, Sendable {
     case cohere2B
     case cohereNano
@@ -532,45 +382,25 @@ public enum MacLiveRecordingModel: Equatable, Sendable {
         }
     }
 
-    /// Selects the best already-installed fast local model for Mac live recording, or `nil` when
-    /// none is installed for the requested locale.
+    /// Selects the best already-installed local model for Mac live recording, or `nil` when none is installed for
+    /// the requested locale.
     public static func select(
         preferredEngineID: String,
         preferredCohereVariant: String = CohereModelCatalog.recommendedMacDefault,
         parakeetVariant: String,
         locale: Locale?,
-        cohereBackends: [String: CohereRuntimeBackend],
+        cohereInstalled: Set<String>,
         parakeetInstalled: Bool
     ) -> MacLiveRecordingModel? {
-        let cohereLocaleOK = CohereModelCatalog.supportsLocale(locale)
-        let canUseCohere2B = cohereLocaleOK && cohereBackends[CohereModelCatalog.cohere2BID] == .metal4
-        let canUseCohereNano = cohereLocaleOK && cohereBackends[CohereModelCatalog.cohereNanoID] != nil
-        let canUseParakeet = parakeetInstalled && ParakeetModelCatalog.supportsLocale(locale, for: parakeetVariant)
-
-        let preferredCohere: MacLiveRecordingModel? = {
-            if preferredCohereVariant == CohereModelCatalog.cohereNanoID {
-                if canUseCohereNano { return .cohereNano }
-                if canUseCohere2B { return .cohere2B }
-                return nil
-            } else {
-                if canUseCohere2B { return .cohere2B }
-                if canUseCohereNano { return .cohereNano }
-                return nil
-            }
-        }()
-
-        switch preferredEngineID {
-        case CohereModelCatalog.engineID:
-            if let preferredCohere { return preferredCohere }
-            if canUseParakeet { return .parakeet(variant: parakeetVariant) }
-            return nil
-        case ParakeetModelCatalog.engineID:
-            if canUseParakeet { return .parakeet(variant: parakeetVariant) }
-            return preferredCohere
-        default:
-            if let preferredCohere { return preferredCohere }
-            if canUseParakeet { return .parakeet(variant: parakeetVariant) }
-            return nil
-        }
+        let cohereModels: [MacLiveRecordingModel] = preferredCohereVariant == CohereModelCatalog.cohereNanoID
+            ? [.cohereNano, .cohere2B]
+            : [.cohere2B, .cohereNano]
+        let cohere = CohereModelCatalog.supportsLocale(locale)
+            ? cohereModels.first { cohereInstalled.contains($0.modelVariant) }
+            : nil
+        let parakeet = parakeetInstalled && ParakeetModelCatalog.supportsLocale(locale, for: parakeetVariant)
+            ? MacLiveRecordingModel.parakeet(variant: parakeetVariant)
+            : nil
+        return preferredEngineID == ParakeetModelCatalog.engineID ? parakeet ?? cohere : cohere ?? parakeet
     }
 }

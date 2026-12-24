@@ -1,12 +1,11 @@
 import Foundation
-import AfterwordCore
 
 /// Your own words on their way into Afterword's learned words without your doing anything
 /// (`LearnedWordsStore.recordStood`): a word no dictionary knows that you type as it is and
 /// leave to stand, in three keyboard sessions, is one of yours from then on. Space no longer
 /// tries to fix it, and a slip of it is read as it ("moonquikl" -> "moonquill") as for a
-/// word you kept. Letters of any script, with apostrophes inside, in every language whose
-/// typing model reads your taps (`readsTaps`).
+/// word you kept. Letters of any script, with apostrophes inside, while the typing model reads
+/// your taps (`readsTaps`).
 @MainActor
 extension AutocorrectEngine {
     /// Whether `token` has the shape of a word worth learning: three to thirty-two letters of
@@ -26,30 +25,27 @@ extension AutocorrectEngine {
         return token != token.uppercased() || token == token.lowercased()
     }
 
-    /// Whether this language's typing model reads your taps (Spatial autocorrect). Only then
-    /// does a word left standing say much: a slip of a word Afterword knows would have been
-    /// corrected. Without one the commonest words' slips stand every time ("sknl" for
-    /// "sono"), so nothing is learned unasked there; keeping a word over a correction still
-    /// teaches it.
-    var readsTaps: Bool { decoder?.model.language == language.rawValue }
+    /// Whether the typing model reads your taps (Spatial autocorrect). Only then does a word
+    /// left standing say much: a slip of a word Afterword knows would have been corrected.
+    /// Without it nothing is learned unasked; keeping a word over a correction still teaches it.
+    var readsTaps: Bool { decoder != nil }
 
     /// Whether `token`, typed as it is, may be one of your own words Afterword doesn't know yet:
-    /// autocorrect is on with words for this language and reads your taps (`readsTaps`), the
-    /// word has the shape of one (`hasOwnWordShape`), and nothing knows it: not the
-    /// dictionary (in lowercase or as a name), the typing model or its spellings, the
-    /// bilingual partner, chat shorthand, your Contacts, text replacements, vocabulary,
-    /// dictation fixes or learned words. With an apostrophe inside, nothing may know its
+    /// autocorrect is on and reads your taps (`readsTaps`), the word has the shape of one
+    /// (`hasOwnWordShape`), and nothing knows it: not the dictionary (in lowercase or as a name),
+    /// the typing model or its spellings, chat shorthand, your Contacts, text replacements,
+    /// vocabulary, dictation fixes or learned words. With an apostrophe inside, nothing may know its
     /// longest part either: an elision or a contraction of a known word ("l'effet",
     /// "d'animation", "y'all") is no new word, while "d'artagnan" is.
     func isOwnWordCandidate(_ token: String) -> Bool {
-        guard isEnabled, hasWords, readsTaps, Self.hasOwnWordShape(token) else { return false }
+        guard isEnabled, readsTaps, Self.hasOwnWordShape(token) else { return false }
         let lower = token.lowercased()
-        guard !knows(token), workingPartner?.knows(token) != true, textReplacement(before: token) == nil,
+        guard !knows(token), textReplacement(before: token) == nil,
               !learning.rejected.contains(lower), learning.typos[lower] == nil else { return false }
         if token.contains("'") {
             let parts = token.split(separator: "'" as Character).map(String.init)
             guard let part = parts.max(by: { $0.count < $1.count }), part.count >= 3,
-                  !knows(part), workingPartner?.knows(part) != true else { return false }
+                  !knows(part) else { return false }
         }
         return true
     }
@@ -61,7 +57,7 @@ extension AutocorrectEngine {
         // The dictionary first: it answers for nearly every word typed, from its cache.
         if checker.isWordValid(token) || checker.isWordValid(lower) { return true }
         if let first = lower.first, checker.isWordValid(first.uppercased() + lower.dropFirst()) { return true }
-        if let model = contextModel ?? decoder?.model, model.language == language.rawValue,
+        if let model = contextModel ?? decoder?.model,
            model.index(of: lower) != nil || modelSpelling(of: lower) != nil { return true }
         return knowsAsTyped(token) || vocabularyTerm(for: token) != nil
     }
@@ -73,7 +69,7 @@ extension AutocorrectEngine {
     /// "definitly", "recieve" and "nazkonalita" (for "nazionalità") do.
     func looksLikeASlip(_ lower: String) -> Bool {
         func bare(_ text: String) -> String {
-            // ł has no decomposition (`samePolishLetterIgnoringDiacritics`).
+            // ł has no decomposition.
             text.folding(options: .diacriticInsensitive, locale: nil).replacingOccurrences(of: "ł", with: "l")
         }
         let stripped = lower.replacingOccurrences(of: "'", with: "")
@@ -82,7 +78,7 @@ extension AutocorrectEngine {
             let plain = SmartPunctuation.plain(guess).lowercased().replacingOccurrences(of: "'", with: "")
             guard plain != stripped, plain.allSatisfy(\.isLetter) else { continue }
             let word = bare(plain)
-            if word == typed || Self.singleEditKeyboardCost(from: typed, to: word, language: layoutLanguage, letters: layoutLetters) != nil {
+            if word == typed || Self.singleEditKeyboardCost(from: typed, to: word) != nil {
                 return true
             }
         }

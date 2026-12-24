@@ -23,21 +23,15 @@ public struct ManifestV3CloudUpdates: Equatable, Sendable {
     public var testingModifiedAt: CloudFieldUpdate<Date> = .keep
     public var captureGroupID: CloudFieldUpdate<UUID> = .keep
 
-    public init() {}
-
     /// - `storedTagsModifiedAt`: the record's current `tagsModifiedAt` (nil when it has none).
     public static func updates(for manifest: RecordingManifest, storedTagsModifiedAt: Date?) -> ManifestV3CloudUpdates {
-        var updates = ManifestV3CloudUpdates()
         if manifest.isTombstoned {
-            updates.origin = .clear
-            updates.recordedAt = .clear
-            updates.tags = .clear
-            updates.tagsModifiedAt = .clear
-            updates.testing = .clear
-            updates.testingModifiedAt = .clear
-            updates.captureGroupID = .clear
-            return updates
+            return ManifestV3CloudUpdates(
+                origin: .clear, recordedAt: .clear, tags: .clear, tagsModifiedAt: .clear,
+                testing: .clear, testingModifiedAt: .clear, captureGroupID: .clear
+            )
         }
+        var updates = ManifestV3CloudUpdates()
         if let origin = manifest.origin { updates.origin = .set(origin) }
         if let recordedAt = manifest.recordedAt { updates.recordedAt = .set(recordedAt) }
         if let group = manifest.captureGroupID { updates.captureGroupID = .set(group) }

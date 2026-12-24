@@ -150,63 +150,19 @@ nonisolated enum CleanupV3DeveloperITN {
     }
 
     private static func spokenOnesNonzero(_ word: String) -> UInt32? {
-        switch word.lowercased() {
-        case "one": 1
-        case "two": 2
-        case "three": 3
-        case "four": 4
-        case "five": 5
-        case "six": 6
-        case "seven": 7
-        case "eight": 8
-        case "nine": 9
-        default: nil
-        }
+        EnglishNumbers.digits[word.lowercased()].flatMap { $0 > 0 ? UInt32($0) : nil }
     }
 
+    /// A number up to ninety-nine, and whether it is a bare ten that a digit may follow ("twenty one").
     private static func spokenCardinal(_ word: String) -> (UInt32, Bool)? {
         let lower = word.lowercased()
         if let hyphen = lower.firstIndex(of: "-") {
-            let left = String(lower[..<hyphen])
-            let right = String(lower[lower.index(after: hyphen)...])
-            guard let (tens, isTens) = spokenCardinal(left),
-                  isTens,
-                  let ones = spokenOnesNonzero(right) else {
-                return nil
-            }
-            return (tens + ones, false)
+            guard let tens = EnglishNumbers.tens[String(lower[..<hyphen])],
+                  let ones = spokenOnesNonzero(String(lower[lower.index(after: hyphen)...])) else { return nil }
+            return (UInt32(tens) + ones, false)
         }
-        return switch lower {
-        case "zero": (0, false)
-        case "one": (1, false)
-        case "two": (2, false)
-        case "three": (3, false)
-        case "four": (4, false)
-        case "five": (5, false)
-        case "six": (6, false)
-        case "seven": (7, false)
-        case "eight": (8, false)
-        case "nine": (9, false)
-        case "ten": (10, false)
-        case "eleven": (11, false)
-        case "twelve": (12, false)
-        case "thirteen": (13, false)
-        case "fourteen": (14, false)
-        case "fifteen": (15, false)
-        case "sixteen": (16, false)
-        case "seventeen": (17, false)
-        case "eighteen": (18, false)
-        case "nineteen": (19, false)
-        case "twenty": (20, true)
-        case "thirty": (30, true)
-        case "forty": (40, true)
-        case "fifty": (50, true)
-        case "sixty": (60, true)
-        case "seventy": (70, true)
-        case "eighty": (80, true)
-        case "ninety": (90, true)
-        default: nil
-        }
+        if let tens = EnglishNumbers.tens[lower] { return (UInt32(tens), true) }
+        return (EnglishNumbers.digits[lower] ?? EnglishNumbers.teens[lower]).map { (UInt32($0), false) }
     }
 
     private static func trySpokenVersion(_ pieces: [SpacePiece]) -> (String, Int)? {

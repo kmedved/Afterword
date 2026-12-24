@@ -1,9 +1,9 @@
 import Darwin
 import Foundation
 
-/// An exclusive `flock` that tells copies of the Mac app apart: one owns the library folder, and each recording in
-/// progress belongs to the copy writing it. Held until this object goes away. The kernel drops it when the process
-/// exits, however it exits, so a crash never leaves one behind.
+/// An exclusive `flock`, held until this object goes away. It keeps two processes from changing the same files at once,
+/// and tells copies of the Mac app apart: one owns the library folder, and each recording in progress belongs to the
+/// copy writing it. The kernel drops it when the process exits, however it exits, so a crash never leaves one behind.
 public final class ExclusiveFileLock: Sendable {
     public enum Claim: Sendable {
         case held(ExclusiveFileLock)
@@ -23,12 +23,13 @@ public final class ExclusiveFileLock: Sendable {
         close(descriptor)
     }
 
-    /// Never waits: a lock someone else holds is reported as `.inUse`.
-    public static func claim(_ url: URL) -> Claim {
+    /// Never waits, unless told to: a lock someone else holds is reported as `.inUse`.
+    public static func claim(_ url: URL, waiting: Bool = false) -> Claim {
         let descriptor = open(url.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { return .unavailable(String(cString: strerror(errno))) }
-        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+        while flock(descriptor, waiting ? LOCK_EX : LOCK_EX | LOCK_NB) != 0 {
             let problem = errno
+            if problem == EINTR { continue }
             close(descriptor)
             return problem == EWOULDBLOCK ? .inUse : .unavailable(String(cString: strerror(problem)))
         }

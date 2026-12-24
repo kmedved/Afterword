@@ -1,276 +1,114 @@
 import CryptoKit
 import Foundation
 
-/// Per-entry CloudKit-syncable personal dictionary term (stored in the `Library` zone only,
-/// never triggering audio downloads — Invariant #3).
-public struct SyncedDictationTerm: Codable, Equatable, Sendable, Identifiable {
-    /// Deterministic record key (`dterm-<16-hex>` from lowercased canonical term), so adding the
-    /// same term on Mac and iPhone converges to a single CloudKit record.
-    public let id: String
-    /// Exact user spelling when live; empty when tombstoned.
-    public var term: String
-    public var modifiedAt: Date
-    public var deletedAt: Date?
-
-    public init(id: String, term: String, modifiedAt: Date, deletedAt: Date? = nil) {
-        self.id = id
-        self.term = term
-        self.modifiedAt = AfterwordJSONCoding.millisecondRounded(modifiedAt)
-        self.deletedAt = deletedAt.map(AfterwordJSONCoding.millisecondRounded)
-    }
-
-    public var isDeleted: Bool { deletedAt != nil }
-
-    public static func recordKey(for term: String) -> String {
-        let normalized = term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let digest = SHA256.hash(data: Data(normalized.utf8))
-        let hex = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
-        return "dterm-\(hex)"
-    }
-
-    /// Deterministic LWW merge (deletes win ties so stale copies never resurrect a removed term;
-    /// an intentional future re-add with strictly newer `modifiedAt` can revive it).
-    public func merged(with other: SyncedDictationTerm) -> SyncedDictationTerm {
-        if other.modifiedAt > modifiedAt { return other }
-        if modifiedAt > other.modifiedAt { return self }
-        if isDeleted != other.isDeleted {
-            return isDeleted ? self : other
-        }
-        return term <= other.term ? self : other
-    }
+/// What one synced dictionary record holds.
+public enum DictationValue: Equatable, Sendable {
+    case term(String)
+    case replacement(from: String, to: String)
+    case profile(bundleID: String, DictationAppProfile)
 }
 
-/// Per-entry CloudKit-syncable word replacement (`drep-<uuid>` in the `Library` zone).
-public struct SyncedDictationReplacement: Codable, Equatable, Sendable, Identifiable {
-    public let id: UUID
-    public var from: String
-    public var to: String
+/// One personal-dictionary word, word replacement or per-app profile, synced as its own record in the CloudKit
+/// `Library` zone (never triggering audio downloads — Invariant #3).
+public struct SyncedDictationEntry: Equatable, Sendable, Identifiable {
+    /// The record name. Words (`dterm-<hash>`) and app profiles (`dprof-<hash>`) get theirs from what they say, so
+    /// the same word added on two devices is one record; replacements have a UUID (`drep-<uuid>`).
+    public let id: String
+    /// Nil once deleted.
+    public var value: DictationValue?
     public var modifiedAt: Date
-    public var deletedAt: Date?
+    /// A profile's app, kept once the profile is deleted: older builds refuse a deletion that doesn't name it.
+    public let bundleID: String?
 
-    public init(id: UUID, from: String, to: String, modifiedAt: Date, deletedAt: Date? = nil) {
+    public init(id: String, value: DictationValue?, modifiedAt: Date, bundleID: String? = nil) {
         self.id = id
-        self.from = from
-        self.to = to
+        self.value = value
         self.modifiedAt = AfterwordJSONCoding.millisecondRounded(modifiedAt)
-        self.deletedAt = deletedAt.map(AfterwordJSONCoding.millisecondRounded)
+        if case .profile(let app, _) = value { self.bundleID = app } else { self.bundleID = bundleID }
     }
 
-    public var isDeleted: Bool { deletedAt != nil }
-
-    public var recordKey: String {
-        "drep-\(id.uuidString.lowercased())"
-    }
-
-    public func merged(with other: SyncedDictationReplacement) -> SyncedDictationReplacement {
-        if other.modifiedAt > modifiedAt { return other }
-        if modifiedAt > other.modifiedAt { return self }
-        if isDeleted != other.isDeleted {
-            return isDeleted ? self : other
-        }
+    /// Deletes win ties, so a stale copy never brings back a removed word; adding it again later does.
+    func merged(with other: SyncedDictationEntry) -> SyncedDictationEntry {
+        if modifiedAt != other.modifiedAt { return modifiedAt > other.modifiedAt ? self : other }
+        guard let value, let otherValue = other.value else { return value == nil ? self : other }
+        if case .term(let mine) = value, case .term(let theirs) = otherValue, theirs < mine { return other }
         return self
     }
-}
 
-/// Per-entry CloudKit-syncable per-app profile override (`dprof-<16-hex>` in the `Library` zone).
-public struct SyncedDictationAppProfile: Codable, Equatable, Sendable, Identifiable {
-    public let id: String
-    public let bundleID: String
-    public var profile: DictationAppProfile?
-    public var modifiedAt: Date
-    public var deletedAt: Date?
-
-    public init(
-        bundleID: String,
-        profile: DictationAppProfile?,
-        modifiedAt: Date,
-        deletedAt: Date? = nil
-    ) {
-        self.id = Self.recordKey(forBundleID: bundleID)
-        self.bundleID = bundleID
-        self.profile = profile
-        self.modifiedAt = AfterwordJSONCoding.millisecondRounded(modifiedAt)
-        self.deletedAt = deletedAt.map(AfterwordJSONCoding.millisecondRounded)
+    public static func termID(_ term: String) -> String { "dterm-" + hash(term) }
+    public static func profileID(_ bundleID: String) -> String { "dprof-" + hash(bundleID) }
+    public static func replacementID(_ id: UUID) -> String { "drep-" + id.uuidString.lowercased() }
+    /// `replacementID` undone; nil for a word or profile.
+    public static func replacementUUID(_ id: String) -> UUID? {
+        id.hasPrefix("drep-") ? UUID(uuidString: String(id.dropFirst(5))) : nil
     }
 
-    public var isDeleted: Bool { deletedAt != nil || profile == nil }
-
-    public static func recordKey(forBundleID bundleID: String) -> String {
-        let normalized = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let digest = SHA256.hash(data: Data(normalized.utf8))
-        let hex = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
-        return "dprof-\(hex)"
-    }
-
-    public func merged(with other: SyncedDictationAppProfile) -> SyncedDictationAppProfile {
-        if other.modifiedAt > modifiedAt { return other }
-        if modifiedAt > other.modifiedAt { return self }
-        if isDeleted != other.isDeleted {
-            return isDeleted ? self : other
-        }
-        return self
+    private static func hash(_ text: String) -> String {
+        SHA256.hash(data: Data(text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().utf8))
+            .prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 }
 
-/// Durable local ledger of synced personal dictionary entries and per-app profile overrides.
-///
-/// Tracks per-entry timestamps and tombstones so edits and deletions merge cleanly across Mac and
-/// iPhone via the CloudKit `Library` zone, and projects updates into both `MacDictationPreferences`
-/// and iPhone `KeyboardPreferences` (through targeted `KeyboardBridge.updatePreferences` mutations).
+/// Durable local ledger of the synced dictionary and per-app profiles, with a timestamp and tombstone per entry.
 ///
 /// Local changes are found with a three-way merge: the preferences against the ledger, with `base`
 /// as their last common version. So a synced word the preferences don't show yet is never taken for
 /// a deletion, and a word the ledger hasn't seen yet is never removed from the preferences.
-public struct DictationSyncLedger: Codable, Equatable, Sendable {
-    /// What this device's preferences held, entry by entry, the last time they matched the ledger.
-    public struct Base: Codable, Equatable, Sendable {
-        var terms: [String: String] = [:]
-        var replacements: [UUID: DictationReplacement] = [:]
-        var appProfiles: [String: DictationAppProfile] = [:]
-    }
+public struct DictationSyncLedger: Equatable, Sendable {
+    typealias Values = [String: DictationValue]
 
-    public var terms: [String: SyncedDictationTerm]
-    public var replacements: [UUID: SyncedDictationReplacement]
-    public var appProfiles: [String: SyncedDictationAppProfile]
-    /// Stays on this device (never uploaded). Nil in a ledger written by an older build, where
-    /// nothing counts as a local deletion until the preferences have matched the ledger once.
-    public var base: Base?
+    public var entries: [String: SyncedDictationEntry] = [:]
+    /// What this device's preferences held the last time they matched the ledger (never uploaded). Nil in a ledger
+    /// written by an older build, where nothing counts as a local deletion until they have matched once.
+    public var base: [String: DictationValue]?
 
-    public init(
-        terms: [String: SyncedDictationTerm] = [:],
-        replacements: [UUID: SyncedDictationReplacement] = [:],
-        appProfiles: [String: SyncedDictationAppProfile] = [:]
-    ) {
-        self.terms = terms
-        self.replacements = replacements
-        self.appProfiles = appProfiles
-    }
-
-    public struct DirtyKeys: Equatable, Sendable {
-        public var termKeys: Set<String> = []
-        public var replacementIDs: Set<UUID> = []
-        public var profileKeys: Set<String> = []
-
-        public var isEmpty: Bool {
-            termKeys.isEmpty && replacementIDs.isEmpty && profileKeys.isEmpty
-        }
-
-        public init(
-            termKeys: Set<String> = [],
-            replacementIDs: Set<UUID> = [],
-            profileKeys: Set<String> = []
-        ) {
-            self.termKeys = termKeys
-            self.replacementIDs = replacementIDs
-            self.profileKeys = profileKeys
-        }
-    }
-
-    // MARK: - Remote merges
+    public init() {}
 
     @discardableResult
-    public mutating func merge(remoteTerm: SyncedDictationTerm) -> Bool {
-        if let existing = terms[remoteTerm.id] {
-            let merged = existing.merged(with: remoteTerm)
-            guard merged != existing else { return false }
-            terms[remoteTerm.id] = merged
-            return true
-        }
-        terms[remoteTerm.id] = remoteTerm
+    public mutating func merge(_ remote: SyncedDictationEntry) -> Bool {
+        let merged = entries[remote.id]?.merged(with: remote) ?? remote
+        guard merged != entries[remote.id] else { return false }
+        entries[remote.id] = merged
         return true
     }
 
-    @discardableResult
-    public mutating func merge(remoteReplacement: SyncedDictationReplacement) -> Bool {
-        if let existing = replacements[remoteReplacement.id] {
-            let merged = existing.merged(with: remoteReplacement)
-            guard merged != existing else { return false }
-            replacements[remoteReplacement.id] = merged
-            return true
+    /// The preferences by record name. A profile keeps the ledger's spelling of its bundle ID. The iPhone has no
+    /// profiles to pass, and then none of them count as missing (`isTracked`).
+    private func values(_ vocabulary: DictationVocabulary, _ profiles: DictationAppProfiles?) -> Values {
+        var out: Values = [:]
+        for term in vocabulary.cleanedTerms where out[SyncedDictationEntry.termID(term)] == nil {
+            out[SyncedDictationEntry.termID(term)] = .term(term)
         }
-        replacements[remoteReplacement.id] = remoteReplacement
-        return true
+        for rule in vocabulary.replacements {
+            out[SyncedDictationEntry.replacementID(rule.id)] = .replacement(from: rule.from, to: rule.to)
+        }
+        for (bundleID, profile) in (profiles?.overrides ?? [:]).sorted(by: { $0.key > $1.key }) {
+            let id = SyncedDictationEntry.profileID(bundleID)
+            out[id] = .profile(bundleID: entries[id]?.bundleID ?? bundleID, profile)
+        }
+        return out
     }
 
-    @discardableResult
-    public mutating func merge(remoteProfile: SyncedDictationAppProfile) -> Bool {
-        if let existing = appProfiles[remoteProfile.id] {
-            let merged = existing.merged(with: remoteProfile)
-            guard merged != existing else { return false }
-            appProfiles[remoteProfile.id] = merged
-            return true
-        }
-        appProfiles[remoteProfile.id] = remoteProfile
-        return true
+    private static func isTracked(_ id: String, _ profiles: DictationAppProfiles?) -> Bool {
+        profiles != nil || !id.hasPrefix("dprof-")
     }
-
-    // MARK: - Local reconciliation
 
     /// Records what changed in a device's vocabulary and optional profile overrides since they last
     /// matched the ledger: additions, edits, and tombstones for entries that were in `base` and are
-    /// gone. Returns the keys that need CloudKit upload.
+    /// gone. Returns the record names that need uploading.
     @discardableResult
     public mutating func reconcileLocal(
-        vocabulary: DictationVocabulary,
-        appProfiles localProfiles: DictationAppProfiles? = nil,
-        now: Date = Date()
-    ) -> DirtyKeys {
-        let stamp = AfterwordJSONCoding.millisecondRounded(now)
-        func nextStamp(after previous: Date?) -> Date {
-            previous.map { max(stamp, $0.addingTimeInterval(0.001)) } ?? stamp
+        vocabulary: DictationVocabulary, appProfiles: DictationAppProfiles? = nil, now: Date = Date()
+    ) -> Set<String> {
+        let local = values(vocabulary, appProfiles)
+        var dirty: Set<String> = []
+        for id in Set(entries.keys).union(local.keys) where Self.isTracked(id, appProfiles) {
+            guard Self.isLocalChange(local[id], base: base?[id], ledger: entries[id]?.value) else { continue }
+            let after = entries[id].map { $0.modifiedAt.addingTimeInterval(0.001) } ?? now
+            entries[id] = SyncedDictationEntry(id: id, value: local[id], modifiedAt: max(now, after), bundleID: entries[id]?.bundleID)
+            dirty.insert(id)
         }
-        var dirty = DirtyKeys()
-
-        // 1. Terms
-        let localTerms = Self.termsByKey(vocabulary)
-        for key in Set(terms.keys).union(localTerms.keys) {
-            let local = localTerms[key]
-            guard Self.isLocalChange(local, base: base?.terms[key], ledger: liveTerm(key)) else { continue }
-            let modifiedAt = nextStamp(after: terms[key]?.modifiedAt)
-            terms[key] = SyncedDictationTerm(
-                id: key,
-                term: local ?? "",
-                modifiedAt: modifiedAt,
-                deletedAt: local == nil ? modifiedAt : nil
-            )
-            dirty.termKeys.insert(key)
-        }
-
-        // 2. Replacements
-        let localReplacements = Self.replacementsByID(vocabulary)
-        for id in Set(replacements.keys).union(localReplacements.keys) {
-            let local = localReplacements[id]
-            guard Self.isLocalChange(local, base: base?.replacements[id], ledger: liveReplacement(id)) else { continue }
-            let modifiedAt = nextStamp(after: replacements[id]?.modifiedAt)
-            replacements[id] = SyncedDictationReplacement(
-                id: id,
-                from: local?.from ?? "",
-                to: local?.to ?? "",
-                modifiedAt: modifiedAt,
-                deletedAt: local == nil ? modifiedAt : nil
-            )
-            dirty.replacementIDs.insert(id)
-        }
-
-        // 3. Per-app profiles (Mac only; iPhone passes `nil` so it never tombstones Mac profiles).
-        if let localProfiles {
-            let localOverrides = Self.overridesByKey(localProfiles)
-            for key in Set(appProfiles.keys).union(localOverrides.keys) {
-                let local = localOverrides[key]
-                guard Self.isLocalChange(local?.profile, base: base?.appProfiles[key], ledger: liveProfile(key)),
-                      let bundleID = local?.bundleID ?? appProfiles[key]?.bundleID else { continue }
-                let modifiedAt = nextStamp(after: appProfiles[key]?.modifiedAt)
-                appProfiles[key] = SyncedDictationAppProfile(
-                    bundleID: bundleID,
-                    profile: local?.profile,
-                    modifiedAt: modifiedAt,
-                    deletedAt: local == nil ? modifiedAt : nil
-                )
-                dirty.profileKeys.insert(key)
-            }
-        }
-
-        matchBase(vocabulary: vocabulary, appProfiles: localProfiles)
+        matchBase(vocabulary: vocabulary, appProfiles: appProfiles)
         return dirty
     }
 
@@ -279,23 +117,12 @@ public struct DictationSyncLedger: Codable, Equatable, Sendable {
     ///
     /// After a projection, call this only once the preferences are saved. A crash in between then
     /// leaves a synced word that isn't shown yet, never one that looks deleted.
-    public mutating func matchBase(vocabulary: DictationVocabulary, appProfiles localProfiles: DictationAppProfiles? = nil) {
-        var matched = base ?? Base()
-        let localTerms = Self.termsByKey(vocabulary)
-        for key in terms.keys where localTerms[key] == liveTerm(key) {
-            matched.terms[key] = localTerms[key]
+    public mutating func matchBase(vocabulary: DictationVocabulary, appProfiles: DictationAppProfiles? = nil) {
+        let local = values(vocabulary, appProfiles)
+        base = base ?? [:]
+        for (id, entry) in entries where Self.isTracked(id, appProfiles) && local[id] == entry.value {
+            base?[id] = entry.value
         }
-        let localReplacements = Self.replacementsByID(vocabulary)
-        for id in replacements.keys where localReplacements[id] == liveReplacement(id) {
-            matched.replacements[id] = localReplacements[id]
-        }
-        if let localProfiles {
-            let localOverrides = Self.overridesByKey(localProfiles)
-            for key in appProfiles.keys where localOverrides[key]?.profile == liveProfile(key) {
-                matched.appProfiles[key] = localOverrides[key]?.profile
-            }
-        }
-        base = matched
     }
 
     /// Drops from `base` every entry these preferences lack, so the next reconcile doesn't take it
@@ -304,17 +131,9 @@ public struct DictationSyncLedger: Codable, Equatable, Sendable {
     /// Call this once at launch, before the first reconcile. Nothing deletes words while the app
     /// isn't running, so an entry missing then was lost with the preferences (a power cut, reset
     /// defaults) and must not be deleted on every device.
-    public mutating func forgetMissingFromBase(vocabulary: DictationVocabulary, appProfiles localProfiles: DictationAppProfiles? = nil) {
-        guard var known = base else { return }
-        let localTerms = Self.termsByKey(vocabulary)
-        known.terms = known.terms.filter { localTerms[$0.key] != nil }
-        let localReplacements = Self.replacementsByID(vocabulary)
-        known.replacements = known.replacements.filter { localReplacements[$0.key] != nil }
-        if let localProfiles {
-            let localOverrides = Self.overridesByKey(localProfiles)
-            known.appProfiles = known.appProfiles.filter { localOverrides[$0.key] != nil }
-        }
-        base = known
+    public mutating func forgetMissingFromBase(vocabulary: DictationVocabulary, appProfiles: DictationAppProfiles? = nil) {
+        let local = values(vocabulary, appProfiles)
+        base = base?.filter { local[$0.key] != nil || !Self.isTracked($0.key, appProfiles) }
     }
 
     /// Replaces `base` with the preferences a Mac launched with, before its first reconcile. Nothing edits a
@@ -324,75 +143,23 @@ public struct DictationSyncLedger: Codable, Equatable, Sendable {
     /// saw stays out of the base, so it is still uploaded.
     ///
     /// The iPhone uses `forgetMissingFromBase` instead: its keyboard adds words while the app isn't running.
-    public mutating func rebase(onto vocabulary: DictationVocabulary, appProfiles localProfiles: DictationAppProfiles) {
-        base = Base(
-            terms: Self.termsByKey(vocabulary).filter { terms[$0.key] != nil },
-            replacements: Self.replacementsByID(vocabulary).filter { replacements[$0.key] != nil },
-            appProfiles: Self.overridesByKey(localProfiles).filter { appProfiles[$0.key] != nil }.mapValues(\.profile)
-        )
+    public mutating func rebase(onto vocabulary: DictationVocabulary, appProfiles: DictationAppProfiles) {
+        base = values(vocabulary, appProfiles).filter { entries[$0.key] != nil }
     }
 
     /// Whether the preferences changed an entry since it was last in step with the ledger. A missing
     /// entry is a deletion only if it was in the base. When both sides gained the same entry with
     /// different values, the ledger's stands.
-    private static func isLocalChange<Value: Equatable>(_ local: Value?, base: Value?, ledger: Value?) -> Bool {
+    private static func isLocalChange(_ local: DictationValue?, base: DictationValue?, ledger: DictationValue?) -> Bool {
         guard local != base, local != ledger else { return false }
         return local == nil || base != nil || ledger == nil
     }
 
-    /// Whether the preferences still have to take the ledger's version of an entry.
-    private static func isRemoteChange<Value: Equatable>(_ local: Value?, base: Value?, ledger: Value?) -> Bool {
-        local != ledger && !isLocalChange(local, base: base, ledger: ledger)
-    }
-
-    private func liveTerm(_ key: String) -> String? {
-        guard let entry = terms[key], !entry.isDeleted else { return nil }
-        let term = entry.term.trimmingCharacters(in: .whitespacesAndNewlines)
-        return term.isEmpty ? nil : term
-    }
-
-    private func liveReplacement(_ id: UUID) -> DictationReplacement? {
-        guard let entry = replacements[id], !entry.isDeleted else { return nil }
-        return DictationReplacement(id: id, from: entry.from, to: entry.to)
-    }
-
-    private func liveProfile(_ key: String) -> DictationAppProfile? {
-        guard let entry = appProfiles[key], !entry.isDeleted else { return nil }
-        return entry.profile
-    }
-
-    private static func termsByKey(_ vocabulary: DictationVocabulary) -> [String: String] {
-        Dictionary(vocabulary.cleanedTerms.map { (SyncedDictationTerm.recordKey(for: $0), $0) }, uniquingKeysWith: { first, _ in first })
-    }
-
-    private static func replacementsByID(_ vocabulary: DictationVocabulary) -> [UUID: DictationReplacement] {
-        Dictionary(vocabulary.replacements.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-    }
-
-    private static func overridesByKey(_ profiles: DictationAppProfiles) -> [String: (bundleID: String, profile: DictationAppProfile)] {
-        Dictionary(
-            profiles.overrides.sorted { $0.key < $1.key }.map { (SyncedDictationAppProfile.recordKey(forBundleID: $0.key), (bundleID: $0.key, profile: $0.value)) },
-            uniquingKeysWith: { first, _ in first }
-        )
-    }
-
-    // MARK: - Projections
-
-    public func projectedVocabulary() -> DictationVocabulary {
-        DictationVocabulary(
-            terms: terms.keys.compactMap(liveTerm),
-            replacements: replacements.keys.compactMap(liveReplacement)
-        ).alphabetized()
-    }
-
-    public func projectedAppProfiles() -> DictationAppProfiles {
-        var overrides: [String: DictationAppProfile] = [:]
-        for entry in appProfiles.values where !entry.isDeleted {
-            if let profile = entry.profile {
-                overrides[entry.bundleID] = profile
-            }
+    /// The ledger entries the preferences still have to take on.
+    private func remoteChanges(_ local: Values) -> [SyncedDictationEntry] {
+        entries.values.filter {
+            local[$0.id] != $0.value && !Self.isLocalChange(local[$0.id], base: base?[$0.id], ledger: $0.value)
         }
-        return DictationAppProfiles(overrides: overrides)
     }
 
     /// Brings `vocabulary` up to date with the ledger, entry by entry: adds and respells live ones
@@ -402,39 +169,27 @@ public struct DictationSyncLedger: Codable, Equatable, Sendable {
         to vocabulary: inout DictationVocabulary,
         includingReplacement: (DictationReplacement) -> Bool = { _ in true }
     ) {
-        let desired = projectedVocabulary()
-
-        let localTerms = Self.termsByKey(vocabulary)
-        let changedTermKeys = Set(terms.keys.filter {
-            Self.isRemoteChange(localTerms[$0], base: base?.terms[$0], ledger: liveTerm($0))
-        })
-        vocabulary.terms.removeAll {
-            let key = SyncedDictationTerm.recordKey(for: $0)
-            return changedTermKeys.contains(key) && liveTerm(key) == nil
-        }
-        for term in desired.terms {
-            let key = SyncedDictationTerm.recordKey(for: term)
-            guard changedTermKeys.contains(key) else { continue }
-            // Update exact casing if changed, or add if missing.
-            if let index = vocabulary.terms.firstIndex(where: { SyncedDictationTerm.recordKey(for: $0) == key }) {
-                vocabulary.terms[index] = term
-            } else {
-                vocabulary.terms.append(term)
+        var added = DictationVocabulary()
+        for change in remoteChanges(values(vocabulary, nil)) {
+            let termIndex = vocabulary.terms.firstIndex { SyncedDictationEntry.termID($0) == change.id }
+            let ruleIndex = vocabulary.replacements.firstIndex { SyncedDictationEntry.replacementID($0.id) == change.id }
+            switch change.value {
+            case .term(let term):
+                if let termIndex { vocabulary.terms[termIndex] = term } else { added.terms.append(term) }
+            case .replacement(let from, let to):
+                guard let id = SyncedDictationEntry.replacementUUID(change.id) else { continue }
+                let rule = DictationReplacement(id: id, from: from, to: to)
+                if let ruleIndex { vocabulary.replacements[ruleIndex] = rule } else if includingReplacement(rule) { added.replacements.append(rule) }
+            case .profile:
+                continue
+            case nil:
+                vocabulary.terms.removeAll { SyncedDictationEntry.termID($0) == change.id }
+                if let ruleIndex { vocabulary.replacements.remove(at: ruleIndex) }
             }
         }
-
-        let localReplacements = Self.replacementsByID(vocabulary)
-        let changedReplacementIDs = Set(replacements.keys.filter {
-            Self.isRemoteChange(localReplacements[$0], base: base?.replacements[$0], ledger: liveReplacement($0))
-        })
-        vocabulary.replacements.removeAll { changedReplacementIDs.contains($0.id) && liveReplacement($0.id) == nil }
-        for replacement in desired.replacements where changedReplacementIDs.contains(replacement.id) {
-            if let index = vocabulary.replacements.firstIndex(where: { $0.id == replacement.id }) {
-                vocabulary.replacements[index] = replacement
-            } else if includingReplacement(replacement) {
-                vocabulary.replacements.append(replacement)
-            }
-        }
+        added = added.alphabetized()
+        vocabulary.terms += added.terms
+        vocabulary.replacements += added.replacements
     }
 
     /// Applies the ledger to iPhone `KeyboardPreferences`, touching only the vocabulary, so concurrent
@@ -444,15 +199,15 @@ public struct DictationSyncLedger: Codable, Equatable, Sendable {
         applyVocabulary(to: &preferences.vocabulary) { $0.isUsable && !$0.isTooLong }
     }
 
-    /// Brings a Mac's per-app profile overrides up to date with the ledger, by the same rules as
-    /// `applyVocabulary`.
+    /// Brings a Mac's per-app profile overrides up to date with the ledger, by the same rules as `applyVocabulary`.
     public func applyAppProfiles(to profiles: inout DictationAppProfiles) {
-        let localOverrides = Self.overridesByKey(profiles)
-        for (key, entry) in appProfiles {
-            let local = localOverrides[key]
-            let profile = liveProfile(key)
-            guard Self.isRemoteChange(local?.profile, base: base?.appProfiles[key], ledger: profile) else { continue }
-            profiles.overrides[local?.bundleID ?? entry.bundleID] = profile
+        for change in remoteChanges(values(DictationVocabulary(), profiles)) where change.id.hasPrefix("dprof-") {
+            let spelling = profiles.overrides.keys.first { SyncedDictationEntry.profileID($0) == change.id }
+            if case .profile(let bundleID, let profile)? = change.value {
+                profiles.overrides[spelling ?? bundleID] = profile
+            } else if let spelling {
+                profiles.overrides[spelling] = nil
+            }
         }
     }
 
@@ -460,18 +215,72 @@ public struct DictationSyncLedger: Codable, Equatable, Sendable {
 
     public static func load(from url: URL) -> DictationSyncLedger {
         guard let data = try? Data(contentsOf: url),
-              let ledger = try? AfterwordJSONCoding.makeDecoder().decode(DictationSyncLedger.self, from: data) else {
-            return DictationSyncLedger()
-        }
-        return ledger
+              let file = try? AfterwordJSONCoding.makeDecoder().decode(LedgerFile.self, from: data) else { return DictationSyncLedger() }
+        return file.ledger
     }
 
     public func save(to url: URL) throws {
-        let fm = FileManager.default
-        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let data = try AfterwordJSONCoding.makeEncoder().encode(self)
-        try data.write(to: url, options: [.atomic])
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try AfterwordJSONCoding.makeEncoder().encode(LedgerFile(self)).writePrivately(to: url)
+    }
+}
+
+/// `DictationSyncLedger.json`: words, replacements and profiles in tables of their own, as every released build writes
+/// it, so a device put back on an older one uploads nothing and brings no deleted word back.
+private struct LedgerFile: Codable {
+    struct Term: Codable { let id: String, term: String, modifiedAt: Date, deletedAt: Date? }
+    struct Rule: Codable { let id: UUID, from: String, to: String, modifiedAt: Date, deletedAt: Date? }
+    struct Profile: Codable { let id: String, bundleID: String, profile: DictationAppProfile?, modifiedAt: Date, deletedAt: Date? }
+    struct Base: Codable { var terms: [String: String] = [:], replacements: [UUID: DictationReplacement] = [:], appProfiles: [String: DictationAppProfile] = [:] }
+    var terms: [String: Term] = [:], replacements: [UUID: Rule] = [:], appProfiles: [String: Profile] = [:], base: Base?
+
+    init(_ ledger: DictationSyncLedger) {
+        for (id, entry) in ledger.entries {
+            var term = "", from = "", to = "", profile: DictationAppProfile?
+            switch entry.value {
+            case .term(let live): term = live
+            case .replacement(let old, let new): (from, to) = (old, new)
+            case .profile(_, let live): profile = live
+            case nil: break
+            }
+            let modifiedAt = entry.modifiedAt, deletedAt = entry.value == nil ? modifiedAt : nil
+            if id.hasPrefix("dterm-") {
+                terms[id] = Term(id: id, term: term, modifiedAt: modifiedAt, deletedAt: deletedAt)
+            } else if id.hasPrefix("dprof-") {
+                appProfiles[id] = Profile(id: id, bundleID: entry.bundleID ?? "", profile: profile, modifiedAt: modifiedAt, deletedAt: deletedAt)
+            } else if let rule = SyncedDictationEntry.replacementUUID(id) {
+                replacements[rule] = Rule(id: rule, from: from, to: to, modifiedAt: modifiedAt, deletedAt: deletedAt)
+            }
+        }
+        guard let values = ledger.base else { return }
+        var base = Base()
+        for (id, value) in values {
+            switch value {
+            case .term(let term): base.terms[id] = term
+            case .replacement(let from, let to):
+                if let rule = SyncedDictationEntry.replacementUUID(id) { base.replacements[rule] = DictationReplacement(id: rule, from: from, to: to) }
+            case .profile(_, let profile): base.appProfiles[id] = profile
+            }
+        }
+        self.base = base
+    }
+
+    var ledger: DictationSyncLedger {
+        var ledger = DictationSyncLedger()
+        for t in terms.values { ledger.merge(.init(id: t.id, value: t.deletedAt == nil ? .term(t.term) : nil, modifiedAt: t.modifiedAt)) }
+        for r in replacements.values {
+            ledger.merge(.init(id: SyncedDictationEntry.replacementID(r.id), value: r.deletedAt == nil ? .replacement(from: r.from, to: r.to) : nil, modifiedAt: r.modifiedAt))
+        }
+        for p in appProfiles.values {
+            let value = p.deletedAt == nil ? p.profile.map { DictationValue.profile(bundleID: p.bundleID, $0) } : nil
+            ledger.merge(.init(id: p.id, value: value, modifiedAt: p.modifiedAt, bundleID: p.bundleID.isEmpty ? nil : p.bundleID))
+        }
+        guard let base else { return ledger }
+        var values = base.terms.mapValues { DictationValue.term($0) }
+        for (id, r) in base.replacements { values[SyncedDictationEntry.replacementID(id)] = .replacement(from: r.from, to: r.to) }
+        for (id, profile) in base.appProfiles { values[id] = .profile(bundleID: appProfiles[id]?.bundleID ?? "", profile) }
+        ledger.base = values
+        return ledger
     }
 }
 

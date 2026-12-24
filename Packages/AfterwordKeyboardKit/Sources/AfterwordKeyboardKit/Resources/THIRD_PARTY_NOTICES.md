@@ -14,9 +14,10 @@ bridge in `Packages/AfterwordCore/Sources/AfterwordCore/Keyboard` are adapted fr
 `en.hxkg`, `en.spellings`, `en.valid`, `en.names`, `never-suggest.tsv`), its neural typing
 model runtime and installer (Smart context autocorrect), its Cohere Transcribe 2.0 Nano
 runtime, in-keyboard loader and installer (keyboard dictation, `App/Shared/CohereNano`,
-`App/Keyboard/KeyboardCohereNano.swift`, `App/iPhone/CohereNanoInstaller.swift`), its
-`CleanupTaggerV3.1` cleanup runtime and archive reader (Fast Local cleanup,
-`Packages/AfterwordCore/Sources/AfterwordCore/Dictation/CleanupTagger`), and its
+`App/Keyboard/KeyboardCohereNano.swift`), its `CleanupTaggerV3.1` cleanup runtime (Fast Local
+cleanup, `Packages/AfterwordCore/Sources/AfterwordCore/Dictation/CleanupTagger`), the installer
+and archive reader all three models share (`PinnedModelInstaller` and `ModelZipArchive` in
+`Packages/AfterwordCore/Sources/AfterwordCore/Models`), and its
 CC0-1.0 typing-policy test suites
 (`Packages/AfterwordKeyboardKit/Tests/AfterwordKeyboardKitTests/TypingPolicySuites`).
 
@@ -308,24 +309,20 @@ This model is built on:
 Attribution for use: "Fluid Speech Pro by FluidVoice. Built on NVIDIA Parakeet TDT 0.6B v3 and Moondream Parakeet Ultra."
 ```
 
-## Cohere Transcribe 2 & 2.0 Nano (Cohere Labs / FluidVoice Labs)
+## Cohere Transcribe 2 & 2.0 Nano (Cohere Labs)
 
 Afterword offers optional on-device downloads of **Cohere Transcribe 2**
 (<https://huggingface.co/CohereLabs/cohere-transcribe-2.0>) and **Cohere Transcribe 2.0 Nano**
 (<https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano>) for Metal 4 GPU inference on
-macOS 26+, as well as 8-bit Core ML quantized exports
-(<https://huggingface.co/FluidVoice-Labs/cohere-transcribe-2.0-coreml-8bit> and
-<https://huggingface.co/FluidVoice-Labs/cohere-transcribe-2.0-nano-coreml-8bit>) as a Core ML
-fallback, all licensed under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0):
+macOS 26+, both licensed under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+Afterword converts and quantizes the downloaded weights on the Mac:
 
 ```
-Built by Cohere and Cohere Labs. Core ML fallback quantized by FluidVoice.
+Built by Cohere and Cohere Labs.
 
 Original models:
 - https://huggingface.co/CohereLabs/cohere-transcribe-2.0 (Apache License 2.0)
 - https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano (Apache License 2.0)
-
-Attribution: "Built by Cohere, quantized by FluidVoice."
 ```
 
 ## cohere-metal (BradleyFarquharson/cohere-metal)

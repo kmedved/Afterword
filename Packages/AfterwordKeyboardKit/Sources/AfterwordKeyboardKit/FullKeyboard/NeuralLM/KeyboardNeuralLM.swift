@@ -2,7 +2,6 @@ import Accelerate
 import CoreML
 import Darwin
 import Foundation
-import AfterwordCore
 
 /// Settings › Labs › Smart context autocorrect in the keyboard: the typing model, loaded from
 /// the App Group and run in the keyboard's own process, on the Neural Engine. It makes no
@@ -42,22 +41,6 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
         }
     }
 
-    /// Structured lifecycle transition for opt-in typing logs (never carries typed text).
-    struct LifecycleEvent: Equatable, Sendable {
-        var state: String
-        var reason: Reason?
-        var loadMS: Double?
-        var availMB: Int
-
-        var logFields: [TypingLogField] {
-            var fields = [TypingLogField("state", .string(state))]
-            if let reason { fields.append(TypingLogField("reason", .string(reason.rawValue))) }
-            if let loadMS { fields.append(TypingLogField("load_ms", .number(loadMS, places: 2))) }
-            fields.append(TypingLogField("avail_mb", .int(availMB)))
-            return fields
-        }
-    }
-
     enum Reason: String, Equatable, Sendable {
         case notInstalled
         case shortOfMemory
@@ -73,37 +56,7 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
     /// thread, so every answer is there when the call returns.
     enum Execution: Sendable { case background, immediate }
 
-    struct Memory: Sendable, CustomStringConvertible {
-        var footprint: Int
-        var available: Int
-        /// The Neural Engine's memory for this process, outside the footprint iOS limits.
-        var neural: Int
-
-        var description: String {
-            let mb = Double(TypingLMBudget.megabyte)
-            return String(
-                format: "[limit %.0f MB, footprint %.1f MB, available %.1f MB, neural %.0f MB]",
-                Double(footprint + available) / mb, Double(footprint) / mb, Double(available) / mb, Double(neural) / mb
-            )
-        }
-
-        static func current() -> Memory {
-            var info = task_vm_info_data_t()
-            var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
-            let result = withUnsafeMutablePointer(to: &info) {
-                $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                    task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
-                }
-            }
-            let available = Int(os_proc_available_memory())
-            guard result == KERN_SUCCESS else { return Memory(footprint: 0, available: available, neural: 0) }
-            return Memory(
-                footprint: Int(info.phys_footprint),
-                available: available,
-                neural: Int(info.ledger_tag_neural_nofootprint + info.ledger_tag_neural_nofootprint_compressed)
-            )
-        }
-    }
+    typealias Memory = ProcessMemory
 
     /// The model's window: 32 tokens in, each position's odds for the next token out.
     static let window = 32
@@ -129,11 +82,11 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
     private var pendingKey: String?
     private var wantedKey: String?
     private var memoryWarnedAt: Date?
+    /// What `loadingKey` says while a load runs.
+    private var loadNote: String?
     /// Why the last try loaded nothing, so a keyboard that tries every second says it once.
     private var lastGaveUp: Reason?
-    private var cachedPrefetchMS: Double?
     private var logger: (@Sendable (String) -> Void)?
-    private var lifecycleObserver: (@Sendable (LifecycleEvent) -> Void)?
     /// Owned by `queue`.
     private var runtime: Runtime?
 
@@ -170,29 +123,10 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
         lock.withLock { logger = log }
     }
 
-    /// Observer for opt-in typing log `typing_model` lifecycle events; nil when logging is off.
-    func setLifecycleObserver(_ observer: (@Sendable (LifecycleEvent) -> Void)?) {
-        lock.withLock { lifecycleObserver = observer }
-    }
-
     /// Told off the caller's thread once a boundary's odds are stored, with its context key: a
     /// strip showing that boundary's next word reads them then, without waiting for a key.
     func setBoundaryObserver(_ observer: (@Sendable (String) -> Void)?) {
         lock.withLock { boundaryObserver = observer }
-    }
-
-    var lastPrefetchMS: Double? { lock.withLock { cachedPrefetchMS } }
-
-    func lookupState(leftContext: String) -> TypingLMLookupState {
-        let key = TypingLMContext.key(leftContext)
-        return lock.withLock {
-            guard state == .ready else { return .unloaded }
-            if key.isEmpty { return .word0 }
-            if cached?.contextKey == key { return .hit }
-            if pendingKey == key { return .notReady }
-            if cached != nil { return .stale }
-            return .notReady
-        }
     }
 
     /// The simulator has no Neural Engine: there the model runs on the CPU, which is all a
@@ -224,7 +158,6 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
             let had = state == .ready || state == .loading
             generation &+= 1
             cached = nil
-            cachedPrefetchMS = nil
             pendingKey = nil
             wantedKey = nil
             memoryWarnedAt = now()
@@ -233,13 +166,20 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
         }
         dispatch { [self] in runtime = nil }
         if had {
-            let sample = memory()
-            note("typing model: released for a memory warning \(sample)")
-            reportLifecycle(LifecycleEvent(
-                state: "memory_warning", reason: .memoryWarning, loadMS: nil,
-                availMB: sample.available / TypingLMBudget.megabyte
-            ))
+            note("typing model: released for a memory warning \(memory())")
         }
+    }
+
+    /// The keyboard hid while the model loads (the first load after an install compiles it). iOS
+    /// may end a hidden keyboard any moment, and that isn't a load that ended it: it mustn't keep
+    /// the model set aside for a week. The same rule as `KeyboardCohereNano.keyboardWillHide`.
+    func keyboardWillHide() {
+        lock.withLock { if loadNote != nil { shared?.removeObject(forKey: Self.loadingKey) } }
+    }
+
+    /// The keyboard is back with that load still under way: it counts again if it ends the keyboard.
+    func keyboardWillShow() {
+        lock.withLock { if let loadNote { shared?.set(loadNote, forKey: Self.loadingKey) } }
     }
 
     /// The keyboard starts dictating. Where its limit is tight (a 6 GB iPhone's 131 MB) the
@@ -254,7 +194,6 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
             guard state == .ready || state == .loading else { return false }
             generation &+= 1
             cached = nil
-            cachedPrefetchMS = nil
             pendingKey = nil
             state = .yielded
             return true
@@ -262,10 +201,6 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
         guard yielded else { return false }
         dispatch { [self] in runtime = nil }
         note("typing model: set aside for dictation \(measured)")
-        reportLifecycle(LifecycleEvent(
-            state: "yield_dictation", reason: nil, loadMS: nil,
-            availMB: measured.available / TypingLMBudget.megabyte
-        ))
         return true
     }
 
@@ -285,13 +220,7 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
             state = .unloaded
             return true
         }
-        if resumes {
-            reportLifecycle(LifecycleEvent(
-                state: "resume_dictation", reason: nil, loadMS: nil,
-                availMB: memory().available / TypingLMBudget.megabyte
-            ))
-            warmUp(memoryWarned: memoryWarned)
-        }
+        if resumes { warmUp(memoryWarned: memoryWarned) }
     }
 
     /// The switch was turned off, or the model removed: everything goes.
@@ -299,18 +228,12 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
         lock.withLock {
             generation &+= 1
             cached = nil
-            cachedPrefetchMS = nil
             pendingKey = nil
             wantedKey = nil
             lastGaveUp = nil
             state = .unloaded
         }
         dispatch { [self] in runtime = nil }
-    }
-
-    /// For tests: returns once everything asked so far has run.
-    func waitUntilIdle() {
-        queue.sync {}
     }
 
     // MARK: - TypingLMScoring
@@ -401,11 +324,6 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
         logger(message())
     }
 
-    private func reportLifecycle(_ event: @autoclosure () -> LifecycleEvent) {
-        guard let observer = lock.withLock({ lifecycleObserver }) else { return }
-        observer(event())
-    }
-
     private func load(memoryWarned: Bool) {
         guard lock.withLock({ startsLoad(from: state) }) else { return }
         func giveUp(_ reason: Reason, _ measured: Memory? = nil) {
@@ -414,14 +332,7 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
                 defer { lastGaveUp = reason }
                 return lastGaveUp != reason
             }
-            if isNews {
-                let sample = measured ?? memory()
-                note("typing model: not loaded (\(reason.rawValue)) \(sample)")
-                reportLifecycle(LifecycleEvent(
-                    state: "not_loaded", reason: reason, loadMS: nil,
-                    availMB: sample.available / TypingLMBudget.megabyte
-                ))
-            }
+            if isNews { note("typing model: not loaded (\(reason.rawValue)) \(measured ?? memory())") }
         }
         let started = now()
         if memoryWarned || lock.withLock({ memoryWarnedAt }).map({ started.timeIntervalSince($0) < TypingLMBudget.reloadAfterWarning }) == true {
@@ -442,8 +353,17 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
         }) else { return }
         // If iOS ends the keyboard while this loads, the next one finds the note and leaves
         // the model alone rather than end the same way again.
-        shared?.set("\(name)|\(started.timeIntervalSince1970)", forKey: Self.loadingKey)
-        defer { shared?.removeObject(forKey: Self.loadingKey) }
+        let mark = "\(name)|\(started.timeIntervalSince1970)"
+        lock.withLock {
+            loadNote = mark
+            shared?.set(mark, forKey: Self.loadingKey)
+        }
+        defer {
+            lock.withLock {
+                loadNote = nil
+                shared?.removeObject(forKey: Self.loadingKey)
+            }
+        }
         do {
             guard let tokenizer = TypingLMTokenizer.load(installed.tokenizer) else { throw LoadError.tokenizer }
             let configuration = MLModelConfiguration()
@@ -468,14 +388,9 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
             }
             guard let wanted else { return }
             runtime = loaded
-            let loadSeconds = now().timeIntervalSince(started)
             note(String(
                 format: "typing model: loaded in %.2f s (%@) %@",
-                loadSeconds, firstLoad ? "first load" : "compiled before", after.description
-            ))
-            reportLifecycle(LifecycleEvent(
-                state: "loaded", reason: nil, loadMS: loadSeconds * 1000,
-                availMB: after.available / TypingLMBudget.megabyte
+                now().timeIntervalSince(started), firstLoad ? "first load" : "compiled before", after.description
             ))
             if let key = wanted {
                 let ticket: UInt64 = lock.withLock {
@@ -522,30 +437,11 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
         let share = LockedValue(0.0)
         let done = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) {
-            share.set(await neuralEngineShare(url))
+            share.set(await NeuralEnginePlan.share(of: url))
             done.signal()
         }
         done.wait()
         return share.get() >= TypingLMBudget.neuralEngineShare
-    }
-
-    private static func neuralEngineShare(_ url: URL) async -> Double {
-        let configuration = MLModelConfiguration()
-        configuration.computeUnits = .cpuAndNeuralEngine
-        guard let plan = try? await MLComputePlan.load(contentsOf: url, configuration: configuration),
-              case .program(let program) = plan.modelStructure else { return 0 }
-        var neural = 0.0
-        var total = 0.0
-        func walk(_ block: MLModelStructure.Program.Block) {
-            for operation in block.operations {
-                let weight = plan.estimatedCost(of: operation)?.weight ?? 0
-                total += weight
-                if case .neuralEngine = plan.deviceUsage(for: operation)?.preferred { neural += weight }
-                operation.blocks.forEach(walk)
-            }
-        }
-        program.functions.values.forEach { walk($0.block) }
-        return total > 0 ? neural / total : 0
     }
 
     // MARK: - Predictions (on `queue`)
@@ -561,7 +457,6 @@ final class KeyboardNeuralLM: TypingLMScoring, @unchecked Sendable {
             guard generation == ticket else { return }
             pendingKey = nil
             guard let odds else { return }
-            cachedPrefetchMS = elapsedMS
             cached = TypingLMSnapshot(
                 contextKey: odds.contextKey, prefetchMS: elapsedMS, topWords: odds.topWords(limit: Self.stripWords)
             ) { word, rarity in

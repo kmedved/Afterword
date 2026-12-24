@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import AfterwordCore
 
 /// The typing model's tokenizer: byte-level BPE, as Hugging Face's `tokenizers` runs the
 /// release's `tokenizer.json` (NFC, the GPT-2 word pattern, then the merges within each piece).

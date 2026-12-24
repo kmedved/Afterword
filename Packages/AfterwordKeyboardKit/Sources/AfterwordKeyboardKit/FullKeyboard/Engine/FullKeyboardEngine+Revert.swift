@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// Delete after an autocorrection, as on Apple's keyboard (black box, iOS 27.2): delete takes
 /// only the space or mark after the corrected words, and Apple's text view then shows what you
@@ -99,7 +98,7 @@ extension FullKeyboardEngine {
             } else {
                 autocorrect.suppressAndKeep(change.from)
             }
-            learning?.record(.undone, typed: change.to, final: change.from, language: change.language?.rawValue)
+            learning?.record(.undone, typed: change.to, final: change.from)
         }
         lastSpaceAt = nil
         didEdit()
@@ -115,8 +114,6 @@ extension AutocorrectEngine {
         struct Change: Equatable {
             let from: String
             let to: String
-            /// The language the fix was made in, for what the keys learn from reverting it.
-            var language: KeyboardLanguage? = nil
             /// True when `from -> to` was a context-dependent `t-1` repair (session-suppressed only).
             var isRetroactiveRevision = false
         }

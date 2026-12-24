@@ -77,7 +77,9 @@ DERIVED_DATA="$OUT_DIR/DerivedData"
 ARCHIVE_PATH="$OUT_DIR/Afterword-${CHANNEL}.xcarchive"
 rm -rf "$ARCHIVE_PATH"
 
-EXTRA_SETTINGS=()
+EXTRA_SETTINGS=() # expanded as ${A[@]+"${A[@]}"}: macOS's own bash calls an empty array unbound
+# The Mac app is Apple silicon only; without this its packages compile for Intel too.
+[[ "$CHANNEL" == mac ]] && EXTRA_SETTINGS+=("ARCHS=arm64")
 [[ -n "$VERSION" ]] && EXTRA_SETTINGS+=("MARKETING_VERSION=$VERSION")
 [[ -n "$BUILD_NUM" ]] && EXTRA_SETTINGS+=("CURRENT_PROJECT_VERSION=$BUILD_NUM")
 if [[ "$DRY_RUN" == 1 ]]; then
@@ -154,7 +156,7 @@ if [[ "$CHANNEL" == "ios" ]]; then
     -xcconfig "$REPO_ROOT/App/Config/Distribution.xcconfig" \
     -derivedDataPath "$DERIVED_DATA" \
     -archivePath "$ARCHIVE_PATH" \
-    "${EXTRA_SETTINGS[@]}" \
+    ${EXTRA_SETTINGS[@]+"${EXTRA_SETTINGS[@]}"} \
     archive > "$OUT_DIR/archive.log" 2>&1 || { tail -40 "$OUT_DIR/archive.log" >&2; exit 1; }
 
   APP_PATH="$ARCHIVE_PATH/Products/Applications/Afterword-iPhone.app"
@@ -212,7 +214,7 @@ else
     -xcconfig "$REPO_ROOT/App/Config/Distribution.xcconfig" \
     -derivedDataPath "$DERIVED_DATA" \
     -archivePath "$ARCHIVE_PATH" \
-    "${EXTRA_SETTINGS[@]}" \
+    ${EXTRA_SETTINGS[@]+"${EXTRA_SETTINGS[@]}"} \
     archive > "$OUT_DIR/archive.log" 2>&1 || { tail -40 "$OUT_DIR/archive.log" >&2; exit 1; }
 
   APP_PATH="$ARCHIVE_PATH/Products/Applications/Afterword-Mac.app"

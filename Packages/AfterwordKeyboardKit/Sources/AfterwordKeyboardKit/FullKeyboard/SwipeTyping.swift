@@ -1,12 +1,8 @@
 import QuartzCore
 import UIKit
-import AfterwordCore
 
 /// Settings › Keyboard › Swipe typing: slide from a letter through the letters of a word and lift,
-/// and the word goes in, as with Apple's QuickPath and Gboard's glide typing. English and
-/// Spanish, and with Settings › Labs › Swipe typing in more languages on every layout
-/// with a typing model (French (France), Polish, and German while its model is chosen); every
-/// other layout keeps a drag as a slide to another key.
+/// and the word goes in, as with Apple's QuickPath and Gboard's glide typing.
 ///
 /// A touch on a letter key becomes a swipe once it travels more than a key's pitch from
 /// where it went down: the key no longer types, a light trail follows the finger, and the
@@ -67,20 +63,11 @@ final class SwipeTyping {
     /// Your own words (`AutocorrectEngine.ownWords`) as the decoder has them.
     private var ownWordsRevision: Int?
 
-    /// How long the last swipe's decode took, for Record typing logs and probes.
-    private(set) var lastDecodeTime: TimeInterval?
-    /// Nats more a rare reading the dictionary knows only with a capital costs, unless it is
-    /// one of your own words: the model's lowercase list holds names and abbreviations ("gs",
-    /// "ut", "kent") that a loose swipe of a common word could read as, and they would go in
-    /// capitalised mid-sentence. Common ones ("john", "york", "english") cost nothing more, and
-    /// nor does any in English, whose model holds SCOWL's names at their own counts: there the
-    /// 4 nats let "clause" beat a swiped "Claude" half the time to save 9 of the benchmark's
-    /// 12,515 typical swipes (`android/benchmark/typing/README.md` › Swipe typing).
-    var nameCost = 4.0
-    /// Gentler penalty for rare strongly capitalised English proper nouns (`en.names` share >= 90)
-    /// during mid-sentence lowercase swipes so loose glides of common words (`lots`) are not
-    /// hijacked into proper nouns (`Lakers`) without burying deliberate swipes.
-    static let englishLowercaseNameCost = 2.5
+    /// Nats more a rare, strongly capitalised proper noun (`en.names` share >= 90) costs during a
+    /// mid-sentence lowercase swipe, so loose glides of common words (`lots`) are not hijacked into
+    /// proper nouns (`Lakers`). Gentle: 4 nats let "clause" beat a swiped "Claude" half the time to
+    /// save 9 of the benchmark's 12,515 typical swipes (Hex, `android/benchmark/typing/README.md`).
+    static let rareNameCost = 2.5
     /// The model's cost (-ln p) past which such a word counts as rare: about its 2,500th word.
     static let commonNameCost = 10.0
 
@@ -97,23 +84,17 @@ final class SwipeTyping {
     /// How far a letter touch travels before it is a swipe: a key's width and gap.
     var threshold: CGFloat { engine.layout.swipePitch }
 
-    var isSwiping: Bool { active != nil }
-
-    /// Words never offered (slurs, and swear words unless Suggest swear words is on), the
-    /// language's contractions, and your own words; rebuilt only when one of them changed.
+    /// Words never offered (`OffensiveWords`), the
+    /// contractions, and your own words; rebuilt only when one of them changed.
     func syncWords() {
         let autocorrect = engine.autocorrect
         let revision = autocorrect.ownWordsRevision
         guard revision != ownWordsRevision else { return }
         ownWordsRevision = revision
         let model = decoder.model
-        let blocked = TypingDecoder.NeverSuggest(
-            autocorrect.offensiveWords.blocked(allowSwearing: autocorrect.allowsSwearing), model: model
-        )
+        let blocked = TypingDecoder.NeverSuggest(autocorrect.offensiveWords.entries, model: model)
         var extra = SwipeDecoder.ExtraWords()
-        if model.language == KeyboardLanguage.english.rawValue {
-            extra.add(AutocorrectEngine.englishContractions, cost: { SwipeDecoder.costOfContraction($0) }, model: model, contractions: true)
-        }
+        extra.add(AutocorrectEngine.englishContractions, cost: { SwipeDecoder.costOfContraction($0) }, model: model, contractions: true)
         extra.add(autocorrect.ownWords, cost: SwipeDecoder.ownWordCost, model: model)
         decoder.configureWords(neverSuggest: blocked, extraWords: extra)
     }
@@ -174,7 +155,7 @@ final class SwipeTyping {
         let promotionThreshold = stroke.wasMidWord ? threshold * 1.65 : threshold
         guard let first = stroke.points.first, hypot(point.x - first.x, point.y - first.y) > promotionThreshold,
               !touch.committed, engine.activeAccentMenu == nil,
-              touch.flick == nil, engine.allowsSwipes else { return false }
+              engine.allowsSwipes else { return false }
         pending[id] = nil
         syncWords()
         engine.beginSwipe(touchID: id)
@@ -231,7 +212,6 @@ final class SwipeTyping {
         // word the stroke's letters spell: type it as a tap on the space bar would.
         if let last = rowTwoSpaceRescue(stroke, layout: layout) {
             let elapsed = clock() - started
-            lastDecodeTime = elapsed
             engine.endSwipe(typing: [], points: stroke.points.count, decodeTime: elapsed)
             engine.commitRescuedSwipeTap(id: id, at: last)
             return
@@ -256,7 +236,6 @@ final class SwipeTyping {
             return copy
         }
         let elapsed = clock() - started
-        lastDecodeTime = elapsed
         if let letter = slidTapLetter(stroke), let start = stroke.points.first,
            !words.prefix(2).contains(where: { Self.word($0, startsAndEndsWith: letter) }) {
             // A tap that slid: its letter goes in as a tap's would, after the space a swiped
@@ -360,7 +339,7 @@ final class SwipeTyping {
         return word.count > 1 && base(word.first) == letter && base(word.last) == letter
     }
 
-    /// The readings best first once a rare name or abbreviation costs `nameCost` more,
+    /// The readings best first once a rare name costs `rareNameCost` more,
     /// and re-ranked with `snapshot` when provided.
     func ranked(_ candidates: [SwipeDecoder.Candidate], snapshot: TypingLMSnapshot? = nil) -> [String] {
         rankedCandidates(candidates, snapshot: snapshot).candidates.map(\.text)
@@ -372,26 +351,18 @@ final class SwipeTyping {
         recordDiagnostic: Bool = false
     ) -> (candidates: [SwipeDecoder.Candidate], diagnostic: SwipeNeuralBlend.Diagnostic?) {
         let model = decoder.model
-        let isEnglish = model.language == KeyboardLanguage.english.rawValue
-        let englishNames = isEnglish && !engine.isUppercase && !engine.swipeStartsSentence
-            ? BundledWordList.bundled("en", "names")
-            : nil
-        let penalty = isEnglish ? Self.englishLowercaseNameCost : nameCost
+        let names = engine.isUppercase || engine.swipeStartsSentence ? nil : BundledWordList.names
+        lazy var ownWords = Set(engine.autocorrect.ownWords.map { $0.lowercased() })
         return SwipeNeuralBlend.rank(
             candidates,
             model: model,
             snapshot: snapshot,
-            rareNameCost: penalty,
+            rareNameCost: Self.rareNameCost,
             isRareName: { text in
-                if let englishNames {
-                    let lower = text.lowercased()
-                    guard !engine.autocorrect.ownWords.contains(where: { $0.lowercased() == lower }),
-                          let share = englishNames.value(of: lower),
-                          share >= TypingDecoder.strongProperNounShare else { return false }
-                    return model.index(of: lower).map { model.unigramCost($0) > Self.commonNameCost } ?? false
-                }
-                guard !isEnglish, engine.swipeReadsAsName(text) else { return false }
-                return model.index(of: text).map { model.unigramCost($0) > Self.commonNameCost } ?? true
+                let lower = text.lowercased()
+                guard let share = names?.value(of: lower), share >= TypingDecoder.strongProperNounShare,
+                      let index = model.index(of: lower), model.unigramCost(index) > Self.commonNameCost else { return false }
+                return !ownWords.contains(lower)
             },
             spelling: { lower in engine.autocorrect.modelSpelling(of: lower) },
             recordDiagnostic: recordDiagnostic
@@ -450,13 +421,6 @@ final class SwipeTyping {
     private static let opening: Set<Character> = ["(", "[", "{", "<", "«", "‹", "“", "‘", "„", "¿", "¡", "@", "#", "/"]
 }
 
-extension KeyboardLanguage {
-    /// Swipe typing's default layouts, English and Spanish. Another language swipes too with a
-    /// typing model when Settings › Labs › Swipe typing in more languages is on
-    /// (`FullKeyboardSettings.swipesIn`); elsewhere a drag stays a slide to another key.
-    var supportsSwipeTyping: Bool { self == .english || self == .spanish }
-}
-
 /// The light trail behind a swiping finger: the last `tail` seconds of its path, which
 /// shortens behind the finger and fades when it lifts. A shape layer, so the keyboard draws
 /// no bitmap of its own for it.
@@ -493,7 +457,7 @@ final class SwipeTrailView: UIView {
 
     static func color(_ palette: FullKeyboardPalette) -> UIColor {
         // The trail is drawn over the keys, so it follows them, not the glass.
-        palette.keysAreDark ? UIColor(white: 1, alpha: 0.5) : palette.actionFill.withAlphaComponent(0.42)
+        palette.isDark ? UIColor(white: 1, alpha: 0.5) : palette.actionFill.withAlphaComponent(0.42)
     }
 
     override func layoutSubviews() {
@@ -506,8 +470,6 @@ final class SwipeTrailView: UIView {
         super.didMoveToWindow()
         if window == nil { clear() }
     }
-
-    var isShowing: Bool { shape.path != nil }
 
     func begin(_ start: [CGPoint]) {
         shape.removeAllAnimations()

@@ -8,7 +8,7 @@ import UIKit
 /// microphone) and takes one of three paths, decided by `KeyboardDictationRoute`:
 /// 1. Afterword's warm session, when one is live: a command over the App Group bridge plus a
 ///    Darwin notification; the app records and transcribes, and writes the result back.
-/// 2. In the keyboard (iOS 26+, Capture Mode Automatic): `KeyboardLocalDictation`.
+/// 2. In the keyboard (iOS 26+): `KeyboardLocalDictation`.
 /// 3. Otherwise Afterword opens (`afterword://keyboard/record`) and records the dictation in its
 ///    warm session; the result goes in when you come back.
 final class KeyboardViewController: UIInputViewController {
@@ -20,9 +20,7 @@ final class KeyboardViewController: UIInputViewController {
     private var pollTimer: Timer?
     private var pollInterval: TimeInterval = 0
     private var isShown = false
-    /// iOS warned this keyboard process about memory (the typing model then waits before loading).
-    private var memoryWarned = false
-    /// When the neural typing model's load was last offered (`syncTypingModel`), throttled to 1 s.
+    /// When the neural typing model's load was last offered (`syncTypingModel`), throttled to about 1 s.
     private var lastTypingModelSync: TimeInterval = 0
     private var cachedBridge: KeyboardBridge?
     private var preferences = KeyboardPreferences.default
@@ -56,7 +54,6 @@ final class KeyboardViewController: UIInputViewController {
     private var speechAssets = SpeechAssets.unknown
     /// Dictate was tapped while that check was still running: it resumes once the check is done.
     private var dictateAwaitsAssetCheck = false
-    private var lastFullAccessReport: TimeInterval = 0
     private var failureClear: DispatchWorkItem?
     private var fallbackClear: DispatchWorkItem?
     /// The speech model's warm-up waiting for the typing model's load to finish (`warmUpEngine`).
@@ -115,12 +112,10 @@ final class KeyboardViewController: UIInputViewController {
         // Recordings an earlier keyboard couldn't transcribe (or was ended during) are kept for
         // `retryPendingRecording`; an expired one goes now.
         KeyboardPendingRecordings.installLog()
-        KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge)
-        // Any other WAV a keyboard iOS terminated mid-dictation left behind (speech) goes right
-        // away. Only unprotected files: one an earlier controller in this process is still
-        // capturing or transcribing is never touched. Without the App Group (Full Access off) the
-        // pending recordings' records can't be read, so their WAVs can't be told apart: none go.
-        if bridge != nil { KeyboardCaptureFiles.sweepStale() }
+        // Any other WAV an earlier keyboard left behind (a press that never became a dictation) goes
+        // right away. Only unprotected files: one an earlier controller in this process is still
+        // capturing or transcribing is never touched.
+        if KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge) { KeyboardCaptureFiles.sweepStale() }
         if #available(iOS 26.0, *) {
             KeyboardSpeechEngine.log = { KeyboardDiagnostics.log.info($0) }
         }
@@ -167,7 +162,7 @@ final class KeyboardViewController: UIInputViewController {
         inKeyboardUnavailable = false
         KeyboardCohereNano.shared.keyboardWillShow()
         if MicCalibrationSession.current() != nil { MicCalibrationMarks.keyboard(shown: true) }
-        reportFullAccess(force: true)
+        bridge?.recordFullAccess(hasFullAccess)
         reloadPreferences()
         // Opt-in diagnostics past their 7 days are deleted, whether or not they're still on.
         if hasFullAccess { KeyboardDiagnosticCapture.shared.enforceExpiry() }
@@ -186,63 +181,41 @@ final class KeyboardViewController: UIInputViewController {
         schedulePoll()
     }
 
-    /// iOS 26+: whether Apple Speech's model is installed, checked as the keyboard appears so a
-    /// dictation that couldn't be transcribed here goes to Afterword before anything records.
-    /// With Parakeet or Cohere Nano able to take dictations here, the keyboard is ready at once
-    /// and the check (up to 12 s when Apple Speech's model isn't installed) runs in the
-    /// background, never holding a Dictate tap.
-    private var allowsInKeyboardCapture: Bool {
-        preferences.captureMode == .automatic
-    }
-
-    private func checkSpeechAssets(then action: (() -> Void)? = nil) {
-        guard #available(iOS 26.0, *), hasFullAccess, allowsInKeyboardCapture else {
-            action?()
-            return
-        }
-        let readyNow = KeyboardDictationReadiness.isReadyBeforeAppleSpeechCheck(localEngineCanTake: localEngineCanTake)
-        speechAssets = readyNow ? .ready : .checking
-        if readyNow {
-            action?()
-            if dictateAwaitsAssetCheck {
-                dictateAwaitsAssetCheck = false
-                if isShown { dictateTapped() } else { syncDictation() }
-            }
-        }
+    /// iOS 26+: whether the keyboard can transcribe, checked as it appears so a dictation that
+    /// couldn't be transcribed here goes to Afterword before anything records. With Parakeet or
+    /// Cohere Nano able to take dictations, the keyboard is ready at once and Apple Speech's check
+    /// (up to 12 s when its model isn't installed) runs in the background, never holding a tap.
+    private func checkSpeechAssets() {
+        guard #available(iOS 26.0, *), hasFullAccess else { return }
+        let readyNow = localEngineCanTake
+        settleSpeechAssets(readyNow ? .ready : .checking)
         Task { [weak self] in
             let readiness = await KeyboardSpeechEngine.readiness()
             guard let self else { return }
-            // Parakeet or Cohere Nano in the keyboard takes the dictation without Apple Speech's model.
             let localCanTake = self.localEngineCanTake
-            let ready = KeyboardDictationReadiness.isReady(appleSpeechInstalled: readiness == .installed, localEngineCanTake: localCanTake)
-            if readyNow, ready {
-                KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("assets:", [
-                    "appleSpeech": "\(readiness)",
-                    "engine": self.preferences.warmEngine.rawValue,
-                    "localCanTake": "\(localCanTake)",
-                    "result": "ready",
-                    "checked": "background",
-                ]))
-                return
-            }
-            self.speechAssets = ready ? .ready : .unavailable
+            let result: SpeechAssets = readiness == .installed || localCanTake ? .ready : .unavailable
             KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("assets:", [
                 "appleSpeech": "\(readiness)",
                 "engine": self.preferences.warmEngine.rawValue,
                 "localCanTake": "\(localCanTake)",
-                "result": "\(self.speechAssets)",
+                "result": "\(result)",
+                "checked": readyNow ? "background" : nil,
             ]))
-            // Only when nothing in the keyboard can transcribe does a dictation go to Afterword.
-            if self.speechAssets == .unavailable {
-                self.inKeyboardUnavailable = true
-                self.syncDictation()
-            }
-            if !readyNow { action?() }
-            if self.dictateAwaitsAssetCheck {
-                self.dictateAwaitsAssetCheck = false
-                if self.isShown { self.dictateTapped() } else { self.syncDictation() }
-            }
+            self.settleSpeechAssets(result)
         }
+    }
+
+    /// Takes the check's answer; a Dictate tap that waited for it goes on.
+    private func settleSpeechAssets(_ assets: SpeechAssets) {
+        speechAssets = assets
+        // Only when nothing in the keyboard can transcribe does a dictation go to Afterword.
+        if assets == .unavailable {
+            inKeyboardUnavailable = true
+            syncDictation()
+        }
+        guard assets != .checking, dictateAwaitsAssetCheck else { return }
+        dictateAwaitsAssetCheck = false
+        if isShown { dictateTapped() } else { syncDictation() }
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -260,9 +233,6 @@ final class KeyboardViewController: UIInputViewController {
             self.reprobeCaptureIfBlocked()
             self.prepareCaptureIfUseful()
         }
-        #if AFTERWORD_BENCH
-        KeyboardBench.runIfRequested { [weak self] marker in self?.textDocumentProxy.insertText(marker) }
-        #endif
         // After the first frame and the keyboard's own launch work: Parakeet or Cohere Nano loads
         // off the main thread when it's the engine and fits (`KeyboardParakeet`, `KeyboardCohereNano`).
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
@@ -318,12 +288,13 @@ final class KeyboardViewController: UIInputViewController {
         KeyboardCohereNano.shared.cancelQueuedLoad()
         KeyboardCohereNano.shared.keyboardWillHide()
         if MicCalibrationSession.current() != nil { MicCalibrationMarks.keyboard(shown: false) }
+        // A dictation under way finishes without the keyboard; its text is held for the next one.
+        // First: iOS may end the keyboard at any moment now.
+        localDictation?.keyboardWillHide()
         host?.keyboardWillDisappear()
         #if AFTERWORD_OWNER_BUILD
         KeyboardTrainingCapture.shared?.keyboardWillDisappear()
         #endif
-        // A dictation under way finishes without the keyboard; its text is held for the next one.
-        localDictation?.keyboardWillHide()
         pollTimer?.invalidate()
         pollTimer = nil
     }
@@ -336,13 +307,13 @@ final class KeyboardViewController: UIInputViewController {
 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
-        memoryWarned = true
+        // Each model lets go, and waits five minutes before it loads again.
         host?.handleMemoryWarning()
         localDictation?.handleMemoryWarning()
         KeyboardParakeet.shared.handleMemoryWarning()
         KeyboardCohereNano.shared.handleMemoryWarning()
         KeyboardTaggerCleanup.handleMemoryWarning()
-        KeyboardDiagnostics.log.warning("memory warning \(KeyboardParakeet.memory())")
+        KeyboardDiagnostics.log.warning("memory warning \(ProcessMemory.current())")
     }
 
     /// Loads the chosen in-keyboard engine, and lets go of the one not chosen (loading one also
@@ -352,12 +323,7 @@ final class KeyboardViewController: UIInputViewController {
     private func warmUpEngine(waitingSince: Date? = nil) {
         engineWarmUpRetry?.cancel()
         engineWarmUpRetry = nil
-        #if AFTERWORD_BENCH
-        guard !KeyboardBench.isActive else { return }
-        #endif
-        let hasPendingRecovery = preferences.captureMode == .automatic && bridge?.pendingRecordings.isEmpty == false
-        guard isShown, #available(iOS 26.0, *), hasFullAccess,
-              allowsInKeyboardCapture || hasPendingRecovery else { return }
+        guard isShown, #available(iOS 26.0, *), hasFullAccess else { return }
         switch preferences.warmEngine {
         case .parakeet: KeyboardCohereNano.shared.releaseIfUnused()
         case .cohereNano: KeyboardParakeet.shared.releaseIfUnused()
@@ -383,9 +349,9 @@ final class KeyboardViewController: UIInputViewController {
         }
         switch preferences.warmEngine {
         case .parakeet:
-            KeyboardParakeet.shared.warmUp(variant: preferences.parakeetVariant, memoryWarned: memoryWarned)
+            KeyboardParakeet.shared.warmUp(variant: preferences.parakeetVariant)
         case .cohereNano:
-            KeyboardCohereNano.shared.warmUp(memoryWarned: memoryWarned)
+            KeyboardCohereNano.shared.warmUp()
         case .appleSpeech:
             break
         }
@@ -429,8 +395,7 @@ final class KeyboardViewController: UIInputViewController {
     /// safe, or is offered as Paste dictation, even if this controller is gone by then. The
     /// strip's Retry calls it too (`again`: with one this keyboard already couldn't transcribe).
     private func retryPendingRecording(again: Bool = false, checks: Int = 0) {
-        guard #available(iOS 26.0, *), isShown, hasFullAccess, localDictation?.isActive != true,
-              preferences.captureMode == .automatic, let bridge,
+        guard #available(iOS 26.0, *), isShown, hasFullAccess, localDictation?.isActive != true, let bridge,
               KeyboardPendingRecordingStore.canRetry(bridge: bridge, again: again) else {
             savedRetryScheduled = false
             return
@@ -508,8 +473,6 @@ final class KeyboardViewController: UIInputViewController {
             self.localDictation?.discard()
         }
         model.onDictateTap = { [weak self] in self?.dictateTapped() }
-        model.onLocalDictateTap = { [weak self] in self?.dictateTapped() }
-        model.onOpenAppToDictate = { [weak self] in self?.dictateTapped() }
         model.onStopTap = { [weak self] in self?.stopTapped() }
         model.onCancelTap = { [weak self] in self?.cancelTapped() }
         model.onStyleSelected = { [weak self] style in self?.select(style) }
@@ -549,12 +512,11 @@ final class KeyboardViewController: UIInputViewController {
                     self.reloadPreferences()
                     self.host?.syncSettings()
                     self.syncDictation()
-                    // A new engine, model, or capture mode takes effect in a keyboard that's
-                    // already showing, not only the next one.
+                    // A new engine or model takes effect in a keyboard that's already showing,
+                    // not only the next one.
                     let after = self.preferences
                     if self.isShown, before.warmEngine != after.warmEngine
-                        || before.parakeetVariant != after.parakeetVariant
-                        || before.captureMode != after.captureMode {
+                        || before.parakeetVariant != after.parakeetVariant {
                         KeyboardDiagnostics.log.info("engine: settings changed to \(after.warmEngine.rawValue)")
                         self.checkSpeechAssets()
                         self.warmUpEngine()
@@ -584,7 +546,6 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return false }
             return self.finishLocal(outcome)
         }
-        dictation.onHeld = { [weak self] in self?.syncDictation() }
         dictation.onFallback = { [weak self] notice in self?.showFallbackNotice(notice) }
         dictation.onLivePreview = { [weak self] text in self?.model.livePreviewText = text }
         dictation.heldDictationBridge = { [weak self] in self?.bridge }
@@ -599,25 +560,17 @@ final class KeyboardViewController: UIInputViewController {
         return dictation
     }
 
-    /// Wakes 4 times a second while shown, 20 while a dictation is under way (the warm
-    /// session's level), so the snapshot heartbeat and results show without a Darwin wake-up.
+    /// Wakes once a second while shown (every change is signalled; this catches what only time
+    /// changes, like a heartbeat stopping), and 20 times while the warm session records, for its level.
     private func schedulePoll() {
         guard isShown else { return }
-        let busy = localDictation?.isVisible == true || warmJobID != nil
-        let interval: TimeInterval = busy ? 0.05 : 0.25
+        let interval: TimeInterval = warmJobID != nil ? 0.05 : 1
         guard pollTimer == nil || interval != pollInterval else { return }
         pollInterval = interval
         pollTimer?.invalidate()
         pollTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.syncDictation() }
         }
-    }
-
-    private func reportFullAccess(force: Bool) {
-        let now = Date().timeIntervalSince1970
-        guard force || now - lastFullAccessReport > 5 else { return }
-        lastFullAccessReport = now
-        bridge?.recordFullAccess(hasFullAccess, at: now)
     }
 
     // MARK: - Dictation state
@@ -631,11 +584,10 @@ final class KeyboardViewController: UIInputViewController {
             model.canDictateInKeyboard = false
             return
         }
-        reportFullAccess(force: false)
         let snapshot = bridge.snapshot().normalized(at: now)
         let warm = snapshot.isAvailable(at: now)
         if model.isWarmAvailable != warm { model.isWarmAvailable = warm }
-        let inKeyboard = allowsInKeyboardCapture && supportsInKeyboardCapture && !inKeyboardBlocked
+        let inKeyboard = supportsInKeyboardCapture && !inKeyboardBlocked
         if model.canDictateInKeyboard != inKeyboard { model.canDictateInKeyboard = inKeyboard }
 
         adoptWarmJobIfNeeded(snapshot: snapshot, now: now)
@@ -660,14 +612,14 @@ final class KeyboardViewController: UIInputViewController {
     /// typing model a load (after the keys are up, never while the keyboard dictates), and
     /// brings back one set aside for a dictation that has ended.
     private func syncTypingModel(now: TimeInterval) {
-        guard isShown, let host, now - lastTypingModelSync >= 1 else { return }
+        guard isShown, let host, now - lastTypingModelSync >= 0.9 else { return }
         lastTypingModelSync = now
         // `isActive`, not `isVisible`: a touch-down's arming capture has already set the model aside.
         guard localDictation?.isActive != true else { return }
         // Never beside a speech model's load: the two would load at once (see `warmUpEngine`).
         guard !speechModelIsLoading else { return }
-        host.typingModelResumesAfterDictation(memoryWarned: memoryWarned)
-        host.syncTypingModel(hasFullAccess: hasFullAccess, memoryWarned: memoryWarned)
+        host.typingModelResumesAfterDictation()
+        host.syncTypingModel(hasFullAccess: hasFullAccess)
     }
 
     /// A dictation the warm session is recording that this keyboard didn't start (one handed to
@@ -692,6 +644,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func setPhase(_ phase: KeyboardDictationModel.StagePhase) {
         if model.stagePhase != phase { model.stagePhase = phase }
+        if phase == .starting || phase == .recording, model.failureMessage != nil { model.failureMessage = nil }
     }
 
     private func syncWarmJob(_ job: String, snapshot: KeyboardSnapshot, now: TimeInterval) {
@@ -743,9 +696,9 @@ final class KeyboardViewController: UIInputViewController {
         setPhase(.failed)
         failureClear?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.model.stagePhase == .failed else { return }
+            guard let self else { return }
             self.model.failureMessage = nil
-            self.setPhase(.idle)
+            if self.model.stagePhase == .failed { self.setPhase(.idle) }
         }
         failureClear = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
@@ -768,7 +721,7 @@ final class KeyboardViewController: UIInputViewController {
     /// microphone (Hex #2089), wherever a Dictate tap would record here: the first press then
     /// opens the microphone at once instead of waiting for the page to load (CBT-78).
     private func prepareCaptureIfUseful() {
-        guard supportsInKeyboardCapture, hasFullAccess, allowsInKeyboardCapture, !inKeyboardBlocked,
+        guard supportsInKeyboardCapture, hasFullAccess, !inKeyboardBlocked,
               !model.isWarmAvailable, localDictation?.isActive != true else { return }
         makeLocalDictation().prepareCapture()
     }
@@ -777,7 +730,7 @@ final class KeyboardViewController: UIInputViewController {
     /// loads alone after the first frame to check whether WebKit has it again; a changed verdict
     /// re-routes the Dictate key (`onCaptureAvailabilityChange`).
     private func reprobeCaptureIfBlocked() {
-        guard captureBlockedHere, hasFullAccess, allowsInKeyboardCapture, supportsInKeyboardCapture,
+        guard captureBlockedHere, hasFullAccess, supportsInKeyboardCapture,
               localDictation?.isVisible != true else { return }
         makeLocalDictation().prepareCapture()
     }
@@ -790,8 +743,7 @@ final class KeyboardViewController: UIInputViewController {
         reprobeCaptureIfBlocked()
         // A tap before the model check finished waits for it (it's quick), so a dictation that
         // couldn't be transcribed here goes to Afterword before anything records.
-        if #available(iOS 26.0, *), hasFullAccess, allowsInKeyboardCapture,
-           !inKeyboardBlocked, !model.isWarmAvailable, speechAssets != .ready {
+        if #available(iOS 26.0, *), hasFullAccess, !inKeyboardBlocked, !model.isWarmAvailable, speechAssets != .ready {
             if speechAssets == .unavailable {
                 inKeyboardUnavailable = true
             } else {
@@ -806,7 +758,6 @@ final class KeyboardViewController: UIInputViewController {
         // Afterword, and the model would only load again a second later).
         let recordsHere = KeyboardDictationRoute.resolve(
             hasFullAccess: hasFullAccess,
-            captureMode: preferences.captureMode,
             supportsInKeyboardCapture: supportsInKeyboardCapture,
             inKeyboardUnavailable: inKeyboardBlocked,
             isWarmSessionAvailable: model.isWarmAvailable,
@@ -822,7 +773,6 @@ final class KeyboardViewController: UIInputViewController {
         }
         let route = KeyboardDictationRoute.resolve(
             hasFullAccess: hasFullAccess,
-            captureMode: preferences.captureMode,
             supportsInKeyboardCapture: supportsInKeyboardCapture,
             inKeyboardUnavailable: inKeyboardBlocked,
             isWarmSessionAvailable: model.isWarmAvailable,
@@ -833,7 +783,6 @@ final class KeyboardViewController: UIInputViewController {
         KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("route:", [
             ("route", "\(route)"),
             ("access", "\(hasFullAccess)"),
-            ("mode", preferences.captureMode.rawValue),
             ("engine", preferences.warmEngine.rawValue),
             ("unavailable", "\(inKeyboardUnavailable)"),
             ("lockdown", "\(captureBlockedHere)"),
@@ -841,7 +790,7 @@ final class KeyboardViewController: UIInputViewController {
             ("warm", "\(model.isWarmAvailable)"),
             ("typing", typing),
             ("typingReady", typing == "loaded" ? "true" : "false"),
-        ] + KeyboardParakeet.memory().fields))
+        ] + ProcessMemory.current().fields))
         switch route {
         case .needsFullAccess:
             host?.showFullAccessHint()
@@ -867,7 +816,7 @@ final class KeyboardViewController: UIInputViewController {
             }
         case .insufficientMemory:
             model.dictationBlock = .memory
-        case .openAppForWarmSession where captureBlockedHere && hasFullAccess && allowsInKeyboardCapture:
+        case .openAppForWarmSession where captureBlockedHere:
             // Lockdown Mode: say why, with Open Afterword (which records there) and ✕.
             model.dictationBlock = .captureUnavailable(KeyboardCaptureAvailability.lockdownLine)
         case .openAppForWarmSession:
@@ -978,7 +927,7 @@ final class KeyboardViewController: UIInputViewController {
         let document = currentDocument
         guard bridge.registerHandoff(
             KeyboardHandoffIntent(
-                id: job, kind: .startRecording, createdAt: now, document: document, blocksCleanup: isSearchOrURLTarget
+                id: job, createdAt: now, document: document, blocksCleanup: isSearchOrURLTarget
             ),
             at: Date(timeIntervalSince1970: now)
         ) else {
@@ -1041,7 +990,7 @@ final class KeyboardViewController: UIInputViewController {
             KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("inserted:", [
                 "how": typed ? "typed" : "held",
                 "stopToField": localDictation?.lastStoppedAt.map {
-                    KeyboardDiagnosticsLine.seconds(KeyboardLocalDictation.seconds($0.duration(to: .now)))
+                    KeyboardDiagnosticsLine.seconds($0.duration(to: .now).seconds)
                 },
             ]))
             setPhase(.idle)
@@ -1122,7 +1071,7 @@ final class KeyboardViewController: UIInputViewController {
     /// The strip's saved-recording notice: Retry while a recording is kept to try again.
     private func syncSavedRecording(bridge: KeyboardBridge) {
         var saved: KeyboardSavedRecording?
-        if #available(iOS 26.0, *), preferences.captureMode == .automatic, localDictation?.isActive != true {
+        if #available(iOS 26.0, *), localDictation?.isActive != true {
             saved = KeyboardPendingRecordingStore.savedRecording(bridge: bridge)
             if savedRetryScheduled { saved?.isRetrying = true }
         }

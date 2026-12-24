@@ -1,27 +1,8 @@
 import AfterwordCore
 import Foundation
 
-/// Settings › Keyboard › Live preview while dictating: on by default on 8 GB+ iPhones (where
-/// `KeyboardLivePreviewPolicy` still gates on Apple Speech being installed and >= 96 MB free
-/// headroom), off on 6 GB iPhones. Stored in the App Group, where the keyboard reads it as each
-/// dictation starts.
-@MainActor
-public enum KeyboardLivePreviewSetting {
-    public static let key = "dictation.livePreview"
-
-    public static func defaultValue(
-        physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory
-    ) -> Bool {
-        CohereNanoKeyboardPolicy.isEligible(physicalMemory: physicalMemory)
-    }
-
-    /// Automatic (CBT-86): always wanted. Whether a dictation shows it is decided each time by
-    /// `KeyboardLivePreviewPolicy` (Apple Speech's model installed, and 96 MB free to start; it
-    /// stops below 64 MB), so it runs whenever memory allows. The stored switch is no longer read.
-    public static var isEnabled: Bool { true }
-}
-
-/// When the recording panel may show the words as they're said. Only Apple Speech's model, and
+/// When the recording panel may show the words as they're said, decided for each dictation (CBT-86).
+/// Only Apple Speech's model, and
 /// only when it's already installed for the keyboard: the preview never downloads, reserves, or
 /// loads a model the keyboard doesn't already have, and never Parakeet or Cohere Nano, which stay
 /// the dictation's own engine and transcribe the whole recording on Done. It needs generous
@@ -41,12 +22,10 @@ public enum KeyboardLivePreviewPolicy {
     /// `available` is `os_proc_available_memory()`; zero is the Simulator's "no limit" only with
     /// `allowZeroAsUnlimited`.
     public static func decide(
-        enabled: Bool,
         appleSpeechInstalled: Bool,
         available: UInt64,
         allowZeroAsUnlimited: Bool = false
     ) -> Decision {
-        guard enabled else { return .waveformOnly(reason: "off") }
         guard appleSpeechInstalled else { return .waveformOnly(reason: "apple speech not installed") }
         guard hasRoom(available, needs: startHeadroom, allowZeroAsUnlimited: allowZeroAsUnlimited) else {
             return .waveformOnly(reason: "short of memory")
@@ -189,19 +168,4 @@ public enum KeyboardSpeechModelLoad: Equatable, Sendable {
 
     /// Loading, or about to: a dictation may wait for it.
     public var isPending: Bool { self == .loading || self == .queued }
-}
-
-/// Whether a Dictate tap waits for Apple Speech's model check as the keyboard appears.
-public enum KeyboardDictationReadiness {
-    /// Parakeet or Cohere Nano in the keyboard can take the dictation: ready at once, and Apple
-    /// Speech's check (which can take 12 s when its model isn't installed) runs in the background.
-    public static func isReadyBeforeAppleSpeechCheck(localEngineCanTake: Bool) -> Bool {
-        localEngineCanTake
-    }
-
-    /// After the check: ready when either Apple Speech's model is installed or a local engine can
-    /// take dictations; otherwise dictations go to Afterword.
-    public static func isReady(appleSpeechInstalled: Bool, localEngineCanTake: Bool) -> Bool {
-        appleSpeechInstalled || localEngineCanTake
-    }
 }

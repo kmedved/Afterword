@@ -1,5 +1,4 @@
 import Foundation
-import AfterwordCore
 
 /// The next word's odds after one left context, worked out before the word is typed so a
 /// keystroke only looks them up. Immutable: the decoder reads it on the strip's queue too.
@@ -111,33 +110,10 @@ protocol TypingLMScoring: AnyObject, Sendable {
     func setBoundaryObserver(_ observer: (@Sendable (String) -> Void)?)
     /// Forgets the odds it holds (the keyboard hid, or the field is one it must not read).
     func clearPrefetch()
-    /// Duration in ms of the last completed boundary prefetch (read only while typing logs record).
-    var lastPrefetchMS: Double? { get }
-    /// Non-blocking snapshot lookup status for `leftContext` (read only while typing logs record).
-    func lookupState(leftContext: String) -> TypingLMLookupState
-}
-
-/// Non-blocking neural LM state written as `lm_state` on forward `autocorrect` typing log lines.
-enum TypingLMLookupState: String, Equatable, Sendable {
-    case off
-    case unloaded
-    case word0
-    case stale
-    case notReady = "not_ready"
-    case multiToken = "multi_token"
-    case hit
 }
 
 extension TypingLMScoring {
-    var lastPrefetchMS: Double? { nil }
-
     func setBoundaryObserver(_ observer: (@Sendable (String) -> Void)?) {}
-
-    func lookupState(leftContext: String) -> TypingLMLookupState {
-        let key = TypingLMContext.key(leftContext)
-        if key.isEmpty { return .word0 }
-        return snapshot(leftContext: leftContext) != nil ? .hit : .notReady
-    }
 }
 
 /// How the decoder weighs the neural model's odds against the typing model's.

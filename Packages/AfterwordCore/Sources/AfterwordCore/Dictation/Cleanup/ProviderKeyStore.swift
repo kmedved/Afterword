@@ -1,0 +1,76 @@
+import Foundation
+import Security
+
+/// The user's own Google, Anthropic and OpenAI keys, in the Keychain: one service and one account per
+/// provider for the Mac app, the iPhone app and its keyboard, so a key synced through iCloud Keychain works
+/// on each. On the iPhone they sit in the access group the app and the keyboard share. Never in
+/// `UserDefaults`, App Group files, preferences, logs or CloudKit.
+///
+/// On a Mac any call can wait on a Keychain prompt, so the Mac app calls these only through
+/// `MacKeychainKeyCache` (CBT-92).
+public enum ProviderKeyStore {
+    public enum Read: Sendable {
+        case found(String)
+        /// No item (`errSecItemNotFound`), or an empty one.
+        case missing
+        /// The read failed: a prompt denied or cancelled, a locked keychain. Says nothing about
+        /// whether a key exists.
+        case unavailable
+    }
+
+    public static func readAPIKey(for provider: DictationCloudProvider) -> Read {
+        var query = item(for: provider)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: AnyObject?
+        switch SecItemCopyMatching(query as CFDictionary, &result) {
+        case errSecSuccess:
+            let key = (result as? Data).flatMap { String(data: $0, encoding: .utf8) }?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let key, !key.isEmpty else { return .missing }
+            return .found(key)
+        case errSecItemNotFound:
+            return .missing
+        default:
+            return .unavailable
+        }
+    }
+
+    /// The key, or nil when there's none or it can't be read now.
+    public static func loadAPIKey(for provider: DictationCloudProvider) -> String? {
+        guard case .found(let key) = readAPIKey(for: provider) else { return nil }
+        return key
+    }
+
+    public static func configuredProviders() -> Set<DictationCloudProvider> {
+        Set(DictationCloudProvider.allCases.filter { loadAPIKey(for: $0) != nil })
+    }
+
+    /// Replaces the key; an empty one only removes it. `synchronizable` also keeps it in iCloud Keychain.
+    @discardableResult
+    public static func saveAPIKey(_ rawKey: String, for provider: DictationCloudProvider, synchronizable: Bool) -> Bool {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        deleteAPIKey(for: provider)
+        guard !key.isEmpty else { return true }
+        var attributes = item(for: provider)
+        attributes[kSecAttrSynchronizable as String] = synchronizable
+        // Dictations also run in the background and right after an unlock.
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        attributes[kSecValueData as String] = Data(key.utf8)
+        return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
+    }
+
+    public static func deleteAPIKey(for provider: DictationCloudProvider) {
+        SecItemDelete(item(for: provider) as CFDictionary)
+    }
+
+    /// `provider`'s item, synced or not.
+    private static func item(for provider: DictationCloudProvider) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.kmedved.afterword.dictation",
+            kSecAttrAccount as String: provider.keychainAccount,
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+        ]
+    }
+}

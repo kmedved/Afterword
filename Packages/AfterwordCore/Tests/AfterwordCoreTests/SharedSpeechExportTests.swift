@@ -4,18 +4,11 @@ import Testing
 
 @Suite("SharedSpeechExport (Narrow Shared-Speech Contract)")
 struct SharedSpeechExportTests {
-    private func makeTempDir() throws -> URL {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("afterword-shared-speech-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
+    private let folder = TemporaryFolder()
+    private var root: URL { folder.url }
 
     @Test("Contract paths and DictationVocabulary JSON round-trip match Option A byte-for-byte")
     func vocabularyMirrorRoundTripAndIdempotence() throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-
         let iosContainer = root.appendingPathComponent("ios-group", isDirectory: true)
         let parakeetDir = SharedSpeechExport.parakeetModelsDirectory(in: iosContainer)
         let iosVocabURL = SharedSpeechExport.vocabularyFileURL(in: iosContainer)
@@ -55,9 +48,6 @@ struct SharedSpeechExportTests {
 
     @Test("Parakeet bundle mirror refuses incomplete folders and unsafe names, mirrors complete bundles atomically")
     func parakeetMirrorSafetyAndAtomicity() throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-
         let source = root.appendingPathComponent("private-parakeet", isDirectory: true)
         let dest = root.appendingPathComponent("shared-parakeet", isDirectory: true)
         let fm = FileManager.default
@@ -117,9 +107,6 @@ struct SharedSpeechExportTests {
 
     @Test("syncAllCompleteParakeetBundles enforces allowlist, sweeps staging, and preserves T3-owned bundles")
     func allowlistIsolationAndStagingSweep() throws {
-        let root = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: root) }
-
         let source = root.appendingPathComponent("source", isDirectory: true)
         let dest = root.appendingPathComponent("dest", isDirectory: true)
         let fm = FileManager.default

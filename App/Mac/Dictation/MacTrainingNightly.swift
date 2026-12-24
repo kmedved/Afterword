@@ -127,18 +127,18 @@ private actor MacTrainingEngines {
         switch engine {
         case "cohere-2b":
             let store = try await cohereStore()
-            let samples = try MacDictationAudioFile.read16kMono(audio)
+            let samples = try Audio16kReader.load(audio)
             do {
-                // Any length, on the Metal 4 runner loaded above: never a download, never Core ML.
+                // Any length, on the runner loaded above: never a download.
                 return try await store.transcribeInstalledClip(
-                    samples: samples, locale: Self.english, variant: CohereModelCatalog.cohere2BID, backend: .metal4
+                    samples: samples, locale: Self.english, variant: CohereModelCatalog.cohere2BID
                 )
             } catch TranscriptionError.engineUnavailable(let reason) {
                 throw TrainingEngineUnavailable(reason)
             }
         case "parakeet":
             let (store, variant) = try await parakeetStore()
-            var samples = try MacDictationAudioFile.read16kMono(audio)
+            var samples = try Audio16kReader.load(audio)
             if samples.count < ParakeetModelStore.dictationMinimumSamples {
                 samples += [Float](repeating: 0, count: ParakeetModelStore.dictationMinimumSamples - samples.count)
             }
@@ -160,14 +160,10 @@ private actor MacTrainingEngines {
             quantizedUpgrade: .off,
             log: log
         )
-        let backend: CohereRuntimeBackend
         do {
-            backend = try await store.loadInstalledForDictation(variant: CohereModelCatalog.cohere2BID)
+            try await store.loadInstalledForDictation(variant: CohereModelCatalog.cohere2BID)
         } catch {
             throw TrainingEngineUnavailable("Cohere 2.0 (2B) isn't installed or didn't load (\(error.localizedDescription))")
-        }
-        guard backend == .metal4 else {
-            throw TrainingEngineUnavailable("Cohere 2.0 (2B) loaded on \(backend.displayName), not Metal 4")
         }
         cohere = store
         return store

@@ -1,15 +1,9 @@
 import Foundation
 
-public struct WatchIngestLedgerEntry: Codable, Sendable, Equatable, Hashable {
-    public let recordingId: UUID
-    public let audioSHA256: String
-    public let ingestedAt: Date
-
-    public init(recordingId: UUID, audioSHA256: String, ingestedAt: Date) {
-        self.recordingId = recordingId
-        self.audioSHA256 = audioSHA256.lowercased()
-        self.ingestedAt = ingestedAt
-    }
+struct WatchIngestLedgerEntry: Codable, Sendable {
+    let recordingId: UUID
+    let audioSHA256: String
+    let ingestedAt: Date
 }
 
 public struct WatchReceiveOutcome: Sendable, Equatable {
@@ -22,22 +16,8 @@ public struct WatchReceiveOutcome: Sendable, Equatable {
         case acknowledgedAlreadyDeleted
     }
 
-    public let recordingId: UUID
     public let disposition: Disposition
     public let acknowledgment: WatchTransferAck
-    public let storedRecording: StoredRecording?
-
-    public init(
-        recordingId: UUID,
-        disposition: Disposition,
-        acknowledgment: WatchTransferAck,
-        storedRecording: StoredRecording?
-    ) {
-        self.recordingId = recordingId
-        self.disposition = disposition
-        self.acknowledgment = acknowledgment
-        self.storedRecording = storedRecording
-    }
 }
 
 public enum WatchInboxError: Error, Sendable, Equatable {
@@ -85,7 +65,7 @@ public actor WatchInboxHandler {
         }
     }
 
-    public func ledgerEntry(for id: UUID) -> WatchIngestLedgerEntry? {
+    func ledgerEntry(for id: UUID) -> WatchIngestLedgerEntry? {
         ledgerByID[id]
     }
 
@@ -100,135 +80,51 @@ public actor WatchInboxHandler {
         guard AudioDigest.isValidSHA256Hex(manifest.audioSHA256) else {
             throw WatchInboxError.invalidManifestDigest(manifest.audioSHA256)
         }
-
-        let actualDigest = try AudioDigest.sha256Hex(fileURL: durableFileURL)
-        guard actualDigest == manifest.audioSHA256 else {
-            throw WatchInboxError.receivedFileDigestMismatch(
-                expected: manifest.audioSHA256,
-                actual: actualDigest
+        let digest = try AudioDigest.sha256Hex(fileURL: durableFileURL)
+        guard digest == manifest.audioSHA256 else {
+            throw WatchInboxError.receivedFileDigestMismatch(expected: manifest.audioSHA256, actual: digest)
+        }
+        func refuseOtherAudio(_ existing: String) throws {
+            guard existing != digest else { return }
+            throw WatchInboxError.conflictingDigestForExistingRecording(
+                recordingId: manifest.id, existing: existing, incoming: digest
             )
         }
+        let ledgerEntry = ledgerByID[manifest.id]
+        try ledgerEntry.map { try refuseOtherAudio($0.audioSHA256) }
 
-        let ack = WatchTransferAck(
-            recordingId: manifest.id,
-            audioSHA256: actualDigest,
-            receivedAt: now
-        )
-
-        // 1. Check permanent append-only ingest ledger first (blocks resurrection even after purge).
-        if let existingEntry = ledgerByID[manifest.id] {
-            guard existingEntry.audioSHA256 == actualDigest else {
-                throw WatchInboxError.conflictingDigestForExistingRecording(
-                    recordingId: manifest.id,
-                    existing: existingEntry.audioSHA256,
-                    incoming: actualDigest
-                )
+        let disposition: WatchReceiveOutcome.Disposition
+        if let existing = try await repository.manifestState(id: manifest.id) {
+            if existing.isTombstoned {
+                // Permanently deleted: the only case where a receipt may go out without keeping the audio. Trash is
+                // reversible, and the Watch deletes its copy once acknowledged, so a trashed recording keeps it.
+                disposition = .acknowledgedAlreadyDeleted
+            } else {
+                try refuseOtherAudio(existing.audioSHA256)
+                // The receipt lets the Watch delete its copy, so the audio kept here is verified by hash, not just by
+                // size; a missing or corrupt copy is repaired from this delivery. The manifest keeps its edits.
+                let repaired = try await repository.verifyOrRepairLocalAudio(
+                    id: manifest.id, candidateSourceURL: durableFileURL
+                ).repaired
+                disposition = repaired
+                    ? .attachedToExistingRecording
+                    : storedAwaitingLedger[manifest.id] ?? .deduplicatedMatchingDigest
             }
-            let existingRecording = try await repository.loadRecording(id: manifest.id)
-            if let existingRecording, !existingRecording.manifest.isTombstoned,
-               existingRecording.manifest.audioSHA256 == actualDigest {
-                // The receipt lets the Watch delete its copy, so the audio kept here must be verified by hash,
-                // not just by size; a missing or corrupt copy is repaired from this delivery first. (Older
-                // builds also acknowledged recordings in Trash without storing their audio.)
-                let (stored, repaired) = try await repository.verifyOrRepairLocalAudio(
-                    id: manifest.id,
-                    candidateSourceURL: durableFileURL
-                )
-                return WatchReceiveOutcome(
-                    recordingId: manifest.id,
-                    disposition: repaired ? .attachedToExistingRecording : .deduplicatedMatchingDigest,
-                    acknowledgment: ack,
-                    storedRecording: stored
-                )
-            }
-            if let existingRecording, !existingRecording.manifest.isTombstoned {
-                // The ledger says this digest arrived before, but the library now describes different audio.
-                throw WatchInboxError.conflictingDigestForExistingRecording(
-                    recordingId: manifest.id,
-                    existing: existingRecording.manifest.audioSHA256,
-                    incoming: actualDigest
-                )
-            }
-            if let existingRecording, existingRecording.manifest.isTombstoned {
-                // Permanently deleted: the only case where a receipt may go out without keeping the audio.
-                return WatchReceiveOutcome(
-                    recordingId: manifest.id,
-                    disposition: .acknowledgedAlreadyDeleted,
-                    acknowledgment: ack,
-                    storedRecording: existingRecording
-                )
-            }
-            // A ledger entry with no recording at all (library lost or reset): nothing here holds this audio, so
-            // commit the verified delivery again rather than acknowledging a deletion that never happened.
-            let stored = try await repository.saveRecording(manifest: manifest, audioSourceURL: durableFileURL)
-            return WatchReceiveOutcome(
-                recordingId: manifest.id,
-                disposition: .committedNew,
-                acknowledgment: ack,
-                storedRecording: stored
-            )
+        } else {
+            // New, or known only to the ledger (library lost or reset): nothing here holds this audio.
+            _ = try await repository.saveRecording(manifest: manifest, audioSourceURL: durableFileURL)
+            disposition = .committedNew
         }
-
-        // 2. Check repository (covers recordings synced from CloudKit, including trashed/tombstoned).
-        if let existingRecording = try await repository.loadRecording(id: manifest.id) {
-            // Only a permanent tombstone may be acknowledged without storing the audio. Trash is reversible,
-            // and the Watch deletes its copy once acknowledged, so a trashed recording must keep the audio.
-            if existingRecording.manifest.isTombstoned {
-                try appendLedgerEntry(
-                    WatchIngestLedgerEntry(recordingId: manifest.id, audioSHA256: actualDigest, ingestedAt: now)
-                )
-                return WatchReceiveOutcome(
-                    recordingId: manifest.id,
-                    disposition: .acknowledgedAlreadyDeleted,
-                    acknowledgment: ack,
-                    storedRecording: existingRecording
-                )
-            }
-
-            guard existingRecording.manifest.audioSHA256 == actualDigest else {
-                throw WatchInboxError.conflictingDigestForExistingRecording(
-                    recordingId: manifest.id,
-                    existing: existingRecording.manifest.audioSHA256,
-                    incoming: actualDigest
-                )
-            }
-
-            // Verifies the local copy by hash (repairing a missing or corrupt one from this delivery) and preserves
-            // the existing manifest, including `trashedAt` and any rename.
-            let (stored, repaired) = try await repository.verifyOrRepairLocalAudio(
-                id: manifest.id,
-                candidateSourceURL: durableFileURL
-            )
-            let disposition: WatchReceiveOutcome.Disposition = repaired
-                ? .attachedToExistingRecording
-                : storedAwaitingLedger[manifest.id] ?? .deduplicatedMatchingDigest
+        if ledgerEntry == nil {
+            // The permanent, append-only entry blocks resurrection even after a purge.
             try appendLedgerEntry(
-                WatchIngestLedgerEntry(recordingId: manifest.id, audioSHA256: actualDigest, ingestedAt: now),
-                storedAudio: disposition == .deduplicatedMatchingDigest ? nil : disposition
-            )
-            return WatchReceiveOutcome(
-                recordingId: manifest.id,
-                disposition: disposition,
-                acknowledgment: ack,
-                storedRecording: stored
+                WatchIngestLedgerEntry(recordingId: manifest.id, audioSHA256: digest, ingestedAt: now),
+                storedAudio: disposition == .committedNew || disposition == .attachedToExistingRecording ? disposition : nil
             )
         }
-
-        // 3. New valid recording: commit to repository, then record permanent ingest ledger entry.
-        let stored = try await repository.saveRecording(
-            manifest: manifest,
-            audioSourceURL: durableFileURL
-        )
-        try appendLedgerEntry(
-            WatchIngestLedgerEntry(recordingId: manifest.id, audioSHA256: actualDigest, ingestedAt: now),
-            storedAudio: .committedNew
-        )
-
         return WatchReceiveOutcome(
-            recordingId: manifest.id,
-            disposition: .committedNew,
-            acknowledgment: ack,
-            storedRecording: stored
+            disposition: disposition,
+            acknowledgment: WatchTransferAck(recordingId: manifest.id, audioSHA256: digest, receivedAt: now)
         )
     }
 

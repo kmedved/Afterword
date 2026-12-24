@@ -60,11 +60,6 @@ enum DenoiseQuality: String, CaseIterable, Identifiable, Sendable {
 struct DenoiseResult: Sendable {
     let audioURL: URL
     let tempDirectoryURL: URL
-    let quality: DenoiseQuality
-    let durationSeconds: Double
-    let processingSeconds: Double
-    let inputRMSdB: Double
-    let outputRMSdB: Double
     let usedFallbackOriginalPCM: Bool
 }
 
@@ -108,7 +103,7 @@ actor AudioDenoiseService {
     /// 4 seconds per streaming chunk (250 × 256-sample hops; <2 MB live buffer footprint).
     private static let streamChunkSamples: Int = 64_000
 
-    let modelsRootURL: URL
+    private let modelsRootURL: URL
     private let log: AppLog
     private var loadedQuality: DenoiseQuality?
     private var loadedManager: LocalVqeManager?
@@ -118,7 +113,7 @@ actor AudioDenoiseService {
     init(modelsRootURL: URL, log: AppLog) {
         self.modelsRootURL = modelsRootURL
         self.log = log
-        Self.ensureBackupExcludedDirectory(modelsRootURL)
+        try? modelsRootURL.createBackupExcludedDirectory()
         Self.sweepStaleTemporaryOutputs()
     }
 
@@ -136,34 +131,16 @@ actor AudioDenoiseService {
         }
     }
 
-    private static func availableTemporaryCapacity() -> Int64? {
-        let values = try? FileManager.default.temporaryDirectory.resourceValues(
-            forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
-        )
-        if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 {
-            return important
-        }
-        return values?.volumeAvailableCapacity.map(Int64.init)
-    }
-
-    private static func ensureBackupExcludedDirectory(_ url: URL) {
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        var mutableURL = url
-        try? mutableURL.setResourceValues(values)
-    }
-
     /// 85% neural denoiser + 15% phase-aligned original audio cuts noise power by ~16.5 dB while
     /// preserving delicate consonants/attack transients and avoiding dead digital silence that trips ASR VAD.
     private static let wetMix: Float = 0.85
     private static let dryMix: Float = 0.15
 
-    private static var preferredComputeUnits: MLComputeUnits {
-        // Empirical M5 Max benchmark: `.cpuOnly` is bit-identical to `.cpuAndGPU` (-144 dB diff),
-        // avoids a ~2.3s Metal GPU shader compilation stall on cold load (0.27s vs 2.58s),
-        // preserves full fp32 recurrent precision, and executes safely in iOS background tasks.
-        return .cpuOnly
+    /// Empirical M5 Max benchmark: `.cpuOnly` is bit-identical to `.cpuAndGPU` (-144 dB diff),
+    /// avoids a ~2.3s Metal GPU shader compilation stall on cold load (0.27s vs 2.58s),
+    /// preserves full fp32 recurrent precision, and executes safely in iOS background tasks.
+    private static func config(for quality: DenoiseQuality) -> LocalVqeConfig {
+        LocalVqeConfig(variant: quality.variant, chunk: .batch256ms, computeUnits: .cpuOnly)
     }
 
     private func repoDirectory() -> URL {
@@ -176,21 +153,9 @@ actor AudioDenoiseService {
     }
 
     func isModelInstalled(quality: DenoiseQuality) -> Bool {
-        let fm = FileManager.default
-        let bundleURL = modelBundleURL(for: quality)
-        let coremlData = bundleURL.appendingPathComponent("coremldata.bin")
-        guard fm.fileExists(atPath: coremlData.path) else {
-            return false
-        }
-        // Reject incomplete downloads that still contain `.partial` staging files.
-        if let enumerator = fm.enumerator(at: bundleURL, includingPropertiesForKeys: nil) {
-            for case let fileURL as URL in enumerator {
-                if fileURL.pathExtension == "partial" || fileURL.lastPathComponent.hasSuffix(".partial.etag") {
-                    return false
-                }
-            }
-        }
-        return true
+        let bundle = modelBundleURL(for: quality)
+        return FileManager.default.fileExists(atPath: bundle.appendingPathComponent("coremldata.bin").path)
+            && !bundle.containsPartialDownload
     }
 
     func installedQualities() -> Set<DenoiseQuality> {
@@ -208,12 +173,8 @@ actor AudioDenoiseService {
         busyQualities.insert(quality)
         defer { busyQualities.remove(quality) }
 
-        Self.ensureBackupExcludedDirectory(modelsRootURL)
-        let config = LocalVqeConfig(
-            variant: quality.variant,
-            chunk: .batch256ms,
-            computeUnits: Self.preferredComputeUnits
-        )
+        try? modelsRootURL.createBackupExcludedDirectory()
+        let config = Self.config(for: quality)
         let fileName = ModelNames.LocalVQE.modelFile(variant: quality.variant, chunk: .batch256ms)
         let variantKey = ModelNames.LocalVQE.variantKey(variant: quality.variant, chunk: .batch256ms)
 
@@ -253,19 +214,6 @@ actor AudioDenoiseService {
         }
     }
 
-    func removeAllModels() throws {
-        guard busyQualities.isEmpty, activeDenoiseCount == 0 else {
-            throw DenoiseError.modelUnavailable("Noise cleaner is currently busy.")
-        }
-        loadedManager = nil
-        loadedQuality = nil
-        let dir = repoDirectory()
-        if FileManager.default.fileExists(atPath: dir.path) {
-            try FileManager.default.removeItem(at: dir)
-            log.info("Removed all LocalVQE noise cleaner models")
-        }
-    }
-
     func unloadCachedManager() {
         guard activeDenoiseCount == 0 else { return }
         loadedManager = nil
@@ -274,12 +222,9 @@ actor AudioDenoiseService {
 
     /// Streams `sourceURL` through LocalVQE noise suppression + dereverberation and writes a temporary
     /// sample-aligned 16 kHz mono 16-bit PCM WAV file without modifying the original audio.
-    /// `temporaryRoot` puts that file under another folder than the system temp folder (the ASR bench's private
-    /// gold set keeps excerpt-derived audio inside its vault); nil keeps the system temp folder.
     func denoiseToTemporaryWAV(
         from sourceURL: URL,
         quality: DenoiseQuality,
-        temporaryRoot: URL? = nil,
         downloadProgressHandler: (@Sendable (Double) -> Void)? = nil,
         processingProgressHandler: (@Sendable (Double) -> Void)? = nil
     ) async throws -> DenoiseResult {
@@ -291,233 +236,64 @@ actor AudioDenoiseService {
         try Task.checkCancellation()
 
         let fm = FileManager.default
-        let tempDir = (temporaryRoot ?? fm.temporaryDirectory)
+        let tempDir = fm.temporaryDirectory
             .appendingPathComponent("\(Self.temporaryDirectoryPrefix)\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
         let outputURL = tempDir.appendingPathComponent("cleaned.wav")
 
         do {
-            let inputFile: AVAudioFile
+            let reader: Audio16kReader
             do {
-                inputFile = try AVAudioFile(forReading: sourceURL)
+                reader = try Audio16kReader(sourceURL, chunkFrames: Self.streamChunkSamples)
             } catch {
                 throw DenoiseError.unreadableAudio(error.localizedDescription)
             }
-            let inputFormat = inputFile.processingFormat
-            let totalInputFrames = inputFile.length
-            guard totalInputFrames > 0, inputFormat.sampleRate > 0 else {
-                throw DenoiseError.emptyAudio
-            }
+            guard reader.duration > 0 else { throw DenoiseError.emptyAudio }
 
             // 16-bit mono 16 kHz WAV = 32 KB/s (budget 2× for optional peak-safe normalization pass).
-            let estimatedOutputBytes = Int64((Double(totalInputFrames) / inputFormat.sampleRate) * Self.targetSampleRate * 2) + 1_048_576
-            if let available = Self.availableTemporaryCapacity(), available < (estimatedOutputBytes * 2) + 50 * 1_048_576 {
+            let estimatedOutputBytes = Int64(reader.duration * Self.targetSampleRate * 2) + 1_048_576
+            if let available = PinnedModelInstaller.freeBytes(at: fm.temporaryDirectory), available < (estimatedOutputBytes * 2) + 50 * 1_048_576 {
                 throw DenoiseError.insufficientDiskSpace(neededBytes: estimatedOutputBytes * 2)
             }
 
-            guard let mono16kFormat = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: Self.targetSampleRate,
-                channels: 1,
-                interleaved: false
-            ) else {
-                throw DenoiseError.unreadableAudio("Could not construct 16 kHz mono PCM format.")
-            }
-
-            let wavSettings: [String: Any] = [
-                AVFormatIDKey: kAudioFormatLinearPCM,
-                AVSampleRateKey: Self.targetSampleRate,
-                AVNumberOfChannelsKey: 1,
-                AVLinearPCMBitDepthKey: 16,
-                AVLinearPCMIsFloatKey: false,
-                AVLinearPCMIsBigEndianKey: false,
-                AVLinearPCMIsNonInterleaved: false,
-            ]
-            var outputFile: AVAudioFile? = try AVAudioFile(
-                forWriting: outputURL,
-                settings: wavSettings,
-                commonFormat: .pcmFormatFloat32,
-                interleaved: false
-            )
-
+            let outputFile = try Self.makeWAV(at: outputURL)
             let stream = try await manager.makeStream()
-            let zeroRefBuffer = [Float](repeating: 0, count: Self.streamChunkSamples)
+            /// Input not yet blended with its enhanced samples, which lag by the model's 16 ms delay.
             var pendingDry: [Float] = []
-            pendingDry.reserveCapacity(Self.streamChunkSamples + LocalVqeManager.hopSize * 32)
             var inputSumSq: Double = 0
             var wetSumSq: Double = 0
-            var outputSumSq: Double = 0
-            var outputPeak: Float = 0
-            var totalSamplesIn: Int64 = 0
-            var totalSamplesOut: Int64 = 0
-            // Track active-speech RMS in 100 ms frames (1,600 samples) so long silences never skew normalization.
-            let activeFrameSize = 1_600
-            let activeFrameFloor: Double = 0.003 // ~ -50 dBFS
-            var currentFrameSumSq: Double = 0
-            var currentFrameCount: Int = 0
-            var activeSpeechSumSq: Double = 0
-            var activeSpeechSamples: Int64 = 0
+            var totalSamplesIn = 0
+            var totalSamplesOut = 0
+            var levels = SpeechLevels()
 
             func writeEnhancedSamples(_ enhanced: [Float]) throws {
-                guard !enhanced.isEmpty, let file = outputFile else { return }
-                let count = enhanced.count
-                guard let writeBuf = AVAudioPCMBuffer(
-                    pcmFormat: mono16kFormat,
-                    frameCapacity: AVAudioFrameCount(count)
-                ), let channelData = writeBuf.floatChannelData?[0] else {
-                    throw DenoiseError.unreadableAudio("Could not allocate WAV write buffer.")
-                }
-                writeBuf.frameLength = AVAudioFrameCount(count)
-                let availableDry = min(count, pendingDry.count)
-                for i in 0..<count {
-                    let rawWet = enhanced[i]
-                    let wet: Float = rawWet.isFinite ? min(max(rawWet, -1.0), 1.0) : 0.0
+                let blended = enhanced.indices.map { i -> Float in
+                    let wet = Self.clamped(enhanced[i])
                     wetSumSq += Double(wet) * Double(wet)
-                    let dry: Float = i < availableDry ? pendingDry[i] : 0.0
-                    let blended = (wet * Self.wetMix) + (dry * Self.dryMix)
-                    let clean: Float = blended.isFinite ? min(max(blended, -1.0), 1.0) : 0.0
-                    channelData[i] = clean
-                    let absVal = abs(clean)
-                    if absVal > outputPeak { outputPeak = absVal }
-                    let sq = Double(clean) * Double(clean)
-                    outputSumSq += sq
-                    currentFrameSumSq += sq
-                    currentFrameCount += 1
-                    if currentFrameCount == activeFrameSize {
-                        if sqrt(currentFrameSumSq / Double(activeFrameSize)) >= activeFrameFloor {
-                            activeSpeechSumSq += currentFrameSumSq
-                            activeSpeechSamples += Int64(activeFrameSize)
-                        }
-                        currentFrameSumSq = 0
-                        currentFrameCount = 0
-                    }
+                    let dry = i < pendingDry.count ? pendingDry[i] : 0
+                    let sample = Self.clamped(wet * Self.wetMix + dry * Self.dryMix)
+                    levels.add(sample)
+                    return sample
                 }
-                if availableDry > 0 {
-                    pendingDry.removeFirst(availableDry)
-                }
-                totalSamplesOut += Int64(count)
-                try file.write(from: writeBuf)
+                pendingDry.removeFirst(min(enhanced.count, pendingDry.count))
+                totalSamplesOut += enhanced.count
+                try Self.append(blended, to: outputFile)
             }
 
-            let needsConversion = !(
-                inputFormat.sampleRate == mono16kFormat.sampleRate &&
-                inputFormat.channelCount == 1 &&
-                inputFormat.commonFormat == .pcmFormatFloat32 &&
-                !inputFormat.isInterleaved
-            )
-
-            if !needsConversion {
-                let readCap = AVAudioFrameCount(Self.streamChunkSamples)
-                guard let readBuf = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: readCap) else {
-                    throw DenoiseError.unreadableAudio("Could not allocate audio read buffer.")
-                }
-                while inputFile.framePosition < totalInputFrames {
-                    try Task.checkCancellation()
-                    readBuf.frameLength = 0
-                    try inputFile.read(into: readBuf, frameCount: readCap)
-                    let count = Int(readBuf.frameLength)
-                    if count == 0 { break }
-
-                    var chunk = [Float](repeating: 0, count: count)
-                    if let ptr = readBuf.floatChannelData?[0] {
-                        for i in 0..<count {
-                            let s = ptr[i]
-                            let clean: Float = s.isFinite ? min(max(s, -1.0), 1.0) : 0.0
-                            chunk[i] = clean
-                            inputSumSq += Double(clean) * Double(clean)
-                        }
-                    }
-                    totalSamplesIn += Int64(count)
-                    pendingDry.append(contentsOf: chunk)
-                    let ref = count == Self.streamChunkSamples ? zeroRefBuffer : [Float](repeating: 0, count: count)
-                    let enhanced = try await stream.enhance(mic: chunk, reference: ref)
-                    try writeEnhancedSamples(enhanced)
-
-                    let progress = min(max(Double(inputFile.framePosition) / Double(totalInputFrames), 0), 0.98)
-                    processingProgressHandler?(progress)
-                }
-            } else {
-                guard let converter = AVAudioConverter(from: inputFormat, to: mono16kFormat) else {
-                    throw DenoiseError.unreadableAudio("Unsupported sample-rate conversion to 16 kHz mono.")
-                }
-                converter.downmix = true
-                let inputReadFrames: AVAudioFrameCount = 16_384
-                let outChunkFrames = AVAudioFrameCount(Self.streamChunkSamples)
-                guard let inBuf = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: inputReadFrames),
-                      let outBuf = AVAudioPCMBuffer(pcmFormat: mono16kFormat, frameCapacity: outChunkFrames) else {
-                    throw DenoiseError.unreadableAudio("Could not allocate resampling buffers.")
-                }
-
-                var sourceReadError: Error?
-                var reachedEOF = false
-
-                while true {
-                    try Task.checkCancellation()
-                    var convertError: NSError?
-                    outBuf.frameLength = 0
-                    let status = converter.convert(to: outBuf, error: &convertError) { _, outStatus in
-                        if reachedEOF || inputFile.framePosition >= totalInputFrames {
-                            reachedEOF = true
-                            outStatus.pointee = .endOfStream
-                            return nil
-                        }
-                        do {
-                            inBuf.frameLength = 0
-                            try inputFile.read(into: inBuf, frameCount: inputReadFrames)
-                            if inBuf.frameLength == 0 {
-                                reachedEOF = true
-                                outStatus.pointee = .endOfStream
-                                return nil
-                            }
-                            outStatus.pointee = .haveData
-                            return inBuf
-                        } catch {
-                            sourceReadError = error
-                            reachedEOF = true
-                            outStatus.pointee = .endOfStream
-                            return nil
-                        }
-                    }
-
-                    if let sourceReadError {
-                        throw DenoiseError.unreadableAudio(sourceReadError.localizedDescription)
-                    }
-                    if let convertError {
-                        throw DenoiseError.unreadableAudio(convertError.localizedDescription)
-                    }
-
-                    let count = Int(outBuf.frameLength)
-                    if count > 0, let ptr = outBuf.floatChannelData?[0] {
-                        var chunk = [Float](repeating: 0, count: count)
-                        for i in 0..<count {
-                            let s = ptr[i]
-                            let clean: Float = s.isFinite ? min(max(s, -1.0), 1.0) : 0.0
-                            chunk[i] = clean
-                            inputSumSq += Double(clean) * Double(clean)
-                        }
-                        totalSamplesIn += Int64(count)
-                        pendingDry.append(contentsOf: chunk)
-                        let ref = count == Self.streamChunkSamples ? zeroRefBuffer : [Float](repeating: 0, count: count)
-                        let enhanced = try await stream.enhance(mic: chunk, reference: ref)
-                        try writeEnhancedSamples(enhanced)
-
-                        let progress = min(max(Double(inputFile.framePosition) / Double(totalInputFrames), 0), 0.98)
-                        processingProgressHandler?(progress)
-                    }
-
-                    if status == .endOfStream || status == .error {
-                        break
-                    }
-                }
+            while let chunk = try Self.nextChunk(of: reader) {
+                try Task.checkCancellation()
+                for sample in chunk { inputSumSq += Double(sample) * Double(sample) }
+                totalSamplesIn += chunk.count
+                pendingDry += chunk
+                try writeEnhancedSamples(await stream.enhance(mic: chunk, reference: [Float](repeating: 0, count: chunk.count)))
+                processingProgressHandler?(min(reader.progress, 0.98))
             }
-
             guard totalSamplesIn > 0 else {
                 throw DenoiseError.emptyAudio
             }
 
             // Flush the exact 16 ms delay tail so total output length == total input length (0 ms timestamp drift).
-            let tail = try await stream.flush()
-            try writeEnhancedSamples(tail)
+            try writeEnhancedSamples(await stream.flush())
             guard totalSamplesOut > 0 else {
                 throw DenoiseError.noEnhancedOutput
             }
@@ -525,93 +301,45 @@ actor AudioDenoiseService {
                 // LocalVQE guarantees 1:1 alignment; a mismatch would shift every downstream timestamp.
                 log.warning("LocalVQE sample count mismatch (in=\(totalSamplesIn), out=\(totalSamplesOut)); timestamps may drift")
             }
-            // Explicitly close and finalize the WAV header on disk before any downstream reader opens `outputURL`.
-            outputFile = nil
+            // Finalizes the WAV header on disk before any downstream reader opens `outputURL`.
+            outputFile.close()
             processingProgressHandler?(1.0)
 
-            let inputRMS = sqrt(inputSumSq / Double(max(1, totalSamplesIn)))
-            let wetRMS = sqrt(wetSumSq / Double(max(1, totalSamplesOut)))
-            var outputRMS = sqrt(outputSumSq / Double(max(1, totalSamplesOut)))
+            let inputRMS = sqrt(inputSumSq / Double(totalSamplesIn))
+            let wetRMS = sqrt(wetSumSq / Double(totalSamplesOut))
+            var outputRMS = sqrt(levels.sumSquares / Double(totalSamplesOut))
             let inputRMSdB = Self.rmsToDecibels(inputRMS)
             let durationSeconds = Double(totalSamplesIn) / Self.targetSampleRate
 
             // Safety guard: if LocalVQE collapsed non-silent audio by >34 dB (e.g. non-speech tone, severe
             // overload, or quiet distant speech the neural mask suppressed along with noise), preserve the
             // original audio. Applies down to quiet speech (~-50 dBFS), not just loud input.
-            var usedFallback = false
             if inputRMS > 1e-4 && (wetRMS < 1e-6 || (inputRMS > 0.003 && wetRMS < inputRMS * 0.02)) {
-                let outputRMSdB = Self.rmsToDecibels(wetRMS)
-                let elapsed = Date().timeIntervalSince(startWall)
-                usedFallback = true
-                log.warning("LocalVQE output fell below safety floor (in=\(String(format: "%.1f", inputRMSdB)) dBFS, wet=\(String(format: "%.1f", outputRMSdB)) dBFS); keeping original audio for transcription")
+                log.warning("LocalVQE output fell below safety floor (in=\(String(format: "%.1f", inputRMSdB)) dBFS, wet=\(String(format: "%.1f", Self.rmsToDecibels(wetRMS))) dBFS); keeping original audio for transcription")
                 try? fm.removeItem(at: outputURL)
                 // Transcribe the archived original directly (read-only); no extra full-size copy that could
                 // exhaust the temporary-space budget checked above. The caller only deletes `tempDir`.
-                return DenoiseResult(
-                    audioURL: sourceURL,
-                    tempDirectoryURL: tempDir,
-                    quality: quality,
-                    durationSeconds: durationSeconds,
-                    processingSeconds: elapsed,
-                    inputRMSdB: inputRMSdB,
-                    outputRMSdB: outputRMSdB,
-                    usedFallbackOriginalPCM: true
-                )
+                return DenoiseResult(audioURL: sourceURL, tempDirectoryURL: tempDir, usedFallbackOriginalPCM: true)
             }
 
-            // Peak-safe active-speech normalization: after removing heavy noise, cleaned speech can sit
-            // very quiet (e.g. -30 dBFS), which causes ASR mel filterbanks to lose quiet syllables.
-            // Gently bring active speech toward -18 dBFS (max +18 dB, hard peak ceiling -1.0 dBFS) in bounded chunks.
-            if currentFrameCount > 0,
-               sqrt(currentFrameSumSq / Double(currentFrameCount)) >= activeFrameFloor {
-                activeSpeechSumSq += currentFrameSumSq
-                activeSpeechSamples += Int64(currentFrameCount)
-            }
-            // No frame above the speech floor means silence or near-silence: never boost its noise floor.
-            let activeSpeechRMS = activeSpeechSamples > 0
-                ? sqrt(activeSpeechSumSq / Double(activeSpeechSamples))
-                : 0
-            let targetSpeechRMS: Double = 0.1259 // -18.0 dBFS
-            let maxPeakLinear: Double = 0.891    // -1.0 dBFS headroom
-            var appliedGainDB: Double = 0
-            if activeSpeechSamples > 0, activeSpeechRMS > 1e-5, outputPeak > 1e-4, activeSpeechRMS < 0.11 {
-                let desiredGain = targetSpeechRMS / activeSpeechRMS
-                let peakSafeGain = maxPeakLinear / Double(outputPeak)
-                let gain = min(desiredGain, peakSafeGain, 8.0) // cap at +18 dB
-                if gain > 1.15 {
-                    let normalizedURL = tempDir.appendingPathComponent("cleaned-normalized.wav")
-                    try Self.applyStreamingGain(
-                        from: outputURL,
-                        to: normalizedURL,
-                        gain: Float(gain),
-                        format: mono16kFormat,
-                        wavSettings: wavSettings
-                    )
-                    try fm.removeItem(at: outputURL)
-                    try fm.moveItem(at: normalizedURL, to: outputURL)
-                    outputRMS *= gain
-                    appliedGainDB = 20.0 * log10(gain)
-                }
+            let gain = levels.normalizingGain
+            if let gain {
+                let normalizedURL = tempDir.appendingPathComponent("cleaned-normalized.wav")
+                try Self.applyGain(Float(gain), from: outputURL, to: normalizedURL)
+                try fm.removeItem(at: outputURL)
+                try fm.moveItem(at: normalizedURL, to: outputURL)
+                outputRMS *= gain
             }
 
             let outputRMSdB = Self.rmsToDecibels(outputRMS)
             let elapsed = Date().timeIntervalSince(startWall)
             let rtf = durationSeconds > 0 ? elapsed / durationSeconds : 0
-            let gainNote = appliedGainDB > 0 ? String(format: ", gain=+%.1f dB", appliedGainDB) : ""
+            let gainNote = gain.map { String(format: ", gain=+%.1f dB", 20 * log10($0)) } ?? ""
             log.info(
                 "Denoised \(String(format: "%.1f", durationSeconds))s audio with LocalVQE \(quality.rawValue) in \(String(format: "%.2f", elapsed))s (RTF \(String(format: "%.3f", rtf)), in=\(String(format: "%.1f", inputRMSdB)) dBFS → out=\(String(format: "%.1f", outputRMSdB)) dBFS\(gainNote), samples \(totalSamplesIn)→\(totalSamplesOut))"
             )
 
-            return DenoiseResult(
-                audioURL: outputURL,
-                tempDirectoryURL: tempDir,
-                quality: quality,
-                durationSeconds: durationSeconds,
-                processingSeconds: elapsed,
-                inputRMSdB: inputRMSdB,
-                outputRMSdB: outputRMSdB,
-                usedFallbackOriginalPCM: usedFallback
-            )
+            return DenoiseResult(audioURL: outputURL, tempDirectoryURL: tempDir, usedFallbackOriginalPCM: false)
         } catch {
             try? fm.removeItem(at: tempDir)
             throw error
@@ -635,16 +363,10 @@ actor AudioDenoiseService {
             return loadedManager
         }
 
-        let config = LocalVqeConfig(
-            variant: quality.variant,
-            chunk: .batch256ms,
-            computeUnits: Self.preferredComputeUnits
-        )
-
         // Offline-first load when already cached on disk.
         if isModelInstalled(quality: quality) {
             do {
-                let manager = try LocalVqeManager(config: config, modelDirectory: repoDirectory())
+                let manager = try LocalVqeManager(config: Self.config(for: quality), modelDirectory: repoDirectory())
                 loadedManager = manager
                 loadedQuality = quality
                 return manager
@@ -663,40 +385,108 @@ actor AudioDenoiseService {
         return loadedManager
     }
 
-    private static func applyStreamingGain(
-        from sourceURL: URL,
-        to destinationURL: URL,
-        gain: Float,
-        format: AVAudioFormat,
-        wavSettings: [String: Any]
-    ) throws {
-        let reader = try AVAudioFile(forReading: sourceURL)
-        var writer: AVAudioFile? = try AVAudioFile(
-            forWriting: destinationURL,
-            settings: wavSettings,
+    // MARK: Samples
+
+    private static func clamped(_ sample: Float) -> Float {
+        sample.isFinite ? min(max(sample, -1), 1) : 0
+    }
+
+    private static func nextChunk(of reader: Audio16kReader) throws -> [Float]? {
+        do {
+            return try reader.next()?.map(clamped)
+        } catch {
+            throw DenoiseError.unreadableAudio(error.localizedDescription)
+        }
+    }
+
+    /// Level of the cleaned audio as a whole, and of its speech alone: 100 ms frames above about -50 dBFS, so long
+    /// silences never skew the gain.
+    private struct SpeechLevels {
+        private static let frameSize = 1_600
+        private static let speechFloor = 0.003
+
+        private(set) var sumSquares = 0.0
+        private var peak: Float = 0
+        private var frameSum = 0.0
+        private var frameCount = 0
+        private var speechSum = 0.0
+        private var speechCount = 0
+
+        mutating func add(_ sample: Float) {
+            peak = max(peak, abs(sample))
+            let square = Double(sample) * Double(sample)
+            sumSquares += square
+            frameSum += square
+            frameCount += 1
+            if frameCount == Self.frameSize { endFrame() }
+        }
+
+        private mutating func endFrame() {
+            if frameCount > 0, sqrt(frameSum / Double(frameCount)) >= Self.speechFloor {
+                speechSum += frameSum
+                speechCount += frameCount
+            }
+            frameSum = 0
+            frameCount = 0
+        }
+
+        /// Peak-safe gain for the audio so far, or nil when none is needed. After removing heavy noise, cleaned speech
+        /// can sit very quiet (e.g. -30 dBFS), which causes ASR mel filterbanks to lose quiet syllables: this brings
+        /// speech toward -18 dBFS (at most +18 dB, peaks at most -1 dBFS). Without any speech frame there is only
+        /// silence or its noise floor, which is never boosted.
+        var normalizingGain: Double? {
+            var levels = self
+            levels.endFrame()
+            guard levels.speechCount > 0, peak > 1e-4 else { return nil }
+            let speechRMS = sqrt(levels.speechSum / Double(levels.speechCount))
+            guard speechRMS > 1e-5, speechRMS < 0.11 else { return nil }
+            let gain = min(0.1259 / speechRMS, 0.891 / Double(peak), 8)
+            return gain > 1.15 ? gain : nil
+        }
+    }
+
+    // MARK: WAV files
+
+    /// A new 16 kHz mono 16-bit WAV, written as `Float`.
+    private static func makeWAV(at url: URL) throws -> AVAudioFile {
+        try AVAudioFile(
+            forWriting: url,
+            settings: [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: targetSampleRate,
+                AVNumberOfChannelsKey: 1,
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false,
+            ],
             commonFormat: .pcmFormatFloat32,
             interleaved: false
         )
-        let chunkFrames = AVAudioFrameCount(Self.streamChunkSamples)
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkFrames) else {
-            writer = nil
-            throw DenoiseError.unreadableAudio("Could not allocate normalization buffer.")
+    }
+
+    private static func append(_ samples: [Float], to file: AVAudioFile) throws {
+        guard !samples.isEmpty else { return }
+        let count = AVAudioFrameCount(samples.count)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: count) else {
+            throw DenoiseError.unreadableAudio("Could not allocate WAV write buffer.")
         }
-        while reader.framePosition < reader.length {
+        buffer.frameLength = count
+        buffer.floatChannelData![0].update(from: samples, count: samples.count)
+        try file.write(from: buffer)
+    }
+
+    private static func applyGain(_ gain: Float, from source: URL, to destination: URL) throws {
+        let reader = try Audio16kReader(source, chunkFrames: streamChunkSamples)
+        let output = try makeWAV(at: destination)
+        while let chunk = try reader.next() {
             try Task.checkCancellation()
-            buffer.frameLength = 0
-            try reader.read(into: buffer, frameCount: chunkFrames)
-            let count = Int(buffer.frameLength)
-            if count == 0 { break }
-            if let data = buffer.floatChannelData?[0] {
-                for i in 0..<count {
-                    let scaled = data[i] * gain
-                    data[i] = scaled.isFinite ? min(max(scaled, -0.98), 0.98) : 0.0
-                }
-            }
-            try writer?.write(from: buffer)
+            try append(chunk.map { sample in
+                let scaled = sample * gain
+                return scaled.isFinite ? min(max(scaled, -0.98), 0.98) : 0
+            }, to: output)
         }
-        writer = nil
+        output.close()
     }
 
     private static func rmsToDecibels(_ rms: Double) -> Double {

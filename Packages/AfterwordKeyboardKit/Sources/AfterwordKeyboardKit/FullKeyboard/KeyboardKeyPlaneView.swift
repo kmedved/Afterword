@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// Draws the keys and turns touches into `FullKeyboardEngine` calls. The Afterword and globe
 /// keys are real controls laid over their slots by `FullKeyboardView`; this view only
@@ -16,10 +15,6 @@ final class KeyboardKeyPlaneView: UIView {
     }
     var returnStyle = ReturnKeyStyle(.default) { didSet { if returnStyle != oldValue { setNeedsDisplay() } } }
     var returnIsEnabled = true { didSet { if returnIsEnabled != oldValue { setNeedsDisplay() } } }
-    /// Drawn faintly on the space bar: the keyboard's language while it switches between two
-    /// or more ("Français"), else the dictation language's name ("English", "Norsk"), with
-    /// the language dictations paste in while they're translated ("Español → English").
-    var spaceLabel: String? { didSet { if spaceLabel != oldValue { setNeedsDisplay() } } }
     /// A key just let go whose pop-up is still up: drawn held a moment longer, with it.
     var lingeringKind: KeyKind? { didSet { if lingeringKind != oldValue { invalidateChanges() } } }
     /// Called on every key going down, for clicks and haptics.
@@ -59,7 +54,12 @@ final class KeyboardKeyPlaneView: UIView {
     private var lastDrawnShift = ShiftStateMachine()
     private var lastDrawnPressed: Set<KeyKind> = []
     private var lastDrawnHideGlyphs = false
-    /// Settings › Keyboard › Swipe typing, while it's on for the layout's language; its trail draws
+    /// The space bar, and a tint over each held key: layers, so pressing a letter draws nothing.
+    /// UIKit redraws a whole view whatever rect is invalidated (iOS 27.2), and all 34 keys took
+    /// over half of a keystroke's main-thread time.
+    private let spaceBar = CALayer()
+    private var heldTints: [CALayer] = []
+    /// Settings › Keyboard › Swipe typing, while it's on; its trail draws
     /// above the keys.
     var swipe: SwipeTyping? {
         didSet {
@@ -82,7 +82,61 @@ final class KeyboardKeyPlaneView: UIView {
         isMultipleTouchEnabled = true
         contentMode = .redraw
         isAccessibilityElement = false
+        spaceBar.cornerCurve = .continuous
+        layer.addSublayer(spaceBar)
     }
+
+    /// Whether a held key only darkens or lightens, which a tint over it does. Shift, delete and
+    /// return change their symbol or colour, and a number pad's delete has no keycap: those draw.
+    private func isTinted(_ kind: KeyKind) -> Bool {
+        guard !engine.layout.isNumberPad else { return false }
+        return switch kind {
+        case .character, .layerSwitch, .globe, .emoji, .space: true
+        case .shift, .delete, .returnKey, .dictate: false
+        }
+    }
+
+    /// Shows `pressed` on the space bar and over the other tinted keys, without drawing.
+    private func showHeld(_ pressed: Set<KeyKind>) {
+        let layout = engine.layout
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let space = layout.keys.filter { $0.kind == .space }
+        // The split keyboard has two space bars: the second is a tint-free copy of the first.
+        spaceBar.isHidden = space.isEmpty
+        spaceBar.sublayers?.forEach { $0.isHidden = space.count < 2 }
+        let fill = (pressed.contains(.space) && !hidesGlyphs ? palette.spaceHeldFill : palette.keyFill).cgColor
+        for (index, key) in space.enumerated() {
+            if index == 1, spaceBar.sublayers == nil {
+                let twin = CALayer()
+                twin.cornerCurve = .continuous
+                spaceBar.addSublayer(twin)
+            }
+            guard let bar = index == 0 ? spaceBar : spaceBar.sublayers?.first else { break }
+            let frame = pixelAligned(key.frame)
+            bar.frame = index == 0 ? frame : frame.offsetBy(dx: -spaceBar.frame.minX, dy: -spaceBar.frame.minY)
+            bar.cornerRadius = layout.metrics.cornerRadius
+            bar.backgroundColor = fill
+        }
+        let held = layout.keys.filter { $0.kind != .space && isTinted($0.kind) && pressed.contains($0.kind) }
+        for (index, key) in held.enumerated() {
+            if index == heldTints.count {
+                let tint = CALayer()
+                tint.cornerCurve = .continuous
+                layer.insertSublayer(tint, above: spaceBar)
+                heldTints.append(tint)
+            }
+            let isFunction = key.kind == .globe || key.kind == .emoji
+            heldTints[index].backgroundColor = (isFunction ? palette.functionHeldTint : palette.keyHeldTint).cgColor
+            heldTints[index].cornerRadius = layout.metrics.cornerRadius
+            heldTints[index].frame = pixelAligned(key.frame)
+        }
+        for (index, tint) in heldTints.enumerated() { tint.isHidden = index >= held.count }
+    }
+
+    /// Like Apple's spacebar trackpad, key glyphs hide while the cursor slides.
+    private var hidesGlyphs: Bool { engine.isTrackpadActive }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
@@ -91,7 +145,6 @@ final class KeyboardKeyPlaneView: UIView {
     /// this view lies over the strip, so it gets those touches before the suggestions.
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
         engine.layout.touchAreaFrame.contains(point) || engine.takesStripTouch(at: point)
-            || (engine.startsTwoThumbSelection && engine.layout.stripFrame.contains(point))
     }
 
     // MARK: - Drawing
@@ -99,8 +152,7 @@ final class KeyboardKeyPlaneView: UIView {
     override func draw(_ rect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext() else { return }
         let layout = engine.layout
-        // An iPad's keys are as large turned as upright, so they keep the portrait labels.
-        let isLandscape = layout.orientation == .landscape && layout.metrics.pad == nil
+        let isLandscape = layout.orientation == .landscape
         let labelScale = layout.keyLabelScale
         let radius = layout.metrics.cornerRadius
         var pressed = engine.pressedKinds
@@ -108,15 +160,18 @@ final class KeyboardKeyPlaneView: UIView {
         pressed.formUnion(lingeringFunctionKinds)
         // Like Apple's spacebar trackpad, key glyphs fade out while sliding the cursor, and the
         // keycaps fade most of the way to blank (`trackpadKeycapAlpha`).
-        let hideGlyphs = engine.isTrackpadActive || (engine.isSelectionActive && !engine.selectionActionsShown)
+        let hideGlyphs = hidesGlyphs
         lastDrawnLayoutRevision = engine.layoutRevision
         lastDrawnLayer = layout.layer
-        lastDrawnUppercase = engine.keycapsUppercase
+        lastDrawnUppercase = engine.isUppercase
         lastDrawnShift = engine.shift
         lastDrawnPressed = pressed
         lastDrawnHideGlyphs = hideGlyphs
         let glyphAlpha = currentGlyphAlpha()
         let keycapAlpha = 1 - (1 - Self.trackpadKeycapAlpha) * (1 - glyphAlpha)
+        spaceBar.opacity = Float(keycapAlpha)
+        showHeld(pressed)
+        pressed = pressed.filter { !isTinted($0) }
         let showGlyphs = { () -> Bool in
             context.setAlpha(glyphAlpha)
             return glyphAlpha > 0
@@ -127,48 +182,22 @@ final class KeyboardKeyPlaneView: UIView {
             context.setAlpha(keycapAlpha)
             // Keycaps on whole device pixels, as Apple draws them: crisp edges, not half-covered ones.
             let frame = pixelAligned(key.frame)
-            // Row 4's labels sit where they would on Apple's taller row 4 (`bottomRowTrim`).
-            let labelFrame = key.row == 3
-                ? CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: frame.height + layout.metrics.bottomRowTrim)
-                : frame
             if layout.isNumberPad, key.kind != .dictate, key.kind != .globe {
                 drawNumberPadKey(key, in: frame, pressed: pressed.contains(key.kind), landscape: layout.orientation == .landscape, context: context, radius: radius, showGlyphs: showGlyphs)
                 continue
             }
+            // A held letter, 123, globe or emoji key is this keycap under its tint (`showHeld`).
+            let lit = pressed.contains(key.kind)
+            func drawKeycap() { context.fillKeycap(frame, fill: lit ? palette.functionHeldFill : palette.keyFill, radius: radius) }
             switch key.kind {
-            case .dictate:
+            case .dictate, .space:
                 continue
             case .character:
-                // The pressed key stays in place, grey, under iOS 27's floating pop-up.
-                let fill = pressed.contains(key.kind) ? palette.keyHeldFill : palette.keyFill
-                context.fillKeycap(frame, fill: fill, shadow: palette.keyShadow, radius: radius)
+                drawKeycap()
                 guard showGlyphs() else { continue }
-                if let upper = key.shifted, let lower = key.character, layout.metrics.pad?.isDocked == true {
-                    // The docked iPad's two-symbol keys: the shifted one over the one typed, as Apple's.
-                    let font = UIFont.systemFont(ofSize: 18, weight: .regular)
-                    let half = labelFrame.height / 2
-                    drawText(upper, in: CGRect(x: labelFrame.minX, y: labelFrame.minY + 0.2 * half, width: labelFrame.width, height: half), font: font, color: palette.keyText)
-                    drawText(lower, in: CGRect(x: labelFrame.minX, y: labelFrame.midY - 0.2 * half, width: labelFrame.width, height: half), font: font, color: palette.keyText)
-                    continue
-                }
-                if let flick = key.flick, layout.flicksHere {
-                    drawFlickKey(key, flick: flick, in: labelFrame, isLandscape: isLandscape, labelScale: labelScale)
-                    continue
-                }
-                drawCharacterLabel(key, in: labelFrame, isLandscape: isLandscape, labelScale: labelScale)
-            case .space:
-                // Apple's space bar unshades as it becomes the trackpad.
-                let fill = pressed.contains(.space) && !hideGlyphs ? palette.spaceHeldFill : palette.keyFill
-                context.fillKeycap(frame, fill: fill, shadow: palette.keyShadow, radius: radius)
-                guard showGlyphs(), let spaceLabel else { continue }
-                drawText(
-                    spaceLabel,
-                    in: labelFrame,
-                    font: .systemFont(ofSize: isLandscape ? 13 : 14.5, weight: .regular),
-                    color: palette.keyTextMuted
-                )
+                drawCharacterLabel(key, in: frame, isLandscape: isLandscape, labelScale: labelScale)
             case .returnKey:
-                let isPressed = pressed.contains(.returnKey) && returnIsEnabled
+                let isPressed = lit && returnIsEnabled
                 let isAction = returnStyle.isAction && !hideGlyphs
                 let activeAction = isAction && returnIsEnabled
                 let fill: UIColor = if activeAction {
@@ -185,11 +214,11 @@ final class KeyboardKeyPlaneView: UIView {
                 } else {
                     palette.keyText
                 }
-                context.fillKeycap(frame, fill: fill, shadow: palette.keyShadow, radius: radius)
+                context.fillKeycap(frame, fill: fill, radius: radius)
                 guard showGlyphs() else { continue }
                 drawSymbol(
                     returnStyle.symbol,
-                    in: labelFrame,
+                    in: frame,
                     color: ink,
                     pointSize: isLandscape ? 18 : 19,
                     weight: activeAction ? .medium : .regular,
@@ -197,23 +226,20 @@ final class KeyboardKeyPlaneView: UIView {
                 )
             case .shift:
                 let shift = engine.shift
-                let isPressed = pressed.contains(.shift)
-                context.fillKeycap(frame, fill: isPressed ? palette.functionHeldFill : palette.keyFill, shadow: palette.keyShadow, radius: radius)
+                drawKeycap()
                 guard showGlyphs() else { continue }
                 let symbol = switch shift.state {
                 case .off: shift.isHeld ? "shift.fill" : "shift"
                 case .on: "shift.fill"
                 case .locked: "capslock.fill"
                 }
-                drawSymbol(symbol, in: labelFrame, color: palette.keyText, pointSize: isLandscape ? 18 : 19, yOffset: isLandscape ? -0.16 : 0.67)
+                drawSymbol(symbol, in: frame, color: palette.keyText, pointSize: isLandscape ? 18 : 19, yOffset: isLandscape ? -0.16 : 0.67)
             case .delete:
-                let lit = pressed.contains(.delete)
-                context.fillKeycap(frame, fill: lit ? palette.functionHeldFill : palette.keyFill, shadow: palette.keyShadow, radius: radius)
+                drawKeycap()
                 guard showGlyphs() else { continue }
-                drawSymbol(lit ? "delete.left.fill" : "delete.left", in: labelFrame, color: palette.keyText, pointSize: isLandscape ? 18.5 : 19, yOffset: isLandscape ? -0.16 : 0.33)
+                drawSymbol(lit ? "delete.left.fill" : "delete.left", in: frame, color: palette.keyText, pointSize: isLandscape ? 18.5 : 19, yOffset: isLandscape ? -0.16 : 0.33)
             case .layerSwitch:
-                let lit = pressed.contains(key.kind)
-                context.fillKeycap(frame, fill: lit ? palette.keyHeldFill : palette.keyFill, shadow: palette.keyShadow, radius: radius)
+                drawKeycap()
                 guard showGlyphs() else { continue }
                 var style = isLandscape
                     ? (key.label == "123" && key.row == 3 ? LabelStyle(size: 15.5, weight: UIFont.Weight(rawValue: -0.05), yOffset: 0)
@@ -224,23 +250,15 @@ final class KeyboardKeyPlaneView: UIView {
                     : key.label == "#+=" ? LabelStyle.symbolsPageKey
                     : LabelStyle(size: 15.5, yOffset: 0)
                 style = style.scaled(by: labelScale)
-                drawText(key.label, in: labelFrame, font: style.font, color: palette.keyText, yOffset: style.yOffset)
+                drawText(key.label, in: frame, font: style.font, color: palette.keyText, yOffset: style.yOffset)
             case .globe:
-                let lit = pressed.contains(.globe)
-                context.fillKeycap(frame, fill: lit ? palette.functionHeldFill : palette.keyFill, shadow: palette.keyShadow, radius: radius)
+                drawKeycap()
                 guard showGlyphs() else { continue }
-                drawSymbol("globe", in: labelFrame, color: palette.keyText, pointSize: isLandscape ? 16 : 19, yOffset: isLandscape ? 0 : -1)
+                drawSymbol("globe", in: frame, color: palette.keyText, pointSize: isLandscape ? 16 : 19, yOffset: isLandscape ? 0 : -1)
             case .emoji:
-                let lit = pressed.contains(.emoji)
-                let fill = lit ? palette.functionHeldFill : palette.keyFill
-                context.fillKeycap(frame, fill: fill, shadow: palette.keyShadow, radius: radius)
+                drawKeycap()
                 guard showGlyphs() else { continue }
-                drawEmojiFace(in: labelFrame, diameter: isLandscape ? 18 : 19, context: context, keyFill: fill)
-            case .dismiss:
-                let lit = pressed.contains(.dismiss)
-                context.fillKeycap(frame, fill: lit ? palette.functionHeldFill : palette.keyFill, shadow: palette.keyShadow, radius: radius)
-                guard showGlyphs() else { continue }
-                drawSymbol("keyboard.chevron.compact.down", in: labelFrame, color: palette.keyText, pointSize: 19, yOffset: 0)
+                drawEmojiFace(in: frame, diameter: isLandscape ? 18 : 19, context: context, keyFill: palette.keyFill)
             }
         }
     }
@@ -260,12 +278,11 @@ final class KeyboardKeyPlaneView: UIView {
         showGlyphs: () -> Bool
     ) {
         let digit = key.character.map { KeyboardNumberPad.letters(for: $0) != nil || $0.first?.isNumber == true } ?? false
-        // The digits are keys and take a theme; delete and the separator stand on iOS's glass,
-        // so they keep the system's grey and ink even pressed.
+        // The digits are keys; delete and the separator stand on iOS's glass.
         if digit {
-            context.fillKeycap(frame, fill: pressed ? palette.keyHeldFill : palette.keyFill, shadow: palette.keyShadow, radius: radius)
+            context.fillKeycap(frame, fill: pressed ? palette.keyHeldFill : palette.keyFill, radius: radius)
         } else if pressed {
-            context.fillKeycap(frame, fill: palette.systemHeldFill, shadow: .clear, radius: radius)
+            context.fillKeycap(frame, fill: palette.keyHeldFill, radius: radius)
         }
         let ink = digit ? palette.keyText : palette.textBase
         guard showGlyphs() else { return }
@@ -313,12 +330,12 @@ final class KeyboardKeyPlaneView: UIView {
         return CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
     }
 
-    /// A character key's label, as the key draws it without a flick: the letter's own style, or
+    /// A character key's label, as the key draws it: the letter's own style, or
     /// the symbol's.
-    private func drawCharacterLabel(_ key: KeyboardKey, in frame: CGRect, isLandscape: Bool, labelScale: CGFloat, color: UIColor? = nil) {
+    private func drawCharacterLabel(_ key: KeyboardKey, in frame: CGRect, isLandscape: Bool, labelScale: CGFloat) {
         let layout = engine.layout
-        var label = Self.keycapLabel(engine.keycapLabel(for: key))
-        let isUpperLetter = layout.layer == .letters && engine.keycapsUppercase && label.first?.isUppercase == true
+        var label = Self.keycapLabel(engine.displayLabel(for: key))
+        let isUpperLetter = layout.layer == .letters && engine.isUppercase && label.first?.isUppercase == true
         var style = isLandscape
             ? (isUpperLetter ? Self.landscapeCapital
                 : label.first?.isLetter == true ? Self.landscapeLowercase
@@ -329,48 +346,10 @@ final class KeyboardKeyPlaneView: UIView {
         style = style.scaled(by: labelScale)
         if let shown = style.shows { label = shown }
         if !isLandscape, layout.layer == .letters, label.first?.isLetter == true {
-            drawLetter(label, in: frame, style: style, capital: isUpperLetter, color: color)
+            drawLetter(label, in: frame, style: style, capital: isUpperLetter)
         } else {
-            drawText(label, in: frame, font: style.font, color: color ?? palette.keyText, yOffset: style.yOffset)
+            drawText(label, in: frame, font: style.font, color: palette.keyText, yOffset: style.yOffset)
         }
-    }
-
-    /// A key with a flick (`KeyboardFlicks`). On a docked iPad, as Apple's draws it (iPad mini,
-    /// iPadOS 27.2): the flick character about 12.5 pt high, grey, centred 14.5 pt below a 55.5 pt
-    /// keycap's top, and the label 11 pt below the middle. Pulled, the character slides to the
-    /// middle at the label's size, darkening as the label fades (both by half way); with Reduce Motion it
-    /// takes the label's place at once, half way.
-    ///
-    /// On an iPhone (Settings › Labs › Numbers on row 1) there is no room for a label above the
-    /// middle: the letter keeps its own size and place, the digit sits small above it, and a pull
-    /// brings the digit down over the letter, which fades, to Apple's flick sizes for a 43 pt key.
-    private func drawFlickKey(_ key: KeyboardKey, flick: String, in frame: CGRect, isLandscape: Bool, labelScale: CGFloat) {
-        let pulled = engine.touches.values.first { $0.key.kind == key.kind && $0.flick != nil }?.flick ?? 0
-        let p = UIAccessibility.isReduceMotionEnabled ? (pulled >= KeyboardFlicks.commitProgress ? 1 : 0) : pulled
-        let size: CGFloat
-        let centre: CGFloat
-        if engine.layout.metrics.pad?.isDocked == true {
-            let scale = frame.height / 55.5
-            if p < 1 {
-                let labelText = Self.keycapLabel(engine.keycapLabel(for: key))
-                let labelFont = UIFont.systemFont(ofSize: 21 * scale, weight: .regular)
-                let labelFrame = frame.offsetBy(dx: 0, dy: (11 + 8 * p) * scale)
-                drawText(labelText, in: labelFrame, font: labelFont, color: palette.keyText.withAlphaComponent(max(0, 1 - 2 * p)))
-            }
-            size = (13 + 8 * p) * scale
-            centre = frame.minY + (14.5 + (frame.height / scale / 2 - 14.5) * p) * scale
-        } else {
-            // The phone: the letter keeps its own label, the digit sits 10.5 pt below the key's
-            // top at 10.5 pt, and a pull brings it to the middle at 20 pt as the letter fades.
-            if p < 1 {
-                drawCharacterLabel(key, in: frame, isLandscape: isLandscape, labelScale: labelScale, color: palette.keyText.withAlphaComponent(max(0, 1 - 2 * p)))
-            }
-            size = 10.5 + 9.5 * p
-            centre = frame.minY + 10.5 + (frame.midY - frame.minY - 10.5) * p
-        }
-        let flickFrame = CGRect(x: frame.minX, y: centre - frame.height / 2, width: frame.width, height: frame.height)
-        let color = palette.keyText.withAlphaComponent(0.45 + 0.55 * min(1, 2 * p))
-        drawText(flick, in: flickFrame, font: UIFont.systemFont(ofSize: size, weight: .regular), color: color)
     }
 
     private func drawText(_ text: String, in frame: CGRect, font: UIFont, color: UIColor, yOffset: CGFloat = 0) {
@@ -389,8 +368,8 @@ final class KeyboardKeyPlaneView: UIView {
     /// Pro, 17e, Air, Pro Max), capitals within 0.13 either way, and 0.55 and 0.23 on the 2x SE.
     /// Each key's letter also strays up to about 0.6 pt from that, in a pattern that differs from
     /// one iPhone to the next, so it isn't modelled.
-    private func drawLetter(_ text: String, in frame: CGRect, style: LabelStyle, capital: Bool, color: UIColor? = nil) {
-        let attributes: [NSAttributedString.Key: Any] = [.font: style.font, .foregroundColor: color ?? palette.keyText]
+    private func drawLetter(_ text: String, in frame: CGRect, style: LabelStyle, capital: Bool) {
+        let attributes: [NSAttributedString.Key: Any] = [.font: style.font, .foregroundColor: palette.keyText]
         let size = (text as NSString).size(withAttributes: attributes)
         let nudge: CGFloat = traitCollection.displayScale >= 3 ? (capital ? 0 : 0.17) : (capital ? 0.23 : 0.55)
         (text as NSString).draw(
@@ -398,7 +377,6 @@ final class KeyboardKeyPlaneView: UIView {
             withAttributes: attributes
         )
     }
-
 
     /// Apple's emoji key shows a grinning face that no public SF Symbol has (iOS 27.2: an open
     /// mouth with a band of teeth; Afterword drew face.smiling, a closed smile, at 16 pt turned).
@@ -455,7 +433,7 @@ final class KeyboardKeyPlaneView: UIView {
         context.translateBy(x: frame.midX, y: frame.midY - 0.67)
         let k = diameter / 19
         context.scaleBy(x: k, y: k)
-        if palette.keysAreDark {
+        if palette.isDark {
             context.addPath(paths.darkFace)
             context.setFillColor(ink)
             context.fillPath(using: .evenOdd)
@@ -472,7 +450,7 @@ final class KeyboardKeyPlaneView: UIView {
         context.clip()
         context.addPath(paths.innerMouthClip)
         context.clip(using: .evenOdd)
-        context.setFillColor(palette.keysAreDark ? ink : keyFill.cgColor)
+        context.setFillColor(palette.isDark ? ink : keyFill.cgColor)
         context.addPath(paths.teethBand)
         context.fillPath()
         context.restoreGState()
@@ -694,18 +672,8 @@ final class KeyboardKeyPlaneView: UIView {
     // and after a move, so the line names the key the finger slid onto.
 
     func began(id: Int, sample: KeyTouchSample) {
-        // A second finger on the trackpad: Two-thumb selection takes it, or it's ignored as
-        // before (no click, no key). While its actions show, a touch only dismisses them.
-        if engine.selectionActionsShown {
-            engine.touchBegan(id: id, at: sample.point)
-            return
-        }
-        if engine.isSelectionActive { return }
-        if engine.isTrackpadActive {
-            guard engine.startsTwoThumbSelection else { return }
-            engine.touchBegan(id: id, at: sample.point)
-            return
-        }
+        // A second finger on the trackpad is ignored: no click, no key.
+        if engine.isTrackpadActive { return }
         // A swipe still under way types its word before this key's letter.
         swipe?.touchWillBegin()
         // The key's tick and click go first, on touch-down as Apple's do: the press's own work
@@ -755,8 +723,6 @@ final class KeyboardKeyPlaneView: UIView {
         let previousKey = engine.touches[id]?.key.kind
         engine.touchMoved(id: id, to: sample.point, time: sample.timestamp)
         let current = engine.touches[id]?.key
-        // A pulled key flicks: its hold opens no accents.
-        if engine.touches[id]?.flick != nil { cancelAccentTimer(for: id) }
         if current?.kind != previousKey {
             cancelAccentTimer(for: id)
             if case .character = current?.kind {
@@ -798,37 +764,35 @@ final class KeyboardKeyPlaneView: UIView {
         case .delete:
             let repeated = CACurrentMediaTime() - deleteStartedAt >= FullKeyboardEngine.repeatDelay
             return repeated || deleteSwipe?.touchID == id && deleteSwipe?.isActive == true ? nil : .delete
-        case .space, .returnKey, .globe, .emoji, .dismiss:
+        case .space, .returnKey, .globe, .emoji:
             return touch.key.kind
         default:
             return nil
         }
     }
 
-    /// Invalidates only the keys whose visual state changed when layout, layer, casing, shift
-    /// and trackpad state are unchanged, avoiding 35-key full-plane CoreGraphics redraws on taps.
+    /// Shows a press or release on its key alone (`showHeld`) while the layout, page, case, shift
+    /// and trackpad are unchanged; otherwise draws the keys again.
     func invalidateChanges() {
         let layout = engine.layout
-        let hideGlyphs = engine.isTrackpadActive || (engine.isSelectionActive && !engine.selectionActionsShown)
-        let hasActiveFlick = engine.touches.values.contains { $0.flick != nil }
+        let hideGlyphs = hidesGlyphs
         guard lastDrawnLayoutRevision == engine.layoutRevision,
               lastDrawnLayer == layout.layer,
-              lastDrawnUppercase == engine.keycapsUppercase,
+              lastDrawnUppercase == engine.isUppercase,
               lastDrawnShift == engine.shift,
               lastDrawnHideGlyphs == hideGlyphs,
-              glyphFade == nil,
-              !hasActiveFlick else {
+              glyphFade == nil else {
             setNeedsDisplay()
             return
         }
         var pressed = engine.pressedKinds
         if let lingeringKind { pressed.insert(lingeringKind) }
         pressed.formUnion(lingeringFunctionKinds)
-        let diff = pressed.symmetricDifference(lastDrawnPressed)
-        guard !diff.isEmpty else { return }
-        for key in layout.keys where diff.contains(key.kind) {
-            setNeedsDisplay(key.frame.insetBy(dx: -3, dy: -3))
-        }
+        let changed = pressed.symmetricDifference(lastDrawnPressed)
+        guard !changed.isEmpty else { return }
+        guard changed.allSatisfy(isTinted) else { return setNeedsDisplay() }
+        lastDrawnPressed = pressed
+        showHeld(pressed)
     }
 
     override func didMoveToWindow() {
@@ -864,7 +828,7 @@ final class KeyboardKeyPlaneView: UIView {
 
     /// The labels' opacity for this frame, easing toward hidden while the trackpad is on.
     private func currentGlyphAlpha() -> CGFloat {
-        let target: CGFloat = engine.isTrackpadActive || (engine.isSelectionActive && !engine.selectionActionsShown) ? 0 : 1
+        let target: CGFloat = engine.isTrackpadActive ? 0 : 1
         if glyphFade?.to != target, glyphFade != nil || glyphAlpha != target {
             if window == nil || UIAccessibility.isReduceMotionEnabled {
                 endGlyphFade(at: target)
@@ -911,10 +875,7 @@ final class KeyboardKeyPlaneView: UIView {
         engine.touchCancelled(id: id)
     }
 
-
     func cancelAllTouches() {
-        if !touchIDs.isEmpty {
-        }
         touchIDs.removeAll()
         for work in accentHoldWork.values { work.cancel() }
         accentHoldWork.removeAll()
@@ -1005,6 +966,8 @@ final class KeyCalloutView: UIView {
     var palette = FullKeyboardPalette(isDark: false)
     private var balloon: KeyBalloon?
     private var label = ""
+    /// Where the balloon's coordinates start in the superview (the keys, below any lift).
+    var origin = CGPoint.zero { didSet { if origin != oldValue { place() } } }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1023,7 +986,21 @@ final class KeyCalloutView: UIView {
         self.balloon = balloon
         self.label = label
         labelStyle = style
+        isHidden = balloon == nil
+        guard balloon != nil else { return }
+        place()
         setNeedsDisplay()
+    }
+
+    /// The bubble's own room: the view is no larger, so its bitmap isn't the whole keyboard's.
+    /// Its size only grows, since resizing it lays out the whole keyboard.
+    private func place() {
+        guard let bubble = balloon?.bubble else { return }
+        let room: CGFloat = 14
+        let size = CGSize(width: max(bounds.width, ceil(bubble.width) + 2 * room + 1), height: max(bounds.height, KeyBalloon.bubbleHeight + 2 * room + 1))
+        if bounds.size != size { bounds.size = size }
+        let at = CGPoint(x: floor(origin.x + bubble.minX) - room, y: floor(origin.y + bubble.minY) - room)
+        center = CGPoint(x: at.x + size.width / 2, y: at.y + size.height / 2)
     }
 
     /// How long the pop-up stays after the finger lifts, as Apple's does.
@@ -1049,6 +1026,7 @@ final class KeyCalloutView: UIView {
 
     override func draw(_ rect: CGRect) {
         guard let balloon, let context = UIGraphicsGetCurrentContext() else { return }
+        context.translateBy(x: origin.x - frame.minX, y: origin.y - frame.minY)
         let path = Self.path(for: balloon)
         context.saveGState()
         context.setShadow(offset: CGSize(width: 0, height: 1), blur: 6, color: palette.bubbleShadow.cgColor)
@@ -1056,9 +1034,7 @@ final class KeyCalloutView: UIView {
         context.setFillColor(palette.bubbleFill.cgColor)
         context.fillPath()
         context.restoreGState()
-        // The system cutout's lightening gradient only makes sense on the system look;
-        // a theme paints its own flat bubble.
-        if palette.theme == .automatic, palette.isDark {
+        if palette.isDark {
             // Apple's dark bubble lightens toward its bottom (63 to 85 grey).
             context.saveGState()
             context.addPath(path)

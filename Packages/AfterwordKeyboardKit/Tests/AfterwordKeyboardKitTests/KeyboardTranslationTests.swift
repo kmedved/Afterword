@@ -4,16 +4,11 @@ import Foundation
 import Testing
 import UIKit
 
-/// A field with a selection and, like some hosts, a limited window of text before the cursor.
+/// A field that names itself and can behave as awkward hosts do.
 @MainActor
-private final class Field: KeyboardTextTarget {
-    var text: String
-    var cursor: Int
-    var selection: Range<Int>?
+private final class Field: TestField {
     /// Characters before the cursor the "host" shows (nil: all of them).
     var visibleBefore: Int?
-    var contentType: UITextContentType?
-    var document: UUID? = UUID()
     /// Shows only the cursor's paragraph before it, as some hosts do.
     var paragraphOnly = false
     /// Takes deletions but refuses anything that isn't ASCII.
@@ -24,61 +19,25 @@ private final class Field: KeyboardTextTarget {
     private(set) var insertions: [String] = []
 
     init(_ text: String, cursor: Int? = nil, selection: Range<Int>? = nil) {
-        self.text = text
-        self.cursor = cursor ?? text.count
-        self.selection = selection
+        super.init(text, cursor: cursor, selection: selection)
+        documentIdentifier = UUID()
     }
 
-    private func index(_ offset: Int) -> String.Index { text.index(text.startIndex, offsetBy: offset) }
-
-    var documentContextBeforeInput: String? {
-        let start = selection?.lowerBound ?? cursor
-        var before = String(text[..<index(start)])
-        if paragraphOnly, let newline = before.lastIndex(of: "\n") { before = String(before[before.index(after: newline)...]) }
-        guard let visibleBefore else { return before }
-        return String(before.suffix(visibleBefore))
+    override var documentContextBeforeInput: String? {
+        var before = Substring(super.documentContextBeforeInput ?? "")
+        if paragraphOnly, let newline = before.lastIndex(of: "\n") { before = before[before.index(after: newline)...] }
+        return String(before.suffix(visibleBefore ?? .max))
     }
-    var documentContextAfterInput: String? { String(text[index(selection?.upperBound ?? cursor)...]) }
-    var hasText: Bool { !text.isEmpty }
-    var autocapitalizationType: UITextAutocapitalizationType? { .sentences }
-    var keyboardType: UIKeyboardType? { .default }
-    var returnKeyType: UIReturnKeyType? { .default }
-    var keyboardAppearance: UIKeyboardAppearance? { .default }
-    var smartQuotesType: UITextSmartQuotesType? { .default }
-    var smartDashesType: UITextSmartDashesType? { .default }
-    var textContentType: UITextContentType? { contentType }
-    var selectedText: String? { selection.map { String(text[index($0.lowerBound)..<index($0.upperBound)]) } }
-    var documentIdentifier: UUID? { document }
 
-    func insertText(_ inserted: String) {
+    override func insertText(_ inserted: String) {
         insertions.append(inserted)
         if rejectsNonASCII, !inserted.allSatisfy(\.isASCII) { return }
-        if let selection {
-            text.replaceSubrange(index(selection.lowerBound)..<index(selection.upperBound), with: inserted)
-            cursor = selection.lowerBound + inserted.count
-            self.selection = nil
-            return
-        }
-        text.insert(contentsOf: inserted, at: index(cursor))
-        cursor += inserted.count
+        super.insertText(inserted)
     }
 
-    func deleteBackward() {
-        if let selection {
-            text.removeSubrange(index(selection.lowerBound)..<index(selection.upperBound))
-            cursor = selection.lowerBound
-            self.selection = nil
-            return
-        }
-        guard cursor > 0 else { return }
-        text.remove(at: index(cursor - 1))
-        cursor -= 1
-    }
-
-    func adjustTextPosition(byCharacterOffset offset: Int) {
+    override func adjustTextPosition(byCharacterOffset offset: Int) {
         if ignoresMovesPastEnds, cursor + offset < 0 || cursor + offset > text.count { return }
-        selection = nil
-        cursor = min(max(0, cursor + offset), text.count)
+        super.adjustTextPosition(byCharacterOffset: offset)
     }
 }
 
@@ -250,7 +209,7 @@ struct TranslationEditTests {
         let field = Field("Earlier. On my way ")
         field.rejectsNonASCII = true
         let applied = KeyboardTranslationEdit.applyToDictation(
-            "在路上了", inserted: "On my way ", before: "Earlier. ", after: "", document: field.document,
+            "在路上了", inserted: "On my way ", before: "Earlier. ", after: "", document: field.documentIdentifier,
             engine: .cloud(.sonnet55), target: field
         )
         #expect(applied == nil)
@@ -267,7 +226,7 @@ struct TranslationEditTests {
         field.insertText("！")
         #expect(!KeyboardTranslationEdit.canUndo(applied, target: field))
         field.deleteBackward()
-        field.document = UUID()
+        field.documentIdentifier = UUID()
         #expect(!KeyboardTranslationEdit.undo(applied, target: field))
         #expect(field.text == "在路上了")
     }
@@ -276,14 +235,17 @@ struct TranslationEditTests {
 @MainActor
 @Suite("Keyboard translation: the 中 key")
 struct TranslateKeyTests {
-    private func keyboard(_ text: String, translator: StubTranslator, settings: KeyboardTranslationSettings = enabled) -> (FullKeyboardView, KeyboardTextBuffer) {
-        let buffer = KeyboardTextBuffer(text: text)
-        let model = KeyboardDictationModel()
-        let keyboard = FullKeyboardView(model: model, target: buffer)
+    private func keyboard(in field: some KeyboardTextTarget, translator: StubTranslator, settings: KeyboardTranslationSettings = enabled) -> FullKeyboardView {
+        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
         keyboard.translation.translator = translator
         keyboard.translation.settingsOverride = settings
         keyboard.syncTranslationSettings()
-        return (keyboard, buffer)
+        return keyboard
+    }
+
+    private func keyboard(_ text: String, translator: StubTranslator, settings: KeyboardTranslationSettings = enabled) -> (FullKeyboardView, KeyboardTextBuffer) {
+        let buffer = KeyboardTextBuffer(text: text)
+        return (keyboard(in: buffer, translator: translator, settings: settings), buffer)
     }
 
     @Test("Tap 中 translates what's typed; Undo puts the English back")
@@ -345,12 +307,9 @@ struct TranslateKeyTests {
     @Test("Literal fields never show 中, and a tap there does nothing")
     func literalFieldsBlocked() async {
         let field = Field("hunter2")
-        field.contentType = .password
+        field.textContentType = .password
         let translator = StubTranslator(chinese: "不行")
-        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
-        keyboard.translation.translator = translator
-        keyboard.translation.settingsOverride = enabled
-        keyboard.syncTranslationSettings()
+        let keyboard = keyboard(in: field, translator: translator)
         #expect(!keyboard.showsTranslateKey)
         keyboard.translateKeyTapped()
         try? await Task.sleep(for: .milliseconds(30))
@@ -388,10 +347,7 @@ struct TranslateKeyTests {
     func insertRefusesSelection() async {
         let field = Field("On my way")
         let translator = StubTranslator(chinese: "在路上了")
-        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
-        keyboard.translation.translator = translator
-        keyboard.translation.settingsOverride = enabled
-        keyboard.syncTranslationSettings()
+        let keyboard = keyboard(in: field, translator: translator)
         keyboard.translateKeyTapped()
         field.insertText("!")
         field.selection = 0..<2
@@ -407,10 +363,7 @@ struct TranslateKeyTests {
         let field = Field("Hi\nYes")
         field.paragraphOnly = true
         let translator = StubTranslator(chinese: "是的")
-        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
-        keyboard.translation.translator = translator
-        keyboard.translation.settingsOverride = enabled
-        keyboard.syncTranslationSettings()
+        let keyboard = keyboard(in: field, translator: translator)
         #expect(TranslationFieldSnapshot(field).before == "Yes")
         keyboard.translateKeyTapped()
         await waitUntil({ keyboard.routedTarget.isComposing }, timeout: .seconds(3))
@@ -424,10 +377,7 @@ struct TranslateKeyTests {
         let draft = String(repeating: "Lots of words here. ", count: 20)
         let field = Field(draft)
         field.visibleBefore = 300
-        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
-        keyboard.translation.translator = StubTranslator(chinese: "很多字")
-        keyboard.translation.settingsOverride = enabled
-        keyboard.syncTranslationSettings()
+        let keyboard = keyboard(in: field, translator: StubTranslator(chinese: "很多字"))
         keyboard.translateKeyTapped()
         await waitUntil({ keyboard.routedTarget.isComposing }, timeout: .seconds(3))
         #expect(keyboard.routedTarget.isComposing)
@@ -437,10 +387,7 @@ struct TranslateKeyTests {
     @Test("A whole draft, cursor mid-text, is replaced; the cursor comes back on Undo")
     func wholeDraftReplaced() async {
         let field = Field("Running late, save me a seat", cursor: 12)
-        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
-        keyboard.translation.translator = StubTranslator(chinese: "我晚点到，帮我占个座")
-        keyboard.translation.settingsOverride = enabled
-        keyboard.syncTranslationSettings()
+        let keyboard = keyboard(in: field, translator: StubTranslator(chinese: "我晚点到，帮我占个座"))
         keyboard.translateKeyTapped()
         await waitUntil({ field.text == "我晚点到，帮我占个座" }, timeout: .seconds(3))
         #expect(field.text == "我晚点到，帮我占个座")
@@ -453,10 +400,7 @@ struct TranslateKeyTests {
     func hiddenSentenceRestored() async {
         let field = Field("Hi there. Running late. Save me a seat")
         field.visibleBefore = 14
-        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
-        keyboard.translation.translator = StubTranslator(chinese: "帮我占个座")
-        keyboard.translation.settingsOverride = enabled
-        keyboard.syncTranslationSettings()
+        let keyboard = keyboard(in: field, translator: StubTranslator(chinese: "帮我占个座"))
         keyboard.translateKeyTapped()
         await waitUntil({ keyboard.routedTarget.isComposing }, timeout: .seconds(3))
         #expect(keyboard.routedTarget.isComposing)
@@ -468,10 +412,7 @@ struct TranslateKeyTests {
     func ignoredEdgeMoves() async {
         let field = Field("Hi", cursor: 1)
         field.ignoresMovesPastEnds = true
-        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
-        keyboard.translation.translator = StubTranslator(chinese: "嗨")
-        keyboard.translation.settingsOverride = enabled
-        keyboard.syncTranslationSettings()
+        let keyboard = keyboard(in: field, translator: StubTranslator(chinese: "嗨"))
         keyboard.translateKeyTapped()
         await waitUntil({ field.text == "嗨" }, timeout: .seconds(3))
         #expect(field.text == "嗨")
@@ -484,12 +425,9 @@ struct TranslateKeyTests {
     @Test("The keyboard going away while the translation is on its way leaves the text untouched")
     func hideDuringTranslation() async {
         let field = Field("Running late, save me a seat")
-        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
         let translator = StubTranslator(chinese: "我晚点到，帮我占个座")
         translator.delay = .milliseconds(300)
-        keyboard.translation.translator = translator
-        keyboard.translation.settingsOverride = enabled
-        keyboard.syncTranslationSettings()
+        let keyboard = keyboard(in: field, translator: translator)
         keyboard.translateKeyTapped()
         try? await Task.sleep(for: .milliseconds(50))
         keyboard.translationKeyboardWillDisappear()
@@ -501,10 +439,7 @@ struct TranslateKeyTests {
     @Test("After an Insert offer, Undo takes back only the Chinese: the English already in the field stays once")
     func undoAfterInsertOffer() async {
         let field = Field("Dinner at seven")
-        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
-        keyboard.translation.translator = StubTranslator(chinese: "七点吃晚饭")
-        keyboard.translation.settingsOverride = enabled
-        keyboard.syncTranslationSettings()
+        let keyboard = keyboard(in: field, translator: StubTranslator(chinese: "七点吃晚饭"))
         keyboard.translateKeyTapped()
         field.insertText(" ")
         await waitUntil({ keyboard.translationNotice != nil }, timeout: .seconds(3))
@@ -534,10 +469,7 @@ struct TranslateKeyTests {
     @Test("Compose from a multi-sentence selection: Insert says to place the cursor, then inserts once the selection is gone")
     func composeInsertWithSelection() async {
         let field = Field("Hi there. See you soon.", selection: 0..<23)
-        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
-        keyboard.translation.translator = StubTranslator(chinese: "你好")
-        keyboard.translation.settingsOverride = enabled
-        keyboard.syncTranslationSettings()
+        let keyboard = keyboard(in: field, translator: StubTranslator(chinese: "你好"))
         keyboard.translateKeyTapped()
         #expect(keyboard.routedTarget.isComposing)
         keyboard.engine.target.insertText("Hello")
@@ -557,16 +489,38 @@ struct TranslateKeyTests {
         #expect(field.text == "Hi there. See you soon.你好")
     }
 
+    @Test("The emoji panel and hiding the keyboard keep the compose bar's English; ✕ drops it")
+    func composeKeepsItsEnglish() throws {
+        let field = Field("")
+        let keyboard = keyboard(in: field, translator: StubTranslator(chinese: "嗨"))
+        keyboard.translateKeyTapped()
+        keyboard.engine.target.insertText("Party tonight ")
+        keyboard.openEmojiPanel()
+        keyboard.insertEmoji("🎉", entry: 0, source: "grid")
+        keyboard.beginEmojiSearch()
+        keyboard.engine.target.insertText("cake")
+        keyboard.insertEmoji("🎂", entry: 0, source: "search")
+        keyboard.closeEmojiPanel()
+        #expect(keyboard.routedTarget.compose == "Party tonight 🎉🎂")
+        #expect(keyboard.translation.composeBar?.isHidden == false)
+        #expect(field.text.isEmpty)
+
+        keyboard.translationKeyboardWillDisappear()
+        #expect(!keyboard.routedTarget.isComposing)
+        keyboard.translateKeyTapped()
+        #expect(keyboard.routedTarget.compose == "Party tonight 🎉🎂")
+        keyboard.translation.composeBar?.onClose?()
+        keyboard.translateKeyTapped()
+        #expect(keyboard.routedTarget.compose?.isEmpty == true)
+    }
+
     @Test("Moving to another field closes the compose bar")
     func composeClosesOnFieldSwitch() {
         let field = Field("")
-        let keyboard = FullKeyboardView(model: KeyboardDictationModel(), target: field)
-        keyboard.translation.translator = StubTranslator(chinese: "嗨")
-        keyboard.translation.settingsOverride = enabled
-        keyboard.syncTranslationSettings()
+        let keyboard = keyboard(in: field, translator: StubTranslator(chinese: "嗨"))
         keyboard.translateKeyTapped()
         #expect(keyboard.routedTarget.isComposing)
-        field.document = UUID()
+        field.documentIdentifier = UUID()
         keyboard.textDidChange()
         #expect(!keyboard.routedTarget.isComposing)
     }
@@ -677,6 +631,39 @@ struct TranslateHoldTests {
         #expect(buffer.text == "Private earlier text. 在路上了")
     }
 
+    @Test("A second hold while the first translation is on its way is translated after it")
+    func secondHoldWaits() async {
+        let translator = StubTranslator { $0 == "Yes." ? .translated("是的", engine: .cloud(.sonnet55), milliseconds: 5) : .translated("待会见", engine: .cloud(.sonnet55), milliseconds: 5) }
+        translator.delay = .milliseconds(100)
+        let (host, buffer, model) = host(translator: translator)
+        for words in ["Yes.", "See you soon"] {
+            host.keyboard.translateKeyHeld()
+            model.stagePhase = .recording
+            host.keyboard.syncTranslationHold()
+            host.insertDictation(words)
+            model.stagePhase = .idle
+        }
+        await waitUntil { buffer.text.hasSuffix("待会见") }
+        #expect(translator.asked == ["Yes.", "See you soon"])
+        #expect(buffer.text == "Yes. 待会见")
+    }
+
+    @Test("A dictation that types itself in leaves the emoji search and the compose bar first")
+    func dictationLeavesTheKeyboardsOwnFields() {
+        for composing in [false, true] {
+            let (host, buffer, _) = host(translator: StubTranslator(chinese: "嗨"))
+            if composing {
+                host.keyboard.translateKeyTapped()
+            } else {
+                host.keyboard.openEmojiPanel()
+                host.keyboard.beginEmojiSearch()
+            }
+            #expect(host.keyboard.routedTarget.isRouted)
+            host.insertDictation("Kept.")
+            #expect(buffer.text == "Kept.")
+        }
+    }
+
     @Test("The normal Dictate key never translates")
     func dictateKeyStaysEnglish() async {
         let translator = StubTranslator(chinese: "不该翻译")
@@ -707,7 +694,7 @@ struct TranslateHoldTests {
 struct KeyboardTranslatorTests {
     @Test("The keyboard's translator sends the message to the chosen model with the saved key")
     func cloudPath() async {
-        let client = CloudTranslationClient { request in
+        let client = CloudTextClient { request in
             #expect(request.value(forHTTPHeaderField: "x-api-key") == "sk-ant-test")
             let data = try JSONSerialization.data(withJSONObject: ["stop_reason": "end_turn", "content": [["type": "text", "text": "在路上了。"]]])
             return (data, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
@@ -723,7 +710,7 @@ struct KeyboardTranslatorTests {
 
     @Test("Offline with the fallback off, the English stays and nothing else is tried")
     func offline() async {
-        let client = CloudTranslationClient { _ in throw URLError(.notConnectedToInternet) }
+        let client = CloudTextClient { _ in throw URLError(.notConnectedToInternet) }
         let translator = KeyboardTranslator(client: client, loadKey: { _ in "key" }, registry: .init())
         var settings = enabled
         settings.onDeviceFallback = false

@@ -12,6 +12,9 @@ nonisolated enum CleanupV3Clock {
     private static let leads: Set<String> = [
         "at", "by", "around", "until", "till", "til", "before", "after", "from", "between",
     ]
+    /// Afterword change: a bare number after these is as often an amount ("around 1200"), which Afterword's own
+    /// formatter writes for "twelve hundred", so it needs a time anchor to be a clock time.
+    private static let amountOrTimeLeads: Set<String> = ["around", "between", "from"]
     private static let meridiems: Set<String> = [
         "am", "pm", "a.m", "p.m", "a.m.", "p.m.",
     ]
@@ -139,12 +142,10 @@ nonisolated enum CleanupV3Clock {
             }
             let next = at + 1 < read.count ? read[at + 1] : ""
             let following = at + 2 < read.count ? read[at + 2] : ""
-            let military: String? = hasTimeContext(
-                before: beforeLead,
-                lead: lead,
-                next: next,
-                following: following
-            ) ? militaryTime(read[at], anchored: isTimeAnchor(next: next, following: following)) : nil
+            let anchored = isTimeAnchor(next: next, following: following)
+            let military: String? = (anchored || !amountOrTimeLeads.contains(CleanupV3ITN.norm(lead)))
+                && hasTimeContext(before: beforeLead, lead: lead, next: next, following: following)
+                ? militaryTime(read[at], anchored: anchored) : nil
             if let written = military ?? clockTime(beforeLead: beforeLead, lead: lead, word: read[at], next: next) {
                 words[at] = written
             }

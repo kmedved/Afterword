@@ -10,11 +10,7 @@ import XCTest
 final class TypingCaptureEndToEndTests: XCTestCase {
     private var typing: [TrainingTypingRecord] = []
     private var keystrokes: [TrainingKeystrokeRecord] = []
-    private var host: AfterwordKeyboardHost!
-    private var buffer: KeyboardTextBuffer!
-    private var window: UIWindow!
-    private var touchID = 0
-    private var clock: TimeInterval = 0
+    private var keyboard: MountedKeyboard!
 
     override func setUp() async throws {
         typing = []
@@ -22,19 +18,7 @@ final class TypingCaptureEndToEndTests: XCTestCase {
         KeyboardTrainingHooks.isTypingCaptureOn = { true }
         KeyboardTrainingHooks.keepTyping = { [weak self] in self?.typing.append($0) }
         KeyboardTrainingHooks.keepKeystrokes = { [weak self] in self?.keystrokes.append($0) }
-        buffer = KeyboardTextBuffer()
-        let dictation = KeyboardDictationModel()
-        dictation.hasFullAccess = true
-        host = AfterwordKeyboardHost(buffer: buffer, model: dictation)
-        host.prepareForField()
-        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: max(host.preferredHeight, 260)))
-        host.view.frame = window.bounds
-        window.addSubview(host.view)
-        window.makeKeyAndVisible()
-        host.keyboardDidAppear()
-        host.view.layoutIfNeeded()
-        host.keyboard.engine.autocorrect.typingLM = nil
-        host.keyboard.engine.autoCapitalizes = false
+        keyboard = MountedKeyboard()
     }
 
     override func tearDown() async throws {
@@ -44,31 +28,13 @@ final class TypingCaptureEndToEndTests: XCTestCase {
         KeyboardTrainingHooks.keepTyping = nil
         KeyboardTrainingHooks.keepKeystrokes = nil
         _ = TypingLogger.shared.configured(forAllowedField: false)
-        window.isHidden = true
-        host = nil
-    }
-
-    private func tap(_ kind: KeyKind) throws {
-        let engine = host.keyboard.engine
-        let frame = try XCTUnwrap(engine.layout.key(kind)?.frame, "missing key \(kind)")
-        let point = CGPoint(x: frame.midX, y: frame.midY)
-        touchID += 1
-        clock += 0.15
-        host.keyboard.plane.began(id: touchID, sample: KeyTouchSample(point: point, timestamp: clock))
-        host.keyboard.plane.ended(id: touchID, sample: KeyTouchSample(point: point, timestamp: clock + 0.06))
-        if kind == .space { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
-    }
-
-    private func type(_ text: String) throws {
-        for character in text {
-            try tap(character == " " ? .space : .character(String(character)))
-        }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        keyboard.close()
+        keyboard = nil
     }
 
     func testEveryTapAndTheFieldTextAreKeptAndAutocorrectionsAreConfirmedKept() throws {
-        try type("i said teh ")
-        XCTAssertEqual(buffer.text, "i said the ")
+        try keyboard.type("i said teh ")
+        XCTAssertEqual(keyboard.text, "i said the ")
         KeyboardTrainingHooks.keyboardWillHide()
 
         let stretch = try XCTUnwrap(keystrokes.last)
@@ -94,10 +60,9 @@ final class TypingCaptureEndToEndTests: XCTestCase {
     }
 
     func testReturnEndsTheStretchWithTheTextAsSentAndConfirmsItsAutocorrection() throws {
-        try type("hi teh")
-        try tap(.returnKey)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        XCTAssertEqual(buffer.text, "hi the\n")
+        try keyboard.type("hi teh")
+        try keyboard.tap(.returnKey)
+        XCTAssertEqual(keyboard.text, "hi the\n")
         let stretch = try XCTUnwrap(keystrokes.last)
         XCTAssertEqual(stretch.endedBy, "return")
         XCTAssertEqual(stretch.end?.before, "hi the")
@@ -105,25 +70,25 @@ final class TypingCaptureEndToEndTests: XCTestCase {
     }
 
     func testAContractionKeptWithItsCurlyApostropheIsConfirmedKept() throws {
-        try type("i dont ")
-        XCTAssertEqual(buffer.text, "i don\u{2019}t ")
+        try keyboard.type("i dont ")
+        XCTAssertEqual(keyboard.text, "i don\u{2019}t ")
         KeyboardTrainingHooks.keyboardWillHide()
         XCTAssertTrue(corrections.contains("autocorrect_kept dont>don't"), "\(corrections)")
     }
 
     func testAFieldLeftRightAfterABackspaceEndsWithTheTextAsLeft() throws {
-        try type("cat")
-        try tap(.delete)
-        host.keyboard.engine.typingLog = nil
-        host.prepareForField()
+        try keyboard.type("cat")
+        try keyboard.tap(.delete)
+        keyboard.engine.typingLog = nil
+        keyboard.host.prepareForField()
         XCTAssertEqual(keystrokes.last?.endedBy, "field")
         XCTAssertEqual(keystrokes.last?.end?.before, "ca")
     }
 
     func testAWordAfterALongPauseNamesTheNewStretch() throws {
-        try type("hello ")
+        try keyboard.type("hello ")
         TypingLogger.shared.keystrokes?.uptime = { ProcessInfo.processInfo.systemUptime + 100 }
-        try type("there ")
+        try keyboard.type("there ")
         KeyboardTrainingHooks.keyboardWillHide()
         XCTAssertEqual(keystrokes.map(\.endedBy), ["idle", "hide"])
         let there = try XCTUnwrap(typing.first { $0.typed == "there" })
@@ -132,8 +97,7 @@ final class TypingCaptureEndToEndTests: XCTestCase {
     }
 
     private func eraseLastWordAndSpace() throws {
-        for _ in 0..<4 { try tap(.delete) }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        for _ in 0..<4 { try keyboard.tap(.delete) }
     }
 
     private var corrections: [String] {
@@ -141,12 +105,12 @@ final class TypingCaptureEndToEndTests: XCTestCase {
     }
 
     func testAnAutocorrectionErasedAndRetypedIsAnUndoWithItsWordsAndNotKept() throws {
-        try type("i said teh ")
-        XCTAssertEqual(buffer.text, "i said the ")
+        try keyboard.type("i said teh ")
+        XCTAssertEqual(keyboard.text, "i said the ")
         try eraseLastWordAndSpace()
-        XCTAssertEqual(buffer.text, "i said ")
-        try type("teh ")
-        XCTAssertEqual(buffer.text, "i said teh ")
+        XCTAssertEqual(keyboard.text, "i said ")
+        try keyboard.type("teh ")
+        XCTAssertEqual(keyboard.text, "i said teh ")
         KeyboardTrainingHooks.keyboardWillHide()
 
         XCTAssertTrue(corrections.contains("autocorrect_undo the>teh"), "\(corrections)")
@@ -157,11 +121,11 @@ final class TypingCaptureEndToEndTests: XCTestCase {
     }
 
     func testAnAutocorrectionErasedForAThirdWordIsAHandFix() throws {
-        try type("i said teh ")
-        XCTAssertEqual(buffer.text, "i said the ")
+        try keyboard.type("i said teh ")
+        XCTAssertEqual(keyboard.text, "i said the ")
         try eraseLastWordAndSpace()
-        try type("tea ")
-        XCTAssertEqual(buffer.text, "i said tea ")
+        try keyboard.type("tea ")
+        XCTAssertEqual(keyboard.text, "i said tea ")
         KeyboardTrainingHooks.keyboardWillHide()
 
         let fix = try XCTUnwrap(typing.first { $0.op == "autocorrect_handfix" }, "\(corrections)")
@@ -170,22 +134,11 @@ final class TypingCaptureEndToEndTests: XCTestCase {
     }
 
     func testCaptureCoversFieldsTheDiagnosticsSkip() throws {
-        final class EmailField: KeyboardTextTarget {
-            var documentContextBeforeInput: String? { "me@example" }
-            var documentContextAfterInput: String? { "" }
-            var hasText: Bool { true }
-            var autocapitalizationType: UITextAutocapitalizationType? { UITextAutocapitalizationType.none }
-            var autocorrectionType: UITextAutocorrectionType? { .no }
-            var keyboardType: UIKeyboardType? { .emailAddress }
-            var returnKeyType: UIReturnKeyType? { .default }
-            var keyboardAppearance: UIKeyboardAppearance? { .default }
-            var smartQuotesType: UITextSmartQuotesType? { .no }
-            var smartDashesType: UITextSmartDashesType? { .no }
-            var textContentType: UITextContentType? { .emailAddress }
-            func insertText(_ text: String) {}
-            func deleteBackward() {}
-        }
-        let field = EmailField()
+        let field = TestField("me@example", contentType: .emailAddress, keyboardType: .emailAddress)
+        field.autocapitalizationType = UITextAutocapitalizationType.none
+        field.autocorrectionType = .no
+        field.smartQuotesType = .no
+        field.smartDashesType = .no
         XCTAssertFalse(KeyboardCapturePolicy.allowsCapture(KeyboardFieldTraits(target: field)))
         let logger = try XCTUnwrap(TypingLogger.shared.configured(forAllowedField: false, target: field, field: .text, newField: true))
         XCTAssertFalse(logger.writesDiagnostics)

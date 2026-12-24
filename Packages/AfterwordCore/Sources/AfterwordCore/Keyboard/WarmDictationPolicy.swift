@@ -6,6 +6,8 @@ public enum WarmDictationPolicy {
     /// A warm dictation stops by itself after this long (the keyboard's own cap too), so a
     /// forgotten one never records until the battery dies.
     public static let maxRecordingDuration: TimeInterval = 600
+    /// The microphone stays ready this long after each use (or after Start in Settings).
+    public static let keptWarm: TimeInterval = 15 * 60
     /// Shorter than this is "No speech heard".
     public static let minimumDuration: TimeInterval = 0.3
     /// Peak amplitude, independent of the speech detector used for live previews.

@@ -112,8 +112,9 @@ public enum SoundAlikeSpelling {
     ) -> String {
         let lang = language?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard lang.isEmpty || lang.lowercased().hasPrefix("en"), !text.isEmpty else { return text }
-        let listed = Set(terms.map(letters))
-        let candidates = terms.compactMap { Term($0, allowDistinctiveLowercase: allowDistinctiveLowercaseTerms) }
+        let (listed, candidates) = prepared.value(for: PreparedKey(terms: terms, lowercase: allowDistinctiveLowercaseTerms)) {
+            (Set(terms.map(letters)), terms.compactMap { Term($0, allowDistinctiveLowercase: allowDistinctiveLowercaseTerms) })
+        }
         guard !candidates.isEmpty else { return text }
         let hasLowercaseTechnical = candidates.contains(where: \.isLowercaseTechnical)
 
@@ -145,7 +146,14 @@ public enum SoundAlikeSpelling {
         return output
     }
 
-    private struct Term {
+    private struct PreparedKey: Equatable, Sendable {
+        let terms: [String]
+        let lowercase: Bool
+    }
+
+    private static let prepared = LastBuilt<PreparedKey, (listed: Set<String>, candidates: [Term])>()
+
+    private struct Term: Sendable {
         let text: String
         let letters: String
         let folded: String

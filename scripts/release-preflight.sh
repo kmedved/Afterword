@@ -27,17 +27,11 @@ blocker() { printf '[BLOCKER] %s\n' "$1"; BLOCKERS=$((BLOCKERS + 1)); }
 
 echo "=== Afterword Release & App Store Preflight ==="
 
-# 1. Notices & Privacy Manifests
-NOTICES="$REPO_ROOT/THIRD_PARTY_NOTICES.md"
-KB_NOTICES="$REPO_ROOT/Packages/AfterwordKeyboardKit/Sources/AfterwordKeyboardKit/Resources/THIRD_PARTY_NOTICES.md"
-if cmp -s "$NOTICES" "$KB_NOTICES"; then
-  ok "THIRD_PARTY_NOTICES.md matches AfterwordKeyboardKit bundled copy"
-else
-  fail "THIRD_PARTY_NOTICES.md differs from KeyboardKit copy"
-fi
-
-PRIVACY="$REPO_ROOT/App/Config/PrivacyInfo.xcprivacy"
+# 1. Project file, notices & privacy manifest
 PBXPROJ="$REPO_ROOT/Afterword.xcodeproj/project.pbxproj"
+plutil -lint -s "$PBXPROJ" || fail "project.pbxproj does not parse"
+[[ -s "$REPO_ROOT/THIRD_PARTY_NOTICES.md" ]] || fail "THIRD_PARTY_NOTICES.md is missing or empty"
+PRIVACY="$REPO_ROOT/App/Config/PrivacyInfo.xcprivacy"
 if plutil -lint -s "$PRIVACY"; then
   REFS="$(grep -c 'PrivacyInfo.xcprivacy in Resources \*/,' "$PBXPROJ" || true)"
   if [[ "$REFS" -ge 5 ]]; then
@@ -45,6 +39,9 @@ if plutil -lint -s "$PRIVACY"; then
   else
     fail "PrivacyInfo.xcprivacy only referenced in $REFS/5 targets"
   fi
+  for key in NSPrivacyTracking NSPrivacyTrackingDomains NSPrivacyCollectedDataTypes NSPrivacyAccessedAPITypes; do
+    plutil -extract "$key" xml1 -o /dev/null "$PRIVACY" 2>/dev/null || fail "PrivacyInfo.xcprivacy is missing $key"
+  done
 else
   fail "PrivacyInfo.xcprivacy failed plutil -lint"
 fi
@@ -115,7 +112,8 @@ swift_code = open(sys.argv[2]).read() + "\n" + open(sys.argv[3]).read()
 expected_types = {"Recording", "AudioFile", "Transcript", "DictationTerm", "DictationReplacement", "DictationProfile", "DictationProjectSymbols"}
 declared_types = set(re.findall(r'RECORD\s+TYPE\s+"?([A-Za-z0-9_]+)"?\s*\(', ckdb))
 missing_types = sorted(expected_types - declared_types)
-written_fields = set(re.findall(r'record\["([A-Za-z0-9_]+)"\]\s*=', swift_code))
+# `record["a"] = x`, or `(record["a"], record["b"]) = (x, y)`.
+written_fields = set(re.findall(r'record\["([A-Za-z0-9_]+)"\](?=\s*=|[^=\n]*\)\s*=)', swift_code))
 missing_fields = [f for f in sorted(written_fields) if not re.search(rf'\b"?{re.escape(f)}"?\s+(?:STRING|INT64|TIMESTAMP|ASSET|REFERENCE|DOUBLE|BYTES|LIST<)', ckdb)]
 if missing_types or missing_fields:
     print(f"missing_types={missing_types} missing_fields={missing_fields}", file=sys.stderr)

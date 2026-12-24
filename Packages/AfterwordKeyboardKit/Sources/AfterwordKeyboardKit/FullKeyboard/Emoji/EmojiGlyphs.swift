@@ -1,6 +1,5 @@
 import CoreText
 import UIKit
-import AfterwordCore
 
 /// One emoji drawn for the panel: its bitmap and where it sits, in points, from the centre
 /// of the box a centred `UILabel` would lay the emoji's line in.
@@ -88,12 +87,6 @@ final class EmojiGlyphRenderer {
         self.rendersPerFont = max(1, rendersPerFont)
         fontData = Self.emojiFontData()
     }
-
-    /// Whether the renderer found the emoji font's file; without it emoji are drawn with the
-    /// system's shared font, as text is.
-    var hasPrivateFont: Bool { fontData != nil }
-
-    var cachedCount: Int { glyphs.count }
 
     /// `emoji` drawn at `size` points for a screen of `scale`, from the cache when it's there.
     func glyph(for emoji: String, size: CGFloat, scale: CGFloat) -> EmojiGlyph? {
@@ -277,9 +270,6 @@ final class EmojiGlyphRenderer {
         idleDrop = drop
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.idleDropDelay, execute: drop)
     }
-
-    /// Whether a font copy is held, for tests.
-    var holdsFont: Bool { font != nil }
 
     static let emojiFontName = "AppleColorEmoji"
 

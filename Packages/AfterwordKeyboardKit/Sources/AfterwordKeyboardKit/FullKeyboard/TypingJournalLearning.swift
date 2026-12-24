@@ -1,8 +1,4 @@
 import Foundation
-import AfterwordCore
-
-
-
 
 /// What the keys learn from your corrections: typos you fix the same way, and
 /// autocorrections you keep turning down.
@@ -14,8 +10,6 @@ struct TypingLearning: Equatable, Sendable {
     /// Lowercased words you explicitly kept as typed (undoing autocorrect with
     /// backspace, or tapping what you typed); autocorrect never rewrites them again.
     var rejected: Set<String> = []
-    /// Single-word spellings proven across dictations, carried over to typing.
-    var dictationWords: [String] = []
     /// How far your own fixes lean a word the same letters spell with and without an
     /// apostrophe (`apostropheWords`) toward the apostrophe, in nats: ln((times you ended
     /// with the apostrophe + 1) / (times you ended without + 1)), keyed by its plain letters
@@ -44,7 +38,6 @@ struct TypingLearning: Equatable, Sendable {
               !from.contains("'"), !from.contains("’"), to.contains("'") || to.contains("’") else { return 0 }
         return apostropheLeans[key] ?? 0
     }
-
 
     static func derive(from corrections: [TypingJournalCorrection]) -> TypingLearning {
         // A fix, an undo or a keep between "its" and "it's" counts toward the one you ended with.
@@ -102,14 +95,12 @@ struct TypingLearning: Equatable, Sendable {
     /// key, a missing accent, two letters swapped and a doubled or undoubled letter count half
     /// ("Ciry" → "City", "Diaxuss" → "Discuss"). A change of mind ("Sunda" → "Saturday",
     /// "is" → "this") or an unfinished word finished ("reqe" → "request") is no slip.
-    /// Neighbours are on `language`'s own layout (`KeyboardLanguage.rawValue`; English when
-    /// unknown).
-    static func isSlip(typed: String, final: String, language: String? = nil) -> Bool {
+    static func isSlip(typed: String, final: String) -> Bool {
         func plain(_ word: String) -> [Character] { Array(word.lowercased().filter { $0 != "'" && $0 != "’" }) }
         let a = plain(typed), b = plain(final)
         if a == b { return true }
         guard a.count >= 2, b.count >= 2, a.allSatisfy(\.isLetter), b.allSatisfy(\.isLetter) else { return false }
-        let keys = keyCoordinates[KeyboardLanguage(rawValue: language ?? "") ?? .english] ?? [:]
+        let keys = KeyboardLanguage.keyCoordinates
         func near(_ x: Character, _ y: Character) -> Bool {
             if x == y || base(x) == base(y) { return true }
             guard let p = keys[x], let q = keys[y] else { return false }
@@ -141,11 +132,6 @@ struct TypingLearning: Equatable, Sendable {
         String(c).decomposedStringWithCanonicalMapping.unicodeScalars.first
     }
 
-    /// Each language's letters on its own layout, for `isSlip`'s neighbouring keys.
-    private static let keyCoordinates: [KeyboardLanguage: [Character: (Double, Double)]] = Dictionary(
-        uniqueKeysWithValues: KeyboardLanguage.allCases.map { ($0, $0.keyCoordinates()) }
-    )
-
     private static func isWord(_ text: String) -> Bool {
         !text.isEmpty && text.allSatisfy { $0.isLetter || $0 == "'" || $0 == "’" }
     }
@@ -156,12 +142,6 @@ extension TypingJournalCorrection {
     /// retyped only when it was a slip of the new one (`TypingLearning.isSlip`), so a change of
     /// mind ("Sunda" → "Saturday") teaches nothing, in a journal written before this check too.
     var teaches: Bool {
-        kind != .retyped || TypingLearning.isSlip(typed: typed, final: final, language: language)
-    }
-
-    /// Whether this correction counts as a word fix (excluding undone or kept-as-typed
-    /// rejections and non-slip retypes) under Words you fix most.
-    var isTypingFix: Bool {
-        kind != .undone && kind != .keptTyped && teaches
+        kind != .retyped || TypingLearning.isSlip(typed: typed, final: final)
     }
 }

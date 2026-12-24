@@ -22,12 +22,6 @@ public struct ASRModelRef: Hashable, Codable, Sendable, CustomStringConvertible 
     public var key: String { variant.map { "\(engine)/\($0)" } ?? engine }
     public var description: String { key }
 
-    public init?(key: String) {
-        let parts = key.split(separator: "/", maxSplits: 1).map(String.init)
-        guard let engine = parts.first, !engine.isEmpty else { return nil }
-        self.init(engine: engine, variant: parts.count > 1 ? parts[1] : nil)
-    }
-
     /// Every model Afterword ships, in catalog order (Cohere, Parakeet, Whisper, then Apple Speech).
     public static var allShipped: [ASRModelRef] {
         CohereModelCatalog.presets.map { .cohere($0.id) }
@@ -36,14 +30,22 @@ public struct ASRModelRef: Hashable, Codable, Sendable, CustomStringConvertible 
             + [.appleSpeech]
     }
 
+    /// Its engine's catalog (nil for Apple Speech and imported transcripts).
+    public var catalog: (any SpeechModelCatalog.Type)? {
+        switch engine {
+        case CohereModelCatalog.engineID: CohereModelCatalog.self
+        case ParakeetModelCatalog.engineID: ParakeetModelCatalog.self
+        case WhisperModelCatalog.engineID: WhisperModelCatalog.self
+        default: nil
+        }
+    }
+
+    /// Its catalog entry (nil for Apple Speech, or a model Afterword no longer ships).
+    public var preset: SpeechModelPreset? { variant.flatMap { catalog?.preset(for: $0) } }
+
     public var displayName: String {
         guard let variant else { return engine == Self.appleSpeechEngineID ? "Apple Speech" : engine }
-        switch engine {
-        case CohereModelCatalog.engineID: return CohereModelCatalog.displayName(for: variant)
-        case ParakeetModelCatalog.engineID: return ParakeetModelCatalog.displayName(for: variant)
-        case WhisperModelCatalog.engineID: return WhisperModelCatalog.displayName(for: variant)
-        default: return variant
-        }
+        return catalog?.displayName(for: variant) ?? variant
     }
 
     /// Short name for chart labels.
@@ -60,15 +62,7 @@ public struct ASRModelRef: Hashable, Codable, Sendable, CustomStringConvertible 
 
     /// Approximate download size in MB (0 for Apple Speech), parsed from the catalog's size label.
     public var downloadMB: Double {
-        guard let variant else { return 0 }
-        let label: String
-        switch engine {
-        case CohereModelCatalog.engineID: label = CohereModelCatalog.preset(for: variant)?.metalApproximateSize ?? ""
-        case ParakeetModelCatalog.engineID: label = ParakeetModelCatalog.preset(for: variant)?.approximateSize ?? ""
-        case WhisperModelCatalog.engineID: label = WhisperModelCatalog.preset(for: variant)?.approximateSize ?? ""
-        default: label = ""
-        }
-        return Self.megabytes(fromSizeLabel: label) ?? 0
+        preset.flatMap { Self.megabytes(fromSizeLabel: $0.approximateSize) } ?? 0
     }
 
     /// `"~2.1 GB"` → 2150, `"~460 MB"` → 460.
@@ -85,13 +79,7 @@ public struct ASRModelRef: Hashable, Codable, Sendable, CustomStringConvertible 
 
     /// Whether this model can transcribe `locale` (`nil` = automatic language, always true).
     public func supportsLocale(_ locale: Locale?) -> Bool {
-        guard let variant else { return true }
-        switch engine {
-        case CohereModelCatalog.engineID: return CohereModelCatalog.supportsLocale(locale)
-        case ParakeetModelCatalog.engineID: return ParakeetModelCatalog.supportsLocale(locale, for: variant)
-        case WhisperModelCatalog.engineID: return WhisperModelCatalog.supportsLocale(locale, for: variant)
-        default: return true
-        }
+        variant.flatMap { catalog?.supportsLocale(locale, for: $0) } ?? true
     }
 }
 
@@ -188,8 +176,6 @@ public struct ModelBenchmarks: Codable, Sendable, Equatable {
     public let schema: Int
     public let accuracy: Accuracy
     public let devices: [Device]
-
-    public static let currentSchema = 1
 
     /// The bundled table (decoded once from the generated JSON).
     public static let bundled: ModelBenchmarks = {

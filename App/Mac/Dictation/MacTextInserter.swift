@@ -6,8 +6,6 @@ import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 
-// CONTRACT (v2.1 Mac push-to-talk). Owner: System agent. API is frozen.
-
 /// Where a dictation is going: taken at key-down (profile, context), again at release (the
 /// insertion target), and re-checked just before inserting. `AXUIElement` is an immutable CF
 /// reference, so the snapshot crosses threads.
@@ -24,8 +22,10 @@ struct MacDictationTarget: @unchecked Sendable {
     /// Up to `contextLength` characters around the cursor (never from secure fields).
     var textBefore: String?
     var textAfter: String?
-    /// Currently selected text when non-empty (for Select-to-Rewrite Edit Mode; never from secure fields).
+    /// Currently selected text when non-empty (for Select-to-Rewrite Edit Mode; never from secure fields). Only the
+    /// beginning of a long selection, and nil when the app won't give it: `selectionLength` counts all of it.
     var selectedText: String?
+    var selectionLength = 0
 
     static let unknown = MacDictationTarget(
         appBundleID: nil, appName: nil, processID: nil, windowTitle: nil,
@@ -171,6 +171,7 @@ final class MacTextInserter {
             target.textBefore = focus.textBefore
             target.textAfter = focus.textAfter
             target.selectedText = readsSelection == nil ? nil : focus.selectedText
+            target.selectionLength = readsSelection == nil ? 0 : focus.selectionLength
         }
         return target
     }
@@ -259,7 +260,7 @@ final class MacTextInserter {
             }
         }
 
-        let isRemoteViewer = Self.isRemoteViewerTarget(
+        let isRemoteViewer = DictationAppProfiles.isRemoteViewer(
             bundleID: app?.bundleIdentifier,
             windowTitle: expectedTarget?.windowTitle ?? focus.windowTitle
         )
@@ -274,11 +275,6 @@ final class MacTextInserter {
                 + "in \(Self.milliseconds(since: started)) ms (restore: \(restoreClipboard))"
         )
         return .paste
-    }
-
-    /// Paste Last semantics: `insert(_:method:restoreClipboard:expectedTarget:)` with no target.
-    func insert(_ text: String, method: MacInsertionMethod, restoreClipboard: Bool) async throws -> MacInsertionOutcome {
-        try await insert(text, method: method, restoreClipboard: restoreClipboard, expectedTarget: nil)
     }
 
     /// Restores a clipboard snapshot still waiting for its delay now (app quitting). If the last
@@ -390,7 +386,11 @@ final class MacTextInserter {
 
         // Back-to-back dictations inside the restore window: the pasteboard still holds our
         // previous item, so keep the user's original snapshot instead of snapshotting ourselves.
-        var snapshot = pendingRestore.flatMap { pasteboard.changeCount == $0.changeCount ? $0.snapshot : nil }
+        // A remote viewer's echo of it is still ours.
+        var snapshot = pendingRestore.flatMap { pending in
+            PasteboardMarker.holdsOurPaste(pasteboard, changeCount: pending.changeCount, remoteEchoText: pending.remoteEchoText)
+                ? pending.snapshot : nil
+        }
         if restoreClipboard, snapshot == nil {
             // Nothing is touched before this read succeeds: a clipboard that can't be read is
             // never cleared (restoring an empty snapshot would erase it for good).
@@ -432,23 +432,15 @@ final class MacTextInserter {
         if remoteViewer {
             do {
                 try await Task.sleep(for: Self.remoteViewerPrePasteDelay)
+                if expectedTarget != nil {
+                    _ = try await readValidatedFocus(expectedTarget, note: " before remote-viewer paste")
+                }
             } catch {
                 if let snapshot, restoreClipboard,
                    PasteboardMarker.holdsOurPaste(pasteboard, changeCount: ourChangeCount, remoteEchoText: text) {
                     snapshot.restore(to: pasteboard, log: log)
                 }
-                throw InsertionError.failed("Insertion cancelled")
-            }
-            if expectedTarget != nil {
-                do {
-                    _ = try await readValidatedFocus(expectedTarget, note: " before remote-viewer paste")
-                } catch {
-                    if let snapshot, restoreClipboard,
-                       PasteboardMarker.holdsOurPaste(pasteboard, changeCount: ourChangeCount, remoteEchoText: text) {
-                        snapshot.restore(to: pasteboard, log: log)
-                    }
-                    throw error
-                }
+                throw error is CancellationError ? InsertionError.failed("Insertion cancelled") : error
             }
             // Remote clipboard sync (Darko Viewer + macOS Universal Clipboard) can echo the same
             // plain-text string back to this Mac during the sync wait, bumping `changeCount`.
@@ -567,12 +559,6 @@ final class MacTextInserter {
         "com.google.Chrome.", "com.todesktop.", "com.jetbrains.", "dev.warp.", "org.mozilla.", "com.electron.",
     ]
 
-    static let remoteViewerBundleIDs: Set<String> = DictationAppProfiles.remoteViewerBundleIDs
-
-    static func isRemoteViewerTarget(bundleID: String?, windowTitle: String?) -> Bool {
-        DictationAppProfiles.isRemoteViewer(bundleID: bundleID, windowTitle: windowTitle)
-    }
-
     /// Why AX insertion is skipped for `app`, or nil to try it (with verification).
     private static func accessibilityDenyReason(for app: NSRunningApplication?) -> String? {
         guard let app else { return "unknown app" }
@@ -588,8 +574,7 @@ final class MacTextInserter {
     }
 
     private static func milliseconds(since start: ContinuousClock.Instant) -> Int {
-        let elapsed = ContinuousClock.now - start
-        return Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
+        MacDictationTranscriber.milliseconds(ContinuousClock.now - start)
     }
 }
 
@@ -773,6 +758,7 @@ private struct FocusSnapshot: @unchecked Sendable {
     var textBefore: String?
     var textAfter: String?
     var selectedText: String?
+    var selectionLength = 0
 }
 
 private enum AXInsertResult: Sendable {
@@ -865,6 +851,7 @@ private enum AXWorker {
             snapshot.textBefore = ctx.before
             snapshot.textAfter = ctx.after
             snapshot.selectedText = ctx.selected
+            snapshot.selectionLength = ctx.selectionLength
         }
         return snapshot
     }
@@ -874,9 +861,9 @@ private enum AXWorker {
         length: Int,
         readSelected: Bool,
         session: AXSession
-    ) -> (before: String?, after: String?, selected: String?) {
+    ) -> (before: String?, after: String?, selected: String?, selectionLength: Int) {
         guard let selection = session.range(element, kAXSelectedTextRangeAttribute), selection.location >= 0 else {
-            return (nil, nil, nil)
+            return (nil, nil, nil, 0)
         }
         let total = session.int(element, kAXNumberOfCharactersAttribute)
         let beforeStart = max(0, selection.location - length)
@@ -887,8 +874,13 @@ private enum AXWorker {
 
         var before = session.string(element, forRange: beforeRange)
         var after = session.string(element, forRange: afterRange)
-        let wantsSelected = readSelected && selection.length > 0 && selection.length <= 4_000
-        var selected: String? = wantsSelected ? session.string(element, kAXSelectedTextAttribute) : nil
+        let wantsSelected = readSelected && selection.length > 0
+        // Too long to rewrite: two units past the limit are enough for the pipeline to refuse it, even when the
+        // last is half an emoji and dropped.
+        let limit = DictationPipeline.maxSelectionLength + 2
+        var selected: String? = !wantsSelected ? nil : selection.length < limit
+            ? session.string(element, kAXSelectedTextAttribute)
+            : session.string(element, forRange: CFRange(location: selection.location, length: limit))
         if before == nil, after == nil, let total, total <= maxContextFallbackLength,
            let value = session.string(element, kAXValueAttribute) {
             let ns = value as NSString
@@ -905,7 +897,8 @@ private enum AXWorker {
         return (
             before.map { trimSurrogates($0 as NSString) },
             after.map { trimSurrogates($0 as NSString) },
-            selected.map { trimSurrogates($0 as NSString) }
+            selected.map { trimSurrogates($0 as NSString) },
+            wantsSelected ? selection.length : 0
         )
     }
 

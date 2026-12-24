@@ -1,6 +1,5 @@
 import CoreGraphics
 import Foundation
-import AfterwordCore
 
 /// The full keyboard's Dictate key as a pure state machine, also the dictation bar's push to
 /// talk. A tap dictates (Done finishes it); a still hold of `holdDuration` dictates while

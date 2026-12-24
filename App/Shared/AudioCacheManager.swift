@@ -50,14 +50,6 @@ actor AudioCacheManager {
         }
     }
 
-    /// Returns total local audio bytes currently cached on disk.
-    func cachedAudioBytes(in recordings: [StoredRecording]) -> Int64 {
-        recordings.reduce(Int64(0)) { partial, rec in
-            guard rec.hasLocalAudio else { return partial }
-            return partial + rec.manifest.audioByteCount
-        }
-    }
-
     /// Computes recording IDs eligible for eviction to stay within `maxCacheBytes`.
     /// Only evicts recordings present in `confirmedCloudAudioIDs` and NOT in `protectedIDs`
     /// (playback, active transcription/diarization, and pending manual retries).
@@ -68,7 +60,7 @@ actor AudioCacheManager {
         targetBytes: Int64? = nil
     ) -> [UUID] {
         let limit = targetBytes ?? maxCacheBytes
-        var total = cachedAudioBytes(in: recordings)
+        var total = recordings.reduce(Int64(0)) { $0 + ($1.hasLocalAudio ? $1.manifest.audioByteCount : 0) }
         guard total > limit else { return [] }
 
         let evictable = recordings

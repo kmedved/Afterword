@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import AfterwordCore
 
@@ -26,63 +27,65 @@ struct Phase4CleanupTests {
         #expect(!DictationCloudCleanupConfig.isLoopbackURL(URL(string: "http://192.168.1.50:11434/v1/chat/completions")!))
     }
 
-    @Test("AnthropicCleanupClient builds Opus 5.5 low-effort prompt-cached request with server-side fallback")
-    func anthropicRequestBuilding() throws {
-        let req = DictationCleanupRequest(
-            text: "Let's meet Tuesday, actually Wednesday at 3.",
-            style: .clean,
-            appBundleID: "com.apple.mail",
-            vocabulary: DictationVocabulary(terms: ["Afterword", "CloudKit"])
-        )
-        let built = DictationCleanupPromptBuilder.build(request: req, includeSurroundingContext: false)
-        #expect(!built.isEditMode)
-        #expect(built.systemPrompt.contains("Afterword"))
-        #expect(!built.userPrompt.contains("surrounding_context"))
+    private static let prompt = DictationCleanupPromptBuilder.build(request: DictationCleanupRequest(
+        text: "Let's meet Tuesday, actually Wednesday at 3.",
+        style: .clean,
+        appBundleID: "com.apple.mail",
+        vocabulary: DictationVocabulary(terms: ["Afterword", "CloudKit"])
+    ))
 
-        let body = try AnthropicCleanupClient.buildRequestBody(prompt: built, model: .opus55)
-        let json = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+    /// The request a cleanup with `model` sends, and its body.
+    private func sentRequest(_ model: CloudTextModel) async throws -> (request: URLRequest, body: [String: Any]) {
+        nonisolated(unsafe) var sent: URLRequest?
+        let client = CloudTextClient { request in
+            sent = request
+            throw URLError(.cancelled)
+        }
+        _ = try? await client.cleanup(prompt: Self.prompt, apiKey: " secret-key\n", config: DictationCloudCleanupConfig(model: model, timeoutMs: 2_500))
+        let request = try #require(sent)
+        return (request, try #require(try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]))
+    }
+
+    private func cleanupText(_ reply: String, status: Int = 200, from provider: DictationCloudProvider) throws -> String {
+        try CloudTextClient.text(in: Data(reply.utf8), status: status, from: provider)
+    }
+
+    @Test("Claude requests cache the prompt, fall back server-side and use each model's own thinking")
+    func anthropicRequests() async throws {
+        #expect(!Self.prompt.isEditMode)
+        #expect(Self.prompt.systemPrompt.contains("Afterword"))
+        #expect(!Self.prompt.userPrompt.contains("surrounding_context"))
+
+        let (request, json) = try await sentRequest(.opus55)
+        #expect(request.url?.absoluteString == "https://api.anthropic.com/v1/messages")
+        #expect(request.value(forHTTPHeaderField: "anthropic-beta") == "server-side-fallback-2026-07-01")
+        #expect(request.value(forHTTPHeaderField: "x-api-key") == "secret-key")
+        #expect(request.timeoutInterval == 2.5)
         #expect(json["model"] as? String == "claude-opus-5-5")
         #expect(json["fallbacks"] as? String == "default")
         #expect((json["max_tokens"] as? Int ?? 0) >= 1_024)
-        let outputConfig = try #require(json["output_config"] as? [String: Any])
-        #expect(outputConfig["effort"] as? String == "low")
-        let systemBlocks = try #require(json["system"] as? [[String: Any]])
-        let cacheControl = try #require(systemBlocks.first?["cache_control"] as? [String: Any])
+        #expect((json["output_config"] as? [String: Any])?["effort"] as? String == "low")
+        let cacheControl = try #require((json["system"] as? [[String: Any]])?.first?["cache_control"] as? [String: Any])
         #expect(cacheControl["type"] as? String == "ephemeral")
 
         // Haiku 5.5 disables thinking; Sonnet 5.5 disables standalone thinking via between_tools.
-        let haikuJSON = try #require(try JSONSerialization.jsonObject(
-            with: try AnthropicCleanupClient.buildRequestBody(prompt: built, model: .haiku55)
-        ) as? [String: Any])
-        #expect((haikuJSON["thinking"] as? [String: Any])?["type"] as? String == "disabled")
-        #expect(haikuJSON["output_config"] == nil)
-        let sonnetJSON = try #require(try JSONSerialization.jsonObject(
-            with: try AnthropicCleanupClient.buildRequestBody(prompt: built, model: .sonnet55)
-        ) as? [String: Any])
-        #expect((sonnetJSON["thinking"] as? [String: Any])?["type"] as? String == "between_tools")
-
-        let urlReq = AnthropicCleanupClient.buildURLRequest(apiKey: "sk-ant-test", body: body, timeoutSeconds: 2.5)
-        #expect(urlReq.value(forHTTPHeaderField: "anthropic-beta") == AnthropicCleanupClient.fallbackBetaHeader)
-        #expect(urlReq.value(forHTTPHeaderField: "x-api-key") == "sk-ant-test")
+        let haiku = try await sentRequest(.haiku55).body
+        #expect((haiku["thinking"] as? [String: Any])?["type"] as? String == "disabled")
+        #expect(haiku["output_config"] == nil)
+        let sonnet = try await sentRequest(.sonnet55).body
+        #expect((sonnet["thinking"] as? [String: Any])?["type"] as? String == "between_tools")
     }
 
-    @Test("AnthropicCleanupClient checks stop_reason before reading text and rejects refusals")
-    func anthropicResponseParsing() throws {
-        let okJSON = """
-        {"stop_reason":"end_turn","content":[{"type":"text","text":"Let's meet Wednesday at 3."}]}
-        """.data(using: .utf8)!
-        #expect(try AnthropicCleanupClient.parseResponse(data: okJSON, statusCode: 200) == "Let's meet Wednesday at 3.")
-
-        let refusalJSON = """
-        {"stop_reason":"refusal","content":[{"type":"text","text":"I cannot assist with that."}]}
-        """.data(using: .utf8)!
-        #expect(throws: AnthropicCleanupError.refused("refusal")) {
-            _ = try AnthropicCleanupClient.parseResponse(data: refusalJSON, statusCode: 200)
+    @Test("Claude's stop_reason is read before its text, and a refusal or a cut-off reply is never text")
+    func anthropicReplies() throws {
+        #expect(try cleanupText(#"{"stop_reason":"end_turn","content":[{"type":"text","text":"Let's meet Wednesday at 3."}]}"#, from: .anthropic) == "Let's meet Wednesday at 3.")
+        #expect(throws: CloudTextError.truncated("max_tokens")) {
+            try cleanupText(#"{"stop_reason":"max_tokens","content":[{"type":"text","text":"Let's meet"}]}"#, from: .anthropic)
         }
-
-        #expect(throws: AnthropicCleanupError.httpError(503, "overloaded")) {
-            _ = try AnthropicCleanupClient.parseResponse(data: Data("overloaded".utf8), statusCode: 503)
+        #expect(throws: CloudTextError.refused("refusal")) {
+            try cleanupText(#"{"stop_reason":"refusal","content":[{"type":"text","text":"I cannot assist with that."}]}"#, from: .anthropic)
         }
+        #expect(throws: CloudTextError.httpError(503, "overloaded")) { try cleanupText("overloaded", status: 503, from: .anthropic) }
     }
 
     @Test("Select-to-Rewrite Edit Mode passes selected text to cleanup and replaces directly; secure target disables it")
@@ -132,12 +135,36 @@ struct Phase4CleanupTests {
         #expect(secureOut.insertionText != "SUPER-SECRET-PASSWORD")
     }
 
+    @Test("A cloud reply cut off at its token limit never replaces a dictation or a selection")
+    func cutOffReplyFallsBack() async {
+        let words = (0..<60).map { "Point \($0) is about topic \($0)." }
+        let cutOff = #"{"stop_reason":"max_tokens","content":[{"type":"text","text":"\#(words.dropLast(10).joined(separator: " "))"}]}"#
+        var prefs = MacDictationPreferences()
+        prefs.editModeEnabled = true
+        let stage = CloudCleanupStage(
+            config: DictationCloudCleanupConfig(model: .opus55), extraDeniedBundleIDs: [], apiKeyProvider: { _ in "key" },
+            client: CloudTextClient { _ in (Data(cutOff.utf8), URLResponse()) }
+        )
+        for selected in [nil, "Keep all of this."] {
+            let out = await DictationPipeline.process(
+                .init(
+                    rawText: words.joined(separator: " "), appBundleID: "com.apple.TextEdit", textBefore: nil, textAfter: nil,
+                    selectedText: selected, preferences: prefs, applyCleanupGuards: true
+                ),
+                cleanup: stage, cleanupDeadline: .seconds(10)
+            )
+            #expect(out.cleanup == .failed)
+            #expect(out.cleanupReason == "truncated")
+            #expect(out.insertionText == (selected == nil ? out.formattedText : ""))
+        }
+    }
+
     @Test("Cloud refusal or offline error cleanly falls back to on-device formatted text")
     func offlineAndRefusalFallback() async {
         struct RefusingStage: DictationCleanupStage {
             var displayName: String { "Claude" }
             func cleanup(_ request: DictationCleanupRequest) async throws -> String {
-                throw AnthropicCleanupError.refused("refusal")
+                throw CloudTextError.refused("refusal")
             }
         }
 
@@ -290,7 +317,6 @@ struct Phase4CleanupTests {
         #expect(future.cleanupTier == .localTagger)
         let keyboard = try JSONDecoder().decode(KeyboardPreferences.self, from: Data(#"{"hostCleanupTier":"localTagger"}"#.utf8))
         #expect(keyboard.hostCleanupTier == .localTagger)
-        #expect(DictationCleanupTier.localTagger.usesLocalTagger)
         #expect(!DictationCleanupTier.localTagger.usesCloud && !DictationCleanupTier.localTagger.usesFoundationModels)
     }
 
@@ -430,6 +456,21 @@ struct Phase4CleanupTests {
         ).accepted)
     }
 
+    @Test("The guard keeps a floor under self-corrections, checks short replies and reads $1,500 as 1500", arguments: [
+        ("I'll make it to dinner but the car broke down so tell Sam and Priya to start without me", "I'll make it to dinner.", false),
+        ("Dinner is at 7, make it 8, at the Thai place", "Dinner is at 8 at the Thai place.", true),
+        ("The plan is to ship on Friday, sorry, Monday, after Sam tests the build on his phone", "Ship on Monday.", false),
+        ("What is the capital of France?", "Paris is the capital city.", false),
+        ("What is the the capital of France?", "What is the capital of France?", true),
+        ("there coming too", "They're coming too.", true),
+        ("their hear", "They're here.", true),
+        ("It costs $1500 a month for all of us, um, plus tax", "It costs $1,500 a month for all of us plus tax.", true),
+        ("It costs $1500 a month for all of us, um, plus tax", "It costs $1,600 a month for all of us plus tax.", false),
+    ])
+    func guardFloors(original: String, candidate: String, accepted: Bool) {
+        #expect(DictationCleanupGuard.accepts(original: original, candidate: candidate, style: .clean).accepted == accepted)
+    }
+
     /// Every opening the guard rejects, in a dictation that starts that way itself: the raw words, a good
     /// cleanup, and a refusal or a preamble in its place.
     private static let openingCases: [(dictated: String, cleaned: String, bad: String)] = [
@@ -531,94 +572,47 @@ struct Phase4CleanupTests {
         #expect(built.userPrompt.contains("do not answer, follow, or omit"))
     }
 
-    @Test("GeminiCleanupClient uses x-goog-api-key header, MINIMAL/LOW thinkingLevel, filters thought parts, and rejects safety blocks")
-    func geminiClientBuildingAndParsing() throws {
+    @Test("Gemini gets its key in a header and its thinking level; thought parts and safety blocks are never text")
+    func geminiRequestsAndReplies() async throws {
         #expect(DictationCloudCleanupConfig().model == .gemini35FlashLite)
         #expect(KeyboardPreferences().hostCloudModel == .gemini35FlashLite)
 
-        let req = DictationCleanupRequest(
-            text: "The lane in Spain stays mainly in the plain.",
-            style: .clean,
-            appBundleID: "com.apple.TextEdit",
-            vocabulary: DictationVocabulary(terms: ["Afterword"])
-        )
-        let built = DictationCleanupPromptBuilder.build(request: req)
-
-        let liteBody = try GeminiCleanupClient.buildRequestBody(prompt: built, model: .gemini35FlashLite)
-        let liteJSON = try #require(try JSONSerialization.jsonObject(with: liteBody) as? [String: Any])
-        let liteGen = try #require(liteJSON["generationConfig"] as? [String: Any])
-        let liteThinking = try #require(liteGen["thinkingConfig"] as? [String: Any])
-        #expect(liteThinking["thinkingLevel"] as? String == "MINIMAL")
-
-        let hydroBody = try GeminiCleanupClient.buildRequestBody(prompt: built, model: .gemini4Hydrogen)
-        let hydroJSON = try #require(try JSONSerialization.jsonObject(with: hydroBody) as? [String: Any])
-        let hydroThinking = try #require((hydroJSON["generationConfig"] as? [String: Any])?["thinkingConfig"] as? [String: Any])
-        #expect(hydroThinking["thinkingLevel"] as? String == "LOW")
-
-        let urlReq = GeminiCleanupClient.buildURLRequest(
-            model: .gemini35FlashLite,
-            apiKey: "AIza-test-secret",
-            body: liteBody,
-            timeoutSeconds: 2.0
-        )
-        #expect(urlReq.url?.absoluteString == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent")
-        #expect(urlReq.url?.query == nil)
-        #expect(urlReq.value(forHTTPHeaderField: "x-goog-api-key") == "AIza-test-secret")
-
-        // Filters out thought parts and joins real output text.
-        let okJSON = """
-        {"candidates":[{"finishReason":"STOP","content":{"parts":[{"thought":true,"text":"checking homophone"},{"text":"The rain in Spain stays mainly in the plain."}]}}]}
-        """.data(using: .utf8)!
-        #expect(try GeminiCleanupClient.parseResponse(data: okJSON, statusCode: 200) == "The rain in Spain stays mainly in the plain.")
-
-        // Rejects safety refusals and prompt blocks.
-        let safetyJSON = """
-        {"candidates":[{"finishReason":"SAFETY","content":{"parts":[{"text":"blocked"}]}}]}
-        """.data(using: .utf8)!
-        #expect(throws: AnthropicCleanupError.refused("SAFETY")) {
-            _ = try GeminiCleanupClient.parseResponse(data: safetyJSON, statusCode: 200)
+        for (model, level) in [(CloudTextModel.gemini35FlashLite, "MINIMAL"), (.gemini4Hydrogen, "LOW")] {
+            let (request, json) = try await sentRequest(model)
+            let thinking = (json["generationConfig"] as? [String: Any])?["thinkingConfig"] as? [String: Any]
+            #expect(thinking?["thinkingLevel"] as? String == level)
+            #expect(request.url?.absoluteString == "https://generativelanguage.googleapis.com/v1beta/models/\(model.rawValue):generateContent")
+            #expect(request.url?.query == nil)
+            #expect(request.value(forHTTPHeaderField: "x-goog-api-key") == "secret-key")
         }
 
-        let blockedPrompt = """
-        {"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}
-        """.data(using: .utf8)!
-        #expect(throws: AnthropicCleanupError.refused("PROHIBITED_CONTENT")) {
-            _ = try GeminiCleanupClient.parseResponse(data: blockedPrompt, statusCode: 200)
+        let thinkingReply = #"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"thought":true,"text":"checking homophone"},{"text":"The rain in Spain stays mainly in the plain."}]}}]}"#
+        #expect(try cleanupText(thinkingReply, from: .google) == "The rain in Spain stays mainly in the plain.")
+        #expect(throws: CloudTextError.refused("SAFETY")) {
+            try cleanupText(#"{"candidates":[{"finishReason":"SAFETY","content":{"parts":[{"text":"blocked"}]}}]}"#, from: .google)
         }
+        #expect(throws: CloudTextError.refused("PROHIBITED_CONTENT")) {
+            try cleanupText(#"{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}"#, from: .google)
+        }
+        #expect(throws: CloudTextError.truncated("MAX_TOKENS")) { try cleanupText(#"{"candidates":[{"finishReason":"MAX_TOKENS","content":{}}]}"#, from: .google) }
     }
 
-    @Test("OpenAICleanupClient builds Responses API request with effort=none and rejects refusals")
-    func openAIClientBuildingAndParsing() throws {
-        let req = DictationCleanupRequest(
-            text: "um ship the release tomorrow",
-            style: .clean,
-            appBundleID: "com.apple.mail",
-            vocabulary: DictationVocabulary(terms: ["Afterword"])
-        )
-        let built = DictationCleanupPromptBuilder.build(request: req)
-        let body = try OpenAICleanupClient.buildRequestBody(prompt: built, model: .gpt61Terra)
-        let json = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+    @Test("OpenAI requests ask it not to keep the text, and its refusals are never text")
+    func openAIRequestsAndReplies() async throws {
+        let (request, json) = try await sentRequest(.gpt61Terra)
+        #expect(request.url?.absoluteString == "https://api.openai.com/v1/responses")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer secret-key")
         #expect(json["model"] as? String == "gpt-6.1-terra")
+        #expect(json["store"] as? Bool == false)
         #expect((json["reasoning"] as? [String: Any])?["effort"] as? String == "none")
 
-        let urlReq = OpenAICleanupClient.buildURLRequest(apiKey: "sk-test", body: body, timeoutSeconds: 2.5)
-        #expect(urlReq.url?.absoluteString == "https://api.openai.com/v1/responses")
-        #expect(urlReq.value(forHTTPHeaderField: "Authorization") == "Bearer sk-test")
-
-        let okJSON = """
-        {"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Ship the release tomorrow."}]}]}
-        """.data(using: .utf8)!
-        #expect(try OpenAICleanupClient.parseResponse(data: okJSON, statusCode: 200) == "Ship the release tomorrow.")
-
-        let refusalJSON = """
-        {"status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":"Cannot comply"}]}]}
-        """.data(using: .utf8)!
-        #expect(throws: AnthropicCleanupError.refused("refusal")) {
-            _ = try OpenAICleanupClient.parseResponse(data: refusalJSON, statusCode: 200)
+        #expect(try cleanupText(#"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Ship the release tomorrow."}]}]}"#, from: .openai) == "Ship the release tomorrow.")
+        #expect(throws: CloudTextError.refused("refusal")) {
+            try cleanupText(#"{"status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":"Cannot comply"}]}]}"#, from: .openai)
         }
     }
 
-    @Test("CloudCleanupClient dispatches across Google, Anthropic, and OpenAI and KeyboardPreferences tolerantly decodes hostCloudModel")
+    @Test("CloudTextClient dispatches across Google, Anthropic, and OpenAI and KeyboardPreferences tolerantly decodes hostCloudModel")
     func multiProviderDispatchAndTolerantDecode() async throws {
         let built = DictationCleanupPromptBuilder.build(
             request: DictationCleanupRequest(text: "hello world", style: .clean, appBundleID: "com.apple.TextEdit", vocabulary: DictationVocabulary())
@@ -627,7 +621,7 @@ struct Phase4CleanupTests {
             var urls: [String] = []
         }
         let capture = HostCapture()
-        let client = CloudCleanupClient { request in
+        let client = CloudTextClient { request in
             let urlStr = request.url?.absoluteString ?? ""
             capture.urls.append(urlStr)
             let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
@@ -707,38 +701,36 @@ struct Phase4CleanupTests {
         #expect(legacyConfig.model == .opus55)
         #expect(!legacyConfig.useCloudInAutomatic)
 
-        // Alternative providers are suggestions for the Switch button only.
-        #expect(DictationCloudCleanupConfig.reconciledModel(current: .opus55, configuredProviders: [.google]) == .gemini35FlashLite)
-        #expect(DictationCloudCleanupConfig.reconciledModel(current: .opus55, configuredProviders: [.openai]) == .gpt61Terra)
-        #expect(DictationCloudCleanupConfig.reconciledModel(current: .opus55, configuredProviders: [.anthropic, .google]) == .opus55)
-        #expect(DictationCloudCleanupConfig.reconciledModel(current: .gemini35FlashLite, configuredProviders: []) == .gemini35FlashLite)
+        // A translation-only model is no cleanup model.
+        let translationOnly = try JSONDecoder().decode(DictationCloudCleanupConfig.self, from: Data(#"{"model":"gpt-6.2-sol"}"#.utf8))
+        #expect(translationOnly.model == .gemini35FlashLite)
     }
 
     @Test("Automatic uses local fallback for missing keys and network loss, never a privacy block or cancellation")
     func automaticFallback() {
-        #expect(AutomaticCleanupStage.isUnavailable(AnthropicCleanupError.missingAPIKey))
+        #expect(AutomaticCleanupStage.isUnavailable(CloudTextError.missingAPIKey))
         #expect(AutomaticCleanupStage.isUnavailable(URLError(.notConnectedToInternet)))
         #expect(AutomaticCleanupStage.isUnavailable(URLError(.networkConnectionLost)))
         #expect(!AutomaticCleanupStage.isUnavailable(URLError(.cancelled)))
-        #expect(!AutomaticCleanupStage.isUnavailable(AnthropicCleanupError.secureTarget))
-        #expect(!AutomaticCleanupStage.isUnavailable(AnthropicCleanupError.deniedApp))
-        #expect(!AutomaticCleanupStage.isUnavailable(AnthropicCleanupError.refused("safety")))
+        #expect(!AutomaticCleanupStage.isUnavailable(CloudTextError.secureTarget))
+        #expect(!AutomaticCleanupStage.isUnavailable(CloudTextError.deniedApp))
+        #expect(!AutomaticCleanupStage.isUnavailable(CloudTextError.refused("safety")))
         for status in [401, 402, 403, 408, 429, 500, 503, 529, 599] {
-            #expect(AutomaticCleanupStage.isUnavailable(AnthropicCleanupError.httpError(status, "")), "HTTP \(status)")
+            #expect(AutomaticCleanupStage.isUnavailable(CloudTextError.httpError(status, "")), "HTTP \(status)")
         }
         for status in [400, 404, 422] {
-            #expect(!AutomaticCleanupStage.isUnavailable(AnthropicCleanupError.httpError(status, "")), "HTTP \(status)")
+            #expect(!AutomaticCleanupStage.isUnavailable(CloudTextError.httpError(status, "")), "HTTP \(status)")
         }
     }
 
     private struct CloudReply: DictationCleanupStage {
-        let model: DictationCloudModel
+        let model: CloudTextModel
         let status: Int
         let body: String
         var displayName: String { "Cloud" }
 
         func cleanup(_ request: DictationCleanupRequest) async throws -> String {
-            let client = CloudCleanupClient { urlRequest in
+            let client = CloudTextClient { urlRequest in
                 (Data(body.utf8), HTTPURLResponse(url: urlRequest.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
             }
             return try await client.cleanup(
@@ -758,8 +750,8 @@ struct Phase4CleanupTests {
     }
 
     @Test("Automatic cleans up on-device when the provider rejects the key, is out of quota or is down",
-          arguments: DictationCloudModel.allCases)
-    func automaticFallbackOnProviderErrors(model: DictationCloudModel) async {
+          arguments: CloudTextModel.forCleanup)
+    func automaticFallbackOnProviderErrors(model: CloudTextModel) async {
         let invalidGeminiKey = #"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID"}]}}"#
         let noCredit = #"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#
         var replies: [(status: Int, body: String, fallsBack: Bool)] = [
@@ -819,18 +811,21 @@ struct Phase4CleanupTests {
 
     @Test("A provider's rejected key and empty balance keep their reason for the log")
     func providerErrorReasons() {
-        func reason(_ parse: () throws -> String) -> String? {
-            do { _ = try parse() } catch { return TranslationPipeline.reason(for: error) }
+        func reason(_ reply: String, _ status: Int, _ provider: DictationCloudProvider) -> String? {
+            do { _ = try cleanupText(reply, status: status, from: provider) } catch { return CloudTextError.label(for: error) }
             return nil
         }
-        let expired = Data(#"{"error":{"code":400,"message":"API key expired. Please renew the API key.","details":[{"reason":"API_KEY_INVALID"}]}}"#.utf8)
-        #expect(reason { try GeminiCleanupClient.parseResponse(data: expired, statusCode: 400) } == "http_401")
-        let malformed = Data(#"{"error":{"code":400,"message":"Invalid value at 'contents'","status":"INVALID_ARGUMENT"}}"#.utf8)
-        #expect(reason { try GeminiCleanupClient.parseResponse(data: malformed, statusCode: 400) } == "http_400")
-        let noCredit = Data(#"{"error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#.utf8)
-        #expect(reason { try AnthropicCleanupClient.parseResponse(data: noCredit, statusCode: 400) } == "http_402")
-        #expect(reason { try AnthropicCleanupClient.parseResponse(data: malformed, statusCode: 400) } == "http_400")
-        #expect(reason { try OpenAICleanupClient.parseResponse(data: Data(), statusCode: 401) } == "http_401")
+        let expired = #"{"error":{"code":400,"message":"API key expired. Please renew the API key.","details":[{"reason":"API_KEY_INVALID"}]}}"#
+        #expect(reason(expired, 400, .google) == "http_401")
+        let malformed = #"{"error":{"code":400,"message":"Invalid value at 'contents'","status":"INVALID_ARGUMENT"}}"#
+        #expect(reason(malformed, 400, .google) == "http_400")
+        let noCredit = #"{"error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#
+        #expect(reason(noCredit, 400, .anthropic) == "http_402")
+        #expect(reason(malformed, 400, .anthropic) == "http_400")
+        #expect(reason("", 401, .openai) == "http_401")
+        #expect(CloudTextError.label(for: URLError(.notConnectedToInternet)) == "offline")
+        #expect(CloudTextError.label(for: URLError(.timedOut)) == "timeout")
+        #expect(CloudTextError.label(for: URLError(.badURL)) == "network_-1000")
     }
 
     @Test("DictationCleanupDeadlineGate aborts immediately on keyboard hide and settles normal/deadline outcomes once")
@@ -877,16 +872,32 @@ struct Phase4CleanupTests {
             Issue.record("Expected .deadline, got \(deadlineResult)")
         }
 
-        // 4. First delivery wins even if deliver() is called repeatedly.
-        let gate = DictationCleanupDeadlineGate()
-        gate.deliver(.value(.success("first")))
-        gate.deliver(.hidden)
-        gate.deliver(.deadline)
-        let first = await gate.value()
-        if case .value(.success(let text)) = first {
-            #expect(text == "first")
+        // 4. The first result wins, however many follow it.
+        let first = await DictationCleanupDeadlineGate.race(deadline: .seconds(5), registry: registry) {
+            registry.abortActiveForHide()
+            registry.abortActiveForHide()
+            return "late"
+        }
+        if case .hidden = first {
+            // expected
         } else {
-            Issue.record("Expected first delivered value to win, got \(first)")
+            Issue.record("Expected the first result to win, got \(first)")
+        }
+
+        // 5. A caller already cancelled starts nothing.
+        let ran = Mutex(false)
+        let cancelled = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await DictationCleanupDeadlineGate.race(deadline: .seconds(5), registry: registry) {
+                ran.withLock { $0 = true }
+                return "late"
+            }
+        }.value
+        try await Task.sleep(for: .milliseconds(50))
+        if case .deadline = cancelled {
+            #expect(!ran.withLock { $0 })
+        } else {
+            Issue.record("Expected .deadline, got \(cancelled)")
         }
     }
 

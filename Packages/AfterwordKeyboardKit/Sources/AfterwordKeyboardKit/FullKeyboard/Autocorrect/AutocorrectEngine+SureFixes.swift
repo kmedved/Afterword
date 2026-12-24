@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// Two fixes the taps alone can't decide, each kept to cases with nothing to weigh against it:
 /// a misspelling typed as it was meant, which only the dictionary can name, and the word
@@ -28,7 +27,7 @@ extension AutocorrectEngine {
     func spellingFix(for token: String) -> String? {
         let lower = token.lowercased()
         guard token.count >= Self.spellingFixLength, !token.contains("'"), let model = decoder?.model,
-              model.language == language.rawValue, model.index(of: lower) == nil, !knowsAsTyped(token),
+              model.index(of: lower) == nil, !knowsAsTyped(token),
               properNoun(for: token) == nil else { return nil }
         let before = beforeInput ?? ""
         guard before.hasSuffix(token), before.dropLast(token.count).last.map({ $0.isWhitespace || "([{\"'".contains($0) }) ?? true else { return nil }
@@ -39,7 +38,7 @@ extension AutocorrectEngine {
         let candidate = raw.lowercased()
         guard candidate.count == lower.count, candidate.first == lower.first, let index = model.index(of: candidate),
               model.unigramCost(index) <= Self.spellingFixCost,
-              Self.singleEditKeyboardCost(from: lower, to: candidate, language: layoutLanguage, letters: layoutLetters) != nil,
+              Self.singleEditKeyboardCost(from: lower, to: candidate) != nil,
               mayOffer(raw, after: Self.previousWord(before, token: token)) else { return nil }
         return cased(raw, typed: token)
     }
@@ -60,17 +59,15 @@ extension AutocorrectEngine {
     func replacementBeforeSlash(
         beforeInput: String?, field: KeyboardFieldKind, autocorrectionType: UITextAutocorrectionType?
     ) -> (original: String, replacement: String)? {
-        guard field == .text, autocorrectionType != .no, isEnabled, hasWords, let before = beforeInput,
+        guard field == .text, autocorrectionType != .no, isEnabled, let before = beforeInput,
               let token = Self.currentToken(in: before), token.count >= 2 else { return nil }
         let lead = before.dropLast(token.count).last
         guard lead.map({ $0.isWhitespace || "([{\"'".contains($0) }) ?? true else { return nil }
         let lower = token.lowercased()
         guard !suppressedInSession.contains(lower), !learning.rejected.contains(lower), !learnedWords.contains(lower),
-              !Self.shorthandAllowlist.contains(lower), !knowsAsTyped(token), properNoun(for: token) == nil,
-              workingPartner?.knowsAsTyped(token) != true else { return nil }
-        if let model = contextModel ?? decoder?.model, model.language == language.rawValue, model.index(of: lower) != nil { return nil }
+              !Self.shorthandAllowlist.contains(lower), !knowsAsTyped(token), properNoun(for: token) == nil else { return nil }
+        if (contextModel ?? decoder?.model)?.index(of: lower) != nil { return nil }
         self.beforeInput = before
-        partner?.beforeInput = before
         // A slash's fix is judged by its taps against the typing model's own costs
         // (`isSureBeforeSlash`): the neural model stays out of this one decision.
         let reads = typingLMReadsField
@@ -86,9 +83,9 @@ extension AutocorrectEngine {
         func bare(_ text: String) -> String { TypingDecoder.withoutAccents(text.replacingOccurrences(of: "'", with: "")) }
         if bare(fixed) == bare(lower) { return true }
         if learning.typos[lower]?.lowercased() == fixed { return true }
-        if language.usesEnglishFixes, Self.unambiguousFixes[lower]?.lowercased() == fixed { return true }
+        if Self.unambiguousFixes[lower]?.lowercased() == fixed { return true }
         // This language's own reading of the taps, when they landed that near its letters.
-        guard lastFixLanguage == language, let decoder, let decision = decoderDecision(for: token),
+        guard lastFixIsOwn, let decoder, let decision = decoderDecision(for: token),
               decision.replacement?.lowercased() == fixed,
               let reading = decision.readings.first(where: { $0.text.lowercased() == fixed }) else { return false }
         let previous = Self.previousWord(beforeInput ?? "", token: token)

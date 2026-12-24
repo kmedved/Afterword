@@ -7,12 +7,25 @@ enum AfterwordFormatters {
         if let title = manifest.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             return title
         }
-        return defaultTitle(for: manifest.createdAt, device: manifest.sourceDevice)
+        return defaultTitle(for: manifest)
     }
 
-    static func defaultTitle(for date: Date, device: SourceDevice) -> String {
-        let timeString = date.formatted(date: .abbreviated, time: .shortened)
-        return "\(device.displayName) · \(timeString)"
+    /// "iPhone · Dec 12, 2026 at 3:40 PM"
+    static func defaultTitle(for manifest: RecordingManifest) -> String {
+        "\(deviceLabel(for: manifest) ?? "Imported") · \(manifest.createdAt.formatted(date: .abbreviated, time: .shortened))"
+    }
+
+    /// What it was recorded on, or nil for an import that doesn't say. Not `sourceDevice`, which says Mac for those.
+    static func deviceLabel(for manifest: RecordingManifest) -> String? {
+        manifest.captureDevice == .unknown ? nil : manifest.captureDevice.displayName
+    }
+
+    /// Where a recording came from: the device, or for an import also the app.
+    static func origin(of manifest: RecordingManifest) -> (text: String, symbol: String) {
+        guard manifest.origin == nil else {
+            return (LibraryOriginDescription.line(for: manifest), LibrarySource.of(manifest).symbol)
+        }
+        return (manifest.captureDevice.displayName, sfSymbol(for: manifest.captureDevice))
     }
 
     static func duration(milliseconds: Int) -> String {
@@ -30,11 +43,12 @@ enum AfterwordFormatters {
         ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
     }
 
-    static func sfSymbol(for device: SourceDevice) -> String {
+    static func sfSymbol(for device: CaptureDevice) -> String {
         switch device {
         case .appleWatch: return "applewatch"
         case .iPhone: return "iphone"
         case .mac: return "desktopcomputer"
+        case .unknown: return "square.and.arrow.down"
         }
     }
 
@@ -100,5 +114,51 @@ enum AfterwordFormatters {
         let elapsed = max(0, now.timeIntervalSince(trashedAt))
         let elapsedDays = Int(elapsed / 86_400)
         return min(retentionDays, max(0, retentionDays - elapsedDays))
+    }
+}
+
+/// The time recorded so far. Asks for it once a second while it is on screen, and not at all otherwise.
+struct RecordingClock<Content: View>: View {
+    let capture: AudioCaptureService
+    @ViewBuilder let content: (String) -> Content
+
+    var body: some View {
+        let start = capture.startedAt ?? .now
+        TimelineView(.periodic(from: start, by: 1)) { tick in
+            // Ticks fall on whole seconds, give or take the clock's own rounding.
+            content(AfterwordFormatters.duration(seconds: tick.date.timeIntervalSince(start).rounded()))
+        }
+    }
+}
+
+/// The microphone's level, asked for about twelve times a second while someone can see it.
+struct RecordingLevel<Content: View>: View {
+    let capture: AudioCaptureService
+    @ViewBuilder let content: (Float) -> Content
+
+    @State private var level: Float = 0
+    #if !os(macOS)
+    @Environment(\.scenePhase) private var scenePhase
+    #endif
+
+    private var isMeasuring: Bool {
+        #if os(macOS)
+        capture.isRecording
+        #else
+        // Not for the rest of the hour once the iPhone is locked or the wrist is down.
+        capture.isRecording && scenePhase == .active
+        #endif
+    }
+
+    var body: some View {
+        // A `TimelineView` this fast costs several times as much, and on a Mac runs on behind other windows.
+        content(level)
+            .task(id: isMeasuring) {
+                while isMeasuring, !Task.isCancelled {
+                    level = capture.currentLevel()
+                    try? await Task.sleep(for: .milliseconds(80))
+                }
+                level = 0
+            }
     }
 }

@@ -1,6 +1,5 @@
 import CoreGraphics
 import Foundation
-import AfterwordCore
 
 /// Exponentially weighted sufficient statistics for one thumb zone (left or right half of a
 /// keyboard plane), measured in key pitches from each key's stock drawn centre.
@@ -139,10 +138,6 @@ struct AdaptiveTouchModel: Equatable, Sendable {
     func offset(context: Int, slot: Int) -> (x: Float, y: Float) {
         let s = slots[Self.slotIndex(context, slot)]
         return (s.snapX, s.snapY)
-    }
-
-    func slotStats(context: Int, slot: Int) -> AdaptiveTouchSlotStats {
-        slots[Self.slotIndex(context, slot)]
     }
 
     func context(geometry: UInt64, regime: UInt8) -> Int? {

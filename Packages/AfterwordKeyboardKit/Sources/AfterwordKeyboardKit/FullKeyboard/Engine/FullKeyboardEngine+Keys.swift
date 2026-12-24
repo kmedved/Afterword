@@ -1,6 +1,5 @@
 import QuartzCore
 import UIKit
-import AfterwordCore
 
 /// What the engine hands Spatial autocorrect and Record typing logs when the keys or the
 /// field change: the letter keys to read taps against, and the keys' and shift's state.
@@ -37,7 +36,7 @@ extension FullKeyboardEngine {
     static let hitMargin = 0.5
 
     private static func letter(of key: KeyboardKey) -> Character? {
-        guard !key.isNumberRow, let c = key.character, c.count == 1, let letter = c.first, letter.isLetter else { return nil }
+        guard let c = key.character, c.count == 1, let letter = c.first, letter.isLetter else { return nil }
         return letter
     }
 
@@ -121,33 +120,14 @@ extension FullKeyboardEngine {
         Set(touches.values.flatMap { touch in [touch.key.kind] + (touch.slideKey.map { [$0.kind] } ?? []) })
     }
 
-    /// A key's label as the keys read it: upper case on the letters page with shift on, and the
-    /// Dvorak punctuation keys' `<`, `>` and `:` with a shift you pressed (the docked iPad draws
-    /// Apple's own pairs).
+    /// A key's label as its keycap and pop-up show it: upper case on the letters page with shift on.
     func displayLabel(for key: KeyboardKey) -> String {
         guard let character = key.character else { return key.label }
-        if typesFrenchApostrophe(character) { return SmartPunctuation.apostrophe }
-        guard isUppercase, layerState.layer == .letters else { return character }
-        if let shifted = key.shifted, layout.metrics.pad?.isDocked != true, shift.isUserShift { return shifted }
-        return layout.language == .korean ? HangulComposer.shifted(character) : character.uppercased()
-    }
-
-    /// Whether the letter keys read as capitals.
-    var keycapsUppercase: Bool { isUppercase }
-
-    /// A key's label as its keycap shows it (`keycapsUppercase`); pop-ups use `displayLabel`.
-    func keycapLabel(for key: KeyboardKey) -> String {
-        guard let character = key.character else { return key.label }
-        if typesFrenchApostrophe(character) { return SmartPunctuation.apostrophe }
-        guard keycapsUppercase else { return character }
-        if let shifted = key.shifted, layout.metrics.pad?.isDocked != true, shift.isUserShift { return shifted }
-        return layout.language == .korean ? HangulComposer.shifted(character) : character.uppercased()
+        return isUppercase ? character.uppercased() : character
     }
 
     /// The key a touch going down at `point` presses: the one under it, or a neighbouring
     /// letter within `letterReach` points that is enough likelier to come next in the word.
-    /// The number row's digits are never letters: a digit's tap stays a digit, and no digit
-    /// claims a row-1 letter's.
     func key(at point: CGPoint) -> KeyboardKey? {
         let point = pointOnKeys(point)
         guard let stock = layout.hitTest(point) else { return nil }
@@ -155,12 +135,12 @@ extension FullKeyboardEngine {
         // its autocorrection trait says: neither your centres nor the next-letter odds move it.
         guard !needsLiteralText else { return stock }
         let key = personalKey(at: point, stock: stock) ?? stock
-        guard key.character != nil, !key.isNumberRow, let model = letterOdds, layerState.layer == .letters,
+        guard key.character != nil, let model = letterOdds, layerState.layer == .letters,
               field.takesWords, autocorrect.isEnabled, target.autocorrectionType != .no,
-              shift.state != .locked, model.language == language.rawValue else { return key }
+              shift.state != .locked else { return key }
         let reach = letterReach
         let near = layout.keys.filter {
-            $0.character != nil && !$0.isNumberRow && $0.kind != key.kind && Self.distance(from: point, to: $0.hitFrame) < reach
+            $0.character != nil && $0.kind != key.kind && Self.distance(from: point, to: $0.hitFrame) < reach
         }
         guard !near.isEmpty, let continuations = continuationMass(model, computeIfMissing: true) else { return key }
         // An accented letter without a key of its own is typed from its base letter's (é from e).

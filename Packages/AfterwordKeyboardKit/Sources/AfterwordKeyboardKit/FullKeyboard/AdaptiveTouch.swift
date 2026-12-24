@@ -1,7 +1,6 @@
 import CoreGraphics
 import Foundation
 import QuartzCore
-import AfterwordCore
 
 /// Settings › Labs › Adaptive touch, on until turned off. In the App Group so the app and
 /// the keyboard both see the switch and the reset; only quantized bias statistics live in
@@ -78,23 +77,9 @@ struct AdaptiveTouchSettings {
     }
 }
 
-/// What Settings says under the switch.
-enum AdaptiveTouchStatus: Equatable {
-    /// Without Full Access the keyboard keeps its averages in memory until it closes.
-    case sessionOnly
-    case learning(taps: Int)
-    case active
-
-    static func current(settings: AdaptiveTouchSettings = AdaptiveTouchSettings(), fullAccessConfirmed: Bool) -> AdaptiveTouchStatus {
-        guard fullAccessConfirmed else { return .sessionOnly }
-        guard let summary = settings.summary else { return .learning(taps: 0) }
-        return summary.active ? .active : .learning(taps: min(summary.taps, AdaptiveTouchModel.activeTaps))
-    }
-}
-
 /// The letter keys of one 3-row letters page as Adaptive touch reads taps on it: physical
 /// slots, stock drawn frames, unshifted hit frames, left/right thumb zones, adjacent row
-/// neighbors, and pitch (unified on `characterWidth + gap`).
+/// neighbors, and pitch (unified on `letterWidth + gap`).
 struct AdaptiveTouchGeometry: Equatable, Sendable {
     struct AdjacentPair: Equatable, Sendable {
         var left: Int
@@ -102,12 +87,9 @@ struct AdaptiveTouchGeometry: Equatable, Sendable {
     }
 
     var key: UInt64
-    var language: String
     var letters: [Unicode.Scalar]
     var frames: [CGRect]
     var hitFrames: [CGRect]
-    /// Row and thumb-zone index (`row * 2 + (isRightZone ? 1 : 0)`).
-    var groups: [Int]
     /// True for keys in the right-thumb zone (split right half, or right of `touchAreaFrame.midX`).
     var isRightZone: [Bool]
     /// Slots on rows above one another whose keys overlap across (centres within 0.75 pitch):
@@ -133,7 +115,7 @@ struct AdaptiveTouchGeometry: Equatable, Sendable {
     init?(layout: KeyboardLayout) {
         guard layout.layer == .letters else { return nil }
         let m = layout.metrics
-        let pitchWidth = layout.isSplit ? SplitGeometry.pitch : layout.characterWidth + m.gap
+        let pitchWidth = layout.isSplit ? SplitGeometry.pitch : layout.letterWidth + m.gap
         let pitchHeight = m.keyHeight + m.rowGap
         guard pitchWidth > 0, pitchHeight > 0 else { return nil }
 
@@ -141,16 +123,14 @@ struct AdaptiveTouchGeometry: Equatable, Sendable {
         var frames: [CGRect] = []
         var hitFrames: [CGRect] = []
         var rowsSeen: [Int] = []
-        var groups: [Int] = []
         var isRightZone: [Bool] = []
 
         let rowsSig = "\(Int((m.keyHeight * 4).rounded())):\(Int((pitchHeight * 4).rounded()))"
-        let punctuation = layout.hasDvorakPunctuationRow ? "dvorakPunctuation|" : ""
         let insetBucket = layout.horizontalInset > 0 ? "inset\(Int((layout.horizontalInset / 10).rounded()))|" : ""
-        var signature = "\(layout.posture)|\(layout.orientation)|\(layout.isSplit)|\(layout.dictatePlacement)|\(Int((layout.width / 10).rounded()))|\(rowsSig)|\(punctuation)\(insetBucket)"
+        var signature = "\(layout.posture)|\(layout.orientation)|\(layout.isSplit)|stripTrailing|\(Int((layout.width / 10).rounded()))|\(rowsSig)|\(insetBucket)"
         let midline = layout.split?.middle ?? layout.touchAreaFrame.midX
 
-        for key in layout.keys where !key.isNumberRow {
+        for key in layout.keys {
             guard let c = key.character, c.count == 1, c.first?.isLetter == true,
                   let scalar = c.lowercased().unicodeScalars.first,
                   letters.count < AdaptiveTouchModel.slotLimit else { continue }
@@ -160,7 +140,6 @@ struct AdaptiveTouchGeometry: Equatable, Sendable {
             hitFrames.append(key.hitFrame)
             rowsSeen.append(key.row)
             isRightZone.append(right)
-            groups.append(key.row * 2 + (right ? 1 : 0))
             signature.unicodeScalars.append(scalar)
             signature += "\(key.row)\(right ? "r" : "")"
         }
@@ -200,11 +179,9 @@ struct AdaptiveTouchGeometry: Equatable, Sendable {
             }
         }
 
-        self.language = layout.language.rawValue
         self.letters = letters
         self.frames = frames
         self.hitFrames = hitFrames
-        self.groups = groups
         self.isRightZone = isRightZone
         self.adjacentPairs = pairs
         self.stackedPairs = stacked
@@ -397,11 +374,6 @@ final class AdaptiveTouch {
         geometry = next
     }
 
-    var isActive: Bool {
-        guard let geometry else { return false }
-        return model.contexts.contains { $0.geometry == geometry.key && $0.inUse && !$0.bimodal }
-    }
-
     // MARK: - Sessions, Reset & Async Persistence
 
     func beginSession() {
@@ -451,10 +423,6 @@ final class AdaptiveTouch {
             }
             Self.write(data, to: url)
         }
-    }
-
-    static func waitForWrites() {
-        writer.sync {}
     }
 
     nonisolated private static func write(_ data: Data, to url: URL) {

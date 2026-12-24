@@ -358,80 +358,8 @@ public struct TrainingTypingRecord: Codable, Equatable, Sendable {
     }
 }
 
-/// Any JSON value: one keystroke event in a `TrainingKeystrokeRecord`.
-public enum TrainingJSONValue: Codable, Equatable, Sendable {
-    case null
-    case bool(Bool)
-    case number(Double)
-    case string(String)
-    case array([TrainingJSONValue])
-    case object([String: TrainingJSONValue])
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        if container.decodeNil() {
-            self = .null
-        } else if let value = try? container.decode(Bool.self) {
-            self = .bool(value)
-        } else if let value = try? container.decode(Double.self) {
-            self = .number(value)
-        } else if let value = try? container.decode(String.self) {
-            self = .string(value)
-        } else if let value = try? container.decode([TrainingJSONValue].self) {
-            self = .array(value)
-        } else {
-            self = .object(try container.decode([String: TrainingJSONValue].self))
-        }
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.singleValueContainer()
-        switch self {
-        case .null: try container.encodeNil()
-        case .bool(let value): try container.encode(value)
-        case .number(let value): if value.isFinite { try container.encode(value) } else { try container.encodeNil() }
-        case .string(let value): try container.encode(value)
-        case .array(let value): try container.encode(value)
-        case .object(let value): try container.encode(value)
-        }
-    }
-
-    /// A value built by `JSONSerialization` or a Swift literal (`[String: Any]`, numbers,
-    /// strings, bools, arrays, `NSNull`); anything else is `null`.
-    public init(any value: Any?) {
-        switch value {
-        case nil, is NSNull: self = .null
-        case let value as String: self = .string(value)
-        // Swift numbers and bools bridge to NSNumber too; only a CFBoolean is a bool, so
-        // `JSONSerialization`'s 0 and 1 stay numbers.
-        case let value as NSNumber where CFGetTypeID(value) == CFBooleanGetTypeID(): self = .bool(value.boolValue)
-        case let value as NSNumber: self = .number(value.doubleValue)
-        case let value as Bool: self = .bool(value)
-        case let value as Int: self = .number(Double(value))
-        case let value as Double: self = .number(value)
-        case let value as Float: self = .number(Double(value))
-        case let value as CGFloat: self = .number(Double(value))
-        case let value as [Any]: self = .array(value.map { TrainingJSONValue(any: $0) })
-        case let value as [String: Any]: self = .object(value.mapValues { TrainingJSONValue(any: $0) })
-        default: self = .null
-        }
-    }
-
-    public subscript(key: String) -> TrainingJSONValue? {
-        if case .object(let fields) = self { return fields[key] }
-        return nil
-    }
-
-    public var string: String? {
-        if case .string(let value) = self { return value }
-        return nil
-    }
-
-    public var number: Double? {
-        if case .number(let value) = self { return value }
-        return nil
-    }
-}
+/// One keystroke event in a `TrainingKeystrokeRecord`.
+public typealias TrainingJSONValue = JSONValue
 
 /// The field's text around the cursor at one moment.
 public struct TrainingFieldText: Codable, Equatable, Sendable {
@@ -507,13 +435,6 @@ public struct TrainingTombstone: Codable, Equatable, Sendable {
     public var id: String?
     public var all: Bool?
     public var generation: Int
-
-    public init(at: Double, id: String? = nil, all: Bool? = nil, generation: Int) {
-        self.at = at
-        self.id = id
-        self.all = all
-        self.generation = generation
-    }
 }
 
 /// `collected.json`: written only by the hub's pull or handoff (`scripts/training-pull.py`);
@@ -530,25 +451,14 @@ public struct TrainingCollectionReceipt: Codable, Equatable, Sendable {
     /// The hub that collected it: its own device id (its vault's `localDeviceID`) and name.
     public var collectorID: String?
     public var collectorName: String?
-
-    public init(
-        collectedAt: Double,
-        deviceID: String,
-        generation: Int,
-        audioIDs: [String],
-        studioRetentionDays: Int? = nil,
-        purgeBefore: Double? = nil,
-        collectorID: String? = nil,
-        collectorName: String? = nil
-    ) {
-        self.collectedAt = collectedAt
-        self.deviceID = deviceID
-        self.generation = generation
-        self.audioIDs = audioIDs
-        self.studioRetentionDays = studioRetentionDays
-        self.purgeBefore = purgeBefore
-        self.collectorID = collectorID
-        self.collectorName = collectorName
-    }
 }
+
+/// A typing record, as `TrainingStore` files it.
+protocol TrainingStampedRecord: Encodable {
+    var id: String { get }
+    var capturedAt: Double { get }
+    var generation: Int { get set }
+}
+extension TrainingTypingRecord: TrainingStampedRecord {}
+extension TrainingKeystrokeRecord: TrainingStampedRecord {}
 #endif

@@ -45,7 +45,6 @@ struct ModelCodingTests {
         #expect(decoded == manifest)
         #expect(decoded.hasSafeAudioFilename)
         #expect(decoded.isLive)
-        #expect(decoded.preferredLocale?.identifier == "en_US")
 
         let tombstone = decoded.strippedTombstone(deletedAt: createdAt.addingTimeInterval(3_600))
         #expect(tombstone.isTombstoned)
@@ -94,18 +93,35 @@ struct ModelCodingTests {
         let decoded = try AfterwordJSONCoding.makeDecoder().decode(Transcript.self, from: data)
         #expect(decoded == transcript)
         #expect(decoded.timestampedText == "[00:05] First line.\n[00:05] Same timestamp range.\n[1:01:05] Kyle: Also schedule dentist.")
-        #expect(decoded.srtText.contains("00:00:05,000 --> 00:00:09,200\nFirst line."))
-        #expect(decoded.srtText.contains("[Kyle]: Also schedule dentist."))
-        #expect(decoded.vttText.hasPrefix("WEBVTT\n\n00:00:05.000 --> 00:00:09.200"))
-        #expect(decoded.vttText.contains("<v Kyle>Also schedule dentist.</v>"))
-        let reparsedSRT = try SubtitleTranscriptParser.parseSRT(decoded.srtText)
-        #expect(reparsedSRT.count == 3)
-        #expect(reparsedSRT[2].speaker == "Kyle")
-        let reparsedVTT = try SubtitleTranscriptParser.parseVTT(decoded.vttText)
-        #expect(reparsedVTT.count == 3)
-        #expect(reparsedVTT[2].speaker == "Kyle")
-        #expect(decoded.matches(searchQuery: "DENTIST"))
-        #expect(!decoded.matches(searchQuery: "groceries"))
+        #expect(decoded.srtText == """
+        1
+        00:00:05,000 --> 00:00:09,200
+        First line.
+
+        2
+        00:00:05,000 --> 00:00:09,200
+        Same timestamp range.
+
+        3
+        01:01:05,000 --> 01:01:10,000
+        [Kyle]: Also schedule dentist.
+
+        """)
+        #expect(decoded.vttText == """
+        WEBVTT
+
+        00:00:05.000 --> 00:00:09.200
+        First line.
+
+        00:00:05.000 --> 00:00:09.200
+        Same timestamp range.
+
+        01:01:05.000 --> 01:01:10.000
+        <v Kyle>Also schedule dentist.</v>
+
+        """)
+        #expect(SearchText([decoded]).contains(SearchText("DENTIST")))
+        #expect(!SearchText([decoded]).contains(SearchText("groceries")))
     }
 
     @Test("Streaming SHA-256 digest matches in-memory hash")

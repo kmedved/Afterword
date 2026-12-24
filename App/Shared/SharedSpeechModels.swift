@@ -4,19 +4,13 @@ import AfterwordKeyboardKit
 import Foundation
 
 /// Where the iPhone keeps Parakeet's Core ML files: in the App Group, so the keyboard can load
-/// them as well as the app (in-keyboard dictation, no app switch). Before, they lived in the app's
-/// own Application Support, which the keyboard can't read; `moveLegacyParakeetModels` moves them
-/// once, never downloading them again.
+/// them as well as the app (in-keyboard dictation, no app switch).
 enum SharedSpeechModels {
     /// `Library/Application Support/models` in the App Group, beside the typing model (devicectl
     /// can list `Library` inside a group container, not its root). Nil without an App Group (an
     /// unsigned Simulator build).
     static var modelsRoot: URL? {
-        guard let group = KeyboardBridge.appGroupIdentifier(),
-              let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else {
-            return nil
-        }
-        return container.appendingPathComponent("Library/Application Support/models", isDirectory: true)
+        KeyboardKitStorage.containerURL?.appendingPathComponent("Library/Application Support/models", isDirectory: true)
     }
 
     /// `models/parakeet`: FluidAudio's model folders.
@@ -37,28 +31,24 @@ enum SharedSpeechModels {
     /// pressure.
     static let cleanupTagger = CleanupTagger(modelRoot: modelsRoot)
 
-    /// The keyboard's crash-loop guard for loading the Fast Local model (`KeyboardTaggerCleanup`).
-    static func cleanupTaggerLoadGuard() -> KeyboardModelLoadGuard? {
-        KeyboardBridge.appGroupIdentifier()
-            .flatMap { UserDefaults(suiteName: $0) }
-            .map { KeyboardModelLoadGuard(model: "keyboardCleanupTagger", defaults: $0) }
+    // MARK: - Crash-loop guards
+
+    /// The keyboard's record of what it was doing with a model when it ended, in the App Group's defaults so the app
+    /// can forget it when it downloads the model again.
+    static func loadGuard(_ task: String) -> KeyboardModelLoadGuard? {
+        CohereNanoModelStore.sharedDefaults.map { KeyboardModelLoadGuard(model: task, defaults: $0) }
     }
 
-    /// The keyboard's crash-loop guard for loading Parakeet `variant` (`KeyboardParakeet`), kept
-    /// in the App Group's defaults so the app can forget it when it downloads the model again.
-    static func parakeetLoadGuard(variant: String) -> KeyboardModelLoadGuard? {
-        KeyboardBridge.appGroupIdentifier()
-            .flatMap { UserDefaults(suiteName: $0) }
-            .map { KeyboardModelLoadGuard(model: "keyboardParakeet.\(variant)", defaults: $0) }
-    }
+    /// Loading the Fast Local model (`KeyboardTaggerCleanup`).
+    static func cleanupTaggerLoadGuard() -> KeyboardModelLoadGuard? { loadGuard("keyboardCleanupTagger") }
 
-    /// The keyboard's crash-loop guard for transcribing with Parakeet `variant` (Hex #3708). Kept
-    /// apart from the load guard: a load that finishes clears its own record, so sharing one would
-    /// let each reload wipe out the transcription that ended the keyboard before it.
+    /// Loading Parakeet `variant` (`KeyboardParakeet`).
+    static func parakeetLoadGuard(variant: String) -> KeyboardModelLoadGuard? { loadGuard("keyboardParakeet.\(variant)") }
+
+    /// Transcribing with Parakeet `variant` (Hex #3708). Kept apart from the load guard: a load that finishes clears
+    /// its own record, so sharing one would let each reload wipe out the transcription that ended the keyboard before it.
     static func parakeetTranscriptionGuard(variant: String) -> KeyboardModelLoadGuard? {
-        KeyboardBridge.appGroupIdentifier()
-            .flatMap { UserDefaults(suiteName: $0) }
-            .map { KeyboardModelLoadGuard(model: "keyboardParakeet.\(variant).transcription", defaults: $0) }
+        loadGuard("keyboardParakeet.\(variant).transcription")
     }
 
     // MARK: - Narrow Shared-Speech App Group (T3 Tabs Compatibility)
@@ -74,20 +64,12 @@ enum SharedSpeechModels {
         sharedSpeechContainer.map { SharedSpeechExport.parakeetModelsDirectory(in: $0) }
     }
 
-    static var sharedSpeechVocabularyURL: URL? {
-        sharedSpeechContainer.map { SharedSpeechExport.vocabularyFileURL(in: $0) }
-    }
-
-    static var sharedSpeechFormattingURL: URL? {
-        sharedSpeechContainer.map { SharedSpeechExport.formattingFileURL(in: $0) }
-    }
-
     /// Mirrors the keyboard's vocabulary, style and formatting options into the narrow
     /// shared-speech App Group (`vocabulary.json`, `formatting.json`), so another app formats its
     /// transcripts the way the keyboard would.
     static func mirrorPreferences(_ preferences: KeyboardPreferences, log: AppLog? = nil) {
         mirrorVocabulary(preferences.vocabulary, log: log)
-        guard let url = sharedSpeechFormattingURL else { return }
+        guard let url = sharedSpeechContainer.map(SharedSpeechExport.formattingFileURL) else { return }
         do {
             let formatting = SharedSpeechFormatting(
                 style: preferences.style,
@@ -127,7 +109,7 @@ enum SharedSpeechModels {
 
     /// Mirrors personal `DictationVocabulary` into the narrow shared-speech App Group (`vocabulary.json`).
     static func mirrorVocabulary(_ vocabulary: DictationVocabulary, log: AppLog? = nil) {
-        guard let url = sharedSpeechVocabularyURL else { return }
+        guard let url = sharedSpeechContainer.map(SharedSpeechExport.vocabularyFileURL) else { return }
         do {
             _ = try SharedSpeechExport.writeVocabulary(vocabulary, to: url)
         } catch {
@@ -197,19 +179,6 @@ enum SharedSpeechModels {
             }
         }
 
-        /// Removes the shared-speech Cohere Nano copy (the owner-build check re-measures its mirror).
-        func removeCohereNano(log: AppLog) {
-            guard let container = SharedSpeechModels.sharedSpeechContainer else { return }
-            do {
-                try SharedSpeechExport.removeMirroredParakeetBundle(
-                    named: SharedSpeechExport.cohereNanoFolderName,
-                    in: SharedSpeechExport.modelsDirectory(in: container)
-                )
-            } catch {
-                log.warning("Couldn't remove the shared-speech Cohere Nano copy: \(error.localizedDescription)")
-            }
-        }
-
         func removeVariant(folderName: String, log: AppLog) {
             guard let destRoot = SharedSpeechModels.sharedSpeechParakeetRoot else { return }
             do {
@@ -221,35 +190,5 @@ enum SharedSpeechModels {
     }
 
     static let parakeetMirror = ParakeetMirrorCoordinator()
-
-    /// Moves each model folder from the app's old `legacyRoot` into `sharedRoot`, unless one is
-    /// already there; a folder that can't move stays where it was (the app downloads it again into
-    /// the shared folder when it's next needed). Returns how many folders moved.
-    @discardableResult
-    static func moveLegacyParakeetModels(from legacyRoot: URL, to sharedRoot: URL, log: AppLog) -> Int {
-        let fileManager = FileManager.default
-        guard legacyRoot.standardizedFileURL != sharedRoot.standardizedFileURL,
-              let folders = try? fileManager.contentsOfDirectory(
-                  at: legacyRoot,
-                  includingPropertiesForKeys: [.isDirectoryKey],
-                  options: [.skipsHiddenFiles]
-              ) else { return 0 }
-        try? fileManager.createDirectory(at: sharedRoot, withIntermediateDirectories: true)
-        var moved = 0
-        for folder in folders where (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-            // A staging folder from an interrupted download is never moved.
-            guard !folder.lastPathComponent.contains(".staging-") else { continue }
-            let destination = sharedRoot.appendingPathComponent(folder.lastPathComponent, isDirectory: true)
-            guard !fileManager.fileExists(atPath: destination.path) else { continue }
-            do {
-                try fileManager.moveItem(at: folder, to: destination)
-                moved += 1
-                log.info("Moved Parakeet model folder \(folder.lastPathComponent) to the App Group")
-            } catch {
-                log.warning("Couldn't move Parakeet model folder \(folder.lastPathComponent) to the App Group: \(error.localizedDescription)")
-            }
-        }
-        return moved
-    }
 }
 #endif

@@ -5,22 +5,8 @@ import Security
 
 /// Verified identity of a peer connected to the Mac shared-speech Unix-domain socket.
 public struct SharedSpeechPeerIdentity: Equatable, Sendable {
-    public var uid: uid_t
     public var pid: pid_t
     public var signingIdentifier: String
-    public var teamIdentifier: String?
-
-    public init(
-        uid: uid_t,
-        pid: pid_t,
-        signingIdentifier: String,
-        teamIdentifier: String?
-    ) {
-        self.uid = uid
-        self.pid = pid
-        self.signingIdentifier = signingIdentifier
-        self.teamIdentifier = teamIdentifier
-    }
 }
 
 public enum SharedSpeechPeerAuthError: Error, Equatable, Sendable, LocalizedError {
@@ -159,12 +145,7 @@ public struct MacSharedSpeechPeerAuthorizer: SharedSpeechPeerAuthorizer, Sendabl
             return .failure(.bundleIdentifierNotAllowed(signingID))
         }
 
-        return .success(SharedSpeechPeerIdentity(
-            uid: peer.euid,
-            pid: peer.pid,
-            signingIdentifier: signingID,
-            teamIdentifier: teamID
-        ))
+        return .success(SharedSpeechPeerIdentity(pid: peer.pid, signingIdentifier: signingID))
     }
 
     private static func isSafeTeamIdentifier(_ team: String) -> Bool {

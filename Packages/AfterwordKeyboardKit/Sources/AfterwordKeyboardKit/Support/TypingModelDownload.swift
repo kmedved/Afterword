@@ -1,6 +1,4 @@
 import AfterwordCore
-import CoreML
-import CryptoKit
 import Foundation
 import Network
 import Observation
@@ -12,319 +10,37 @@ import SwiftUI
 // the shared package), but only the app calls it, and every entry point is a no-op inside an
 // app extension: the keyboard makes no network request and compiles nothing.
 
-/// Downloads the pinned release zip to a `.partial` (resumed from where it stopped), checks its
-/// exact size and SHA-256 before anything is unpacked (a wrong file is deleted), unpacks it
-/// with `ModelZipArchive`, compiles the Core ML package here, writes the tokenizer as the table
-/// the keyboard maps (`TypingLMTokenizer.compile`), and marks the folder complete last, so the
-/// keyboard never loads half of one.
-enum TypingLMInstaller {
-    enum InstallError: Error, Equatable, LocalizedError {
-        case badStatus(Int)
-        case sizeMismatch(got: Int64, expected: Int64)
-        case checksumMismatch
-        case invalidBundle
-        case compileFailed(String)
-
-        var errorDescription: String? {
-            switch self {
-            case .badStatus(let status): "typing model download failed with HTTP \(status)"
-            case .sizeMismatch(let got, let expected): "downloaded \(got) bytes for the typing model, expected \(expected)"
-            case .checksumMismatch: "checksum mismatch for the typing model"
-            case .invalidBundle: "the typing model bundle is invalid"
-            case .compileFailed(let message): "could not compile the typing model: \(message)"
-            }
-        }
-    }
-
-    /// A model package is a handful of files; anything past these is not the release.
-    static let archiveLimits = ModelZipArchive.Limits(entries: 128, bytes: 256 << 20)
-    /// Free space a download needs: the zip (70 MB), what it unpacks to (79 MB) and the
-    /// compiled copy (72 MB) are all there for a moment, 221 MB, with room to spare.
-    static let freeSpaceNeeded: Int64 = 300_000_000
-
-    static func partialURL(for release: TypingLMModelStore.Release, in root: URL) -> URL {
-        root.appendingPathComponent("\(release.asset).partial", isDirectory: false)
-    }
-
-    private static func stagingURL(in root: URL) -> URL {
-        root.appendingPathComponent(".\(TypingLMModelStore.folderName).unpacking", isDirectory: true)
-    }
-
-    /// Downloads (`fetch` writes the zip to the URL it is given), verifies, unpacks, compiles
-    /// and marks complete. Returns the installed folder; one already there for `release` is
-    /// returned as it is. `preparing` is told once the download is in and checked.
-    @discardableResult
-    static func install(
-        release: TypingLMModelStore.Release = TypingLMModelStore.release,
-        root: URL = TypingLMModelStore.modelsRoot,
-        fetch: (URL) async throws -> Void,
-        compile: (URL) async throws -> URL = { try await MLModel.compileModel(at: $0) },
-        preparing: () -> Void = {}
-    ) async throws -> URL {
-        let fm = FileManager.default
-        try TypingLMModelStore.prepareRoot(root)
-        let target = root.appendingPathComponent(TypingLMModelStore.folderName, isDirectory: true)
-        if TypingLMModelStore.installed(in: target, release: release, requiresMarker: true) != nil { return target }
-
-        let partial = partialURL(for: release, in: root)
-        if let size = fileSize(of: partial), size > release.bytes {
-            try? fm.removeItem(at: partial)
-        }
-        try await fetch(partial)
-        try Task.checkCancellation()
-        do {
-            try verify(partial, release: release)
-        } catch {
-            try? fm.removeItem(at: partial)
-            throw error
-        }
-        preparing()
-
-        let staging = stagingURL(in: root)
-        try? fm.removeItem(at: staging)
-        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
-        do {
-            try ModelZipArchive.unpack(
-                archive: partial, destination: staging, roots: TypingLMModelStore.archiveEntries, limits: archiveLimits
-            )
-            let package = staging.appendingPathComponent(TypingLMModelStore.packageName, isDirectory: true)
-            var isFolder: ObjCBool = false
-            guard fm.fileExists(atPath: package.path, isDirectory: &isFolder), isFolder.boolValue,
-                  [TypingLMModelStore.tokenizerName, TypingLMModelStore.metadataName, TypingLMModelStore.licensesName]
-                      .allSatisfy({ fm.fileExists(atPath: staging.appendingPathComponent($0).path) }) else {
-                throw InstallError.invalidBundle
-            }
-            // The tokenizer as the keyboard maps it; one the keyboard would read differently
-            // than the model was trained with fails here, not in the keyboard.
-            let json = try Data(contentsOf: staging.appendingPathComponent(TypingLMModelStore.tokenizerName))
-            guard let table = try? TypingLMTokenizer.compile(tokenizerJSON: json), TypingLMTokenizer(table: table) != nil else {
-                throw InstallError.invalidBundle
-            }
-            try table.write(to: staging.appendingPathComponent(TypingLMModelStore.tokenizerTableName), options: .atomic)
-            try Task.checkCancellation()
-
-            let compiled: URL
-            do {
-                compiled = try await compile(package)
-            } catch {
-                // A cancel that interrupted the compile is a cancel: the verified zip stays.
-                if error is CancellationError || Task.isCancelled { throw CancellationError() }
-                throw InstallError.compileFailed(error.localizedDescription)
-            }
-            try fm.moveItem(at: compiled, to: staging.appendingPathComponent(release.compiledName, isDirectory: true))
-            try fm.removeItem(at: package)
-            try Task.checkCancellation()
-
-            if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
-            try fm.moveItem(at: staging, to: target)
-            try Data(release.sha256.utf8).write(
-                to: target.appendingPathComponent(TypingLMModelStore.completeMarker), options: .atomic
-            )
-            try? fm.removeItem(at: partial)
-            return target
-        } catch {
-            try? fm.removeItem(at: staging)
-            // A zip that verified but would not unpack or compile is no use kept; one a
-            // cancel interrupted is still good.
-            if !(error is CancellationError) { try? fm.removeItem(at: partial) }
-            throw error
-        }
-    }
-
-    /// The zip must be the release's, byte for byte, before anything in it is read.
-    static func verify(_ archive: URL, release: TypingLMModelStore.Release) throws {
-        let got = fileSize(of: archive) ?? 0
-        guard got == release.bytes else { throw InstallError.sizeMismatch(got: got, expected: release.bytes) }
-        guard try sha256(of: archive) == release.sha256 else { throw InstallError.checksumMismatch }
-    }
-
-    /// Deletes the model and anything a download left; returns the bytes that freed. The
-    /// marker goes first, so a keyboard that looks meanwhile finds nothing to load.
-    @discardableResult
-    static func remove(
-        release: TypingLMModelStore.Release = TypingLMModelStore.release,
-        root: URL = TypingLMModelStore.modelsRoot
-    ) -> Int64 {
-        let fm = FileManager.default
-        let target = root.appendingPathComponent(TypingLMModelStore.folderName, isDirectory: true)
-        let partial = partialURL(for: release, in: root)
-        let staging = stagingURL(in: root)
-        let freed = bytesOnDisk(target) + bytesOnDisk(staging) + (fileSize(of: partial) ?? 0)
-        try? fm.removeItem(at: target.appendingPathComponent(TypingLMModelStore.completeMarker))
-        for url in [target, staging, partial] { try? fm.removeItem(at: url) }
-        return freed
-    }
-
-    /// Downloads the release's zip to `partial`, from where an earlier try stopped.
-    /// `progress`: the share downloaded, as it grows.
-    static func fetchArchive(
-        release: TypingLMModelStore.Release = TypingLMModelStore.release,
-        to partial: URL,
-        session: URLSession = .shared,
-        progress: @escaping @Sendable (Double) -> Void = { _ in }
-    ) async throws {
-        let offset = fileSize(of: partial) ?? 0
-        guard offset < release.bytes else { return }
-        var request = URLRequest(url: release.downloadURL)
-        if offset > 0 {
-            request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
-        }
-        let writer = TypingLMArchiveWriter(url: partial, offset: offset, expected: release.bytes, progress: progress)
-        try await writer.run(request, session: session)
-    }
-
-    // MARK: - Files
-
-    static func fileSize(of url: URL) -> Int64? {
-        (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value
-    }
-
-    /// The SHA-256 of `url` as lowercase hex, read in 1 MB pieces.
-    static func sha256(of url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
-            hasher.update(data: chunk)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-    }
-
-    /// What a file or folder takes on disk.
-    static func bytesOnDisk(_ url: URL) -> Int64 {
-        let fm = FileManager.default
-        var isFolder: ObjCBool = false
-        guard fm.fileExists(atPath: url.path, isDirectory: &isFolder) else { return 0 }
-        guard isFolder.boolValue else { return fileSize(of: url) ?? 0 }
-        var total: Int64 = 0
-        let keys: [URLResourceKey] = [.totalFileAllocatedSizeKey, .fileSizeKey, .isRegularFileKey]
-        let items = fm.enumerator(at: url, includingPropertiesForKeys: keys)
-        while let item = items?.nextObject() as? URL {
-            guard let values = try? item.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else { continue }
-            total += Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
-        }
-        return total
-    }
-
-    /// Free space for important downloads on the volume holding the App Group, nil if unknown.
-    static func freeBytes() -> Int64? {
-        let probe = KeyboardKitStorage.containerURL ?? URL(fileURLWithPath: NSHomeDirectory())
-        let values = try? probe.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        return values?.volumeAvailableCapacityForImportantUsage
-    }
-}
-
-/// Writes a download to its `.partial` as it arrives, never past the size the release
-/// names, and says how far it is.
-private final class TypingLMArchiveWriter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let lock = NSLock()
-    private let url: URL
-    private let offset: Int64
-    private let expected: Int64
-    private let progress: @Sendable (Double) -> Void
-    private var handle: FileHandle?
-    private var written: Int64 = 0
-    private var reported = 0.0
-    private var failure: Error?
-    private var continuation: CheckedContinuation<Void, Error>?
-    /// Set by `didCompleteWithError`, which can come before `run` stores its continuation (a
-    /// cancel landing first): `run` then finishes with it at once instead of waiting forever.
-    private var completion: Result<Void, Error>?
-
-    init(url: URL, offset: Int64, expected: Int64, progress: @escaping @Sendable (Double) -> Void) {
-        self.url = url
-        self.offset = offset
-        self.expected = expected
-        self.progress = progress
-        if !FileManager.default.fileExists(atPath: url.path) {
-            FileManager.default.createFile(atPath: url.path, contents: nil)
-        }
-    }
-
-    func run(_ request: URLRequest, session: URLSession) async throws {
-        let task = session.dataTask(with: request)
-        task.delegate = self
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                let finished: Result<Void, Error>? = lock.withLock {
-                    if let completion { return completion }
-                    self.continuation = continuation
-                    return nil
+extension TypingLMModelStore {
+    /// The release for `PinnedModelInstaller`. Its tokenizer is written again as the table the
+    /// keyboard maps (`TypingLMTokenizer.compile`).
+    static let pinned = {
+        let name = "the typing model"
+        return PinnedModel(
+            name: name,
+            downloadURL: release.downloadURL,
+            asset: release.asset,
+            bytes: release.bytes,
+            sha256: release.sha256,
+            folderName: folderName,
+            // The zip (70 MB), what it unpacks to (79 MB) and the compiled copy (72 MB), with room to spare.
+            freeSpaceNeeded: 300_000_000,
+            maximumEntries: 128,
+            maximumUnpackedBytes: 256 << 20,
+            archiveEntries: archiveEntries,
+            packages: [(packageName, release.compiledName)],
+            requiredFiles: [tokenizerName, metadataName, licensesName],
+            isInstalled: { installed(in: $0, requiresMarker: true) != nil },
+            prepare: { folder in
+                // One the keyboard would read differently than the model was trained with fails
+                // here, not in the keyboard.
+                let json = try Data(contentsOf: folder.appendingPathComponent(tokenizerName))
+                guard let table = try? TypingLMTokenizer.compile(tokenizerJSON: json), TypingLMTokenizer(table: table) != nil else {
+                    throw PinnedModelInstaller.InstallError(model: name, reason: .invalidBundle)
                 }
-                if let finished {
-                    continuation.resume(with: finished)
-                } else {
-                    task.resume()
-                }
+                try table.write(to: folder.appendingPathComponent(tokenizerTableName), options: .atomic)
             }
-        } onCancel: {
-            task.cancel()
-        }
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
-    ) {
-        // A file URL (a simulator override) has no status: it is the whole file.
-        let status = (response as? HTTPURLResponse)?.statusCode ?? (response.url?.isFileURL == true ? 200 : 0)
-        let opened: Bool = lock.withLock {
-            guard status == 200 || status == 206, let handle = try? FileHandle(forWritingTo: url) else {
-                failure = TypingLMInstaller.InstallError.badStatus(status)
-                return false
-            }
-            let start = status == 206 ? offset : 0
-            try? handle.truncate(atOffset: UInt64(start))
-            _ = try? handle.seekToEnd()
-            written = start
-            self.handle = handle
-            return true
-        }
-        completionHandler(opened ? .allow : .cancel)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        let share: Double? = lock.withLock {
-            guard let handle else { return nil }
-            guard written + Int64(data.count) <= expected else {
-                failure = TypingLMInstaller.InstallError.sizeMismatch(got: written + Int64(data.count), expected: expected)
-                dataTask.cancel()
-                return nil
-            }
-            do {
-                try handle.write(contentsOf: data)
-            } catch {
-                failure = error
-                dataTask.cancel()
-                return nil
-            }
-            written += Int64(data.count)
-            let share = expected > 0 ? Double(written) / Double(expected) : 0
-            guard share - reported >= 0.01 || written == expected else { return nil }
-            reported = share
-            return share
-        }
-        if let share { progress(share) }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let (continuation, result): (CheckedContinuation<Void, Error>?, Error?) = lock.withLock {
-            try? handle?.close()
-            handle = nil
-            let continuation = self.continuation
-            self.continuation = nil
-            let result = failure ?? error
-            completion = result.map { .failure($0) } ?? .success(())
-            return (continuation, result)
-        }
-        if let result {
-            continuation?.resume(throwing: result)
-        } else {
-            continuation?.resume()
-        }
-    }
+        )
+    }()
 }
 
 /// Whether the connection is one to download a large model on by itself: satisfied, not
@@ -362,7 +78,7 @@ final class TypingModelNetwork {
 }
 
 /// Smart context autocorrect's download as Settings shows it. Runs in the app only: starts by
-/// itself on unmetered Wi-Fi with `TypingLMInstaller.freeSpaceNeeded` free on iPhones that pass
+/// itself on unmetered Wi-Fi with the room it needs (`PinnedModel.freeSpaceNeeded`) on iPhones that pass
 /// `TypingLMHardwareGate.isEligible()`, pauses if the iPhone leaves Wi-Fi, and stops until asked
 /// again when cancelled (for this session) or removed (`removedByUserKey`). Tapping Download is
 /// the go-ahead for any connection.
@@ -424,7 +140,7 @@ public final class TypingModelDownload {
     /// What the model takes on the iPhone now.
     public var installedBytes: Int64 {
         _ = revision
-        return TypingLMInstaller.bytesOnDisk(TypingLMModelStore.directory)
+        return PinnedModelInstaller.bytesOnDisk(TypingLMModelStore.directory)
     }
 
     /// The release's download size.
@@ -432,7 +148,7 @@ public final class TypingModelDownload {
 
     /// Starts the download by itself on launch and on foreground when the switch is on, the
     /// iPhone is eligible, the model is absent, the user has not cancelled or removed it, the
-    /// connection is unmetered Wi-Fi, and `TypingLMInstaller.freeSpaceNeeded` is free. Tight
+    /// connection is unmetered Wi-Fi, and there's room (`PinnedModel.freeSpaceNeeded`). Tight
     /// space and failures of an automatic try stay quietly at `.idle` ("Not downloaded").
     public func startAutomaticallyIfNeeded() {
         guard Self.mayAutoDownloadInProcess,
@@ -479,13 +195,6 @@ public final class TypingModelDownload {
 
     private func beginDownload(automatic: Bool) {
         guard task == nil, !isInstalled, isEligible else { return }
-        if let free = TypingLMInstaller.freeBytes(), free < TypingLMInstaller.freeSpaceNeeded {
-            if !automatic {
-                let needed = ByteCountFormatter.string(fromByteCount: TypingLMInstaller.freeSpaceNeeded, countStyle: .file)
-                state = .failed("Free up \(needed) to download the typing model.")
-            }
-            return
-        }
         startedAutomatically = automatic
         runGeneration += 1
         let generation = runGeneration
@@ -502,19 +211,14 @@ public final class TypingModelDownload {
             await previous?.value
             do {
                 try Task.checkCancellation()
-                try await TypingLMInstaller.install(
-                    fetch: { partial in try await TypingLMInstaller.fetchArchive(to: partial, progress: onProgress) },
-                    preparing: onPreparing
+                try await PinnedModelInstaller.install(
+                    TypingLMModelStore.pinned, root: TypingLMModelStore.modelsRoot, progress: onProgress, preparing: onPreparing
                 )
                 guard !Task.isCancelled else { return }
                 await self?.finish(.idle, generation: generation)
             } catch {
                 guard !Task.isCancelled, !(error is CancellationError) else { return }
-                var isNetworkError = error is URLError
-                if case TypingLMInstaller.InstallError.badStatus = error { isNetworkError = true }
-                let next: State = automatic
-                    ? .idle
-                    : .failed(isNetworkError ? Self.downloadFailed : Self.prepareFailed)
+                let next: State = automatic ? .idle : .failed(Self.message(for: error))
                 await self?.finish(next, generation: generation)
             }
         }
@@ -540,12 +244,14 @@ public final class TypingModelDownload {
         }
     }
 
-    private nonisolated static var downloadFailed: String {
-        "The typing model didn't download. Check your connection and try again."
-    }
-
-    private nonisolated static var prepareFailed: String {
-        "The typing model couldn't be prepared. Try again."
+    private nonisolated static func message(for error: Error) -> String {
+        if PinnedModelInstaller.isDownloadFailure(error) {
+            return "The typing model didn't download. Check your connection and try again."
+        }
+        if let error = error as? PinnedModelInstaller.InstallError, case .notEnoughSpace = error.reason {
+            return error.localizedDescription
+        }
+        return "The typing model couldn't be prepared. Try again."
     }
 
     private func show(_ next: State, generation: Int) {
@@ -595,7 +301,7 @@ public final class TypingModelDownload {
         defaults?.set(true, forKey: Self.removedByUserKey)
         suppressedForSession = true
         stopTask()
-        let freed = TypingLMInstaller.remove()
+        let freed = PinnedModelInstaller.remove(TypingLMModelStore.pinned, root: TypingLMModelStore.modelsRoot)
         state = .idle
         revision += 1
         return freed

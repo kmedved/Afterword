@@ -4,45 +4,17 @@ import Foundation
 
 // Adapted from MIT-licensed anomalyco/hex `ios/HEXMobile/CleanupV3/CleanupV3Engine.swift`
 // (see THIRD_PARTY_NOTICES.md). Afterword changes: an explicit model folder instead of Hex's
-// model store, the ASR policy and style passed directly, a dispatch memory-pressure source in
-// place of UIKit's memory warning, and `cleanIfLoaded`, which fails open at once while the
-// model is still loading so a dictation never waits on a cold load.
-
-/// Per-dictation deadline calculation (`src/dictation/cleanup/v2/budget.rs`).
-nonisolated enum CleanupV3Budget: Equatable, Sendable {
-    case warm(TimeInterval)
-    case loading
-
-    static let warmFirstWindow: TimeInterval = 0.350
-    static let perAdditionalWindow: TimeInterval = 0.250
-    static let loadingCap: TimeInterval = 1.000
-    static let wordsPerWindow = 300
-
-    static func forText(_ text: String, loaded: Bool) -> CleanupV3Budget {
-        guard loaded else { return .loading }
-        let windows = text
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .reduce(0) { acc, line in
-                let wordCount = line.split(whereSeparator: \.isWhitespace).count
-                let lineWindows = wordCount == 0 ? 0 : ((wordCount + wordsPerWindow - 1) / wordsPerWindow)
-                return acc + lineWindows
-            }
-        let extra = Double(max(0, windows - 1)) * perAdditionalWindow
-        return .warm(min(loadingCap, warmFirstWindow + extra))
-    }
-
-    var duration: TimeInterval {
-        switch self {
-        case .warm(let seconds): seconds
-        case .loading: Self.loadingCap
-        }
-    }
-}
+// model store, one ASR policy and the style passed directly, a dispatch memory-pressure source in
+// place of UIKit's memory warning, the caller's own time budget, and `cleanIfLoaded`, which fails
+// open at once while the model is still loading so a dictation never waits on a cold load.
 
 /// Schema-3 `CleanupTaggerV3.1` engine (`src/dictation/cleanup/v2/v3/`). Loads the compiled
 /// model on `.cpuOnly`, warms on a dedicated serial queue, unloads under memory pressure or on
 /// request, and fails open within its time budget while preserving every newline.
 nonisolated final class CleanupV3Engine: @unchecked Sendable {
+    /// The tagger reads text `DictationFormatter` wrote, always cased and punctuated: Hex's policy
+    /// for Cohere and Whisper.
+    private static let asr = CleanupV3Asr.qwen3
     private static let warmUpLine =
         "Um, so I was going to send the notes at two thirty, actually let's meet tomorrow."
 
@@ -79,7 +51,6 @@ nonisolated final class CleanupV3Engine: @unchecked Sendable {
     private let queue = DispatchQueue(label: "afterword.cleanup-tagger-v3", qos: .userInitiated)
     private let directory: URL?
     private let injectedScorer: LineScorer?
-    private let defaultBudgetOverride: TimeInterval?
     private let stateLock = NSLock()
     /// Guarded by `stateLock` for reads off the queue; written only on `queue`.
     private var loaded: Loaded?
@@ -90,7 +61,6 @@ nonisolated final class CleanupV3Engine: @unchecked Sendable {
     init(directory: URL, unloadsUnderMemoryPressure: Bool = true) {
         self.directory = directory
         self.injectedScorer = nil
-        self.defaultBudgetOverride = nil
         if unloadsUnderMemoryPressure {
             let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .global(qos: .utility))
             source.setEventHandler { [weak self] in self?.unload() }
@@ -101,10 +71,9 @@ nonisolated final class CleanupV3Engine: @unchecked Sendable {
 
     /// Deterministic test initializer that exercises multi-line splitting, atomization,
     /// Span-CRF decoding, permanent safety, and post-processing without Core ML weights on disk.
-    init(scorer: @escaping LineScorer, budget: TimeInterval? = nil) {
+    init(scorer: @escaping LineScorer) {
         self.directory = nil
         self.injectedScorer = scorer
-        self.defaultBudgetOverride = budget
     }
 
     deinit {
@@ -158,78 +127,31 @@ nonisolated final class CleanupV3Engine: @unchecked Sendable {
         }
     }
 
-    /// Blocks until the queue has finished any load in flight (tests and benchmarks).
-    func waitForQueue() {
-        queue.sync {}
-    }
-
     /// The cleaned text, or nil when the model isn't loaded yet (it starts loading; this call
     /// never waits for it), the budget runs out, or anything fails.
-    func cleanIfLoaded(
-        _ text: String,
-        asr: CleanupV3Asr,
-        casual: Bool,
-        protectedTerms: [String],
-        within budget: TimeInterval? = nil
-    ) async -> String? {
+    func cleanIfLoaded(_ text: String, casual: Bool, protectedTerms: [String], within budget: TimeInterval) async -> String? {
         guard isLoaded else {
             prepare()
             return nil
         }
-        return await clean(text, asr: asr, casual: casual, protectedTerms: protectedTerms, within: budget)
+        return await clean(text, casual: casual, protectedTerms: protectedTerms, within: budget)
     }
 
-    /// The cleaned text, or nil when the budget runs out or anything fails. A cold model loads
-    /// inside the budget (`CleanupV3Budget.loading`).
-    func clean(
-        _ text: String,
-        asr: CleanupV3Asr,
-        casual: Bool,
-        protectedTerms: [String],
-        within budget: TimeInterval? = nil
-    ) async -> String? {
-        guard !Task.isCancelled else { return nil }
-        guard isInstalled else { return nil }
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return text
-        }
-        let seconds = budget ?? defaultBudgetOverride
-            ?? CleanupV3Budget.forText(text, loaded: isLoaded).duration
-        let nanos = Int64(max(1, (seconds * 1_000_000_000).rounded()))
-        let deadline = ContinuousClock.now.advanced(by: .nanoseconds(nanos))
-        let gate = OnceGate()
-
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
-                let work = Task.detached(priority: .userInitiated) { [self] in
-                    let cleaned: String? = self.queue.sync {
-                        guard ContinuousClock.now < deadline, !Task.isCancelled else { return nil }
-                        return try? self.cleanOnQueue(
-                            text,
-                            asr: asr,
-                            casual: casual,
-                            protectedTerms: protectedTerms,
-                            deadline: deadline
-                        )
-                    }
-                    if gate.claim() {
-                        continuation.resume(returning: cleaned)
-                    }
-                }
-                let timeout = Task.detached(priority: .userInitiated) {
-                    try? await Task.sleep(for: .nanoseconds(nanos))
-                    if gate.claim() {
-                        work.cancel()
-                        continuation.resume(returning: nil)
-                    }
-                }
-                gate.attach(work: work, timeout: timeout) {
-                    continuation.resume(returning: nil)
-                }
+    /// The cleaned text, or nil when the budget runs out or anything fails. The model's queue is
+    /// never waited for past the budget: it may be loading, or busy with an earlier dictation.
+    func clean(_ text: String, casual: Bool, protectedTerms: [String], within budget: TimeInterval) async -> String? {
+        guard !Task.isCancelled, isInstalled else { return nil }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return text }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(budget))
+        // Its own registry: a keyboard hiding doesn't cut off a few milliseconds of work.
+        let race = await DictationCleanupDeadlineGate.race(deadline: .seconds(budget), registry: .init()) { [self] in
+            try queue.sync {
+                guard ContinuousClock.now < deadline, !Task.isCancelled else { throw EngineError.deadlineExpired }
+                return try cleanOnQueue(text, casual: casual, protectedTerms: protectedTerms, deadline: deadline)
             }
-        } onCancel: {
-            gate.cancel()
         }
+        guard case .value(.success(let cleaned)) = race else { return nil }
+        return cleaned
     }
 
     /// Overlapping whole-word BPE window scoring with central-emission stitching (`v3/runtime.rs::score`).
@@ -286,7 +208,6 @@ nonisolated final class CleanupV3Engine: @unchecked Sendable {
 
     private func cleanOnQueue(
         _ text: String,
-        asr: CleanupV3Asr,
         casual: Bool,
         protectedTerms: [String],
         deadline: ContinuousClock.Instant
@@ -311,7 +232,6 @@ nonisolated final class CleanupV3Engine: @unchecked Sendable {
             let modelWords = atoms.modelWords()
             let (logits, config) = try scoreLineOnQueue(
                 words: modelWords,
-                asr: asr,
                 casual: casual,
                 deadline: deadline
             )
@@ -319,7 +239,7 @@ nonisolated final class CleanupV3Engine: @unchecked Sendable {
                 atoms: atoms,
                 logits: logits,
                 config: config,
-                asr: asr,
+                asr: Self.asr,
                 protectedTerms: protected
             )
             cleanedLines.append(compounds.join(rendered))
@@ -331,19 +251,18 @@ nonisolated final class CleanupV3Engine: @unchecked Sendable {
 
     private func scoreLineOnQueue(
         words: [String],
-        asr: CleanupV3Asr,
         casual: Bool,
         deadline: ContinuousClock.Instant
     ) throws -> ([CleanupV3Logits], CleanupV3Config) {
         if let injectedScorer {
-            return try injectedScorer(words, asr, casual)
+            return try injectedScorer(words, Self.asr, casual)
         }
         let state = try loadedOnQueue()
         let logits = try Self.scoreWords(
             words,
             tokenizer: state.tokenizer,
             config: state.config,
-            asr: asr,
+            asr: Self.asr,
             casual: casual,
             deadline: deadline
         ) { inputIDs in
@@ -380,7 +299,7 @@ nonisolated final class CleanupV3Engine: @unchecked Sendable {
             warmWords,
             tokenizer: tokenizer,
             config: config,
-            asr: .qwen3,
+            asr: Self.asr,
             casual: false
         ) { ids in
             try Self.runCoreML(model: model, inputIDs: ids)

@@ -12,13 +12,6 @@ public struct TranscriptDiffSpan: Sendable, Equatable, Hashable, Identifiable {
     public let kind: Kind
     public let text: String
     public let wordCount: Int
-
-    public init(id: Int, kind: Kind, text: String, wordCount: Int) {
-        self.id = id
-        self.kind = kind
-        self.text = text
-        self.wordCount = wordCount
-    }
 }
 
 /// Summary and ordered inline spans comparing a base transcript against another engine's transcript.
@@ -27,13 +20,6 @@ public struct TranscriptDiffResult: Sendable, Equatable {
     public let unchangedWords: Int
     public let removedWords: Int
     public let addedWords: Int
-
-    public init(spans: [TranscriptDiffSpan], unchangedWords: Int, removedWords: Int, addedWords: Int) {
-        self.spans = spans
-        self.unchangedWords = unchangedWords
-        self.removedWords = removedWords
-        self.addedWords = addedWords
-    }
 
     public var isIdentical: Bool {
         removedWords == 0 && addedWords == 0
@@ -63,7 +49,8 @@ public struct TranscriptDiffResult: Sendable, Equatable {
 /// Deterministic word-level Myers O(ND) diff between two transcripts or text strings.
 ///
 /// Designed for side-by-side / inline multi-engine transcript comparison (e.g., `Cohere` vs
-/// `Parakeet` or `Whisper`). Bounded so even hour-long transcripts diff quickly in O(ND) space.
+/// `Parakeet` or `Whisper`). Two transcripts that differ in thousands of places are compared a stretch at a time, so
+/// even hours of speech take bounded memory.
 public enum TranscriptDiff {
     public static func compare(base: Transcript, other: Transcript) -> TranscriptDiffResult {
         compare(baseText: base.plainText, otherText: other.plainText)
@@ -72,18 +59,6 @@ public enum TranscriptDiff {
     public static func compare(baseText: String, otherText: String) -> TranscriptDiffResult {
         let a = tokenize(baseText)
         let b = tokenize(otherText)
-
-        if a.isEmpty && b.isEmpty {
-            return TranscriptDiffResult(spans: [], unchangedWords: 0, removedWords: 0, addedWords: 0)
-        }
-        if a.isEmpty {
-            let span = TranscriptDiffSpan(id: 0, kind: .added, text: b.joined(separator: " "), wordCount: b.count)
-            return TranscriptDiffResult(spans: [span], unchangedWords: 0, removedWords: 0, addedWords: b.count)
-        }
-        if b.isEmpty {
-            let span = TranscriptDiffSpan(id: 0, kind: .removed, text: a.joined(separator: " "), wordCount: a.count)
-            return TranscriptDiffResult(spans: [span], unchangedWords: 0, removedWords: a.count, addedWords: 0)
-        }
 
         // Trim common prefix and suffix first (fast path for identical or near-identical transcripts).
         var prefix = 0
@@ -103,11 +78,13 @@ public enum TranscriptDiff {
             ops.append((.equal, a[i]))
         }
 
-        let midA = Array(a[prefix..<(a.count - suffix)])
-        let midB = Array(b[prefix..<(b.count - suffix)])
-        if !midA.isEmpty || !midB.isEmpty {
-            let midOps = myersDiff(midA, midB, maxEdits: 2_000)
-            ops.append(contentsOf: midOps)
+        var midA = a[prefix..<(a.count - suffix)]
+        var midB = b[prefix..<(b.count - suffix)]
+        while !midA.isEmpty || !midB.isEmpty {
+            let stretch = myersDiff(Array(midA), Array(midB), maxEdits: 1_000)
+            ops += stretch
+            midA = midA.dropFirst(stretch.count { $0.0 != .added })
+            midB = midB.dropFirst(stretch.count { $0.0 != .removed })
         }
 
         for i in (a.count - suffix)..<a.count {
@@ -121,8 +98,8 @@ public enum TranscriptDiff {
         text.split(whereSeparator: \.isWhitespace).map(String.init)
     }
 
-    /// Standard Myers O(ND) shortest edit script with a bounded edit budget (`maxEdits`) so
-    /// completely unrelated multi-hour transcripts never blow up memory or time.
+    /// Standard Myers O(ND) shortest edit script, for as far as `maxEdits` edits reach: its memory grows with their
+    /// square. The caller goes on from there.
     private static func myersDiff(
         _ a: [String],
         _ b: [String],
@@ -139,7 +116,8 @@ public enum TranscriptDiff {
         var trace: [[Int]] = []
         trace.reserveCapacity(min(maxD + 1, 256))
 
-        var foundD: Int?
+        var finalD = maxD
+        var isComplete = false
         outer: for d in 0...maxD {
             trace.append(v)
             var k = -d
@@ -157,22 +135,27 @@ public enum TranscriptDiff {
                 }
                 v[k + offset] = x
                 if x >= n && y >= m {
-                    foundD = d
+                    finalD = d
+                    isComplete = true
                     break outer
                 }
                 k += 2
             }
         }
 
-        guard let finalD = foundD else {
-            // Budget exceeded on two very divergent huge texts: emit clean delete-then-insert block.
-            return a.map { (.removed, $0) } + b.map { (.added, $0) }
+        // Where the script ends: at the end of both texts, or as far into them as any path got.
+        var x = n
+        var y = m
+        if !isComplete {
+            let ends = stride(from: -maxD, through: maxD, by: 2).map { k in (x: v[k + offset], y: v[k + offset] - k) }
+            guard let furthest = ends.filter({ $0.x <= n && $0.y <= m }).max(by: { $0.x + $0.y < $1.x + $1.y }) else {
+                return a.map { (.removed, $0) } + b.map { (.added, $0) }
+            }
+            (x, y) = furthest
         }
 
         // Backtrack shortest edit script.
         var reversedOps: [(TranscriptDiffSpan.Kind, String)] = []
-        var x = n
-        var y = m
         for d in stride(from: finalD, through: 0, by: -1) {
             let prevV = trace[d]
             let k = x - y

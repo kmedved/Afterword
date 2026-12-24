@@ -17,11 +17,6 @@ public struct ASRBenchEngineID: Sendable, Equatable, Hashable {
     /// The catalog preset ID; nil for Apple Speech.
     public let variant: String?
 
-    public init(family: Family, variant: String?) {
-        self.family = family
-        self.variant = variant
-    }
-
     /// `family:preset`, or `apple-speech`. `resolve(canonical)` returns this value again.
     public var canonical: String {
         variant.map { "\(family.rawValue):\($0)" } ?? family.rawValue
@@ -47,7 +42,7 @@ public struct ASRBenchEngineID: Sendable, Equatable, Hashable {
     }
 
     /// The engine `raw` names, or nil when it names none (an unknown preset, or a preset under the
-    /// wrong family). Bare `whisperkit` is not a preset: the bench takes it with an explicit model folder.
+    /// wrong family). Bare `whisperkit` is not a preset.
     public static func resolve(_ raw: String) -> ASRBenchEngineID? {
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         switch name {

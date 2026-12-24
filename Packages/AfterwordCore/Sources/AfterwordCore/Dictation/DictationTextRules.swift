@@ -18,7 +18,7 @@ enum DictationTextRules {
     /// lines (`SpokenLists`) after the fillers and before the style's punctuation, in every
     /// style but Verbatim, which keeps the model's exact words. `punctuation` (Settings ›
     /// Dictation › Spoken punctuation) then writes punctuation said by name as the mark
-    /// (`SpokenPunctuation`), in the same styles.
+    /// (`SpokenPunctuation`), in the same styles, with `straightQuotes` for code and shells.
     ///
     /// `endsWithPeriod` (Settings › Dictation › End with a period) off, no line ends with a full
     /// stop ("." or "。"), whether the speech model or the style put it there: a question or an
@@ -29,15 +29,20 @@ enum DictationTextRules {
         language: String? = nil,
         lists: Bool = false,
         punctuation: Bool = false,
-        endsWithPeriod: Bool = true
+        endsWithPeriod: Bool = true,
+        straightQuotes: Bool = false
     ) -> String {
-        let styled = formatted(raw, style: style, language: language, lists: lists, punctuation: punctuation)
+        let styled = formatted(raw, style: style, language: language) { text in
+            // Lists first, so "dash … dash …" stays a list and "comma, new line" keeps its comma.
+            let listed = lists ? SpokenLists.format(text, language: language) : text
+            return punctuation ? SpokenPunctuation.format(listed, language: language, straightQuotes: straightQuotes) : listed
+        }
         guard !endsWithPeriod, style != .verbatim else { return styled }
         return styled.components(separatedBy: "\n").map(droppingFinalFullStop).joined(separator: "\n")
     }
 
     private static func formatted(
-        _ raw: String, style: DictationStyle, language: String?, lists: Bool, punctuation: Bool
+        _ raw: String, style: DictationStyle, language: String?, spoken: (String) -> String
     ) -> String {
         if style == .verbatim { return verbatim(raw) }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -47,7 +52,7 @@ enum DictationTextRules {
         let unspaced = writesWithoutSpaces(language)
         func cleaned() -> String {
             let stripped = stripStandaloneFillers(in: trimmed, fillers: fillers)
-            return spoken(unspaced ? closingUnspacedGaps(in: stripped) : stripped, lists, punctuation, language)
+            return spoken(unspaced ? closingUnspacedGaps(in: stripped) : stripped)
         }
 
         switch style {
@@ -66,13 +71,6 @@ enum DictationTextRules {
         case .notes:
             return formatNotes(cleaned(), english: english)
         }
-    }
-
-    /// Spoken lists, then spoken punctuation: lists first, so "dash … dash …" stays a list and
-    /// "comma, new line" keeps its comma.
-    private static func spoken(_ text: String, _ lists: Bool, _ punctuation: Bool, _ language: String?) -> String {
-        let listed = lists ? SpokenLists.format(text, language: language) : text
-        return punctuation ? SpokenPunctuation.format(listed, language: language) : listed
     }
 
     /// Joins dictated text cleanly with existing text around the insertion cursor: one space
@@ -110,8 +108,11 @@ enum DictationTextRules {
         if beforeContext?.last?.isWhitespace ?? true {
             // Never a second space after the one already there.
             output = String(output.drop { $0 == " " || $0 == "\t" })
-        } else if let lastChar = beforeContext?.last {
-            let needsLeadingSpace = !"([{\"“‘«¿¡".contains(lastChar)
+        } else if let beforeContext, let lastChar = beforeContext.last {
+            // A straight quote opens after a space, a bracket or nothing, and closes after anything else.
+            let opensQuote = lastChar == "\""
+                && beforeContext.dropLast().last.map { $0.isWhitespace || "([{“‘«".contains($0) } ?? true
+            let needsLeadingSpace = !"([{“‘«¿¡".contains(lastChar) && !opensQuote
                 && !output.hasPrefix(" ")
                 && !output.hasPrefix("\n")
                 && !isClosingPunctuation(output.first)
@@ -176,9 +177,7 @@ enum DictationTextRules {
     /// The languages written without spaces between words, whose dictations lose the spaces
     /// Apple's speech model puts beside Chinese characters (`closingUnspacedGaps`).
     static func writesWithoutSpaces(_ language: String?) -> Bool {
-        guard let language else { return false }
-        let code = Locale(identifier: language).language.languageCode?.identifier ?? language
-        return ["zh", "ja", "yue", "wuu", "cmn"].contains(code)
+        ["zh", "ja", "yue", "wuu", "cmn"].contains(DictationLanguageCode.code(language))
     }
 
     /// `text` without a space that has Chinese or Japanese on either side (a character, or
@@ -208,13 +207,6 @@ enum DictationTextRules {
             index = end
         }
         return String(result)
-    }
-
-    /// German and Luxembourgish capitalize every noun, and their dictionaries accept nouns in
-    /// lowercase, so a dictation there keeps its case rather than lose a noun's capital.
-    static func lowercasesContinuations(in language: String) -> Bool {
-        let code = Locale(identifier: language).language.languageCode?.identifier ?? language
-        return code != "de" && code != "lb"
     }
 
     /// Lowercases the first letter of words that continue a sentence, as typing would. Keeps
@@ -287,8 +279,7 @@ enum DictationTextRules {
     /// trims "eh", "em" and "mmm" (never "e", which is "and"), German "äh", "ähm" and "öhm"
     /// (never "eh", which is "anyway"). Each pattern sets its own case.
     static func fillerPattern(for language: String?) -> String? {
-        let code = language.flatMap { Locale(identifier: $0).language.languageCode?.identifier } ?? "en"
-        switch code {
+        switch DictationLanguageCode.code(language) {
         case "en":
             // Desktop's list (`src/dictation/filler_words.rs`): um, umm, uh, uhh, erm, er, ah. Never
             // all capitals ("the ER", "UM and UH play tonight"), and never the verb "err".
@@ -304,13 +295,32 @@ enum DictationTextRules {
         }
     }
 
+    private static let fillerRegex = LastBuilt<String, NSRegularExpression>()
+
     private static func stripStandaloneFillers(in text: String, fillers: String?) -> String {
         guard let fillers else { return collapseHorizontalSpaces(in: text) }
-        let pattern = #"(?:^|(?<=[\s,]))(?:"# + fillers + #")(?=(?:[\s,.!?]|$)),?\s*"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        let stripped = regex.stringByReplacingMatches(in: text, range: range, withTemplate: " ")
-        return collapseHorizontalSpaces(in: stripped)
+        let regex = fillerRegex.value(for: fillers) {
+            try! NSRegularExpression(pattern: #"(?:^|(?<=[\s,]))(?:"# + fillers + #")(?=(?:[\s,.!?]|$)),?\s*"#)
+        }
+        var kept = ""
+        var end = text.startIndex
+        for match in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            guard let filler = Range(match.range, in: text) else { continue }
+            kept += text[end..<filler.lowerBound]
+            end = filler.upperBound
+            let marks = text[filler].last!.isWhitespace ? "" : text[end...].prefix { ".!?".contains($0) }
+            while kept.last == " " || kept.last == "\t" { kept.removeLast() }
+            if kept.last.map({ ".!?…\n".contains($0) }) ?? true {
+                // "Um." is no sentence, so its mark goes too.
+                end = text.index(end, offsetBy: marks.count)
+            } else if kept.last == "," {
+                // The pause before it goes where no comma belongs: "We should, uh, go", "It was great, uh."
+                let word = kept[(kept.lastIndex(where: \.isWhitespace) ?? kept.startIndex)...].trimmingCharacters(in: [" ", "\n", ","])
+                if !marks.isEmpty || CleanupReconstruction.noComma.contains(SpokenToken.fold(word)) { kept.removeLast() }
+            }
+            kept += " "
+        }
+        return collapseHorizontalSpaces(in: kept + text[end...])
     }
 
     private static func polishSentences(
@@ -351,14 +361,8 @@ enum DictationTextRules {
         while stop >= 0, "\"”’')]」』）".contains(chars[stop]) { stop -= 1 }
         guard stop >= 0, ".。．｡".contains(chars[stop]) else { return line }
         if chars[stop] == "." {
-            var start = stop
-            while start > 0, !chars[start - 1].isWhitespace { start -= 1 }
-            let word = String(chars[start..<stop]).lowercased()
-            let initials = word.split(separator: ".", omittingEmptySubsequences: false)
-            let isInitialism = initials.count >= 2 && initials.allSatisfy { $0.count == 1 && $0.first!.isLetter }
-            if word.hasSuffix(".") || isInitialism || abbreviations.contains(word) {
-                return line
-            }
+            let word = word(in: chars, before: stop)
+            if word.hasSuffix(".") || isAbbreviation(word) { return line }
         }
         chars.remove(at: stop)
         return String(chars)
@@ -371,13 +375,44 @@ enum DictationTextRules {
     ]
 
     /// Marks that end a sentence. A full stop counts only before a space, a line break, or the
-    /// end ("gmail.com" and "e.g." end nothing), the ideographic ones anywhere.
+    /// end ("gmail.com" ends nothing) and never after an abbreviation, the ideographic ones anywhere.
     private static func endsSentence(_ chars: [Character], at index: Int) -> Bool {
         let ch = chars[index]
         if "。！？".contains(ch) { return true }
-        guard ".!?…".contains(ch) else { return false }
-        return index + 1 == chars.count || chars[index + 1].isWhitespace
+        guard ".!?…".contains(ch), index + 1 == chars.count || chars[index + 1].isWhitespace else { return false }
+        return !isAbbreviationStop(chars, at: index)
     }
+
+    /// Whether the "." at `index` belongs to an abbreviation or an initial ("Dr. Patel", "5 p.m. on
+    /// Tuesday", "J. K. Rowling", "p. 329"). "So do I." and "Option a. Then" end a sentence.
+    private static func isAbbreviationStop(_ chars: [Character], at index: Int) -> Bool {
+        guard index > 0, chars[index] == "." else { return false }
+        let last = chars[index - 1]
+        let isInitial = last.isLetter && last != "I" && last != "i"
+            && (index == 1 || chars[index - 2].isWhitespace || "([“\"‘'".contains(chars[index - 2]))
+            && (last.isUppercase || chars[(index + 1)...].first { !$0.isWhitespace }?.isUppercase != true)
+        return isInitial || isAbbreviation(word(in: chars, before: index))
+    }
+
+    /// The word that ends at `stop`, without marks before it: "e.g" of "(e.g.".
+    private static func word(in chars: [Character], before stop: Int) -> String {
+        var start = stop
+        while start > 0, !chars[start - 1].isWhitespace { start -= 1 }
+        return String(chars[start..<stop].drop { !$0.isLetter && !$0.isNumber && $0 != "." })
+    }
+
+    /// "etc", or letters with dots between: "p.m", "5p.m", "U.S". "Ms" is, "600 ms" isn't.
+    private static func isAbbreviation(_ word: String) -> Bool {
+        let letters = word.drop { !$0.isLetter }.split(separator: ".", omittingEmptySubsequences: false)
+        return (abbreviations.contains(word.lowercased()) && word != "ms")
+            || (letters.count >= 2 && letters.allSatisfy { $0.count == 1 && $0.first!.isLetter })
+    }
+
+    /// Abbreviations whose full stop ends no sentence ("Dr. Patel"), and Spanish ones for `SpokenLists`.
+    static let abbreviations: Set<String> = [
+        "mr", "mrs", "ms", "dr", "st", "jr", "sr", "prof", "vs", "etc", "inc", "ltd", "approx", "e.g", "i.e",
+        "sra", "dra", "ud", "uds",
+    ]
 
     /// Chinese and Japanese end a sentence with "。", not ".".
     private static func usesIdeographicFullStop(_ character: Character) -> Bool {
@@ -451,12 +486,15 @@ enum DictationTextRules {
         recasingPronounI(in: text, from: "i", to: "I")
     }
 
+    private static let pronounRegex = LastBuilt<String, NSRegularExpression>()
+
     /// The English pronoun "I" (alone or in "I'm", "I'll", "I've", "I'd") written as `to`.
     private static func recasingPronounI(in text: String, from: String, to: String) -> String {
         guard text.contains(from) else { return text }
         // Never inside an identifier: "var_i_count" keeps its "i".
-        let pattern = #"(?<![\p{L}\p{N}_@.'’])"# + from + #"(?=(?:['’](?:m|ll|ve|d))?(?![\p{L}\p{N}_@'’]|\.\p{L}))"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        let regex = pronounRegex.value(for: from) {
+            try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}_@.'’])"# + from + #"(?=(?:['’](?:m|ll|ve|d))?(?![\p{L}\p{N}_@'’]|\.\p{L}))"#)
+        }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return regex.stringByReplacingMatches(in: text, range: range, withTemplate: to)
     }
@@ -482,7 +520,7 @@ enum DictationTextRules {
         let chars = Array(message)
         let sentences = chars.indices.filter { endsSentence(chars, at: $0) }.count
         if !message.contains("\n"), sentences <= 3, let last = message.last, last == "." || last == "。" {
-            message.removeLast()
+            message = droppingFinalFullStop(message)
         }
         return message.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -505,8 +543,8 @@ enum DictationTextRules {
     }
 
     /// Lowercases the first letter of each sentence, as people text. Keeps acronyms ("NASA",
-    /// though "OK" becomes "ok"), words with capitals inside ("iPhone", "McDonald's"), and
-    /// addresses.
+    /// though "OK" becomes "ok"), words with capitals inside ("iPhone", "McDonald's"), titles
+    /// and initials ("Dr. Patel"), and addresses.
     private static func lowercasingSentenceStarts(in text: String) -> String {
         var chars = Array(text)
         var atStart = true
@@ -525,7 +563,8 @@ enum DictationTextRules {
                     end += 1
                 }
                 let word = String(chars[index..<end])
-                if !keepsCapital(word), !isAddress(chars, at: index) {
+                let isTitle = end < chars.count && isAbbreviationStop(chars, at: end)
+                if !keepsCapital(word), !isTitle, !isAddress(chars, at: index) {
                     let lowered = Array(word == "OK" ? "ok" : word.prefix(1).lowercased() + word.dropFirst())
                     chars.replaceSubrange(index..<end, with: lowered)
                     end = index + lowered.count
@@ -628,8 +667,8 @@ enum DictationTextRules {
         if english {
             note = droppingConnectives(from: note)
         }
-        if let last = note.last, last == "." || last == "。", !note.hasSuffix("...") {
-            note.removeLast()
+        if let last = note.last, last == "." || last == "。" {
+            note = droppingFinalFullStop(note)
         }
         return capitalizeFirstLetter(note.trimmingCharacters(in: .whitespaces))
     }
@@ -669,24 +708,12 @@ enum DictationTextRules {
         return note
     }
 
-    /// Abbreviations whose full stop ends no sentence ("Dr. Patel").
-    private static let abbreviations: Set<String> = [
-        "mr", "mrs", "ms", "dr", "st", "jr", "sr", "prof", "vs", "etc", "inc", "ltd", "approx", "e.g", "i.e",
-    ]
-
     /// `line`'s sentences, each with its mark; one sentence or none returns `[line]`.
     private static func noteSentences(in line: String) -> [String] {
         let chars = Array(line)
         var sentences: [String] = []
         var start = 0
         for index in chars.indices where endsSentence(chars, at: index) {
-            if chars[index] == "." {
-                var wordStart = index
-                while wordStart > start, !chars[wordStart - 1].isWhitespace { wordStart -= 1 }
-                let word = String(chars[wordStart..<index]).lowercased()
-                // "Dr." or an initial ("J. K.") ends nothing.
-                if abbreviations.contains(word) || (word.count == 1 && word.first?.isLetter == true) { continue }
-            }
             let sentence = String(chars[start...index]).trimmingCharacters(in: .whitespaces)
             if !sentence.isEmpty { sentences.append(sentence) }
             start = index + 1
@@ -743,8 +770,7 @@ enum DictationTextRules {
 
     private static func collapseHorizontalSpaces(in text: String) -> String {
         let lines = text.components(separatedBy: "\n").map { line in
-            line.replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespaces)
+            line.split { $0 == " " || $0 == "\t" }.joined(separator: " ").trimmingCharacters(in: .whitespaces)
         }
         return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -752,22 +778,21 @@ enum DictationTextRules {
     private static func fixSpacingBeforePunctuation(in text: String) -> String {
         // Never before an emoticon (":-)", ";)"), which follows a space, and never before a
         // leading-dot filename (".gitignore", ".env").
-        var result = text.replacingOccurrences(
-            of: #"\s+(?:([,;!?])(?!-?[()])|(:)(?!-?[()])|(\.)(?![A-Za-z]))"#,
-            with: "$1$2$3",
-            options: .regularExpression
-        )
-        result = result.replacingOccurrences(
-            of: #"^[,;:]+\s*"#,
-            with: "",
-            options: .regularExpression
-        )
+        var result = text
+        for (regex, template) in spacingFixes {
+            result = regex.stringByReplacingMatches(in: result, range: NSRange(location: 0, length: result.utf16.count), withTemplate: template)
+        }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static let spacingFixes: [(NSRegularExpression, String)] = [
+        (try! NSRegularExpression(pattern: #"\s+(?:([,;!?])(?!-?[()])|(:)(?!-?[()])|(\.)(?![A-Za-z]))"#), "$1$2$3"),
+        (try! NSRegularExpression(pattern: #"^[,;:]+\s*"#), ""),
+    ]
+
     /// Capitalizes the first letter of each sentence: at the start, after a line break, or
-    /// after ".", "!" or "?" and a space. A full stop inside a word ("gmail.com", "e.g.")
-    /// starts nothing, and an address keeps its case.
+    /// after ".", "!" or "?" and a space. A full stop inside a word ("gmail.com") or after an
+    /// abbreviation ("5 p.m. on Tuesday") starts nothing, and an address keeps its case.
     private static func capitalizeSentenceStarts(in text: String) -> String {
         var chars = Array(text)
         var capitalizeNext = true
@@ -786,7 +811,7 @@ enum DictationTextRules {
                 capitalizeNext = true
                 endedSentence = false
             } else if ".!?".contains(ch) {
-                endedSentence = true
+                endedSentence = !isAbbreviationStop(chars, at: index)
                 capitalizeNext = false
             } else if ch.isWhitespace {
                 if endedSentence {
@@ -807,19 +832,10 @@ enum DictationTextRules {
         guard let index = text.firstIndex(where: \.isLetter) else { return text }
         let chars = Array(text)
         let offset = text.distance(from: text.startIndex, to: index)
-        guard !isAddress(chars, at: offset), !isSnakeCaseIdentifier(chars, at: offset) else { return text }
+        guard !isAddress(chars, at: offset) else { return text }
         var result = text
         let upper = String(result[index]).uppercased()
         result.replaceSubrange(index...index, with: upper)
         return result
-    }
-
-    /// True when the token containing `offset` includes an underscore (e.g. `_name`, `gonna_helper`).
-    private static func isSnakeCaseIdentifier(_ chars: [Character], at offset: Int) -> Bool {
-        var left = offset
-        while left > 0, !chars[left - 1].isWhitespace { left -= 1 }
-        var right = offset
-        while right < chars.count, !chars[right].isWhitespace { right += 1 }
-        return chars[left..<right].contains("_")
     }
 }

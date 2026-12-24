@@ -1,6 +1,5 @@
 import QuartzCore
 import UIKit
-import AfterwordCore
 
 /// Settings › Keyboard › Swipe typing's read side: the word a swipe types and the readings the
 /// strip offers for it, and how a reading is cased. The touch and decoding side is
@@ -238,7 +237,7 @@ extension FullKeyboardEngine {
     /// Whether a swipe's reading, as the model spells it (lowercase), is a word the dictionary
     /// knows only with a capital: a name, day or place ("monday"), or an abbreviation.
     func swipeReadsAsName(_ word: String) -> Bool {
-        guard autocorrect.hasDictionary, word == word.lowercased(), word.count >= 2, let first = word.first else { return false }
+        guard word == word.lowercased(), word.count >= 2, let first = word.first else { return false }
         return autocorrect.checker.isWordValid(first.uppercased() + word.dropFirst()) && !autocorrect.checker.isWordValid(word)
     }
 
@@ -299,7 +298,6 @@ extension FullKeyboardEngine {
                 TypingLogField("points", .int(points)),
                 TypingLogField("topScore", topScore.map { .number($0, places: 4) } ?? .null),
                 TypingLogField("margin", margin.map { .number($0, places: 4) } ?? .null),
-                TypingLogField("partnerLanguage", .text(autocorrect.partner?.language.rawValue)),
                 // This is the committed decoder rank, not a ground-truth accuracy label.
                 TypingLogField("chosenRank", readings.isEmpty ? .string("miss") : .int(1)),
                 TypingLogField("ms", decodeTime.map { .ms($0 * 1000) } ?? .null),
@@ -320,7 +318,7 @@ extension FullKeyboardEngine {
         let capital = swipeCapital
         let word = swipeCased(first, capital: capital)
         let inserted = (space ? " " : "") + word
-        if space { learning?.didFinish(word: AutocorrectEngine.currentToken(in: before), language: autocorrect.language.rawValue) }
+        if space { learning?.didFinish(word: AutocorrectEngine.currentToken(in: before)) }
         let taps = tokenTaps
         tokenTaps.removeAll()
         adaptiveTouch?.forget()
@@ -434,7 +432,7 @@ extension FullKeyboardEngine {
               let before = typingContext, before.hasSuffix(swiped.word),
               !Self.attachesAfterWord(first, before: before) else { return }
         swipedWord = nil
-        learning?.didFinish(word: AutocorrectEngine.currentToken(in: before), language: autocorrect.language.rawValue)
+        learning?.didFinish(word: AutocorrectEngine.currentToken(in: before))
         typingLog?.edit("insert", [
             TypingLogField("inserted", .string(" ")),
             TypingLogField("src", .string("swipe_space")),

@@ -1,5 +1,4 @@
 import UIKit
-import AfterwordCore
 
 /// A discrete haptic event emitted by the space bar's trackpad.
 struct TrackpadHapticEvent: Equatable, Sendable {
@@ -37,7 +36,6 @@ struct TrackpadBoundaryDetector: Equatable, Sendable {
         case end
     }
 
-    var isEnabled = false
     var epoch: UInt64 = 0
     var hasAfterContext = false
     var committedCursor = 0
@@ -67,8 +65,7 @@ struct TrackpadBoundaryDetector: Equatable, Sendable {
         return nil
     }
 
-    mutating func seed(cursor: Int, row: Int, hasAfterContext: Bool, isEnabled: Bool) {
-        self.isEnabled = isEnabled
+    mutating func seed(cursor: Int, row: Int, hasAfterContext: Bool) {
         self.hasAfterContext = hasAfterContext
         committedCursor = cursor
         lastRow = row
@@ -117,7 +114,6 @@ struct TrackpadBoundaryDetector: Equatable, Sendable {
         crossing: TimeInterval?,
         waiting: Bool
     ) {
-        guard isEnabled else { return }
         if appliedOffset != 0 {
             wall = .none
         }
@@ -277,7 +273,6 @@ struct TrackpadBoundaryDetector: Equatable, Sendable {
 /// Hardware or test sink driving trackpad impact and selection generators.
 @MainActor
 protocol TrackpadHapticDriver: AnyObject {
-    var hasAllocatedImpactGenerator: Bool { get }
     func impact(intensity: CGFloat)
     func prepareImpact()
     func selectionChanged()
@@ -294,10 +289,6 @@ final class UIKitTrackpadHapticDriver: TrackpadHapticDriver {
 
     init(selectionGenerator: UISelectionFeedbackGenerator) {
         self.selectionGenerator = selectionGenerator
-    }
-
-    var hasAllocatedImpactGenerator: Bool {
-        impactGenerator != nil
     }
 
     func impact(intensity: CGFloat) {
@@ -337,20 +328,11 @@ final class TrackpadHapticFeedback {
     static let maxWarmupsWithoutTrigger = 3
     static let minWarmupInterval: TimeInterval = 1.0
 
-    static func allows(hasFullAccess: Bool, hapticsEnabled: Bool) -> Bool {
-        hasFullAccess && hapticsEnabled
-    }
-
     var allowsHaptics: () -> Bool = { false }
-    var boundaryHapticsEnabled: () -> Bool = { false }
     var driver: TrackpadHapticDriver
 
     private(set) var warmupsSinceTrigger = 0
     private var lastWarmupAt: TimeInterval = -.infinity
-
-    var hasAllocatedLatchGenerator: Bool {
-        driver.hasAllocatedImpactGenerator
-    }
 
     init(driver: TrackpadHapticDriver) {
         self.driver = driver
@@ -362,15 +344,11 @@ final class TrackpadHapticFeedback {
         case .latch:
             driver.impact(intensity: TrackpadHapticEvent.latchIntensity)
             driver.prepareImpact()
-            if boundaryHapticsEnabled() {
-                driver.prepareSelection()
-            }
+            driver.prepareSelection()
         case .wordBoundary, .lineBoundary:
-            guard boundaryHapticsEnabled() else { return }
             driver.selectionChanged()
             driver.prepareSelection()
         case .wallStop:
-            guard boundaryHapticsEnabled() else { return }
             driver.impact(intensity: TrackpadHapticEvent.wallStopIntensity)
             driver.prepareImpact()
         }
@@ -379,7 +357,7 @@ final class TrackpadHapticFeedback {
     }
 
     func keepWarmDuringMovement(at timestamp: TimeInterval) {
-        guard allowsHaptics(), boundaryHapticsEnabled() else { return }
+        guard allowsHaptics() else { return }
         guard warmupsSinceTrigger < Self.maxWarmupsWithoutTrigger,
               timestamp - lastWarmupAt >= Self.minWarmupInterval else { return }
         warmupsSinceTrigger += 1
