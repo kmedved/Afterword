@@ -108,7 +108,7 @@ When ready to promote the schema to Production (one-time before first TestFlight
 # 1. Save a CloudKit Management Token from CloudKit Console -> Settings -> Tokens (one-time).
 xcrun cktool save-token --type management
 
-# 2. Validate and import all 7 record types + nullable fields into Development.
+# 2. Validate and import all 8 record types + nullable fields into Development.
 ./scripts/cloudkit-schema.sh import
 
 # 3. Promote Development -> Production in CloudKit Console (Apple blocks CLI writes to Production):

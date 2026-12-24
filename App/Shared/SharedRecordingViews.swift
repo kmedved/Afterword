@@ -285,3 +285,281 @@ extension AfterwordStore {
         return notices
     }
 }
+
+// MARK: - Summaries
+
+/// The recording's AI summary for the chosen preset: make one on demand, see when it's out of date, copy it.
+struct RecordingSummaryCard: View {
+    let store: AfterwordStore
+    let recording: StoredRecording
+    /// The transcript a new summary is made from (the one on screen).
+    let transcript: Transcript?
+
+    @State private var preset: SummaryPreset = .concise
+    @State private var copied = false
+
+    var body: some View {
+        let summary = recording.summaries[preset]
+        let job = store.summaryJob(for: recording.id, preset: preset)
+        let canGenerate = recording.manifest.isLive && !(transcript?.segments.isEmpty ?? true)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Label("Summary", systemImage: "sparkles")
+                    .font(.headline)
+                Spacer(minLength: 8)
+                providerMenu
+            }
+            Picker("Summary preset", selection: $preset) {
+                ForEach(SummaryPreset.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            if let job, job.isRunning {
+                HStack(spacing: 8) {
+                    if let progress = job.progress, progress > 0 {
+                        ProgressView(value: progress).frame(maxWidth: 120)
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
+                    Text("Summarizing with \(job.providerName)…").font(.callout).foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    Button("Cancel") { store.cancelSummary(recordingID: recording.id, preset: preset) }
+                        .controlSize(.small)
+                }
+            } else if let error = job?.error {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(error).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button("Dismiss") { store.dismissSummaryError(recordingID: recording.id, preset: preset) }
+                        .controlSize(.small)
+                }
+                .padding(10)
+                .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+            }
+
+            if let summary {
+                let isStale = summary.isStale(in: recording)
+                SummaryText(markdown: summary.text)
+                HStack(spacing: 6) {
+                    Text("\(summary.providerName) · \(summary.generatedAt.formatted(date: .abbreviated, time: .shortened)) · \(AfterwordFormatters.engineDisplayName(for: summary.sourceEngine))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if isStale {
+                        Label("Out of date", systemImage: "exclamationmark.arrow.circlepath")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                            .help("The transcript changed (re-transcribed, renamed or speakers fixed) since this summary was made")
+                    }
+                }
+                HStack(spacing: 8) {
+                    Button(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") {
+                        store.copyToClipboard(summary.text)
+                        copied = true
+                    }
+                    if canGenerate {
+                        Button("Regenerate", systemImage: "arrow.clockwise") { generate() }
+                            .disabled(job?.isRunning == true)
+                            .modifier(ProminentWhen(isProminent: isStale))
+                    }
+                }
+                .controlSize(.small)
+                .task(id: copied) {
+                    guard copied else { return }
+                    try? await Task.sleep(for: .seconds(1.5))
+                    copied = false
+                }
+            } else if job?.isRunning != true {
+                if canGenerate {
+                    Button("Generate \(preset.title) Summary", systemImage: "sparkles") { generate() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                } else {
+                    Text(recording.manifest.isLive ? "Transcribe this recording to summarize it." : "Restore this recording to summarize it.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if store.settings.summaryProvider.isCloud, canGenerate {
+                Text("Sends this transcript's text (never audio) to \(store.settings.summaryProvider.displayName) with your API key.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .background(cardBackground, in: RoundedRectangle(cornerRadius: 12))
+        .animation(.snappy(duration: 0.2), value: job)
+    }
+
+    private var providerMenu: some View {
+        let selected = store.settings.summaryProvider
+        return Menu {
+            Picker("Summary Model", selection: Binding(get: { selected }, set: { store.settings.summaryProvider = $0 })) {
+                Text(SummaryProvider.appleIntelligence.displayName + " (on device)").tag(SummaryProvider.appleIntelligence)
+                #if os(macOS)
+                Text(SummaryProvider.localLLM.displayName + " (this Mac)").tag(SummaryProvider.localLLM)
+                #endif
+                Section("Cloud (your API key)") {
+                    ForEach(SummaryProvider.cloudModels) { model in
+                        Text(SummaryProvider.cloud(model).displayName).tag(SummaryProvider.cloud(model))
+                    }
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Label(selected.displayName, systemImage: selected.isCloud ? "cloud" : "cpu")
+                .font(.caption)
+        }
+        .fixedSize()
+        .help("The model that writes summaries on this device")
+    }
+
+    private var cardBackground: Color {
+        #if os(macOS)
+        Color.primary.opacity(0.04)
+        #else
+        Color(uiColor: .secondarySystemGroupedBackground)
+        #endif
+    }
+
+    private func generate() {
+        guard let transcript else { return }
+        store.generateSummary(recordingID: recording.id, preset: preset, engineID: transcript.engine)
+    }
+}
+
+private struct ProminentWhen: ViewModifier {
+    let isProminent: Bool
+
+    func body(content: Content) -> some View {
+        if isProminent {
+            content.buttonStyle(.borderedProminent)
+        } else {
+            content.buttonStyle(.bordered)
+        }
+    }
+}
+
+/// A summary's Markdown, line by line: headings, checklists and bullets, with inline emphasis.
+private struct SummaryText: View {
+    let markdown: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(markdown.components(separatedBy: .newlines).enumerated()), id: \.offset) { _, rawLine in
+                line(rawLine.trimmingCharacters(in: .whitespaces))
+            }
+        }
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func line(_ line: String) -> some View {
+        if line.isEmpty {
+            Color.clear.frame(height: 2)
+        } else if line.hasPrefix("#") {
+            inline(String(line.drop { $0 == "#" }).trimmingCharacters(in: .whitespaces))
+                .font(.subheadline.weight(.semibold))
+                .padding(.top, 4)
+        } else if let rest = Self.stripping(["- [ ] ", "* [ ] "], from: line) {
+            bullet("☐", rest)
+        } else if let rest = Self.stripping(["- [x] ", "- [X] ", "* [x] "], from: line) {
+            bullet("☑", rest)
+        } else if let rest = Self.stripping(["- ", "* ", "• "], from: line) {
+            bullet("•", rest)
+        } else {
+            inline(line)
+        }
+    }
+
+    private func bullet(_ mark: String, _ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(mark).foregroundStyle(.secondary)
+            inline(text)
+        }
+    }
+
+    private func inline(_ text: String) -> Text {
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        return Text((try? AttributedString(markdown: text, options: options)) ?? AttributedString(text))
+    }
+
+    private static func stripping(_ prefixes: [String], from line: String) -> String? {
+        prefixes.first(where: line.hasPrefix).map { String(line.dropFirst($0.count)) }
+    }
+}
+
+// MARK: - Speaker fix-ups
+
+/// Context-menu items for a speaker pill: rename, merge into another speaker, separate what was merged into it.
+struct SpeakerPillMenuItems: View {
+    let store: AfterwordStore
+    let recordingID: UUID
+    let transcript: Transcript
+    let speaker: String
+    let rename: () -> Void
+
+    var body: some View {
+        Button("Rename…", systemImage: "pencil", action: rename)
+        let targets = SpeakerChoices.all(in: transcript).filter { $0 != speaker }
+        if !targets.isEmpty {
+            Menu("Merge Into", systemImage: "arrow.triangle.merge") {
+                ForEach(targets, id: \.self) { target in
+                    Button(transcript.displaySpeakerName(for: target)) {
+                        Task { await store.mergeSpeaker(recordingID: recordingID, engineID: transcript.engine, speaker: speaker, into: target) }
+                    }
+                }
+            }
+        }
+        let merged = transcript.mergedSpeakers(into: speaker)
+        if !merged.isEmpty {
+            Button("Separate \(merged.map { transcript.displaySpeakerName(for: $0) }.joined(separator: ", "))", systemImage: "arrow.triangle.branch") {
+                Task { await store.unmergeSpeakers(recordingID: recordingID, engineID: transcript.engine, into: speaker) }
+            }
+        }
+    }
+}
+
+/// A "Speaker" submenu for one segment: move it to Me or another speaker, or back to who diarization said.
+struct SegmentSpeakerMenu: View {
+    let store: AfterwordStore
+    let recordingID: UUID
+    let transcript: Transcript
+    let segment: TranscriptSegment
+
+    var body: some View {
+        let current = transcript.speaker(of: segment)
+        Menu("Speaker", systemImage: "person.crop.circle.badge.questionmark") {
+            ForEach(SpeakerChoices.all(in: transcript), id: \.self) { choice in
+                Button {
+                    assign(choice)
+                } label: {
+                    if choice == current {
+                        Label(transcript.displaySpeakerName(for: choice), systemImage: "checkmark")
+                    } else {
+                        Text(transcript.displaySpeakerName(for: choice))
+                    }
+                }
+            }
+            if transcript.isReassigned(segment) {
+                Divider()
+                Button("Original Speaker", systemImage: "arrow.uturn.backward") { assign(nil) }
+            }
+        }
+    }
+
+    private func assign(_ speaker: String?) {
+        Task {
+            await store.reassignSegment(recordingID: recordingID, engineID: transcript.engine, segmentIndex: segment.index, to: speaker)
+        }
+    }
+}
+
+private enum SpeakerChoices {
+    /// Me first, then the transcript's speakers in order.
+    static func all(in transcript: Transcript) -> [String] {
+        [Transcript.meSpeakerLabel] + transcript.orderedSpeakers.filter { $0 != Transcript.meSpeakerLabel }
+    }
+}

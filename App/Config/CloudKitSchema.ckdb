@@ -3,7 +3,7 @@
 // Authoritative declarative schema matching App/Shared/CloudKitSchema.swift and
 // App/Shared/CloudSyncEngine.swift. All records live exclusively in the user's
 // Private Database across two custom zones:
-//   - Library zone: Recording, Transcript, DictationTerm, DictationReplacement,
+//   - Library zone: Recording, Transcript, Summary, DictationTerm, DictationReplacement,
 //                   DictationProfile, DictationProjectSymbols
 //   - Audio zone:   AudioFile
 //
@@ -75,6 +75,21 @@ DEFINE SCHEMA
         localeIdentifier STRING,
         model            STRING,
         recording        REFERENCE,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );
+
+    RECORD TYPE Summary (
+        "___createTime" TIMESTAMP,
+        "___createdBy"  REFERENCE,
+        "___etag"       STRING,
+        "___modTime"    TIMESTAMP,
+        "___modifiedBy" REFERENCE,
+        "___recordID"   REFERENCE QUERYABLE,
+        generatedAt TIMESTAMP,
+        preset      STRING,
+        recording   REFERENCE,
+        summaryJSON STRING,
         GRANT WRITE TO "_creator",
         GRANT CREATE TO "_icloud"
     );

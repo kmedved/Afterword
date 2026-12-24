@@ -46,6 +46,7 @@ public enum AfterwordCLI {
       afterword status [--root PATH] [--json]
       afterword list [--since 7d|24h|30m|YYYY-MM-DD] [--device watch|iphone|mac] [--source SOURCE] [--tag TAG] [--testing] [--limit N] [--include-trash] [--root PATH] [--json]
       afterword show <id-or-prefix|latest> [--engine parakeet|cohere|whisperkit|apple-speech] [--format markdown|text|timestamped|srt|vtt|json] [--include-trash] [--root PATH]
+      afterword show <id-or-prefix|latest> --summary [--include-trash] [--root PATH] [--json]
       afterword search <query> [--since 7d|24h|30m|YYYY-MM-DD] [--device watch|iphone|mac] [--source SOURCE] [--tag TAG] [--testing] [--limit N] [--include-trash] [--root PATH] [--json]
       afterword dictation last [--limit N] [--root PATH] [--json]
 
@@ -58,6 +59,7 @@ public enum AfterwordCLI {
       --testing          Only recordings marked "Use for testing"
       --engine ENGINE    Select a specific transcript engine: parakeet, cohere, whisperkit, or apple-speech
       --format FORMAT    Output format for `show`: markdown (default), text, timestamped, srt, vtt, or json
+      --summary          With `show`: print the recording's saved AI summaries (made in the app) instead of its transcript
       --limit N          Maximum number of results to print
       --include-trash    Include recordings currently in Trash
       --json             Emit structured JSON output
@@ -263,6 +265,10 @@ public enum AfterwordCLI {
             recording = only
         }
 
+        if flags.summary {
+            return renderSummaries(of: recording, asJSON: flags.asJSON)
+        }
+
         let transcript: Transcript
         if let requestedEngine = flags.engine {
             guard let matched = recording.transcriptsByEngine[requestedEngine] else {
@@ -284,6 +290,29 @@ public enum AfterwordCLI {
         } catch {
             return Output(exitCode: 1, stderr: "error: failed encoding transcript JSON: \(error.localizedDescription)\n")
         }
+    }
+
+    /// The summaries saved for a recording, in preset order. Read-only: summaries are only made in the app.
+    private static func renderSummaries(of recording: StoredRecording, asJSON: Bool) -> Output {
+        let summaries = SummaryPreset.allCases.compactMap { recording.summaries[$0] }
+        if asJSON {
+            return encodeJSON(summaries.map { JSONFields($0, SummaryStaleness(stale: $0.isStale(in: recording))) })
+        }
+        guard !summaries.isEmpty else {
+            return Output(exitCode: 1, stderr: "error: recording \(shortID(recording.id)) has no saved summary. Make one in the Afterword app.\n")
+        }
+        var out = "# \(displayTitle(for: recording))\n"
+        for summary in summaries {
+            let stale = summary.isStale(in: recording) ? " · stale (the transcript changed since)" : ""
+            out += "\n## \(summary.preset.title) summary\n\n"
+            out += "_\(summary.providerName) · \(formatDate(summary.generatedAt)) · from \(summary.sourceEngine)\(stale)_\n\n"
+            out += summary.text.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
+        }
+        return Output(exitCode: 0, stdout: out)
+    }
+
+    private struct SummaryStaleness: Encodable {
+        let stale: Bool
     }
 
     private static func renderTranscript(_ transcript: Transcript, of recording: StoredRecording, format: ShowFormat) throws -> String {
@@ -442,8 +471,8 @@ public enum AfterwordCLI {
                 // One look at the whole text first: most transcripts don't have the phrase at all.
                 guard speakerMatches || tx.segments.map(\.text).joined(separator: "\n").localizedCaseInsensitiveContains(query) else { continue }
                 for segment in tx.segments {
-                    let rawSpeaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let displaySpeaker = rawSpeaker.flatMap { $0.isEmpty ? nil : tx.displaySpeakerName(for: $0) }
+                    let rawSpeaker = tx.speaker(of: segment)
+                    let displaySpeaker = rawSpeaker.map { tx.displaySpeakerName(for: $0) }
                     let matchesSegment = segment.text.localizedCaseInsensitiveContains(query)
                         || (rawSpeaker?.localizedCaseInsensitiveContains(query) == true)
                         || (displaySpeaker?.localizedCaseInsensitiveContains(query) == true)
@@ -480,6 +509,7 @@ public enum AfterwordCLI {
         var limit: Int?
         var includeTrash = false
         var asJSON = false
+        var summary = false
         var positionals: [String] = []
         /// `--device` / `--source` / `--tag` / `--testing`, matched by `LibrarySearch` (shared with the Mac and
         /// iPhone library).
@@ -547,6 +577,8 @@ public enum AfterwordCLI {
                 result.includeTrash = true
             case "--json":
                 result.asJSON = true
+            case "--summary":
+                result.summary = true
             case "--":
                 result.positionals.append(contentsOf: args[(index + 1)...])
                 index = args.count

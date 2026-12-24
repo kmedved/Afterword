@@ -109,7 +109,7 @@ if /usr/bin/python3 -I - "$REPO_ROOT/App/Config/CloudKitSchema.ckdb" \
 import re, sys
 ckdb = open(sys.argv[1]).read()
 swift_code = open(sys.argv[2]).read() + "\n" + open(sys.argv[3]).read()
-expected_types = {"Recording", "AudioFile", "Transcript", "DictationTerm", "DictationReplacement", "DictationProfile", "DictationProjectSymbols"}
+expected_types = {"Recording", "AudioFile", "Transcript", "Summary", "DictationTerm", "DictationReplacement", "DictationProfile", "DictationProjectSymbols"}
 declared_types = set(re.findall(r'RECORD\s+TYPE\s+"?([A-Za-z0-9_]+)"?\s*\(', ckdb))
 missing_types = sorted(expected_types - declared_types)
 # `record["a"] = x`, or `(record["a"], record["b"]) = (x, y)`.
@@ -120,7 +120,7 @@ if missing_types or missing_fields:
     sys.exit(1)
 PY
 then
-  ok "CloudKitSchema.ckdb covers all 7 record types and all Swift-written fields"
+  ok "CloudKitSchema.ckdb covers all 8 record types and all Swift-written fields"
 else
   fail "CloudKitSchema.ckdb is out of sync with Swift CloudKit schema"
 fi

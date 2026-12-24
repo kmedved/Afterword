@@ -131,14 +131,15 @@ enum CloudSyncStatus: Equatable, Sendable {
 }
 
 /// Production two-zone Private CloudKit sync engine built on `CKSyncEngine`.
-/// - `Library` zone: `Recording` (`rec-<uuid>`) + per-engine `Transcript` (`tx-<uuid>-<engineKey>`)
+/// - `Library` zone: `Recording` (`rec-<uuid>`) + per-engine `Transcript` (`tx-<uuid>-<engineKey>`) + per-preset
+///   AI `Summary` (`sum-<uuid>-<preset>`)
 /// - `Audio` zone: immutable `AudioFile` (`audio-<uuid>`)
 ///
 /// Key invariants enforced:
 /// - iPhone scopes `CKSyncEngine` fetches strictly to `Library` (metadata sync never downloads audio).
 /// - Mutable fields (`title`, `trashedAt`, `deletedAt`) apply over cached server system fields and
 ///   merge deterministically on `serverRecordChanged` (`deletedAt` sticky; `title`/`trashedAt` LWW).
-/// - Trashed recordings still accept/keep audio and transcripts; only tombstones are purged/self-cleaned.
+/// - Trashed recordings still accept/keep audio, transcripts and summaries; only tombstones are purged/self-cleaned.
 /// - Mac purge strictly confirms `deletedAt` on `rec-` BEFORE deleting `audio-` and `tx-*` and purging locally.
 /// - Explicit `pendingAudioUploads` & `confirmedAudioUploads` sets govern uploads and iPhone LRU eviction.
 actor AfterwordCloudSync: CKSyncEngineDelegate {
@@ -157,8 +158,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         @OrEmpty var pendingAudioUploads: Set<UUID>
         @OrEmpty var confirmedAudioUploads: Set<UUID>
         @OrEmpty var dirtyTranscriptKeys: Set<String> // "<uuid>|<sanitizedEngine>"
+        @OrEmpty var dirtySummaryKeys: Set<String> // "<uuid>|<preset>"
         @OrEmpty var pendingPurges: Set<UUID>
         @OrEmpty var autoExpiryPurges: Set<UUID>
+        /// Child record names in the Library zone per recording (transcripts and summaries), deleted with it.
         @OrEmpty var knownTranscriptNames: [UUID: Set<String>]
         @OrEmpty var pendingStrayDeletes: Set<String> // "<zoneName>|<recordName>"
         @OrEmpty var quarantinedRecords: Set<String>
@@ -267,6 +270,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private var sentRecordingGeneration: [UUID: Int] = [:]
     private var transcriptEditGeneration: [String: Int] = [:]
     private var sentTranscriptGeneration: [String: Int] = [:]
+    private var summaryEditGeneration: [String: Int] = [:]
+    private var sentSummaryGeneration: [String: Int] = [:]
 
     private static let trashRetentionInterval: TimeInterval = 30 * 24 * 60 * 60
     private static let quotaBackoffInterval: TimeInterval = 15 * 60
@@ -531,6 +536,13 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         queueForAutomaticSync()
     }
 
+    /// Call when this device made a summary. Only records that it has to be uploaded, like `recordTranscriptCreated`.
+    func recordSummaryCreated(recordingID: UUID, preset: SummaryPreset) {
+        markSummaryDirty(recordingID, preset)
+        persistState()
+        queueForAutomaticSync()
+    }
+
     /// Reconciles local personal dictionary & optional per-app profile overrides into the `Library`-zone
     /// sync ledger and queues any changed/tombstoned per-entry records for CloudKit upload (the next
     /// `syncNow` sends them). Returns the ledger, for the caller to show on this device.
@@ -626,8 +638,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         state.pendingPurges.insert(recordingID)
         markRecordingDirty(recordingID)
         state.pendingAudioUploads.remove(recordingID)
-        // Drop any unsent transcripts for this recording.
-        dropDirtyTranscripts(for: recordingID)
+        // Drop any unsent transcripts and summaries for this recording.
+        dropDirtyChildren(for: recordingID)
         let persisted = persistState()
         queueForAutomaticSync()
         // Intent-only callers purge locally next, which is only safe once the intent is durably on disk.
@@ -904,6 +916,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                     didMutate = true
                 }
             }
+            for preset in rec.summaries.keys
+            where !hasCachedServerRecord(CloudKitSchema.RecordKind.summary(recordingID: rec.id, preset: preset).recordID) {
+                markSummaryDirty(rec.id, preset)
+                didMutate = true
+            }
         }
         if didMutate {
             persistState()
@@ -1102,6 +1119,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             for transcript in state.dirtyTranscriptKeys.compactMap(Self.transcript(fromKey:)) where isSettledOnServer(transcript.recordingID) {
                 desired.append(.saveRecord(transcript.recordID))
             }
+            // 3a. Summaries, likewise only under a settled Recording.
+            for summary in state.dirtySummaryKeys.compactMap(Self.summary(fromKey:)) where isSettledOnServer(summary.recordingID) {
+                desired.append(.saveRecord(summary.recordID))
+            }
 
             // 3b. Small per-entry dictation dictionary & profile records (Library zone only, never audio).
             desired += state.dirtyDictation.map { .saveRecord(CloudKitSchema.RecordKind.dictation($0).recordID) }
@@ -1171,7 +1192,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             case .deleteRecord(let recordID):
                 if let kind = CloudKitSchema.RecordKind(recordID: recordID) {
                     switch kind {
-                    case .audio(let id), .transcript(let id, _):
+                    case .audio(let id), .transcript(let id, _), .summary(let id, _):
                         // Child records are only ever deleted under a server-confirmed tombstone, including
                         // deletes queued by older builds.
                         guard state.confirmedServerTombstones.contains(id) else {
@@ -1344,6 +1365,16 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 existing: loadCachedServerRecord(recordID)
             ))
 
+        case .summary(_, let preset):
+            let key = Self.summaryKey(id, preset)
+            // Never for a deleted recording (Invariant 4). One in Trash still sends it, like its transcripts.
+            guard !local.manifest.isTombstoned, !state.pendingPurges.contains(id), let summary = local.summaries[preset] else {
+                state.dirtySummaryKeys.remove(key)
+                return .drop
+            }
+            sentSummaryGeneration[key] = summaryEditGeneration[key, default: 0]
+            return .send(try CloudKitSchema.makeSummaryRecord(summary: summary, existing: loadCachedServerRecord(recordID)))
+
         case .dictation:
             return .drop // Handled above.
         }
@@ -1431,7 +1462,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                         markRecordingDirty(id)
                         state.pendingAudioUploads.remove(id)
                         state.confirmedAudioUploads.remove(id)
-                        dropDirtyTranscripts(for: id)
+                        dropDirtyChildren(for: id)
                     }
                     cleanupIncomingStaging(for: id)
                     removedIDs.insert(id)
@@ -1447,7 +1478,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                     }
                 case .transcript:
                     state.serverTranscriptModels.removeValue(forKey: deletion.recordID.recordName)
-                case .dictation:
+                case .summary, .dictation:
                     break
                 case nil:
                     if let hostID = DictationProjectSymbols.hostID(of: deletion.recordID) {
@@ -1585,6 +1616,14 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 state.knownTranscriptNames[id, default: []].insert(saved.recordID.recordName)
                 log.info("CloudKit saved Transcript \(id) (\(engineKey))")
 
+            case .summary(let id, let preset):
+                let key = Self.summaryKey(id, preset)
+                if sentSummaryGeneration[key] == nil || sentSummaryGeneration[key] == summaryEditGeneration[key, default: 0] {
+                    state.dirtySummaryKeys.remove(key)
+                }
+                state.knownTranscriptNames[id, default: []].insert(saved.recordID.recordName)
+                log.info("CloudKit saved Summary \(id) (\(preset.rawValue))")
+
             case .dictation(let name):
                 // Edited again while this save was on its way: the newer version still has to go.
                 let savedAt = (saved["modifiedAt"] as? Date).map(AfterwordJSONCoding.millisecondRounded)
@@ -1596,8 +1635,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             removeCachedServerRecord(deletedID)
             state.pendingStrayDeletes.remove(Self.token(deletedID))
             state.serverTranscriptModels.removeValue(forKey: deletedID.recordName)
-            if case .transcript(let id, _) = CloudKitSchema.RecordKind(recordID: deletedID) {
+            switch CloudKitSchema.RecordKind(recordID: deletedID) {
+            case .transcript(let id, _), .summary(let id, _):
                 state.knownTranscriptNames[id]?.remove(deletedID.recordName)
+            default:
+                break
             }
             log.info("CloudKit deleted \(deletedID.recordName)")
         }
@@ -1729,6 +1771,22 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                     settleTranscript(id, engineKey)
                 }
 
+            case .summary(let id, let preset):
+                // Keep whichever is newer locally, then send it again on the server's fresh change tag if it's ours.
+                do {
+                    let (_, needsUpload) = try await repository.mergeRemoteSummary(CloudKitSchema.decodeSummary(from: serverRecord))
+                    if needsUpload {
+                        markSummaryDirty(id, preset)
+                    } else {
+                        state.dirtySummaryKeys.remove(Self.summaryKey(id, preset))
+                    }
+                } catch is CloudKitSchema.SchemaError, is DecodingError, is RecordingRepositoryError {
+                    // Unreadable server copy, or the recording is gone or deleted here: nothing to send.
+                    state.dirtySummaryKeys.remove(Self.summaryKey(id, preset))
+                } catch {
+                    markSummaryDirty(id, preset)
+                }
+
             case .dictation:
                 if let remote = try? CloudKitSchema.decodeDictation(from: serverRecord) { mergeDictation(remote) }
             }
@@ -1740,10 +1798,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 switch kind {
                 case .recording(let id):
                     markRecordingDirty(id)
-                case .audio(let id), .transcript(let id, _):
+                case .audio(let id), .transcript(let id, _), .summary(let id, _):
                     if let local = try? await repository.loadRecording(id: id), local.manifest.isTombstoned {
                         state.pendingAudioUploads.remove(id)
-                        dropDirtyTranscripts(for: id)
+                        dropDirtyChildren(for: id)
                     } else {
                         // Ensure parent Recording exists before retrying child.
                         markRecordingDirty(id)
@@ -1867,6 +1925,20 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             await applyStagedChildrenIfReady(recordingID: id)
             return nil
 
+        case .summary(let id, let preset):
+            state.knownTranscriptNames[id, default: []].insert(record.recordID.recordName)
+            if let local = try await repository.loadRecording(id: id), local.manifest.isTombstoned {
+                selfClean(record.recordID, ofTombstoned: id)
+                return nil
+            }
+            // Staged like a transcript: it may arrive before its Recording.
+            let summary = try CloudKitSchema.decodeSummary(from: record)
+            let staged = incomingSummaryStagingURL(for: id, preset: preset)
+            try FileManager.default.createDirectory(at: staged.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try AfterwordJSONCoding.makeEncoder().encode(summary).write(to: staged, options: .atomic)
+            await applyStagedChildrenIfReady(recordingID: id)
+            return nil
+
         case .dictation:
             mergeDictation(try CloudKitSchema.decodeDictation(from: record))
             return nil
@@ -1930,15 +2002,39 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 }
             }
         }
+
+        // Staged Summaries, like Transcripts (a recording in Trash keeps them; a deleted one never gets them).
+        if let files = try? fm.contentsOfDirectory(at: incomingSummariesDir(for: recordingID), includingPropertiesForKeys: nil) {
+            for file in files {
+                do {
+                    let incoming = try AfterwordJSONCoding.makeDecoder().decode(RecordingSummary.self, from: Data(contentsOf: file))
+                    guard incoming.recordingId == recordingID else { throw CloudKitSchema.SchemaError.invalidRecord(file.lastPathComponent) }
+                    let (_, needsUpload) = try await repository.mergeRemoteSummary(incoming)
+                    if needsUpload {
+                        markSummaryDirty(recordingID, incoming.preset)
+                    }
+                    try? fm.removeItem(at: file)
+                    log.info("Applied CloudKit Summary \(recordingID) (\(incoming.preset.rawValue))\(needsUpload ? "; local copy kept and queued for upload" : "")")
+                } catch is CloudKitSchema.SchemaError, is DecodingError, is RecordingRepositoryError {
+                    log.error("Dropped incoming Summary \(file.lastPathComponent) that can't be applied")
+                    try? fm.removeItem(at: file)
+                } catch {
+                    log.warning("Retaining staged Summary \(file.lastPathComponent) after transient error: \(error)")
+                }
+            }
+        }
     }
 
     private func enqueuePurgeStepTwoAndPurgeLocally(recordingID: UUID) async {
-        // Step 2: Delete AudioFile and all known Transcript records on server
+        // Step 2: Delete AudioFile and all known Transcript and Summary records on server
         enqueueStrayDeletes(forTombstoned: recordingID)
         // Also check local transcript keys in case any weren't tracked yet
         if let local = try? await repository.loadRecording(id: recordingID) {
             for engineKey in local.transcriptsByEngine.keys {
                 enqueueStrayDelete(CloudKitSchema.RecordKind.transcript(recordingID: recordingID, engineKey: engineKey).recordID)
+            }
+            for preset in local.summaries.keys {
+                enqueueStrayDelete(CloudKitSchema.RecordKind.summary(recordingID: recordingID, preset: preset).recordID)
             }
         }
 
@@ -1982,6 +2078,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         for name in state.knownTranscriptNames[recordingID] ?? [] {
             enqueueStrayDelete(CKRecord.ID(recordName: name, zoneID: CloudKitSchema.libraryZoneID))
         }
+        // Every preset's name, known here or not: an older build on this device skipped `sum-` records it fetched,
+        // and the server keeps a tombstone forever, so `.deleteSelf` never removes them. A missing one is fine.
+        for preset in SummaryPreset.allCases {
+            enqueueStrayDelete(CloudKitSchema.RecordKind.summary(recordingID: recordingID, preset: preset).recordID)
+        }
     }
 
     // MARK: - Dirty-state bookkeeping
@@ -2010,6 +2111,26 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         return (id, CloudKitSchema.RecordKind.transcript(recordingID: id, engineKey: String(parts[1])).recordID)
     }
 
+    private func markSummaryDirty(_ recordingID: UUID, _ preset: SummaryPreset) {
+        let key = Self.summaryKey(recordingID, preset)
+        state.dirtySummaryKeys.insert(key)
+        summaryEditGeneration[key, default: 0] += 1
+        let name = CloudKitSchema.RecordKind.summary(recordingID: recordingID, preset: preset).recordID.recordName
+        state.knownTranscriptNames[recordingID, default: []].insert(name)
+    }
+
+    /// How the saved state names a summary: "<recording>|<preset>".
+    private static func summaryKey(_ recordingID: UUID, _ preset: SummaryPreset) -> String {
+        "\(recordingID.uuidString.lowercased())|\(preset.rawValue)"
+    }
+
+    private static func summary(fromKey key: String) -> (recordingID: UUID, recordID: CKRecord.ID)? {
+        let parts = key.split(separator: "|", maxSplits: 1)
+        guard parts.count == 2, let id = UUID(uuidString: String(parts[0])),
+              let preset = SummaryPreset(rawValue: String(parts[1])) else { return nil }
+        return (id, CloudKitSchema.RecordKind.summary(recordingID: id, preset: preset).recordID)
+    }
+
     /// How the saved state names a server record: "<zone>|<record name>".
     private static func token(_ recordID: CKRecord.ID) -> String {
         "\(recordID.zoneID.zoneName)|\(recordID.recordName)"
@@ -2020,9 +2141,15 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         return parts.count == 2 ? CKRecord.ID(recordName: parts[1], zoneID: CKRecordZone.ID(zoneName: parts[0])) : nil
     }
 
-    private func dropDirtyTranscripts(for recordingID: UUID) {
+    /// Forgets every unsent transcript and summary of a recording, with the transcript copies staged for upload.
+    private func dropDirtyChildren(for recordingID: UUID) {
         let prefix = "\(recordingID.uuidString.lowercased())|"
         state.dirtyTranscriptKeys = state.dirtyTranscriptKeys.filter { !$0.hasPrefix(prefix) }
+        state.dirtySummaryKeys = state.dirtySummaryKeys.filter { !$0.hasPrefix(prefix) }
+        let staged = "upload-\(recordingID.uuidString.lowercased())-"
+        for file in (try? FileManager.default.contentsOfDirectory(atPath: stagingDir.path)) ?? [] where file.hasPrefix(staged) {
+            try? FileManager.default.removeItem(at: stagingDir.appendingPathComponent(file))
+        }
     }
 
     /// A recording that no longer exists locally can't be uploaded; forget every pending intent for it.
@@ -2031,7 +2158,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         state.pendingAudioUploads.remove(id)
         forgetPurge(id)
         state.pendingAudioVerifications.remove(id)
-        dropDirtyTranscripts(for: id)
+        dropDirtyChildren(for: id)
         recordingEditGeneration.removeValue(forKey: id)
         sentRecordingGeneration.removeValue(forKey: id)
         persistState()
@@ -2066,7 +2193,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             // Remove the folder once nothing is left in it.
             let remainingAudio = fm.fileExists(atPath: incomingAudioStagingURL(for: id).path)
             let remainingTranscripts = (try? fm.contentsOfDirectory(atPath: incomingTranscriptsDir(for: id).path)) ?? []
-            if !remainingAudio && remainingTranscripts.isEmpty {
+            let remainingSummaries = (try? fm.contentsOfDirectory(atPath: incomingSummariesDir(for: id).path)) ?? []
+            if !remainingAudio && remainingTranscripts.isEmpty && remainingSummaries.isEmpty {
                 cleanupIncomingStaging(for: id)
             }
         }
@@ -2081,7 +2209,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             return .audio(bytes: local.manifest.audioByteCount)
         case .transcript(_, let engineKey):
             return .transcript(transcript(engineKey, in: local)?.provenance)
-        case .dictation:
+        case .summary, .dictation:
             return nil
         }
     }
@@ -2148,6 +2276,14 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private func incomingTranscriptStagingURL(for recordingID: UUID, engineKey: String) -> URL {
         incomingTranscriptsDir(for: recordingID)
             .appendingPathComponent("\(RecordingStoreLayout.sanitizeEngineKey(engineKey)).json.gz")
+    }
+
+    private func incomingSummariesDir(for recordingID: UUID) -> URL {
+        incomingStagingDir(for: recordingID).appendingPathComponent("summaries", isDirectory: true)
+    }
+
+    private func incomingSummaryStagingURL(for recordingID: UUID, preset: SummaryPreset) -> URL {
+        incomingSummariesDir(for: recordingID).appendingPathComponent("\(preset.rawValue).json")
     }
 
     /// Copies a fetched record's file to its place in staging, over any earlier copy.

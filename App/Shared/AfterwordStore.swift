@@ -123,6 +123,11 @@ final class AfterwordStore {
     private var needsAnotherCacheEnforcement = false
     private var keyboardPrefsObserver: KeyboardBridgeSignalObserver?
     #endif
+    #if !os(watchOS)
+    /// Summaries being made, or that failed, by recording and preset (`generateSummary`).
+    private(set) var summaryJobs: [String: SummaryJob] = [:]
+    @ObservationIgnored private var summaryTasks: [String: Task<Void, Never>] = [:]
+    #endif
     #if os(iOS) || os(macOS)
     /// The latest dictionary exchange with the sync ledger; each waits for the one before it.
     private var dictationExchange: Task<Bool, Never>?
@@ -928,6 +933,7 @@ final class AfterwordStore {
         }
         for id in recordingIDs {
             playback.stopIfPlaying(recordingID: id)
+            cancelSummaries(of: id)
             await transcription?.handleRecordingRemoved(recordingID: id)
         }
         await refreshLibrary()
@@ -1377,6 +1383,7 @@ final class AfterwordStore {
             playback.stopIfPlaying(recordingID: id)
             // Persist Trash state BEFORE cancelling the transcription queue so the drain loop can never pick it up again.
             try await repository.trashRecording(id: id)
+            cancelSummaries(of: id)
             await transcription?.handleRecordingRemoved(recordingID: id)
         }
     }
@@ -1396,6 +1403,7 @@ final class AfterwordStore {
             playback.stopIfPlaying(recordingID: id)
             // Trashed first, so it is gone from the library whatever happens to the rest.
             _ = try? await repository.trashRecording(id: id)
+            cancelSummaries(of: id)
             await transcription?.handleRecordingRemoved(recordingID: id)
         }
         guard let cloudSync else {
@@ -1542,24 +1550,224 @@ final class AfterwordStore {
 
     /// Renames (or resets with `nil`) a diarized speaker label on one transcript and syncs it.
     func renameSpeaker(recordingID: UUID, engineID: String, rawSpeaker: String, newName: String?) async {
+        await editSpeakers(recordingID: recordingID, engineID: engineID, action: "rename the speaker") {
+            $0.renamingSpeaker(rawSpeaker, to: newName)
+        }
+    }
+
+    /// Moves one segment to another speaker (`Transcript.meSpeakerLabel` for the person recording), or back to its
+    /// diarized speaker with nil.
+    func reassignSegment(recordingID: UUID, engineID: String, segmentIndex: Int, to speaker: String?) async {
+        await editSpeakers(recordingID: recordingID, engineID: engineID, action: "change the speaker") {
+            $0.reassigningSegment(segmentIndex, to: speaker)
+        }
+    }
+
+    /// Merges every segment of `speaker` into `target` across the transcript.
+    func mergeSpeaker(recordingID: UUID, engineID: String, speaker: String, into target: String) async {
+        await editSpeakers(recordingID: recordingID, engineID: engineID, action: "merge the speakers") {
+            $0.mergingSpeaker(speaker, into: target)
+        }
+    }
+
+    /// Brings back the speakers merged into `target`.
+    func unmergeSpeakers(recordingID: UUID, engineID: String, into target: String) async {
+        await editSpeakers(recordingID: recordingID, engineID: engineID, action: "separate the speakers") {
+            $0.unmergingSpeakers(into: target)
+        }
+    }
+
+    /// A speaker edit on one transcript, saved and synced. Each edit bumps `completedAt` monotonically so CloudKit's
+    /// newest-wins merge keeps it; the diarized labels themselves are never rewritten. Summaries of the transcript go
+    /// stale on their own (their source hash no longer matches).
+    private func editSpeakers(
+        recordingID: UUID, engineID: String, action: String, _ change: (Transcript) -> Transcript
+    ) async {
         guard requireLibrary() else { return }
         do {
             guard let recording = try await repository.loadRecording(id: recordingID),
                   !recording.manifest.isTombstoned,
                   let transcript = recording.transcriptsByEngine[engineID] else {
-                bannerMessage = "Could not find that transcript to rename the speaker."
+                bannerMessage = "Could not find that transcript to \(action)."
                 return
             }
-            // `renamingSpeaker` bumps `completedAt` monotonically so CloudKit's newest-wins merge keeps the rename.
-            let updated = transcript.renamingSpeaker(rawSpeaker, to: newName)
+            let updated = change(transcript)
+            guard updated != transcript else { return }
             try await repository.saveTranscript(updated, allowTrashed: recording.manifest.isTrashed)
             await cloudSync?.recordTranscriptCreated(recordingID: recordingID, engineID: updated.engine)
             await refreshLibrary()
             syncInBackground()
         } catch {
-            bannerMessage = "Could not rename speaker: \(error.localizedDescription)"
-            log.error("Speaker rename failed for \(recordingID): \(error)")
+            bannerMessage = "Could not \(action): \(error.localizedDescription)"
+            log.error("Speaker edit (\(action)) failed for \(recordingID): \(error)")
         }
+    }
+
+    // MARK: - Summaries
+
+    /// The summary being made (or that last failed) for one recording and preset.
+    func summaryJob(for recordingID: UUID, preset: SummaryPreset) -> SummaryJob? {
+        summaryJobs[Self.summaryJobKey(recordingID, preset)]
+    }
+
+    /// Makes (or remakes) one summary of `engineID`'s transcript with this device's chosen model. Only ever called
+    /// from a button: nothing summarizes recordings on its own, so there are no bulk calls. A failure is shown on the
+    /// card as it is; another model is never tried instead.
+    func generateSummary(recordingID: UUID, preset: SummaryPreset, engineID: String) {
+        let key = Self.summaryJobKey(recordingID, preset)
+        guard summaryTasks[key] == nil, requireLibrary() else { return }
+        let provider = settings.summaryProvider
+        summaryJobs[key] = SummaryJob(providerName: provider.displayName, isRunning: true)
+        summaryTasks[key] = Task { [weak self] in
+            await self?.runSummary(recordingID: recordingID, preset: preset, engineID: engineID, provider: provider)
+            self?.summaryTasks[key] = nil
+        }
+    }
+
+    func cancelSummary(recordingID: UUID, preset: SummaryPreset) {
+        summaryTasks[Self.summaryJobKey(recordingID, preset)]?.cancel()
+    }
+
+    /// A recording left the library (Trash, deleted here or elsewhere): no more of its text goes to a model.
+    private func cancelSummaries(of recordingID: UUID) {
+        for preset in SummaryPreset.allCases { cancelSummary(recordingID: recordingID, preset: preset) }
+    }
+
+    func dismissSummaryError(recordingID: UUID, preset: SummaryPreset) {
+        let key = Self.summaryJobKey(recordingID, preset)
+        if summaryJobs[key]?.isRunning == false { summaryJobs[key] = nil }
+    }
+
+    private static func summaryJobKey(_ recordingID: UUID, _ preset: SummaryPreset) -> String {
+        "\(recordingID.uuidString)|\(preset.rawValue)"
+    }
+
+    private func runSummary(recordingID: UUID, preset: SummaryPreset, engineID: String, provider: SummaryProvider) async {
+        let key = Self.summaryJobKey(recordingID, preset)
+        do {
+            guard let recording = try await repository.loadRecording(id: recordingID), recording.manifest.isLive,
+                  let transcript = recording.transcriptsByEngine[engineID] else {
+                throw RecordingRepositoryError.recordingNotFound(recordingID)
+            }
+            let generator = SummaryGenerator(provider: provider, generate: try summaryModel(for: provider, transcript: transcript))
+            let text = try await generator.summarize(transcript, preset: preset) { [weak self] done, planned in
+                Task { @MainActor in
+                    if self?.summaryJobs[key]?.isRunning == true {
+                        self?.summaryJobs[key]?.progress = Double(done) / Double(max(1, planned))
+                    }
+                }
+            }
+            try Task.checkCancellation()
+            let summary = RecordingSummary(
+                recordingId: recordingID, preset: preset, text: text, generatedAt: Date(),
+                provider: provider.id, providerName: provider.displayName,
+                sourceEngine: transcript.engine, sourceHash: SummaryInput.hash(of: transcript)
+            )
+            // The upload intent first, so a quit between the two can't leave the new summary unsynced (reconciliation
+            // only finds summaries the server has never seen). If the save is refused, it sends what's stored, if any.
+            await cloudSync?.recordSummaryCreated(recordingID: recordingID, preset: preset)
+            // Refused for a recording moved to Trash or deleted meanwhile.
+            try await repository.saveSummary(summary)
+            summaryJobs[key] = nil
+            log.info("Summarized \(recordingID) (\(preset.rawValue)) with \(provider.id)")
+            await refreshLibrary()
+            syncInBackground()
+        } catch {
+            // Cancelled from the card (a request in flight may report it as its own error).
+            if error is CancellationError || Task.isCancelled {
+                summaryJobs[key] = nil
+                return
+            }
+            // The label only: never the transcript or the model's reply.
+            log.error("Summary (\(preset.rawValue), \(provider.id)) failed for \(recordingID): \(CloudTextError.label(for: error))")
+            summaryJobs[key] = SummaryJob(providerName: provider.displayName, isRunning: false, error: summaryErrorMessage(error, provider: provider))
+        }
+    }
+
+    /// The chosen model, ready to call, or why it can't be used now (with what to do about it).
+    private func summaryModel(for provider: SummaryProvider, transcript: Transcript) throws -> SummaryGenerator.Generate {
+        switch provider {
+        case .appleIntelligence:
+            // Engines that detect the language themselves record "auto": nothing to check then.
+            let language = transcript.localeIdentifier.trimmingCharacters(in: .whitespaces)
+            let locale = ["", "auto", "und"].contains(language.lowercased()) ? nil : Locale(identifier: language)
+            if let why = AppleFoundationModels.unavailable(for: locale) { throw why }
+            return { system, user, _ in try await AppleFoundationModels.reply(system: system, user: user, temperature: 0.2) }
+        case .cloud(let model):
+            #if os(macOS)
+            MacKeychainKeyCache.shared.refresh(model.provider)
+            let key = MacKeychainKeyCache.shared.key(for: model.provider)
+            #else
+            let key = ProviderKeyStore.loadAPIKey(for: model.provider)
+            #endif
+            guard let key else { throw CloudTextError.missingAPIKey }
+            let client = CloudTextClient()
+            return { system, user, maxTokens in
+                try await client.generate(system: system, user: user, model: model, apiKey: key, maxTokens: maxTokens, timeout: 180)
+            }
+        case .localLLM:
+            #if os(macOS)
+            let config = dictation?.preferences.cloudCleanup ?? MacDictationPreferences.load(from: defaults).cloudCleanup
+            return { system, user, maxTokens in
+                try await LocalLLMText.reply(system: system, user: user, maxTokens: maxTokens, config: config, timeout: 180)
+            }
+            #else
+            throw LocalLLMText.Failure.invalidEndpoint
+            #endif
+        }
+    }
+
+    private func summaryErrorMessage(_ error: Error, provider: SummaryProvider) -> String {
+        #if os(macOS)
+        let keyPlace = "Settings → Dictation (Cloud Model)"
+        let device = "Mac"
+        #else
+        let keyPlace = "Settings → Keyboard"
+        let device = "iPhone"
+        #endif
+        let name = provider.displayName
+        let detail: String
+        switch error {
+        case CloudTextError.missingAPIKey:
+            let company = if case .cloud(let model) = provider { model.provider.displayName } else { name }
+            detail = "There's no \(company) API key on this \(device). Add one in \(keyPlace), or choose another model."
+        case CloudTextError.httpError(let code, _) where code == 401 || code == 403:
+            detail = "The provider rejected the API key (HTTP \(code)). Check the key in \(keyPlace)."
+        case CloudTextError.httpError(402, _):
+            detail = "The provider account is out of credit or over its spending limit (HTTP 402)."
+        case CloudTextError.httpError(429, _):
+            detail = "The provider is rate-limiting this key (HTTP 429). Try again in a minute."
+        case CloudTextError.httpError(let code, _) where code >= 500:
+            detail = "The provider is having problems (HTTP \(code)). Try again later."
+        case CloudTextError.truncated:
+            detail = "The reply hit the model's length limit. Try the Concise preset or another model."
+        case CloudTextError.refused(let reason):
+            detail = "The model declined to summarize this transcript (\(reason))."
+        case AppleFoundationModels.Unavailable.appleIntelligenceOff:
+            detail = "Apple Intelligence is turned off. Turn it on in Settings → Apple Intelligence & Siri, or choose another model."
+        case AppleFoundationModels.Unavailable.deviceNotEligible:
+            detail = "This \(device) can't run Apple Intelligence. Choose another model."
+        case AppleFoundationModels.Unavailable.modelNotReady:
+            detail = "Apple Intelligence is still getting its model ready. Try again later."
+        case AppleFoundationModels.Unavailable.unsupportedLocale:
+            detail = "Apple Intelligence doesn't support this transcript's language. Choose another model."
+        case AppleFoundationModels.Unavailable.requiresNewerSystem:
+            detail = "Apple Intelligence needs iOS or macOS 26 or later. Choose another model."
+        case LocalLLMText.Failure.invalidEndpoint:
+            detail = "Set a loopback endpoint (127.0.0.1 or localhost) for the local LLM in Settings → Dictation."
+        case let urlError as URLError where provider == .localLLM
+            && [.cannotConnectToHost, .cannotFindHost, .networkConnectionLost].contains(urlError.code):
+            detail = "Couldn't reach the local LLM server. Start it (e.g. Ollama or LM Studio), or choose another model."
+        case let urlError as URLError where [.notConnectedToInternet, .dataNotAllowed, .networkConnectionLost].contains(urlError.code):
+            detail = "This \(device) is offline."
+        case let urlError as URLError where urlError.code == .timedOut:
+            detail = "The model took too long to answer. Try again, or choose a faster model."
+        case RecordingRepositoryError.recordingNotFound, RecordingRepositoryError.recordingNotLive:
+            detail = "This recording or transcript is no longer available (moved to Trash or deleted)."
+        default:
+            detail = error.localizedDescription
+        }
+        return "\(name) couldn't summarize: \(detail)"
     }
 
     #if os(iOS)
@@ -1688,6 +1896,17 @@ final class AfterwordStore {
         }
     }
 }
+
+#if !os(watchOS)
+/// One summary being made on demand, or the failure it ended with (shown on the summary card until dismissed).
+struct SummaryJob: Equatable {
+    var providerName: String
+    var isRunning: Bool
+    /// Share of the model requests done (a long transcript takes several).
+    var progress: Double?
+    var error: String?
+}
+#endif
 
 #if !os(watchOS)
 /// Whether the current network is one to download large models on.

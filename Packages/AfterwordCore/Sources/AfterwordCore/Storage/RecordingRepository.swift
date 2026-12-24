@@ -4,6 +4,8 @@ public struct StoredRecording: Sendable, Equatable, Identifiable {
     public var manifest: RecordingManifest
     public var audioURL: URL?
     public fileprivate(set) var transcriptsByEngine: [String: Transcript] = [:]
+    /// AI summaries made on demand, one per preset.
+    public fileprivate(set) var summaries: [SummaryPreset: RecordingSummary] = [:]
     /// The transcripts, ready to search (`FileRecordingRepository` builds it as it reads them).
     fileprivate(set) var searchText: SearchText?
 
@@ -254,6 +256,32 @@ public actor FileRecordingRepository {
         return (merged, merged != incoming)
     }
 
+    // MARK: - Summaries
+
+    /// Saves a summary made on this device. Only for a live recording: never one in Trash or deleted, so a summary
+    /// that finishes after a delete can't bring anything back.
+    public func saveSummary(_ summary: RecordingSummary) throws {
+        guard let stored = try loadRecording(id: summary.recordingId) else {
+            throw RecordingRepositoryError.recordingNotFound(summary.recordingId)
+        }
+        guard stored.manifest.isLive else { throw RecordingRepositoryError.recordingNotLive(summary.recordingId) }
+        try write(summary, to: layout.summaryURL(for: summary.recordingId, preset: summary.preset))
+    }
+
+    /// Applies a summary fetched from another device in one actor turn: the newer one wins (ties broken by content,
+    /// so two devices always agree). Kept for a recording in Trash, which can be restored; refused once it's deleted.
+    /// `needsUpload` is true when this device's copy won and the server should converge on it.
+    public func mergeRemoteSummary(_ incoming: RecordingSummary) throws -> (stored: RecordingSummary, needsUpload: Bool) {
+        _ = try undeletedManifest(incoming.recordingId)
+        if let existing = try loadRecording(id: incoming.recordingId)?.summaries[incoming.preset] {
+            if existing == incoming { return (existing, false) }
+            let order = { (summary: RecordingSummary) in (summary.generatedAt, summary.sourceHash, summary.text) }
+            if order(existing) > order(incoming) { return (existing, true) }
+        }
+        try write(incoming, to: layout.summaryURL(for: incoming.recordingId, preset: incoming.preset))
+        return (incoming, false)
+    }
+
     private func writeTranscript(_ transcript: Transcript) throws {
         try write(transcript, to: layout.transcriptURL(for: transcript.recordingId, engineKey: transcript.engine))
     }
@@ -330,7 +358,8 @@ public actor FileRecordingRepository {
     ///
     /// The tombstone is written first, so a crash before the files go leaves a fenced UUID, never a live
     /// manifest without its audio. Leftover files are never served (a tombstone has no audio URL), and
-    /// any later purge of the same ID removes everything in its folder but the manifest.
+    /// any later purge of the same ID removes everything in its folder but the manifest: audio, transcripts and
+    /// summaries alike.
     @discardableResult
     public func purgeToTombstone(id: UUID, at date: Date = Date()) throws -> RecordingManifest {
         guard let manifest = try manifestState(id: id) else { throw RecordingRepositoryError.recordingNotFound(id) }
@@ -384,6 +413,12 @@ public actor FileRecordingRepository {
                 recording.transcriptsByEngine[transcript.engine] = transcript
             }
         }
+        for file in (try? fm.contentsOfDirectory(at: layout.summariesDirectoryURL(for: id), includingPropertiesForKeys: nil)) ?? []
+        where file.pathExtension.lowercased() == "json" && !file.lastPathComponent.hasPrefix(".") {
+            if let summary = try? decoder.decode(RecordingSummary.self, from: Data(contentsOf: file)), summary.recordingId == id {
+                recording.summaries[summary.preset] = summary
+            }
+        }
         // In one order, so a recording read again without a change is equal to the last read.
         recording.searchText = SearchText(recording.transcriptsByEngine.sorted { $0.key < $1.key }.map(\.value))
         let audio = layout.audioURL(for: id, filename: manifest.audioFilename)
@@ -399,12 +434,14 @@ public actor FileRecordingRepository {
     }
 }
 
-/// When a recording's folder and its transcripts folder last changed.
+/// When a recording's folder and its transcripts and summaries folders last changed.
 private struct FolderStamp: Equatable {
     private let times: [Int]
 
     init(_ id: UUID, _ layout: RecordingStoreLayout) {
-        times = [layout.recordingDirectoryURL(for: id), layout.transcriptsDirectoryURL(for: id)].flatMap { url -> [Int] in
+        times = [
+            layout.recordingDirectoryURL(for: id), layout.transcriptsDirectoryURL(for: id), layout.summariesDirectoryURL(for: id),
+        ].flatMap { url -> [Int] in
             var info = stat()
             guard stat(url.path, &info) == 0 else { return [0, 0] }
             return [info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec]

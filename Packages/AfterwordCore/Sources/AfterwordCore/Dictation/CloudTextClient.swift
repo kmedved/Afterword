@@ -82,6 +82,13 @@ public struct CloudTextClient: Sendable {
         )
     }
 
+    /// A plain text reply, for recording summaries: the same requests, error handling and stop-reason checks.
+    public func generate(
+        system: String, user: String, model: CloudTextModel, apiKey: String, maxTokens: Int, timeout: TimeInterval
+    ) async throws -> String {
+        try await reply(system: system, user: user, model: model, apiKey: apiKey, maxTokens: maxTokens, timeout: timeout)
+    }
+
     /// Opens the provider's connection while the user is still speaking, so the text doesn't wait for a TLS handshake
     /// (about 150 ms). It sends nothing of the dictation, and no key; the default loader uses the same session.
     public static func openConnection(for model: CloudTextModel) {

@@ -717,6 +717,7 @@ private struct PhoneRecordingDetail: View {
                 header(recording)
                 pairedCaptures(recording)
                 PhoneAudioPlayer(store: store, recording: recording)
+                summarySection(recording)
                 transcriptSection(recording)
             }
             .padding(.horizontal, 20)
@@ -934,6 +935,17 @@ private struct PhoneRecordingDetail: View {
         }
     }
 
+    /// Shown once there is a transcript to summarize (or a summary from another device).
+    @ViewBuilder
+    private func summarySection(_ recording: StoredRecording) -> some View {
+        let engineID = selectedEngine.flatMap { recording.transcriptsByEngine[$0] == nil ? nil : $0 }
+            ?? recording.preferredTranscript(preferredEngineID: store.resolvedDefaultEngineID)?.engine
+        let transcript = engineID.flatMap { recording.transcriptsByEngine[$0] }
+        if !(transcript?.segments.isEmpty ?? true) || !recording.summaries.isEmpty {
+            RecordingSummaryCard(store: store, recording: recording, transcript: transcript)
+        }
+    }
+
     private var transcriptHeading: some View {
         Text("Transcript")
             .font(.title2.bold())
@@ -1130,9 +1142,11 @@ private struct PhoneTranscriptText: View {
             // Lazy so long transcripts only build the rows on screen.
             LazyVStack(alignment: .leading, spacing: 12) {
                 ForEach(transcript.segments) { segment in
-                    let rawSpeaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let speaker = rawSpeaker.flatMap { raw in ordinals[raw].map { speakerPill(raw, ordinal: $0) } }
+                    let speaker = transcript.speaker(of: segment).flatMap { label in ordinals[label].map { speakerPill(label, ordinal: $0) } }
                     segmentRow(segment, isActive: activeIndex == segment.index, speaker: speaker)
+                        .contextMenu {
+                            SegmentSpeakerMenu(store: store, recordingID: recording.id, transcript: transcript, segment: segment)
+                        }
                 }
             }
         }
@@ -1145,7 +1159,14 @@ private struct PhoneTranscriptText: View {
 
     private func speakerPill(_ speaker: String, ordinal: Int) -> PhoneSpeakerPill {
         let name = transcript.displaySpeakerName(for: speaker)
-        return PhoneSpeakerPill(name: name, color: AfterwordFormatters.speakerColor(forOrdinal: ordinal)) {
+        return PhoneSpeakerPill(
+            name: name,
+            color: AfterwordFormatters.speakerColor(forOrdinal: ordinal),
+            menu: SpeakerPillMenuItems(
+                store: store, recordingID: recording.id, transcript: transcript, speaker: speaker,
+                rename: { renameSpeaker(speaker, name) }
+            )
+        ) {
             renameSpeaker(speaker, name)
         }
     }
@@ -1223,6 +1244,7 @@ private struct PhoneSpeakerRenameTarget {
 private struct PhoneSpeakerPill: View {
     let name: String
     let color: Color
+    let menu: SpeakerPillMenuItems
     let action: () -> Void
 
     var body: some View {
@@ -1245,7 +1267,9 @@ private struct PhoneSpeakerPill: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contextMenu { menu }
         .accessibilityLabel("Rename speaker \(name)")
+        .accessibilityHint("Touch and hold to merge with another speaker")
     }
 }
 
