@@ -31,21 +31,21 @@ struct CohereChunkerTests {
 
     @Test("Cuts at real pauses, and never inside continuous speech, however quiet the recording", arguments: [-20, -30, -45, -50] as [Float])
     func cutsAtPausesAtAnyLevel(level: Float) async throws {
-        let paused = try await Self.windows(Self.speech(seconds: 40, level: level, pauses: [15.0...15.7, 31.0...31.7]))
+        let paused = try await Self.windows(Self.speech(seconds: 70, level: level, pauses: [26.0...26.7, 55.0...55.7]))
         #expect(paused.cuts.count == 3)
-        #expect((15.0...15.7).contains(Double(paused.cuts[0].upperBound) / 16_000))
-        #expect((31.0...31.7).contains(Double(paused.cuts[1].upperBound) / 16_000))
+        #expect((26.0...26.7).contains(Double(paused.cuts[0].upperBound) / 16_000))
+        #expect((55.0...55.7).contains(Double(paused.cuts[1].upperBound) / 16_000))
 
-        // No pause: the window is the full 20 s, and the next one starts where the last word kept (before 18 s) ended.
-        let continuous = try await Self.windows(Self.speech(seconds: 40, level: level))
-        #expect(continuous.cuts[0] == 0..<(20 * 16_000))
-        #expect(continuous.cuts[1].lowerBound == 17_950 * 16)
+        // No pause: the window is the full 35 s, and the next one starts where the last word kept (before 33 s) ended.
+        let continuous = try await Self.windows(Self.speech(seconds: 60, level: level))
+        #expect(continuous.cuts[0] == 0..<(35 * 16_000))
+        #expect(continuous.cuts[1].lowerBound == 32_950 * 16)
         #expect(zip(continuous.words, continuous.words.dropFirst()).allSatisfy { $0.endMs <= $1.startMs })
     }
 
     @Test("Short and empty recordings are one window or none")
     func shortRecordings() async throws {
-        #expect(try await Self.windows(Self.speech(seconds: 20, level: -20)).cuts == [0..<(20 * 16_000)])
+        #expect(try await Self.windows(Self.speech(seconds: 35, level: -20)).cuts == [0..<(35 * 16_000)])
         #expect(try await Self.windows([]).cuts.isEmpty)
     }
 

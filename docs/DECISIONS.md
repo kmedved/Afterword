@@ -545,6 +545,15 @@ Where an earlier section names another default, this one holds.
 
 ---
 
+## 29. Cohere Recordings in 35 s Windows, Not 20 s (CBT-112 / DEC-96, 2026-12-24)
+
+- **The change.** `CohereChunker` cuts recordings into windows of up to 35 s, the Metal engine's limit and Cohere's own chunk length, instead of 20 s (a leftover from the Core ML runner, section 8). Cutting at the last pause in a window's second half and the 2 s word-boundary holdback in continuous speech are unchanged.
+- **Why.** On AMI's long meetings, upstream `cohere-metal` decoding the same weights in 35 s chunks beat Afterword's recording path (2B 24.44 vs 25.12, Nano 25.26 vs 25.88, CBT-42). The gap was all deletions (794 more for 2B, worse in 13 of 16 meetings) with the same long dropouts, so it came from words lost at the extra window edges, not from whole windows going missing.
+- **Result (hub, `--seed-demo`, paired bootstrap against the CBT-42 runs, mean WER per meeting, keyboard-bench normalizer; the Whisper normalizer agrees):** AMI 2B 25.12 → 24.30 and Nano 25.88 → 25.14 (both intervals exclude 0); NOTSOFAR 2B tie (29.71 → 29.66), Nano 30.71 → 30.52 (better); DiPCo 2B tie, Nano 37.96 → 37.14; Earnings-21 tie for both (2B +0.05, interval includes 0); the 545-clip set unchanged for 2B (2.956%) and 3.647 → 3.624% for Nano. Fewer windows also roughly halved 2B's decode time per hour of audio (indicative: the GPU was busy).
+- **Not a windowing gap: Earnings-21's deletions.** Upstream 2.15B in the same clean mode scores 9.15 on Earnings-21 against Afterword's 9.05, so Afterword wasn't behind there. Most of 2B's deletions (43% of its errors, against Fluid Speech Pro's 16%) are clean mode leaving out fillers and false starts that the verbatim references keep; in verbatim mode 2B scores 7.05. Recordings stay in clean mode.
+
+---
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |
