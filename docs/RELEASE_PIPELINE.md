@@ -48,6 +48,36 @@ xcrun devicectl device install app --device <identifier> <dir>/Build/Products/Re
 - iPhone, Watch and extension binaries are stripped; their symbols are in the `.dSYM` folders beside the app, which
   crash logs need. The Mac app keeps its symbols, so `sample` names functions on the hub.
 
+### Installing on the iPhone over the air, from the hub (DEC-89 Option 1b)
+
+When the phone is away from the hub's cable and `devicectl` can't reach it, the hub's own tailnet listener (`:10000`,
+`training-pull.py serve-http` behind `tailscale serve`, never Funnel) serves one over-the-air install:
+
+```bash
+scripts/publish-ios-ota.sh --build                 # signed personal Release with xcodebuild (Xcode must be closed)
+scripts/publish-ios-ota.sh --app <dir>/Build/Products/Release-iphoneos/Afterword-iPhone.app [--ttl-minutes 60]
+```
+
+It prints `https://<hub>:10000/ota/<token>/`; open it on the iPhone in Safari (on the tailnet) and tap Install. Install
+over the app already there: deleting it first removes the keyboard's settings, its models and the Training Capture
+clips still on the phone.
+
+- **Capability URL, not a login.** iOS's installer (`appstored`) fetches the manifest and the `.ipa` out of process,
+  without Safari's cookies or an `Authorization` header, so the page, `manifest.plist` and `Afterword-<sha>.ipa` live
+  under an unguessable token (`secrets.token_urlsafe(32)`) that expires (60 minutes by default, at most a day). The
+  hub keeps only the token's SHA-256 (`TrainingVault/ota/<sha256>/`, `0700`), matches it in constant time, and answers
+  404 to anything else under `/ota` (other tokens, other file names, traversal). A new publish removes the old link;
+  an expired one is deleted on its next request. Only `GET` and `HEAD` are served there; the bearer-token `/v1/*`
+  routes are unchanged.
+- **What it refuses:** an app that fails `codesign --verify --deep --strict`, one whose CloudKit environment isn't
+  Development (a Production build would meet a different CloudKit environment on the phone), and one that isn't a
+  personal build (no Training Capture in it).
+- **What it checks:** the `.ipa` (`ditto`, then `unzip -t`), the manifest (`plutil -lint`), and then, over HTTPS, the
+  page and the manifest (200) and `HEAD` on the `.ipa` (200 with its length), as Safari and the installer will ask.
+  `--no-verify` skips the HTTPS check.
+- The listener must run a `training-pull.py` with this change (`install-listener` restarts it from the vault's
+  `bin/` copy).
+
 ---
 
 ## 3. Continuous Hygiene Checks (Run Anytime Today)

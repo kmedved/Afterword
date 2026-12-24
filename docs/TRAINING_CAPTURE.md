@@ -781,7 +781,14 @@ for it. The process below needs no labelling from him.
     or one whose capture measured audio lost to an interruption (`zeroSeconds`, `missingSeconds`;
     only the capture can know about time that never reached the file). Time still missing at Stop
     (`missingAtStopSeconds`) is reported as lost "at the end", not "mid-clip"; the nightly report
-    counts such a clip as captured short.
+    counts such a clip as captured short;
+  - **cleanup** (CBT-109): cloud cleanup refused with HTTP 401, 402 or 403 (a revoked or wrong key, credits out) on 3
+    or more dictations since the last cleanup that worked. The text still goes in, without cleanup, so nothing on the
+    phone shows it. Read from the kept records (`cleanupHTTPStatus`, or `http_402` in `cleanupReason` or
+    `cleanupError`) and from the dictation lines of the phone's uploaded `keyboard.log` (every dictation, kept or not;
+    a line and a record within 30 s are one dictation). It names the provider, the status, the count and the fix
+    (credits, or the key, or another provider in Settings › Keyboard › Cleanup). One alert per run of failures; a
+    cleanup that works again ends the run, and the next run alerts again.
 
   At most one alert per device and kind per 6 hours of captures; a phone catching up with
   several bursts at once gets one alert covering them all. Each goes to `alerts.jsonl` (counts,
