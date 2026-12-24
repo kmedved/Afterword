@@ -102,6 +102,8 @@ struct iPhoneKeyboardSettingsView: View {
     // Keychain, the App Group and the diagnostics folder are not to be read for that.
     @State private var microphoneGranted = false
     @State private var configuredCloudProviders: Set<DictationCloudProvider> = []
+    /// The cloud provider's last auth or billing failure, as the keyboard or the warm session kept it.
+    @State private var cloudCleanupFailure: CloudCleanupFailure?
     @State private var syncsCloudKeys = false
     @State private var diagnostics: KeyboardDiagnosticCapture.Summary?
     @State private var diagnosticExportURL: URL?
@@ -121,6 +123,11 @@ struct iPhoneKeyboardSettingsView: View {
         microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
         configuredCloudProviders = PhoneKeychainStore.configuredProviders()
         syncsCloudKeys = PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain
+        reloadCloudCleanupFailure()
+    }
+
+    private func reloadCloudCleanupFailure() {
+        cloudCleanupFailure = CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults).current()
     }
 
     private var isSetupComplete: Bool {
@@ -173,6 +180,9 @@ struct iPhoneKeyboardSettingsView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            reloadCloudCleanupFailure()
+        }
     }
 
     // MARK: - Setup
@@ -546,9 +556,15 @@ struct iPhoneKeyboardSettingsView: View {
 
     private func selectCloudModel(_ choice: CloudTextModel) {
         var config = PhoneDictationCleanup.cloudConfig
+        let previousProvider = model.preferences.hostCloudModel.provider
         config.model = choice
         PhoneDictationCleanup.cloudConfig = config
         model.update { $0.hostCloudModel = choice }
+        // Another provider: the old one's failure no longer applies.
+        if choice.provider != previousProvider {
+            CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults).clear()
+            reloadCloudCleanupFailure()
+        }
     }
 
     @ViewBuilder
@@ -611,7 +627,22 @@ struct iPhoneKeyboardSettingsView: View {
                     Text(choice.displayName).tag(choice)
                 }
             }
-            CloudKeyRow(provider: provider, configured: $configuredCloudProviders, allowsRemoval: true)
+            CloudKeyRow(
+                provider: provider, configured: $configuredCloudProviders, allowsRemoval: true,
+                onKeyChange: reloadCloudCleanupFailure
+            )
+            if configuredCloudProviders.contains(provider), let failure = cloudCleanupFailure, failure.provider == provider {
+                Label(failure.bannerMessage(fallback: tier == .automatic ? "Fast Local" : "Rules Only"),
+                      systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                if let fallback = DictationCloudProvider.preferredReconciliationOrder.first(where: {
+                    $0 != provider && configuredCloudProviders.contains($0)
+                }) {
+                    Button("Switch to \(fallback.defaultModel.displayName)") { selectCloudModel(fallback.defaultModel) }
+                        .font(.footnote)
+                }
+            }
             if !configuredCloudProviders.contains(provider) {
                 if tier == .anthropicCloud {
                     Label("Without a \(provider.displayName) key, dictation uses Rules Only.",
@@ -1034,12 +1065,20 @@ private struct KeyboardEngineRow<Explanation: View>: View {
     }
 }
 
-/// A cloud provider's API key: saved in the Keychain, or a field to save one from.
+/// A cloud provider's API key: saved in the Keychain, or a field to save one from. Saving or removing one
+/// forgets that provider's cleanup failure (`CloudCleanupFailureStore`).
 private struct CloudKeyRow: View {
     let provider: DictationCloudProvider
     @Binding var configured: Set<DictationCloudProvider>
     var allowsRemoval = false
+    var onKeyChange: (() -> Void)?
     @State private var draft = ""
+
+    private func keyChanged() {
+        CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults).clear(for: provider)
+        configured = PhoneKeychainStore.configuredProviders()
+        onKeyChange?()
+    }
 
     var body: some View {
         HStack {
@@ -1051,7 +1090,7 @@ private struct CloudKeyRow: View {
                     Spacer()
                     Button("Remove", role: .destructive) {
                         PhoneKeychainStore.deleteAPIKey(for: provider)
-                        configured = PhoneKeychainStore.configuredProviders()
+                        keyChanged()
                     }
                     .font(.footnote)
                 }
@@ -1064,7 +1103,7 @@ private struct CloudKeyRow: View {
                         draft, for: provider, synchronizable: PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain
                     )
                     draft = ""
-                    configured = PhoneKeychainStore.configuredProviders()
+                    keyChanged()
                 }
                 .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }

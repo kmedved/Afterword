@@ -330,6 +330,72 @@ struct TrainingHubUploadTests {
         }
     }
 
+    @Test("The phone waits 1 s plus 15 ms per second of audio for the hub, never more than 2 s (CBT-108)")
+    func phoneDeadlineScalesWithClip() {
+        #expect(HubTranscriptionClient.defaultPhoneDeadline == .milliseconds(1_000))
+        #expect(HubTranscriptionClient.maxPhoneDeadline == .milliseconds(2_000))
+        #expect(HubTranscriptionClient.defaultMacDeadline == .milliseconds(350))
+        let expected: [(Double, Int)] = [
+            (-3, 1_000), (0, 1_000), (5, 1_075), (10, 1_150), (20, 1_300), (30, 1_450), (60, 1_900), (66.7, 2_000), (300, 2_000),
+        ]
+        for (seconds, ms) in expected {
+            #expect(HubTranscriptionClient.phoneDeadline(audioSeconds: seconds) == .milliseconds(ms), "\(seconds) s")
+        }
+        // Cellular replies of 473-1,151 ms for 5-60 s clips (Dec 23 Duo logs) now land inside it.
+        #expect(HubTranscriptionClient.phoneDeadline(audioSeconds: 5) > .milliseconds(473))
+        #expect(HubTranscriptionClient.phoneDeadline(audioSeconds: 60) > .milliseconds(1_151))
+    }
+
+    @Test("On cellular the hub's reply inside the clip's deadline wins; refusals still fall back at once")
+    func cellularDeadlineAndFastMisses() async throws {
+        let cellular = try await HubTranscriptionRacer.race(
+            hubDeadline: HubTranscriptionClient.phoneDeadline(audioSeconds: 20),
+            hub: {
+                try? await Task.sleep(for: .milliseconds(600))
+                return .hit(text: "from the hub", engine: "cohere-2.0", asrMs: 300, totalMs: 600)
+            },
+            local: { "local" }
+        )
+        guard case .hub(let text, _, _, _) = cellular else { Issue.record("Expected the hub's text"); return }
+        #expect(text == "from the hub")
+
+        // 503 busy, 503 unavailable, 401 and offline never wait out even the longest deadline.
+        let misses: [HubTranscriptionAttempt] = [
+            .miss(reason: .busy, totalMs: 5, statusCode: 503),
+            .miss(reason: .unavailable, totalMs: 5, statusCode: 503),
+            .miss(reason: .unauthorized, totalMs: 5, statusCode: 401),
+            .miss(reason: .offline, totalMs: 5),
+        ]
+        for miss in misses {
+            let started = ContinuousClock.now
+            let raced = try await HubTranscriptionRacer.race(
+                hubDeadline: HubTranscriptionClient.maxPhoneDeadline,
+                hub: { miss },
+                local: {
+                    try? await Task.sleep(for: .milliseconds(25))
+                    return "local"
+                }
+            )
+            guard case .local(let value, let hub) = raced else { Issue.record("Expected local for \(miss)"); continue }
+            #expect(value == "local" && hub == miss)
+            #expect(started.duration(to: .now) < .milliseconds(1_000))
+        }
+
+        // A failed local leaves the hub a second past its own deadline, even with a shorter rescueDeadline.
+        struct LocalBoom: Error {}
+        let rescued = try await HubTranscriptionRacer.race(
+            hubDeadline: .milliseconds(100),
+            rescueDeadline: .milliseconds(50),
+            hub: {
+                try? await Task.sleep(for: .milliseconds(400))
+                return .hit(text: "rescued", engine: "cohere-2.0", asrMs: 300, totalMs: 400)
+            },
+            local: { () async throws -> String in throw LocalBoom() }
+        )
+        guard case .hub(let rescuedText, _, _, _) = rescued else { Issue.record("Expected the hub to rescue"); return }
+        #expect(rescuedText == "rescued")
+    }
+
     @Test("Keyboard hub uploads go up to 300 s, only with room for the PCM beside the local recognizer")
     func keyboardHubUploadBudget() {
         let mb = 1_048_576

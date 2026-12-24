@@ -75,6 +75,8 @@ public enum HubTranscriptionRacer {
         local: @escaping @Sendable () async throws -> LocalValue
     ) async throws -> HubTranscriptionRaceResult<LocalValue> {
         let started = ContinuousClock.now
+        // A failed local always leaves the hub at least a second past its own deadline.
+        let effectiveRescue = max(rescueDeadline, hubDeadline + .seconds(1))
         let (stream, continuation) = AsyncStream<Event<LocalValue>>.makeStream()
         func after(_ delay: Duration, _ event: Event<LocalValue>) -> Task<Void, Never> {
             Task { if (try? await Task.sleep(for: delay)) != nil { continuation.yield(event) } }
@@ -109,7 +111,7 @@ public enum HubTranscriptionRacer {
                 case .localFailure(let error):
                     // Only the hub is left: give it until `rescueDeadline`.
                     localResult = .failure(error)
-                    timers.append(after(rescueDeadline - started.duration(to: .now), .rescueDeadline))
+                    timers.append(after(effectiveRescue - started.duration(to: .now), .rescueDeadline))
                 case .deadline:
                     // From here on the first local text wins; a failed local still waits for its rescue.
                     if case .success? = localResult { hubMiss = deadlineMiss() } else { deadlineFired = true }
@@ -149,8 +151,11 @@ public final class HubTranscriptionClient: @unchecked Sendable {
     public static let keyboardMaxPCMBytes = keyboardMaxSeconds * sampleRate * 2
     /// Room a keyboard keeps free beyond the upload and the local recognizer (8 MiB).
     public static let keyboardUploadMargin = 8 * 1_048_576
-    /// Pre-insertion hard deadlines.
-    public static let defaultPhoneDeadline: Duration = .milliseconds(500)
+    /// Pre-insertion hard deadlines. The phone's covers a cellular Tailnet round trip (519 ms median,
+    /// 653 ms p90 away from home Wi-Fi, where 500 ms missed 14 of 17 dictations); a longer clip
+    /// takes longer to upload, so `phoneDeadline(audioSeconds:)` adds to it, up to `maxPhoneDeadline`.
+    public static let defaultPhoneDeadline: Duration = .milliseconds(1_000)
+    public static let maxPhoneDeadline: Duration = .milliseconds(2_000)
     public static let defaultMacDeadline: Duration = .milliseconds(350)
     public static let warmThrottleSeconds: TimeInterval = 15
 
@@ -196,6 +201,12 @@ public final class HubTranscriptionClient: @unchecked Sendable {
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
         return config
+    }
+
+    /// How long the phone waits for the hub's text for a clip of `audioSeconds`: 1 s plus 15 ms per
+    /// second of audio (about 1.3 s for 20 s, 1.9 s for 60 s), never more than `maxPhoneDeadline`.
+    public static func phoneDeadline(audioSeconds: Double) -> Duration {
+        .milliseconds(min(2_000, 1_000 + Int((max(0, audioSeconds) * 15).rounded())))
     }
 
     /// Bytes of 16 kHz mono Int16 PCM `audioSeconds` of audio encodes to.

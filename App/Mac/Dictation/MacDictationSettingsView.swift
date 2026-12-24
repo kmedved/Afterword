@@ -73,6 +73,7 @@ struct MacDictationSettingsView: View {
         .onAppear {
             controller.refreshPermissions()
             controller.refreshDiagnosticsSummary()
+            controller.refreshCloudCleanupFailure()
             if !preferences.customModes.isEmpty { showsCustomModes = true }
         }
         // Coming back from System Settings after granting a permission.
@@ -623,6 +624,17 @@ struct MacDictationSettingsView: View {
                     warning(missingWarning)
                     if let configuredFallback = DictationCloudProvider.preferredReconciliationOrder.first(where: {
                         controller.configuredCloudProviders.contains($0)
+                    }) {
+                        Button("Switch to \(configuredFallback.defaultModel.displayName)") {
+                            controller.preferences.cloudCleanup.model = configuredFallback.defaultModel
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                if let failureWarning = controller.cloudCleanupFailureWarning {
+                    warning(failureWarning)
+                    if let configuredFallback = DictationCloudProvider.preferredReconciliationOrder.first(where: {
+                        $0 != selectedProvider && controller.configuredCloudProviders.contains($0)
                     }) {
                         Button("Switch to \(configuredFallback.defaultModel.displayName)") {
                             controller.preferences.cloudCleanup.model = configuredFallback.defaultModel

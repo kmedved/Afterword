@@ -174,6 +174,10 @@ public struct DictationDiagnosticRecord: Codable, Equatable, Sendable {
     public var cleanupStatus: String?
     public var cleanupMs: Int?
     public var cleanupReason: String?
+    /// The HTTP status a cloud cleanup attempt failed with, even when Automatic then used Fast Local, and the
+    /// provider asked.
+    public var cleanupHTTPStatus: Int?
+    public var cleanupProvider: String?
     public var delivery: String
     public var typingModelState: String?
     public var totalMs: Int?
@@ -200,6 +204,8 @@ public struct DictationDiagnosticRecord: Codable, Equatable, Sendable {
         cleanupStatus: String? = nil,
         cleanupMs: Int? = nil,
         cleanupReason: String? = nil,
+        cleanupHTTPStatus: Int? = nil,
+        cleanupProvider: String? = nil,
         delivery: String,
         typingModelState: String? = nil,
         totalMs: Int? = nil,
@@ -225,6 +231,8 @@ public struct DictationDiagnosticRecord: Codable, Equatable, Sendable {
         self.cleanupStatus = cleanupStatus
         self.cleanupMs = cleanupMs
         self.cleanupReason = cleanupReason
+        self.cleanupHTTPStatus = cleanupHTTPStatus
+        self.cleanupProvider = cleanupProvider
         self.delivery = delivery
         self.typingModelState = typingModelState
         self.totalMs = totalMs
