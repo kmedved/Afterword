@@ -59,6 +59,12 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
     /// Set for transcripts imported from another app (MacWhisper, Just Press Record). Optional and ignored by
     /// older builds.
     public private(set) var provenance: TranscriptProvenance?
+    /// The user's speaker fix-ups (segments moved to another speaker, speakers merged), kept beside the diarized
+    /// labels instead of rewriting them. Optional; an older build drops it when it re-saves the transcript.
+    public private(set) var speakerFixups: SpeakerFixups?
+
+    /// The label of the person recording, for "this was me" fix-ups.
+    public static let meSpeakerLabel = "Me"
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
@@ -70,10 +76,12 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         segments: [TranscriptSegment],
         speakerNames: [String: String]? = nil,
         speakerNamesModifiedAt: [String: Date]? = nil,
-        provenance: TranscriptProvenance? = nil
+        provenance: TranscriptProvenance? = nil,
+        speakerFixups: SpeakerFixups? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.provenance = provenance
+        self.speakerFixups = speakerFixups?.isEmpty == false ? speakerFixups : nil
         self.recordingId = recordingId
         self.engine = engine
         self.model = model
@@ -105,19 +113,88 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         return trimmedKey
     }
 
-    /// Unique raw speaker labels ordered deterministically by first appearance in the transcript.
+    /// Unique speaker labels, after fix-ups, ordered deterministically by first appearance in the transcript.
     public var orderedSpeakers: [String] {
         var seen: Set<String> = []
         var ordered: [String] = []
         for segment in segments {
-            guard let raw = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-                continue
-            }
-            if seen.insert(raw).inserted {
-                ordered.append(raw)
+            guard let label = speaker(of: segment) else { continue }
+            if seen.insert(label).inserted {
+                ordered.append(label)
             }
         }
         return ordered
+    }
+
+    /// The segment's speaker label after the user's fix-ups (a reassignment, then any merges), or nil when it has
+    /// none. Names are looked up by this label (`displaySpeakerName(for:)`).
+    public func speaker(of segment: TranscriptSegment) -> String? {
+        let raw = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let assigned = speakerFixups?.segments?[String(segment.index)]?.speaker ?? raw
+        guard let assigned, !assigned.isEmpty else { return nil }
+        return resolvingMerges(assigned)
+    }
+
+    /// True when the user moved this segment to another speaker.
+    public func isReassigned(_ segment: TranscriptSegment) -> Bool {
+        speakerFixups?.segments?[String(segment.index)]?.speaker != nil
+    }
+
+    /// Follows merges from `label` to the speaker it now belongs to (a merge loop stops where it would repeat).
+    private func resolvingMerges(_ label: String) -> String {
+        var current = label
+        var seen: Set<String> = [label]
+        while let next = speakerFixups?.merges?[current]?.speaker, !next.isEmpty, seen.insert(next).inserted {
+            current = next
+        }
+        return current
+    }
+
+    /// Moves one segment to `speaker` (an existing label or `meSpeakerLabel`), or back to its diarized speaker with
+    /// nil. Bumps `completedAt` like a rename, so the newest edit wins across devices.
+    public func reassigningSegment(_ index: Int, to speaker: String?, updatedAt: Date = Date()) -> Transcript {
+        guard segments.indices.contains(index) else { return self }
+        let target = speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = segments[index].speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isReset = target == nil || target?.isEmpty == true || target == raw
+        let current = speakerFixups?.segments?[String(index)]
+        if isReset && current?.speaker == nil { return self }
+        let nextTimestamp = max(updatedAt, completedAt.addingTimeInterval(0.001))
+        var fixups = speakerFixups ?? SpeakerFixups()
+        fixups.segments = (fixups.segments ?? [:]).merging(
+            [String(index): SpeakerFixup(speaker: isReset ? nil : target, modifiedAt: nextTimestamp)]
+        ) { $1 }
+        return withSpeakerFixups(fixups, completedAt: nextTimestamp)
+    }
+
+    /// Merges every segment of `source` into `target` (both as `orderedSpeakers` lists them). Merging into a speaker
+    /// that is already merged into `source` is ignored, so merges never loop.
+    public func mergingSpeaker(_ source: String, into target: String, updatedAt: Date = Date()) -> Transcript {
+        let from = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let into = resolvingMerges(target.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !from.isEmpty, !into.isEmpty, from != into else { return self }
+        let nextTimestamp = max(updatedAt, completedAt.addingTimeInterval(0.001))
+        var fixups = speakerFixups ?? SpeakerFixups()
+        fixups.merges = (fixups.merges ?? [:]).merging([from: SpeakerFixup(speaker: into, modifiedAt: nextTimestamp)]) { $1 }
+        return withSpeakerFixups(fixups, completedAt: nextTimestamp)
+    }
+
+    /// Undoes every merge into `target`, so the speakers merged into it come back.
+    public func unmergingSpeakers(into target: String, updatedAt: Date = Date()) -> Transcript {
+        let into = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        let merged = mergedSpeakers(into: into)
+        guard !merged.isEmpty else { return self }
+        let nextTimestamp = max(updatedAt, completedAt.addingTimeInterval(0.001))
+        var fixups = speakerFixups ?? SpeakerFixups()
+        for label in merged {
+            fixups.merges?[label] = SpeakerFixup(speaker: nil, modifiedAt: nextTimestamp)
+        }
+        return withSpeakerFixups(fixups, completedAt: nextTimestamp)
+    }
+
+    /// The labels merged straight into `target`.
+    public func mergedSpeakers(into target: String) -> [String] {
+        (speakerFixups?.merges ?? [:]).filter { $0.value.speaker == target }.keys.sorted()
     }
 
     public func renamingSpeaker(_ rawSpeaker: String, to newName: String?, updatedAt: Date = Date()) -> Transcript {
@@ -155,9 +232,9 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
             }
     }
 
-    /// Merges speaker names per speaker with `other` (same timeline only): whichever side set or reset a
-    /// speaker's name more recently wins, including resets. Names without timestamps on either side (older
-    /// data) only fill gaps. Everything else about `self` is kept.
+    /// Merges speaker names per speaker, and fix-ups per segment and per merged speaker, with `other` (same
+    /// timeline only): whichever side set or reset one more recently wins, including resets. Names without
+    /// timestamps on either side (older data) only fill gaps. Everything else about `self` is kept.
     public func mergingSpeakerNames(from other: Transcript) -> Transcript {
         guard hasSameTimeline(as: other) else { return self }
         let ownNames = speakerNames ?? [:]
@@ -181,14 +258,26 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
                 times[key] = ownTime
             }
         }
-        guard names != ownNames || times != ownTimes else { return self }
-        return withSpeakerNames(names, times, completedAt: completedAt)
+        let fixups = SpeakerFixups.merging(speakerFixups, other.speakerFixups)
+        guard names != ownNames || times != ownTimes || fixups != speakerFixups else { return self }
+        var merged = withSpeakerNames(names, times, completedAt: completedAt)
+        merged.speakerFixups = fixups
+        return merged
     }
 
+    /// New segments (re-diarization): fix-ups made against the old labels and segments no longer apply.
     public func withSegments(_ newSegments: [TranscriptSegment], updatedAt: Date = Date()) -> Transcript {
         var copy = self
         copy.segments = Self.numbered(newSegments)
+        copy.speakerFixups = nil
         copy.completedAt = max(updatedAt, completedAt.addingTimeInterval(0.001))
+        return copy
+    }
+
+    private func withSpeakerFixups(_ fixups: SpeakerFixups, completedAt: Date) -> Transcript {
+        var copy = self
+        copy.speakerFixups = fixups.isEmpty ? nil : fixups
+        copy.completedAt = completedAt
         return copy
     }
 
@@ -226,8 +315,7 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
             .compactMap { segment -> String? in
                 let trimmed = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { return nil }
-                if let speaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !speaker.isEmpty {
+                if let speaker = speaker(of: segment) {
                     let display = displaySpeakerName(for: speaker)
                     return "[\(segment.formattedStartTimestamp)] \(display): \(trimmed)"
                 }
@@ -245,7 +333,7 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
             guard !body.isEmpty else { continue }
             let start = Self.formatSubtitleTimestamp(milliseconds: segment.startMs, decimalSeparator: ",")
             let end = Self.formatSubtitleTimestamp(milliseconds: max(segment.endMs, segment.startMs + 100), decimalSeparator: ",")
-            let line = if let speaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines), !speaker.isEmpty {
+            let line = if let speaker = speaker(of: segment) {
                 "[\(Self.srtSafeSpeakerName(displaySpeakerName(for: speaker)))]: \(body)"
             } else {
                 body
@@ -261,7 +349,7 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
             guard !body.isEmpty else { return nil }
             let start = Self.formatSubtitleTimestamp(milliseconds: segment.startMs, decimalSeparator: ".")
             let end = Self.formatSubtitleTimestamp(milliseconds: max(segment.endMs, segment.startMs + 100), decimalSeparator: ".")
-            let line = if let speaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines), !speaker.isEmpty {
+            let line = if let speaker = speaker(of: segment) {
                 "<v \(Self.escapeWebVTT(Self.subtitleSafeText(displaySpeakerName(for: speaker))))>\(body)</v>"
             } else {
                 body
@@ -329,8 +417,8 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         for segment in segments {
             let trimmed = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
-            if let rawSpeaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines), !rawSpeaker.isEmpty {
-                let speaker = displaySpeakerName(for: rawSpeaker)
+            if let label = speaker(of: segment) {
+                let speaker = displaySpeakerName(for: label)
                 lines.append("- **`\(segment.formattedStartTimestamp)`** **\(speaker):** \(trimmed)")
             } else {
                 lines.append("- **`\(segment.formattedStartTimestamp)`** \(trimmed)")
@@ -377,14 +465,14 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
             resolvedSpeakers[raw] = displaySpeakerName(for: raw)
         }
         let exportedSegments = segments.map { segment in
-            let raw = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolved = raw.flatMap { $0.isEmpty ? nil : displaySpeakerName(for: $0) }
+            let label = speaker(of: segment)
+            let resolved = label.map { displaySpeakerName(for: $0) }
             return ExportedJSONDocument.ExportedSegment(
                 index: segment.index,
                 startMs: segment.startMs,
                 endMs: segment.endMs,
                 timestamp: segment.formattedStartTimestamp,
-                speakerId: raw?.isEmpty == true ? nil : raw,
+                speakerId: label,
                 speaker: resolved,
                 text: segment.text
             )
@@ -428,5 +516,43 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
             out += text.replacingOccurrences(of: "\n", with: " ")
         }
         return String(out.prefix(limit))
+    }
+}
+
+/// One fix-up: the speaker a segment (or a merged speaker) now belongs to, or nil once undone. An undo keeps its
+/// time, so merging with an older copy can't bring the fix-up back.
+public struct SpeakerFixup: Codable, Sendable, Equatable, Hashable {
+    public let speaker: String?
+    public let modifiedAt: Date
+
+    public init(speaker: String?, modifiedAt: Date) {
+        self.speaker = speaker
+        self.modifiedAt = modifiedAt
+    }
+}
+
+/// The user's speaker fix-ups for one transcript, stored beside `speakerNames` in its JSON. The diarized labels in
+/// `segments` are never rewritten, so the raw transcript and the multi-engine comparison stay as transcribed.
+public struct SpeakerFixups: Codable, Sendable, Equatable, Hashable {
+    /// Segment index (as a string) → its speaker.
+    public var segments: [String: SpeakerFixup]?
+    /// Speaker label → the speaker it was merged into.
+    public var merges: [String: SpeakerFixup]?
+
+    public init(segments: [String: SpeakerFixup]? = nil, merges: [String: SpeakerFixup]? = nil) {
+        self.segments = segments
+        self.merges = merges
+    }
+
+    var isEmpty: Bool { (segments ?? [:]).isEmpty && (merges ?? [:]).isEmpty }
+
+    /// Per key, the more recent side wins (ties keep `own`).
+    static func merging(_ own: SpeakerFixups?, _ other: SpeakerFixups?) -> SpeakerFixups? {
+        func merge(_ lhs: [String: SpeakerFixup]?, _ rhs: [String: SpeakerFixup]?) -> [String: SpeakerFixup]? {
+            let merged = (lhs ?? [:]).merging(rhs ?? [:]) { mine, theirs in theirs.modifiedAt > mine.modifiedAt ? theirs : mine }
+            return merged.isEmpty ? nil : merged
+        }
+        let result = SpeakerFixups(segments: merge(own?.segments, other?.segments), merges: merge(own?.merges, other?.merges))
+        return result.isEmpty ? nil : result
     }
 }

@@ -72,6 +72,21 @@ final class AfterwordSettings {
     /// Strictly OFF by default.
     @ObservationIgnored @StoredSetting("iphone.highQualityBluetoothRecording") var highQualityBluetoothRecording = false
 
+    /// What writes recording summaries on this device (`SummaryProvider.id`). On-device Apple Intelligence until the
+    /// user picks a cloud model (their own key) or, on a Mac, the local LLM server.
+    @ObservationIgnored @StoredSetting("summaries.provider") var summaryProviderID = SummaryProvider.appleIntelligence.id
+
+    var summaryProvider: SummaryProvider {
+        get {
+            guard let provider = SummaryProvider(id: summaryProviderID) else { return .appleIntelligence }
+            #if !os(macOS)
+            if provider == .localLLM { return .appleIntelligence }
+            #endif
+            return provider
+        }
+        set { summaryProviderID = newValue.id }
+    }
+
     private static let showAllModelsKey = "models.showAll"
 
     fileprivate func store(for key: String) -> UserDefaults {

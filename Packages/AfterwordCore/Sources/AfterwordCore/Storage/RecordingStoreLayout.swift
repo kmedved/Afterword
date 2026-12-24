@@ -3,6 +3,7 @@ import Foundation
 public struct RecordingStoreLayout: Sendable, Equatable, Hashable {
     public static let recordingsDirectoryName = "Recordings"
     public static let transcriptsDirectoryName = "transcripts"
+    public static let summariesDirectoryName = "summaries"
     public static let manifestFilename = "manifest.json"
 
     public let rootURL: URL
@@ -26,6 +27,14 @@ public struct RecordingStoreLayout: Sendable, Equatable, Hashable {
     public func transcriptURL(for id: UUID, engineKey: String) -> URL {
         let safeKey = Self.sanitizeEngineKey(engineKey)
         return transcriptsDirectoryURL(for: id).appendingPathComponent("\(safeKey).json", isDirectory: false)
+    }
+
+    public func summariesDirectoryURL(for id: UUID) -> URL {
+        recordingDirectoryURL(for: id).appendingPathComponent(Self.summariesDirectoryName, isDirectory: true)
+    }
+
+    public func summaryURL(for id: UUID, preset: SummaryPreset) -> URL {
+        summariesDirectoryURL(for: id).appendingPathComponent("\(preset.rawValue).json", isDirectory: false)
     }
 
     public func audioURL(for id: UUID, filename: String) -> URL {

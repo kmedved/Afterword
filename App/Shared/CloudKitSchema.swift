@@ -5,7 +5,8 @@ import Foundation
 import zlib
 
 /// Two-zone Private CloudKit record schema:
-/// - `Library` zone: `Recording` (`rec-<uuid>`), per-engine `Transcript` (`tx-<uuid>-<engineKey>`),
+/// - `Library` zone: `Recording` (`rec-<uuid>`), per-engine `Transcript` (`tx-<uuid>-<engineKey>`), per-preset AI
+///   `Summary` (`sum-<uuid>-<preset>`, text only),
 ///   and small per-entry dictation dictionary/profile records (`DictationTerm`, `DictationReplacement`,
 ///   `DictationProfile` — never carrying audio assets, preserving Invariant #3).
 /// - `Audio` zone: immutable `AudioFile` (`audio-<uuid>`) carrying the audio `CKAsset`
@@ -28,6 +29,7 @@ enum CloudKitSchema {
         case recording(UUID)
         case audio(UUID)
         case transcript(recordingID: UUID, engineKey: String)
+        case summary(recordingID: UUID, preset: SummaryPreset)
         /// A `DictationSyncLedger` entry, by record name.
         case dictation(String)
 
@@ -38,13 +40,14 @@ enum CloudKitSchema {
             case .recording: return "Recording"
             case .audio: return "AudioFile"
             case .transcript: return "Transcript"
+            case .summary: return "Summary"
             case .dictation(let name): return Self.dictationTypes.first { name.hasPrefix($0.key) }?.value ?? ""
             }
         }
 
         var recordingID: UUID? {
             switch self {
-            case .recording(let id), .audio(let id), .transcript(let id, _):
+            case .recording(let id), .audio(let id), .transcript(let id, _), .summary(let id, _):
                 return id
             case .dictation:
                 return nil
@@ -60,6 +63,8 @@ enum CloudKitSchema {
             case .transcript(let id, let engineKey):
                 let safeEngine = RecordingStoreLayout.sanitizeEngineKey(engineKey)
                 return CKRecord.ID(recordName: "tx-\(id.uuidString.lowercased())-\(safeEngine)", zoneID: libraryZoneID)
+            case .summary(let id, let preset):
+                return CKRecord.ID(recordName: "sum-\(id.uuidString.lowercased())-\(preset.rawValue)", zoneID: libraryZoneID)
             case .dictation(let name):
                 return CKRecord.ID(recordName: name, zoneID: libraryZoneID)
             }
@@ -77,6 +82,9 @@ enum CloudKitSchema {
                 kind = .audio(recording)
             } else if let recording = id(after: "tx-") {
                 kind = .transcript(recordingID: recording, engineKey: String(name.dropFirst(40)))
+            } else if let recording = id(after: "sum-"), let preset = SummaryPreset(rawValue: String(name.dropFirst(41))) {
+                // A preset this build doesn't know (added later) is left alone.
+                kind = .summary(recordingID: recording, preset: preset)
             } else if Self.dictationTypes.keys.contains(where: { name.hasPrefix($0) && name.count > $0.count }) {
                 kind = .dictation(name)
             } else {
@@ -233,6 +241,34 @@ enum CloudKitSchema {
             throw SchemaError.invalidRecord(assetFileURL.lastPathComponent)
         }
         return transcript
+    }
+
+    // MARK: - Summaries (Library Zone Only, text only)
+
+    /// A summary is a few KB of text, so its JSON travels in a string field, not an asset.
+    static func makeSummaryRecord(summary: RecordingSummary, existing: CKRecord? = nil) throws -> CKRecord {
+        let kind = RecordKind.summary(recordingID: summary.recordingId, preset: summary.preset)
+        let record = existing ?? CKRecord(recordType: kind.recordType, recordID: kind.recordID)
+        record["recording"] = CKRecord.Reference(
+            recordID: RecordKind.recording(summary.recordingId).recordID,
+            action: .deleteSelf
+        )
+        record["preset"] = summary.preset.rawValue
+        record["generatedAt"] = summary.generatedAt
+        record["summaryJSON"] = String(decoding: try AfterwordJSONCoding.makeEncoder().encode(summary), as: UTF8.self)
+        return record
+    }
+
+    static func decodeSummary(from record: CKRecord) throws -> RecordingSummary {
+        guard case .summary(let id, let preset) = RecordKind(recordID: record.recordID),
+              let json = record["summaryJSON"] as? String else {
+            throw SchemaError.invalidRecord(record.recordID.recordName)
+        }
+        let summary = try AfterwordJSONCoding.makeDecoder().decode(RecordingSummary.self, from: Data(json.utf8))
+        guard summary.recordingId == id, summary.preset == preset else {
+            throw SchemaError.invalidRecord(record.recordID.recordName)
+        }
+        return summary
     }
 
     // MARK: - Dictation Dictionary & App Profiles (Library Zone Only)

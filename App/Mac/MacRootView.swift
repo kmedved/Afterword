@@ -1611,9 +1611,13 @@ private struct MacTranscriptReader: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
+                        RecordingSummaryCard(store: store, recording: recording, transcript: transcript)
+                            .padding(.horizontal, 10)
+                            .padding(.bottom, 12)
+
                         if !speakers.isEmpty {
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("Click a speaker to rename")
+                                Text("Click a speaker to rename; right-click it to merge, or right-click a line to change its speaker")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 MacFlowLayout(spacing: 6, lineSpacing: 6) {
@@ -1627,14 +1631,16 @@ private struct MacTranscriptReader: View {
                         }
 
                         ForEach(transcript.segments) { segment in
-                            let rawSpeaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let speaker = rawSpeaker.flatMap { raw in
-                                ordinals[raw].map { speakerPill(raw, ordinal: $0, transcript: transcript) }
+                            let speaker = transcript.speaker(of: segment).flatMap { label in
+                                ordinals[label].map { speakerPill(label, ordinal: $0, transcript: transcript) }
                             }
                             MacSegmentRow(
                                 segment: segment,
                                 isActive: activeIndex == segment.index,
-                                speaker: speaker
+                                speaker: speaker,
+                                speakerMenu: SegmentSpeakerMenu(
+                                    store: store, recordingID: recording.id, transcript: transcript, segment: segment
+                                )
                             ) {
                                 Task {
                                     await store.playOrToggle(recording: recording, seekToMilliseconds: segment.startMs)
@@ -1689,13 +1695,21 @@ private struct MacTranscriptReader: View {
 
     private func speakerPill(_ speaker: String, ordinal: Int, transcript: Transcript) -> MacSpeakerPill {
         let displayName = transcript.displaySpeakerName(for: speaker)
-        return MacSpeakerPill(name: displayName, color: AfterwordFormatters.speakerColor(forOrdinal: ordinal)) {
+        let rename = {
             speakerToRename = MacSpeakerRenameTarget(
                 engineID: transcript.engine,
                 rawSpeaker: speaker,
                 displayName: displayName
             )
         }
+        return MacSpeakerPill(
+            name: displayName,
+            color: AfterwordFormatters.speakerColor(forOrdinal: ordinal),
+            menu: SpeakerPillMenuItems(
+                store: store, recordingID: recording.id, transcript: transcript, speaker: speaker, rename: rename
+            ),
+            action: rename
+        )
     }
 
     @ViewBuilder
@@ -1732,6 +1746,7 @@ private struct MacSegmentRow: View {
     let segment: TranscriptSegment
     let isActive: Bool
     let speaker: MacSpeakerPill?
+    let speakerMenu: SegmentSpeakerMenu
     let onActivate: () -> Void
     let onCopy: () -> Void
 
@@ -1785,6 +1800,8 @@ private struct MacSegmentRow: View {
         .contextMenu {
             Button("Play from \(segment.formattedStartTimestamp)", systemImage: "play.fill", action: onActivate)
             Button("Copy Segment", systemImage: "doc.on.doc", action: onCopy)
+            Divider()
+            speakerMenu
         }
         .animation(.easeOut(duration: 0.15), value: isActive)
         .animation(.easeOut(duration: 0.1), value: isHovering)
@@ -1794,6 +1811,7 @@ private struct MacSegmentRow: View {
 private struct MacSpeakerPill: View {
     let name: String
     let color: Color
+    let menu: SpeakerPillMenuItems
     let action: () -> Void
 
     var body: some View {
@@ -1812,8 +1830,9 @@ private struct MacSpeakerPill: View {
             .background(color.opacity(0.15), in: Capsule())
         }
         .buttonStyle(.plain)
+        .contextMenu { menu }
         .accessibilityLabel("Rename speaker \(name)")
-        .help("Rename speaker \(name)")
+        .help("Rename speaker \(name); right-click to merge")
     }
 }
 
