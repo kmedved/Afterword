@@ -1,11 +1,13 @@
 import Accelerate
 import Foundation
 
-/// Cuts a recording of any length into the windows of at most 20 s Cohere transcribes, at pauses where it finds
+/// Cuts a recording of any length into the windows of at most 35 s Cohere transcribes, at pauses where it finds
 /// them, and joins the words of every window.
 public enum CohereChunker {
     static let sampleRate = CohereLoopGuard.sampleRate
-    static let maxWindow = 20 * sampleRate
+    /// The Metal engine's longest window, and Cohere's own chunk length. Every window edge costs a few words, so
+    /// 20 s windows dropped about 0.8 points more of AMI's long meetings than 35 s ones (CBT-112).
+    static let maxWindow = 35 * sampleRate
     /// In speech without a pause, words ending in the window's last 2 s are decoded again in the next window.
     static let holdback = 2 * sampleRate
     /// A cut leaves at least this much for the next window.
