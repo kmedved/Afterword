@@ -2078,6 +2078,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         for name in state.knownTranscriptNames[recordingID] ?? [] {
             enqueueStrayDelete(CKRecord.ID(recordName: name, zoneID: CloudKitSchema.libraryZoneID))
         }
+        // Every preset's name, known here or not: an older build on this device skipped `sum-` records it fetched,
+        // and the server keeps a tombstone forever, so `.deleteSelf` never removes them. A missing one is fine.
+        for preset in SummaryPreset.allCases {
+            enqueueStrayDelete(CloudKitSchema.RecordKind.summary(recordingID: recordingID, preset: preset).recordID)
+        }
     }
 
     // MARK: - Dirty-state bookkeeping
@@ -2136,11 +2141,15 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         return parts.count == 2 ? CKRecord.ID(recordName: parts[1], zoneID: CKRecordZone.ID(zoneName: parts[0])) : nil
     }
 
-    /// Forgets every unsent transcript and summary of a recording.
+    /// Forgets every unsent transcript and summary of a recording, with the transcript copies staged for upload.
     private func dropDirtyChildren(for recordingID: UUID) {
         let prefix = "\(recordingID.uuidString.lowercased())|"
         state.dirtyTranscriptKeys = state.dirtyTranscriptKeys.filter { !$0.hasPrefix(prefix) }
         state.dirtySummaryKeys = state.dirtySummaryKeys.filter { !$0.hasPrefix(prefix) }
+        let staged = "upload-\(recordingID.uuidString.lowercased())-"
+        for file in (try? FileManager.default.contentsOfDirectory(atPath: stagingDir.path)) ?? [] where file.hasPrefix(staged) {
+            try? FileManager.default.removeItem(at: stagingDir.appendingPathComponent(file))
+        }
     }
 
     /// A recording that no longer exists locally can't be uploaded; forget every pending intent for it.

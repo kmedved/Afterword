@@ -300,11 +300,14 @@ public enum LocalLLMText {
             throw Failure.httpError(http.statusCode)
         }
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let message = (json["choices"] as? [[String: Any]])?.first?["message"] as? [String: Any],
+              let choice = (json["choices"] as? [[String: Any]])?.first,
+              let message = choice["message"] as? [String: Any],
               let content = (message["content"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !content.isEmpty else {
             throw Failure.emptyResponse
         }
+        // Part of a summary is never saved as the whole.
+        if choice["finish_reason"] as? String == "length" { throw CloudTextError.truncated("length") }
         return content
     }
 }

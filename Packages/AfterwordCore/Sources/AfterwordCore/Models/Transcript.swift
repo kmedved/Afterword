@@ -140,14 +140,15 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         speakerFixups?.segments?[String(segment.index)]?.speaker != nil
     }
 
-    /// Follows merges from `label` to the speaker it now belongs to (a merge loop stops where it would repeat).
+    /// Follows merges from `label` to the speaker it now belongs to. Two devices can merge A into B and B into A at
+    /// once; a loop like that resolves to the first of its labels in sort order, so they become one speaker.
     private func resolvingMerges(_ label: String) -> String {
-        var current = label
-        var seen: Set<String> = [label]
-        while let next = speakerFixups?.merges?[current]?.speaker, !next.isEmpty, seen.insert(next).inserted {
-            current = next
+        var path = [label]
+        while let next = speakerFixups?.merges?[path[path.count - 1]]?.speaker, !next.isEmpty {
+            if let loop = path.firstIndex(of: next) { return path[loop...].min() ?? next }
+            path.append(next)
         }
-        return current
+        return path[path.count - 1]
     }
 
     /// Moves one segment to `speaker` (an existing label or `meSpeakerLabel`), or back to its diarized speaker with

@@ -933,6 +933,7 @@ final class AfterwordStore {
         }
         for id in recordingIDs {
             playback.stopIfPlaying(recordingID: id)
+            cancelSummaries(of: id)
             await transcription?.handleRecordingRemoved(recordingID: id)
         }
         await refreshLibrary()
@@ -1382,6 +1383,7 @@ final class AfterwordStore {
             playback.stopIfPlaying(recordingID: id)
             // Persist Trash state BEFORE cancelling the transcription queue so the drain loop can never pick it up again.
             try await repository.trashRecording(id: id)
+            cancelSummaries(of: id)
             await transcription?.handleRecordingRemoved(recordingID: id)
         }
     }
@@ -1401,6 +1403,7 @@ final class AfterwordStore {
             playback.stopIfPlaying(recordingID: id)
             // Trashed first, so it is gone from the library whatever happens to the rest.
             _ = try? await repository.trashRecording(id: id)
+            cancelSummaries(of: id)
             await transcription?.handleRecordingRemoved(recordingID: id)
         }
         guard let cloudSync else {
@@ -1625,6 +1628,11 @@ final class AfterwordStore {
         summaryTasks[Self.summaryJobKey(recordingID, preset)]?.cancel()
     }
 
+    /// A recording left the library (Trash, deleted here or elsewhere): no more of its text goes to a model.
+    private func cancelSummaries(of recordingID: UUID) {
+        for preset in SummaryPreset.allCases { cancelSummary(recordingID: recordingID, preset: preset) }
+    }
+
     func dismissSummaryError(recordingID: UUID, preset: SummaryPreset) {
         let key = Self.summaryJobKey(recordingID, preset)
         if summaryJobs[key]?.isRunning == false { summaryJobs[key] = nil }
@@ -1655,9 +1663,11 @@ final class AfterwordStore {
                 provider: provider.id, providerName: provider.displayName,
                 sourceEngine: transcript.engine, sourceHash: SummaryInput.hash(of: transcript)
             )
+            // The upload intent first, so a quit between the two can't leave the new summary unsynced (reconciliation
+            // only finds summaries the server has never seen). If the save is refused, it sends what's stored, if any.
+            await cloudSync?.recordSummaryCreated(recordingID: recordingID, preset: preset)
             // Refused for a recording moved to Trash or deleted meanwhile.
             try await repository.saveSummary(summary)
-            await cloudSync?.recordSummaryCreated(recordingID: recordingID, preset: preset)
             summaryJobs[key] = nil
             log.info("Summarized \(recordingID) (\(preset.rawValue)) with \(provider.id)")
             await refreshLibrary()

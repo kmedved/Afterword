@@ -55,6 +55,17 @@ struct SpeakerFixupTests {
         #expect(separated.speaker(of: separated.segments[2]) == "Speaker 2")
     }
 
+    @Test("Opposite merges made on two devices become one speaker, never a swap")
+    func oppositeMerges() {
+        let base = meeting()
+        let phone = base.mergingSpeaker("Speaker 1", into: "Speaker 2", updatedAt: start.addingTimeInterval(10))
+        let mac = base.mergingSpeaker("Speaker 2", into: "Speaker 1", updatedAt: start.addingTimeInterval(20))
+        for combined in [phone.mergingSpeakerNames(from: mac), mac.mergingSpeakerNames(from: phone)] {
+            #expect(combined.orderedSpeakers == ["Speaker 1", "Speaker 3"])
+            #expect(combined.segments.map { combined.speaker(of: $0) } == ["Speaker 1", "Speaker 1", "Speaker 3", "Speaker 1"])
+        }
+    }
+
     @Test("Fix-ups merge per key across devices, newest first, and re-diarization clears them")
     func syncAndRediarize() throws {
         let base = meeting()
@@ -233,5 +244,21 @@ struct SummaryMapReduceTests {
 
         let empty = Transcript(recordingId: UUID(), engine: "parakeet", localeIdentifier: "en_US", completedAt: Date(), segments: [])
         await #expect(throws: SummaryError.emptyTranscript) { try await generator.summarize(empty, preset: .concise) }
+    }
+
+    @Test("A local server's reply cut off at its token limit is an error, not a summary")
+    func localTruncation() async throws {
+        func reply(_ finish: String) -> CloudTextClient.DataLoader {
+            { request in
+                let body = #"{"choices":[{"message":{"content":"- Ship Friday"},"finish_reason":"\#(finish)"}]}"#
+                return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+        }
+        let config = DictationCloudCleanupConfig()
+        let text = try await LocalLLMText.reply(system: "s", user: "u", maxTokens: 10, config: config, timeout: 5, loader: reply("stop"))
+        #expect(text == "- Ship Friday")
+        await #expect(throws: CloudTextError.truncated("length")) {
+            try await LocalLLMText.reply(system: "s", user: "u", maxTokens: 10, config: config, timeout: 5, loader: reply("length"))
+        }
     }
 }
