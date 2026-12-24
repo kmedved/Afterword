@@ -164,11 +164,27 @@ final class KeyboardLocalDictation {
     private var liveSpeech: AnyObject?
     private var livePreviewCheck: Task<Void, Never>?
     private var livePreviewChunks = 0
+    /// The idle headset preference is set here, off the main thread, so a press never waits on it.
+    private static let audioSessionQueue = DispatchQueue(label: "com.afterword.keyboard.audio-session", qos: .userInitiated)
+    nonisolated(unsafe) private var routeChangeObserver: NSObjectProtocol?
 
     init(hostView: UIView) {
         self.hostView = hostView
         // Key haptics keep working while the microphone is open.
         try? AVAudioSession.sharedInstance().setAllowHapticsAndSystemSoundsDuringRecording(true)
+        // A headset connected or gone while idle: the next press finds its preference already set.
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            // The refresh's own `setCategory` reports a category change: answering it would loop.
+            let reason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            guard reason != AVAudioSession.RouteChangeReason.categoryChange.rawValue else { return }
+            MainActor.assumeIsolated { self?.refreshBluetoothSession() }
+        }
+    }
+
+    deinit {
+        if let routeChangeObserver { NotificationCenter.default.removeObserver(routeChangeObserver) }
     }
 
     /// The Simulator runs extensions without a jetsam limit and reports zero headroom; on a
@@ -401,10 +417,23 @@ final class KeyboardLocalDictation {
     func prepareCapture() {
         guard capture == nil, phase == .idle, captureMemory.isAllowed, let hostView else { return }
         _ = makeCapture(in: hostView)
-        // Never activate the mic or block a press while preparing the page.
-        DispatchQueue.global(qos: .userInitiated).async {
-            guard KeyboardMicrophoneSetting.connectedHeadset != nil else { return }
-            try? KeyboardMicrophoneSetting.configureBluetooth(AVAudioSession.sharedInstance())
+        refreshBluetoothSession()
+    }
+
+    /// While idle, point the extension's inactive session at the connected headset's microphone
+    /// (`configureBluetooth`), or drop a stale Bluetooth preference when there's no headset or the
+    /// next press goes to the iPhone mic (a Mic Calibration iPhone round, a one-shot dropout
+    /// rescue). Never activates the session, and never blocks a press.
+    private func refreshBluetoothSession() {
+        guard phase == .idle, capture != nil else { return }
+        Self.audioSessionQueue.async {
+            let session = AVAudioSession.sharedInstance()
+            guard let headset = KeyboardMicrophoneSetting.connectedHeadset,
+                  !KeyboardMicrophoneSetting.choose(headset: headset, calibration: MicCalibrationSession.current()?.mode).preferIPhone else {
+                KeyboardMicrophoneSetting.clearHeadsetPreference(session)
+                return
+            }
+            try? KeyboardMicrophoneSetting.configureBluetooth(session)
         }
     }
 
@@ -810,11 +839,14 @@ final class KeyboardLocalDictation {
             !ledger.stopConfirmed || ledger.droppedChunks > 0 ||
             (ledger.missingSeconds ?? 0) >= KeyboardCaptureLossMeter.lossThreshold ||
             KeyboardMicrophoneSetting.connectedHeadset != mic.headset
-        let profile = (calibration != nil || (mic.headset != nil && !disrupted))
+        // Measured on every headset clip, disrupted ones too, for the logs and training; `record`
+        // ignores a disrupted one, so routing is unchanged.
+        let profile = (calibration != nil || mic.headset != nil)
             ? Task.detached(priority: .utility) { MicCalibrationSoundProfile.measure(audioURL: url) }
             : nil
         let phoneSelected = startRoute?.matched == true && mic.preferIPhone
         let trackName = captureDeviceName
+        let route = startRoute
         transcription = Task { [weak self] in
             let finished = await Self.transcribe(url, record: record, preferences: preferences, context: context)
             let sound = await profile?.value
@@ -834,10 +866,16 @@ final class KeyboardLocalDictation {
             }
             if let sound {
                 mic.record(headsetConfirmed: sound.isCallLink, interrupted: disrupted, dropout: dropout, noisy: sound.noisy)
+                let snr = finished.levels.map { $0.activeP90DBFS - $0.noiseFloorDBFS } ?? sound.snrDB
                 KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("micSignal:", [
                     "link": sound.isCallLink ? "call-band" : "unconfirmed",
                     "cliffDB": sound.callBandDropDB.map { String(format: "%.1f", $0) } ?? "?",
-                    "noisy": String(sound.noisy), "internalGap": String(dropout), "interrupted": String(disrupted)
+                    "noisy": String(sound.noisy), "internalGap": String(dropout), "interrupted": String(disrupted),
+                    "snrDB": snr.map { String(format: "%.1f", $0) } ?? "?",
+                    "micReason": mic.reason,
+                    "voiceProcessing": String(mic.voiceProcessing),
+                    "echoCancellation": route?.echoCancellation.map(String.init) ?? "?",
+                    "noiseSuppression": route?.noiseSuppression.map(String.init) ?? "?",
                 ]))
             }
             // Mic Calibration: measured before the WAV moves, reported once the text is in.
@@ -908,7 +946,8 @@ final class KeyboardLocalDictation {
                     if typed, !keepsNothing, let trainingInsertion, let training = KeyboardTrainingCapture.shared {
                         var keptRecord = Self.trainingRecord(
                             record: record, finished: finished, context: context, ledger: ledger,
-                            sampleRate: sampleRate, inserted: trainingInsertion
+                            sampleRate: sampleRate, inserted: trainingInsertion,
+                            sound: sound, microphone: mic, route: route
                         )
                         keptRecord.calibration = calibration?.trainingTag(calibrationResult)
                         let kept = training.keepDictation(keptRecord, audio: wavURL)
@@ -1002,7 +1041,10 @@ final class KeyboardLocalDictation {
         context: KeyboardTranscriptionContext,
         ledger: KeyboardCaptureChunkLedger,
         sampleRate: Double?,
-        inserted: String
+        inserted: String,
+        sound: MicCalibrationSoundProfile.Measurement?,
+        microphone: KeyboardMicrophoneSetting.Choice,
+        route: KeyboardWebCapture.RouteInfo?
     ) -> TrainingDictationRecord {
         var kept = TrainingDictationRecord(id: record.id, capturedAt: record.recordedAt, source: .iosKeyboard, rawText: finished.rawText)
         kept.selectedEngine = finished.selectedLabel
@@ -1033,6 +1075,13 @@ final class KeyboardLocalDictation {
         kept.fieldTraits = context.fieldTraits
         kept.typingModelState = context.typingState
         kept.totalMs = finished.totalMs
+        // Passive microphone telemetry (CBT-103): what the hub's nightly and blind listening read.
+        kept.callBandDropDB = sound?.callBandDropDB.map { ($0 * 10).rounded() / 10 }
+        kept.micReason = microphone.reason
+        kept.voiceProcessingRequested = microphone.headset != nil ? microphone.voiceProcessing : nil
+        if route?.echoCancellation != nil || route?.noiseSuppression != nil {
+            kept.voiceProcessingApplied = route?.echoCancellation == true || route?.noiseSuppression == true
+        }
         return kept
     }
     #endif

@@ -345,6 +345,11 @@ public struct MicCalibrationReport: Codable, Equatable, Sendable {
 /// The AirPods' call mic boosts the low end: 80–150 Hz sits 12–21 dB over the voice band
 /// (300–3,000 Hz), against 5–8 dB on the iPhone's own microphone (measured on the Duo, Dec 17–18).
 public enum MicCalibrationSoundProfile {
+    /// Sustained background under speech counts as noisy above this floor (dBFS), when the
+    /// speech sits no more than `noisyMaxSNRDB` over it (CBT-103: 20 dB missed garbled HFP walks).
+    public static let noisyFloorDBFS: Double = -50
+    public static let noisyMaxSNRDB: Double = 22
+
     public struct Measurement: Sendable {
         public let lowBandDB: Double
         /// A sharp cutoff at 10.7 kHz is consistent with the AirPods call link, even
@@ -355,6 +360,8 @@ public enum MicCalibrationSoundProfile {
         public var isCallLink: Bool { (callBandDropDB ?? 0) <= -24 }
         public var isWideband: Bool { (callBandDropDB ?? -.infinity) > -15 }
         public let noisy: Bool
+        /// Speech (active P90) over the noise floor, in dB, for the logs; nil when unmeasured.
+        public let snrDB: Double?
     }
 
     public static func lowBandDB(audioURL: URL, maxSeconds: Double = 30) -> Double? {
@@ -418,11 +425,12 @@ public enum MicCalibrationSoundProfile {
             ? 10 * log10(max(band(11_000, 11_900), 1e-20) / below) : nil
         // Sustained background under speech, not the speaker's absolute loudness.
         let levels = DictationAudioLevels.measure(samples: samples, sampleRate: sampleRate)
+        let snr = levels.map { $0.activeP90DBFS - $0.noiseFloorDBFS }
         let noisy = samples.count >= Int(sampleRate) && (levels.map {
-            $0.noiseFloorDBFS > -50 && $0.activeP90DBFS - $0.noiseFloorDBFS <= 20
+            $0.noiseFloorDBFS > noisyFloorDBFS && $0.activeP90DBFS - $0.noiseFloorDBFS <= noisyMaxSNRDB
         } ?? false)
         return Measurement(lowBandDB: 10 * log10(max(band(80, 150), 1e-20) / voice),
-                           callBandDropDB: cliff, noisy: noisy)
+                           callBandDropDB: cliff, noisy: noisy, snrDB: snr)
     }
 
     public static func micBySound(lowBandDB: Double?) -> String? {

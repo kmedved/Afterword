@@ -418,11 +418,7 @@ final class PhoneDictationSessionService {
 
     /// Pick the connected headset before installing the tap, never while speaking.
     private nonisolated static func preferWarmHeadset(_ session: AVAudioSession) {
-        guard let name = KeyboardMicrophoneSetting.connectedHeadset,
-              let mic = session.availableInputs?.first(where: {
-                  $0.portName == name && [.bluetoothHFP, .bluetoothLE].contains($0.portType)
-              }), session.currentRoute.inputs.first?.uid != mic.uid, session.preferredInput?.uid != mic.uid else { return }
-        try? session.setPreferredInput(mic)
+        KeyboardMicrophoneSetting.preferHeadsetInput(session)
     }
 
     /// Reconcile an already open mic after a headset change, between jobs.

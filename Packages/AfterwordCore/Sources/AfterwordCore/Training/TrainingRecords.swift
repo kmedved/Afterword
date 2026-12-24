@@ -135,6 +135,12 @@ public struct TrainingAudioLevels: Codable, Equatable, Sendable {
         self.activeP90DBFS = activeP90DBFS
         self.noiseFloorDBFS = noiseFloorDBFS
     }
+
+    /// Speech (active P90) over the noise floor, in dB; nil when either wasn't measured.
+    public var snrDB: Double? {
+        guard let activeP90DBFS, let noiseFloorDBFS else { return nil }
+        return activeP90DBFS - noiseFloorDBFS
+    }
 }
 
 /// One line of `dictations.jsonl`.
@@ -189,6 +195,15 @@ public struct TrainingDictationRecord: Codable, Equatable, Sendable {
     /// sentence it was, so the hub scores it against the known words. Optional and additive:
     /// records without it read as before, and readers that don't know it ignore it.
     public var calibration: TrainingCalibrationTag?
+    /// Passive microphone telemetry from the keyboard (CBT-103), optional and additive: the clip's
+    /// 10.7 kHz cliff (11–11.9 kHz against 9.3–10.3 kHz, dB; a headset's call link sits far
+    /// below zero), why the microphone was chosen at touch-down (`headset`, `noisy-headset`, …),
+    /// whether voice processing was requested for a headset press, and whether WebKit's track
+    /// reported it applied (echo cancellation or noise suppression on).
+    public var callBandDropDB: Double?
+    public var micReason: String?
+    public var voiceProcessingRequested: Bool?
+    public var voiceProcessingApplied: Bool?
 
     public init(
         id: String = UUID().uuidString,

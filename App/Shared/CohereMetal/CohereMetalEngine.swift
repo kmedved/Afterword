@@ -530,7 +530,9 @@ final class CohereMetalRunner: @unchecked Sendable {
             encodeEmbedding(e, rows: prompt.count)
         }
 
-        let maxSteps = maxLen - prompt.count
+        // A decoder that lost the audio runs on to `max_length`; capping the text by the window's length stops it up to
+        // about three times sooner, and the capped window goes through `CohereLoopGuard`'s split-and-retry as before.
+        let maxSteps = min(maxLen - prompt.count, Self.tokenCap(encoderFrames: T3))
         let estimate = min(1 + Int(Double(clippedCount) / 16_000.0 * 5.0) + 4, maxSteps)
         var encodedSteps = 0
         var inflight: [MTLCommandBuffer] = [encCB]
@@ -592,6 +594,10 @@ final class CohereMetalRunner: @unchecked Sendable {
             capped: !sawEos
         )
     }
+
+    /// The most tokens a window's text may have: 25 a second (two per 80 ms encoder frame) plus 16, several times
+    /// faster than speech. Adapted from upstream `cohere-metal` `a7f8ac8`.
+    static func tokenCap(encoderFrames: Int) -> Int { 2 * encoderFrames + 16 }
 
     // MARK: - Prompt & Detokenizer
 

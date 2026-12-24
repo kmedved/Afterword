@@ -214,13 +214,16 @@ public enum TrainingNightly {
                 )
             }
             guard written else { continue }
+            // One spectrum per clip: the microphone it sounds like, and its cliff where the capture didn't record one.
+            let cliff = entry.item.audioURL.flatMap { TrainingClipHealth.callBandDropDB(wav: $0) }
             analyzed.append(TrainingAnalyzedDictation(
                 deviceID: entry.deviceID, record: record, outcome: entry.item.outcome, references: refs, attribution: attribution,
                 gapSeconds: entry.item.audioURL.flatMap { TrainingClipHealth.internalSilence(wav: $0) },
                 listening: entry.store.readDerived(
                     TrainingListening.self, id: record.id, capturedAt: record.capturedAt, suffix: TrainingListening.fileSuffix
                 ).flatMap { $0.generation == record.generation ? $0 : nil },
-                microphone: entry.item.audioURL.flatMap { TrainingClipHealth.microphone(wav: $0) }
+                microphone: TrainingClipHealth.microphone(callBandDropDB: cliff),
+                callBandDropDB: record.callBandDropDB ?? cliff
             ))
         }
         let typing = vault.liveTyping(now: now)

@@ -78,7 +78,31 @@ public struct TrainingAnalyzedDictation: Sendable {
     public var listening: TrainingListening?
     /// The microphone it sounds like (`TrainingClipHealth.microphone`).
     public var microphone: String?
+    /// The clip's 10.7 kHz cliff in dB: the keyboard's own measure when it recorded one, else the
+    /// hub's (`TrainingClipHealth.callBandDropDB`).
+    public var callBandDropDB: Double?
 
+    public init(
+        deviceID: String,
+        record: TrainingDictationRecord,
+        outcome: TrainingOutcomeRecord?,
+        references: TrainingReferenceTranscripts?,
+        attribution: TrainingAttribution,
+        gapSeconds: Double? = nil,
+        listening: TrainingListening? = nil,
+        microphone: String? = nil,
+        callBandDropDB: Double? = nil
+    ) {
+        self.deviceID = deviceID
+        self.record = record
+        self.outcome = outcome
+        self.references = references
+        self.attribution = attribution
+        self.gapSeconds = gapSeconds
+        self.listening = listening
+        self.microphone = microphone
+        self.callBandDropDB = callBandDropDB ?? record.callBandDropDB
+    }
     public var ref: TrainingSourceRef { TrainingSourceRef(deviceID: deviceID, id: record.id, capturedAt: record.capturedAt) }
     public var inserted: String { record.insertedText ?? record.cleanedText ?? record.formattedText ?? record.rawText }
 

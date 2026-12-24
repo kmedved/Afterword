@@ -177,6 +177,76 @@ struct TrainingAttributionTests {
     }
 }
 
+@Suite("Training Analysis: HFP telemetry")
+struct TrainingHFPTelemetryTests {
+    private func hfp(_ raw: String, floor: Double, active: Double, cliff: Double? = -32.4, voice: Bool? = nil) -> TrainingDictationRecord {
+        var kept = record(raw)
+        kept.levels = TrainingAudioLevels(peakDBFS: -3, rmsDBFS: -25, activeP90DBFS: active, noiseFloorDBFS: floor)
+        kept.callBandDropDB = cliff
+        kept.micReason = voice == true ? "noisy-headset" : "headset"
+        kept.voiceProcessingRequested = voice
+        return kept
+    }
+
+    @Test("Older records read as before; the telemetry round-trips")
+    func records() throws {
+        let old = #"{"schema":"afterword.training.dictation","v":1,"id":"a","capturedAt":1,"generation":1,"source":"ios-keyboard","rawText":"hi"}"#
+        let decoded = try JSONDecoder().decode(TrainingDictationRecord.self, from: Data(old.utf8))
+        #expect(decoded.callBandDropDB == nil && decoded.micReason == nil && decoded.voiceProcessingRequested == nil && decoded.voiceProcessingApplied == nil)
+        var kept = hfp("hi", floor: -40, active: -19, voice: true)
+        kept.voiceProcessingApplied = false
+        #expect(try JSONDecoder().decode(TrainingDictationRecord.self, from: JSONEncoder().encode(kept)) == kept)
+        #expect(kept.levels?.snrDB == 21)
+        #expect(TrainingAudioLevels(peakDBFS: -3, rmsDBFS: -25).snrDB == nil)
+    }
+
+    @Test("Suspected non-zero HFP garble: a call link, no audio lost, a loud floor at 22 dB SNR or less")
+    func predicate() {
+        #expect(TrainingClipHealth.isSuspectedHFPGarble(analyzed(hfp("walk", floor: -40, active: -18.5), nil)))
+        #expect(TrainingClipHealth.isSuspectedHFPGarble(analyzed(hfp("walk", floor: -40, active: -18), nil)))
+        #expect(!TrainingClipHealth.isSuspectedHFPGarble(analyzed(hfp("walk", floor: -40, active: -17.5), nil)))
+        #expect(!TrainingClipHealth.isSuspectedHFPGarble(analyzed(hfp("walk", floor: -55, active: -40), nil)))
+        #expect(!TrainingClipHealth.isSuspectedHFPGarble(analyzed(hfp("walk", floor: -40, active: -25, cliff: -3), nil)))
+        var heard = analyzed(hfp("walk", floor: -40, active: -25, cliff: nil), nil)
+        heard.microphone = "bluetooth"
+        #expect(TrainingClipHealth.isSuspectedHFPGarble(heard))
+        var gap = analyzed(hfp("walk", floor: -40, active: -25), nil)
+        gap.gapSeconds = 0.4
+        #expect(!TrainingClipHealth.isSuspectedHFPGarble(gap))
+        var lost = hfp("walk", floor: -40, active: -25)
+        lost.zeroSeconds = 0.3
+        #expect(!TrainingClipHealth.isSuspectedHFPGarble(analyzed(lost, nil)))
+    }
+
+    @Test("Counts and the report score PR #39's on/off alternation, with cliff, SNR and processing tags on listened clips")
+    func report() throws {
+        var items = [
+            analyzed(hfp("send it now", floor: -40, active: -20, voice: true), .undone),
+            analyzed(hfp("send it now", floor: -40, active: -20, voice: false), .redictated),
+            analyzed(hfp("send it now", floor: -40, active: -10, voice: true), .unchanged),
+            analyzed(hfp("send it now", floor: -60, active: -20, cliff: -2), .unchanged),
+        ]
+        items[0].listening = TrainingListening(
+            id: items[0].record.id, capturedAt: items[0].record.capturedAt, generation: 1, at: items[0].record.capturedAt + 60,
+            listener: "test", transcript: "send it now", defects: []
+        )
+        var group = TrainingReportGroup()
+        for item in items { group.add(item) }
+        #expect(group.hfpClips == 3 && group.hfpLowSNR == 2 && group.hfpLowSNRRejected == 2)
+        #expect(group.voiceProcessing == ["on": 2, "off": 1] && group.voiceProcessingRejected == ["on": 1, "off": 1])
+        let report = TrainingReportBuilder.build(
+            kind: "daily", now: now, period: (now.timeIntervalSince1970 - day)...now.timeIntervalSince1970,
+            dictations: items, typing: [], candidates: [], trend: [], expiry: { _ in nil }, notes: []
+        )
+        let markdown = TrainingReportBuilder.markdown(report)
+        #expect(markdown.contains("3 on a headset call link (10.7 kHz cliff) with no audio lost; 2 of them at low SNR"))
+        #expect(markdown.contains("2 of those undone or re-dictated; voice processing requested on those call-link clips: on ×2 (1 undone or re-dictated), off ×1 (1 undone or re-dictated)"))
+        #expect(markdown.contains("· cliff -32.4 dB · SNR 20.0 dB · voiceProcessing on"))
+        let trend = try JSONDecoder().decode(TrainingReportGroup.self, from: JSONEncoder().encode(group))
+        #expect(trend == group)
+    }
+}
+
 @Suite("Training Analysis: proposals")
 struct TrainingProposalTests {
     private let g2 = ["Please forward the draft to Siobhan Okafor before Friday.", "There is a dot on the map near the trail and a dash of salt in the soup."]

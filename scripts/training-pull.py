@@ -117,6 +117,8 @@ ALERT_MIN = {"fallback": 2, "rejected": 3, "gap": 1}  # dictations within ALERT_
 GAP_SECONDS = 0.1  # exact-zero samples inside a clip this long are lost audio (TrainingClipHealth.gapSeconds)
 STARTUP_SECONDS = 0.25  # zeros starting this early are the microphone starting up (Mac push-to-talk, T3's mic), CBT-87
 NOISY_FLOOR_DBFS = -50.0  # TrainingClipHealth.noisyFloorDBFS
+NOISY_MAX_SNR_DB = 22.0  # TrainingClipHealth.noisyMaxSNRDB: speech this close to a loud floor is low SNR (CBT-103)
+BLUETOOTH_CLIFF_DB = -15.0  # TrainingClipHealth.bluetoothCliffDB: a 10.7 kHz cliff below this is a headset's call link
 LISTEN_SCHEMA, LISTEN_SUFFIX = "afterword.training.listen", "listen.json"
 # Scheduled blind listening (CBT-69, DEC-56): `listen-auto`, hourly from its own LaunchAgent, sends each flagged clip
 # nobody has heard yet to an audio-capable model. LISTENERS go in order, the next taking over while one is out of
@@ -1550,11 +1552,29 @@ def listen_queue(vault, days=2.0, now=None):
         gap = internal_silence(path)
         if gap:
             flags.append(f"gap {gap:.1f} s")
-        floor_db = (o.get("levels") or {}).get("noiseFloorDBFS")
+        levels = o.get("levels") or {}
+        floor_db = levels.get("noiseFloorDBFS")
         if is_num(floor_db) and floor_db > NOISY_FLOOR_DBFS:
             flags.append("noisy")
         if o.get("captureComplete") is False or (is_int(o.get("droppedChunks")) and o["droppedChunks"] > 0):
             flags.append("captured short")
+        # Passive HFP telemetry (CBT-103): a headset call link (the keyboard's 10.7 kHz cliff) with no audio lost
+        # mid-clip, captured in noise at low SNR, is garbled rather than dropped out. Queue metadata only: the
+        # listener still hears the clip blind, and nothing here alerts or routes.
+        cliff, active = o.get("callBandDropDB"), levels.get("activeP90DBFS")
+        missing = max(0.0, o["missingSeconds"]) if is_num(o.get("missingSeconds")) else 0.0
+        at_end = min(missing, max(0.0, o["missingAtStopSeconds"])) if is_num(o.get("missingAtStopSeconds")) else 0.0
+        measured = max(0.0, o["zeroSeconds"]) if is_num(o.get("zeroSeconds")) else 0.0
+        lost = gap or measured + missing - at_end >= GAP_SECONDS  # TrainingClipHealth.measuredLoss
+        if is_num(cliff) and cliff < BLUETOOTH_CLIFF_DB and not lost:
+            if (is_num(floor_db) and is_num(active) and floor_db > NOISY_FLOOR_DBFS
+                    and active - floor_db <= NOISY_MAX_SNR_DB):
+                flags.append("hfp garble" if (outcome or {}).get("outcome") in ("undone", "redictated") else "hfp low snr")
+            # PR #39 only sets voiceProcessingRequested after a noisy HFP clip; queue the processed follow-up even
+            # if WebKit DSP pushed the clip's own floor below -50 dBFS or SNR above 22 dB, so blind listening scores
+            # processed vs unprocessed clips on the same walk.
+            if o.get("voiceProcessingRequested") is True:
+                flags.append("voice processing")
         attr = read_json(os.path.join(derived, f"{o['id']}.attr.json"))
         if attr and attr.get("inferred") is True:
             flags.append("engines disagree")
@@ -3583,6 +3603,33 @@ class TrainingPullTests(unittest.TestCase):
         m = calibration_manifest(self.vault, "r1")
         self.assertEqual((read_bytes(log), m["asked"]), (b"ran\n" * 3, {rid: 3}))
         self.assertEqual([c["hub2bErrors"] for c in m["clips"]], [None, 0])
+
+    def test_listen_queue_tags_low_snr_hfp_clips_and_voice_processing(self):
+        now = NOW
+        def levels(floor, active):
+            return {"peakDBFS": -3, "rmsDBFS": -25, "noiseFloorDBFS": floor, "activeP90DBFS": active}
+        clips = {
+            1: {"callBandDropDB": -32.4, "levels": levels(-40, -19), "voiceProcessingRequested": True},  # undone below
+            2: {"callBandDropDB": -32.4, "levels": levels(-40, -18), "voiceProcessingRequested": False},  # 22 dB: low
+            3: {"callBandDropDB": -32.4, "levels": levels(-40, -17.5)},  # 22.5 dB: not low SNR
+            4: {"callBandDropDB": -3.0, "levels": levels(-40, -25)},  # built-in mic
+            5: {"callBandDropDB": -32.4, "levels": levels(-40, -25), "zeroSeconds": 0.3},  # audio lost: a dropout
+            6: {"callBandDropDB": -32.4, "levels": levels(-60, -45), "voiceProcessingRequested": True},  # DSP-quieted trial
+            7: {"callBandDropDB": -32.4, "levels": levels(-60, -45), "voiceProcessingRequested": False},  # quiet indoor HFP
+        }
+        for n, extra in clips.items():
+            self.dictation(n, now - 300 + n, extra=extra)
+        self.put("outcomes.jsonl", {"schema": "afterword.training.outcome", "v": 1, "id": uid(1),
+                                    "capturedAt": now - 299, "observedAt": now - 290, "outcome": "undone"}, now - 299)
+        self.pull(now=now)
+        flags = {c["id"]: c["flags"] for c in listen_queue(self.vault, 2.0, now)}
+        self.assertEqual(flags[uid(1)], ["undone", "noisy", "hfp garble", "voice processing"])
+        self.assertEqual(flags[uid(2)], ["noisy", "hfp low snr"])
+        self.assertEqual(flags[uid(3)], ["noisy"])
+        self.assertEqual(flags[uid(4)], ["noisy"])
+        self.assertEqual(flags[uid(5)], ["noisy"])
+        self.assertEqual(flags[uid(6)], ["voice processing"])
+        self.assertNotIn(uid(7), flags)
 
     def test_alerts_go_to_t3_once_and_wait_while_it_is_down(self):
         sent, up = [], [True]
