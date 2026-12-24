@@ -97,6 +97,17 @@ RESERVED_HTTPS_PORTS = (443, 8443)  # served on the hub by other things
 TAILSCALE_APP = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 ROUTES = {"/v1/handoff": "POST", "/v1/diagnostics": "POST", "/v1/ping": "GET", "/v1/transcribe": "POST"}
+# Afterword's iPhone app over the air on the same listener (DEC-89 Option 1b): iOS's installer (`appstored`) fetches
+# the manifest and the .ipa out of process, with no cookie or Authorization header, so these few URLs carry their own
+# capability, an unguessable token that expires (`publish-ota`). Tailnet-only like the rest (never Funnel).
+OTA_DIR, OTA_META, OTA_SCHEMA = "ota", "meta.json", "afterword.hub.ota"
+OTA_DEFAULT_TTL_MINUTES, OTA_MAX_TTL_MINUTES = 60, 24 * 60
+OTA_TOKEN_BYTES = 32
+OTA_PATH_RE = re.compile(r"/ota/([A-Za-z0-9_-]{40,64})/(index\.html|manifest\.plist|Afterword-[0-9a-f]{12}\.ipa)?")
+OTA_CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".plist": "text/xml; charset=utf-8",
+                     ".ipa": "application/octet-stream"}
+OTA_STAGING_KEEP = 3600.0  # an interrupted publish's staging folder goes after an hour
+OWNER_BUILD_MARKER = b"afterword.training."  # Training Capture's schemas: compiled out of Distribution builds
 TRANSCRIBE_MAX_BYTES = 10 << 20  # 10 MiB ≈ 327 s of 16 kHz mono Int16 PCM
 TRANSCRIBE_SAMPLE_RATE = 16000
 TRANSCRIBE_TIMEOUT = 5.0
@@ -114,6 +125,14 @@ ALERT_LOOKBACK = 2 * DAY  # a phone that was away hands its clips in late; they 
 ALERT_WINDOW = 3600.0
 ALERT_COOLDOWN = 6 * 3600.0  # at most one alert per device and kind per 6 hours of captures
 ALERT_MIN = {"fallback": 2, "rejected": 3, "gap": 1}  # dictations within ALERT_WINDOW that raise each kind
+# Cloud cleanup refused (credits out, a revoked or wrong key): the text still goes in, without cleanup, so it's silent
+# on the phone. Kind "cleanup": this many refusals since the last cleanup that worked raise one alert; one that works
+# again ends the run, and the next run alerts again.
+CLEANUP_AUTH_CODES = (401, 402, 403)
+CLEANUP_ALERT_MIN = 3
+CLEANUP_MATCH_SECONDS = 30.0  # a keyboard log line and a kept record this close are the same dictation
+CLEANUP_HTTP_RE = re.compile(r"http[_ ]?([1-5][0-9]{2})(?![0-9])", re.I)
+KEYBOARD_DICTATION_LINE_RE = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?Z \[\w+\] dictation: (.*)")
 GAP_SECONDS = 0.1  # exact-zero samples inside a clip this long are lost audio (TrainingClipHealth.gapSeconds)
 STARTUP_SECONDS = 0.25  # zeros starting this early are the microphone starting up (Mac push-to-talk, T3's mic), CBT-87
 NOISY_FLOOR_DBFS = -50.0  # TrainingClipHealth.noisyFloorDBFS
@@ -1433,6 +1452,113 @@ def find_alerts(vault, now, notified_up_to):
     return alerts
 
 
+def cleanup_http_status(o):
+    """The HTTP status a cloud cleanup failed with: `cleanupHTTPStatus`, else one named in `cleanupError` or
+    `cleanupReason` ("http_402"); None when there is none."""
+    code = o.get("cleanupHTTPStatus")
+    if is_int(code):
+        return code
+    for key in ("cleanupError", "cleanupReason"):
+        m = CLEANUP_HTTP_RE.search(o[key]) if isinstance(o.get(key), str) else None
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def cleanup_outcome(status, code):
+    """"ok" (the cleanup applied), "auth" (refused: 401, 402 or 403), "other" (another failure) or None (no cleanup
+    tried, or skipped)."""
+    if status == "applied":
+        return "ok"
+    if code in CLEANUP_AUTH_CODES:
+        return "auth"
+    return "other" if status in ("failed", "timedOut") else None
+
+
+def cleanup_provider(engine):
+    e = (engine or "").lower()
+    for needle, name in (("claude", "Anthropic"), ("anthropic", "Anthropic"), ("gemini", "Google Gemini"),
+                         ("google", "Google Gemini"), ("gpt", "OpenAI"), ("openai", "OpenAI")):
+        if needle in e:
+            return name
+    return "the cloud provider"
+
+
+def cleanup_events(vault, dev, records, since, now):
+    """[(time, outcome, status, engine)] of a device's cleanups, oldest first: its kept records, and the dictation lines
+    of its keyboard log (`diagnostics/<id>/keyboard.log`, every dictation, kept or not) that no record already
+    counts."""
+    kept = []
+    for o in records:
+        code = cleanup_http_status(o)
+        out = cleanup_outcome(o.get("cleanupStatus"), code)
+        if out:
+            kept.append((o["capturedAt"], out, code, o.get("cleanupEngine") or o.get("cleanupTier")))
+    logged = []
+    for name in ("keyboard.prev.log", "keyboard.log"):
+        for line in read_bytes(vault.p(DIAGNOSTICS_DIR, dev, name)).decode("utf-8", "replace").splitlines():
+            m = KEYBOARD_DICTATION_LINE_RE.match(line)
+            if not m:
+                continue
+            at = calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S"))
+            if not since < at <= now:
+                continue
+            fields = dict(re.findall(r'(\w+)=("[^"]*"|\S+)', m.group(2)))
+            given = fields.get("cleanupHTTPStatus", "")
+            code = cleanup_http_status({"cleanupHTTPStatus": int(given) if given.isdigit() else None,
+                                        "cleanupError": fields.get("cleanupError"),
+                                        "cleanupReason": fields.get("cleanupReason")})
+            out = cleanup_outcome(fields.get("cleanup"), code)
+            if out:
+                logged.append((at, out, code, fields.get("cleanupEngine")))
+    events = kept + [e for e in logged
+                     if not any(abs(e[0] - k[0]) <= CLEANUP_MATCH_SECONDS and e[1] == k[1] for k in kept)]
+    return sorted(events, key=lambda e: e[0])
+
+
+def find_cleanup_alerts(vault, now, notified_up_to):
+    """Kind "cleanup": a device whose cloud cleanup was refused (HTTP 401, 402 or 403) on CLEANUP_ALERT_MIN or more
+    dictations since its last cleanup that worked, unless that run was already announced (`notified_up_to`: nothing
+    has worked since). Counts, the status and the provider only, never the words."""
+    since = now - ALERT_LOOKBACK
+    records = {}
+    for dev, o, _ in kept_dictations(vault, now, since):
+        if since < o["capturedAt"] <= now and not o.get("calibration"):
+            records.setdefault(dev, []).append(o)
+    logs = vault.p(DIAGNOSTICS_DIR)
+    devices = set(records) | {d for d in (os.listdir(logs) if is_dir(logs) else []) if is_uuid(d)}
+    alerts = []
+    for dev in sorted(devices):
+        events = cleanup_events(vault, dev, records.get(dev, []), since, now)
+        worked = max((e[0] for e in events if e[1] == "ok"), default=-math.inf)
+        refused = [e for e in events if e[0] > worked and e[1] == "auth"]
+        if len(refused) < CLEANUP_ALERT_MIN:
+            continue
+        up_to = notified_up_to.get((dev, "cleanup"))
+        if up_to is not None and worked <= up_to:
+            continue
+        first, last = refused[0][0], refused[-1][0]
+        tried = sum(1 for e in events if e[0] >= first and e[1] in ("auth", "other"))
+        providers = count_by(cleanup_provider(e[3]) for e in refused)
+        provider = max(providers, key=lambda k: (providers[k], k))
+        codes = sorted({e[2] for e in refused})
+        device = read_json(vault.p("devices", dev, "device.json")) or {}
+        name = device.get("name") or "A device"
+        where = ("Settings › Dictation › Cleanup on that Mac" if device.get("platform") == "macos"
+                 else "Afterword › Settings › Keyboard › Cleanup on the iPhone")
+        if codes == [402]:
+            fix = f"add credits to the {provider} account, or switch the cleanup provider in {where}."
+        else:
+            fix = f"update the {provider} API key, or switch the cleanup provider, in {where}."
+        message = (f"{name}: cloud cleanup ({provider}) was refused with HTTP {'/'.join(map(str, codes))} on "
+                   f"{len(refused)} of {tried} dictations since {local_time(first, now)}, so they went in without "
+                   f"cleanup (rules only). Fix: {fix}")
+        alerts.append({"deviceID": dev, "device": name, "kind": "cleanup", "count": len(refused), "of": tried,
+                       "firstCapturedAt": first, "upTo": last, "engines": providers, "selected": {},
+                       "reasons": count_by(f"http_{c}" for c in (e[2] for e in refused)), "message": message})
+    return alerts
+
+
 def check_alerts(vault, now=None, dry_run=False):
     """Raises clip-health alerts now: a Mac notification and a line in alerts.jsonl each (counts and the captures' own
     reasons, never what was said). Runs after every pull and handoff; `dry_run` only returns them."""
@@ -1446,7 +1572,7 @@ def check_alerts(vault, now=None, dry_run=False):
             if term and o and (o.get("notified") or o.get("t3") is True) and is_num(o.get("upTo")):
                 key = (o.get("deviceID"), o.get("kind"))
                 notified[key] = max(notified.get(key, -math.inf), o["upTo"])
-        alerts = find_alerts(vault, now, notified)
+        alerts = find_alerts(vault, now, notified) + find_cleanup_alerts(vault, now, notified)
         if dry_run:
             return alerts
         for alert in alerts:
@@ -2529,6 +2655,232 @@ def content_length(headers):
     return int(raw.strip())
 
 
+def ota_token_digest(token):
+    return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
+def ota_entry(vault, token, now=None):
+    """(folder, meta) of the live over-the-air install `token` opens, else None. The folder is named by the token's
+    SHA-256 (the token itself is never stored), the match is constant-time, and an expired entry is deleted here."""
+    folder = vault.p(OTA_DIR, ota_token_digest(token))
+    meta = read_json(os.path.join(folder, OTA_META)) if is_dir(folder) else None
+    if not (isinstance(meta, dict) and meta.get("schema") == OTA_SCHEMA and isinstance(meta.get("tokenSHA256"), str)
+            and is_num(meta.get("expiresAt")) and isinstance(meta.get("ipa"), str)):
+        return None
+    if not hmac.compare_digest(meta["tokenSHA256"], ota_token_digest(token)):
+        return None
+    if (time.time() if now is None else now) >= meta["expiresAt"]:
+        prune_ota(vault, now)
+        return None
+    return folder, meta
+
+
+def prune_ota(vault, now=None, keep=None):
+    """Deletes every over-the-air entry that expired (or any but `keep`'s folder name, on a new publish) and staging
+    left by an interrupted publish. Returns how many it deleted."""
+    root = vault.p(OTA_DIR)
+    now = time.time() if now is None else now
+    removed = 0
+    for name in (sorted(os.listdir(root)) if is_dir(root) else []):
+        path = os.path.join(root, name)
+        if name.startswith(".staging-"):
+            mtime = _mode(path) is not None and os.lstat(path).st_mtime
+            if mtime is False or now - mtime < OTA_STAGING_KEEP:
+                continue
+        elif keep is not None:
+            if name == keep:
+                continue
+        else:
+            meta = read_json(os.path.join(path, OTA_META)) if is_dir(path) else None
+            if isinstance(meta, dict) and is_num(meta.get("expiresAt")) and now < meta["expiresAt"]:
+                continue
+        if is_dir(path):
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+        removed += 1
+    return removed
+
+
+def ota_index_html(title, version, build, manifest_url, expires_text):
+    link = "itms-services://?action=download-manifest&url=" + urllib.parse.quote(manifest_url, safe="")
+    esc = lambda t: (str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;"))
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex"><title>Install {esc(title)}</title>
+<style>body{{font:17px -apple-system,system-ui,sans-serif;margin:0;padding:32px 20px;color:#111;background:#fff}}
+@media (prefers-color-scheme:dark){{body{{color:#eee;background:#111}}a.b{{background:#0a84ff}}}}
+h1{{font-size:24px;margin:0 0 6px}}p{{line-height:1.45;margin:10px 0}}
+a.b{{display:block;text-align:center;padding:15px;border-radius:12px;background:#007aff;color:#fff;
+text-decoration:none;font-weight:600;margin:22px 0}}.m{{color:#888;font-size:14px}}</style></head>
+<body><h1>{esc(title)}</h1><p class="m">Version {esc(version)} ({esc(build)}) · link expires {esc(expires_text)}</p>
+<a class="b" href="{esc(link)}">Install {esc(title)}</a>
+<p>Install over the Afterword already on this iPhone. <b>Don't delete it first</b>: deleting it removes the
+keyboard's settings, its downloaded models and the Training Capture clips still on the phone.</p></body></html>
+"""
+
+
+def ota_manifest(ipa_url, bundle_id, version, title="Afterword"):
+    return plistlib.dumps({"items": [{
+        "assets": [{"kind": "software-package", "url": ipa_url}],
+        "metadata": {"bundle-identifier": bundle_id, "bundle-version": version, "kind": "software", "title": title},
+    }]})
+
+
+def check_ota_app(app, run=subprocess.run):
+    """Info.plist of a signed personal-build Afterword iPhone app fit to install over the air, else PullError: it must
+    pass `codesign --verify --deep --strict`, carry the Development CloudKit environment (a Production build would
+    meet a different CloudKit environment on the phone) and contain Training Capture (a personal build)."""
+    app = os.path.abspath(app)
+    info_path = os.path.join(app, "Info.plist")
+    if not (app.endswith(".app") and is_dir(app) and is_file(info_path)):
+        raise PullError(f"{app} is not an .app bundle")
+    with open(info_path, "rb") as f:
+        info = plistlib.load(f)
+    for key in ("CFBundleIdentifier", "CFBundleExecutable", "CFBundleShortVersionString", "CFBundleVersion"):
+        if not isinstance(info.get(key), str) or not info[key]:
+            raise PullError(f"Info.plist has no {key}")
+    if "iPhoneOS" not in (info.get("CFBundleSupportedPlatforms") or ["iPhoneOS"]):
+        raise PullError("not an iPhone build")
+    r = run(["codesign", "--verify", "--deep", "--strict", app], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise PullError("codesign --verify --deep --strict failed: " + (r.stderr or r.stdout or "").strip()[-300:])
+    r = run(["codesign", "-d", "--entitlements", "-", "--xml", app], capture_output=True)
+    try:
+        ents = plistlib.loads(r.stdout) if r.returncode == 0 and r.stdout else None
+    except Exception:
+        ents = None
+    if not isinstance(ents, dict):
+        raise PullError("couldn't read the app's entitlements")
+    env = ents.get("com.apple.developer.icloud-container-environment")
+    if env != "Development":
+        raise PullError(f"refusing to publish: its CloudKit environment is {env or 'unset'}, not Development "
+                        "(a Production build over the air would meet a different CloudKit environment on the phone)")
+    executable = os.path.join(app, info["CFBundleExecutable"])
+    if not is_file(executable):
+        raise PullError("the app's executable is missing")
+    with open(executable, "rb") as f:
+        if OWNER_BUILD_MARKER not in f.read():
+            raise PullError("refusing to publish: not a personal build (Training Capture is compiled out)")
+    return info
+
+
+def package_ipa(app, out_ipa, run=subprocess.run):
+    """Payload/<app> zipped as an .ipa with `ditto` (symlinks and modes kept, no resource forks), checked by `unzip -t`."""
+    work = tempfile.mkdtemp(dir=os.path.dirname(out_ipa))
+    try:
+        payload = os.path.join(work, "Payload")
+        os.mkdir(payload)
+        for cmd in (["ditto", app, os.path.join(payload, os.path.basename(app))],
+                    ["ditto", "-c", "-k", "--norsrc", "--noextattr", "--keepParent", payload, out_ipa],
+                    ["unzip", "-tq", out_ipa]):
+            r = run(cmd, capture_output=True, text=True)
+            if r.returncode != 0:
+                raise PullError(f"{cmd[0]} failed: " + (r.stderr or r.stdout or "").strip()[-300:])
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def publish_ota(vault, app, ttl_minutes=OTA_DEFAULT_TTL_MINUTES, base_url=None, verify=True, out=sys.stdout,
+                run=subprocess.run, now=None, fetch=None):
+    """Puts a signed personal-build `Afterword-iPhone.app` on the tailnet listener for one over-the-air install: an
+    .ipa, its manifest and a page under `/ota/<token>/`, live for `ttl_minutes`; any earlier one goes. With `verify`,
+    fetches the page and the manifest and asks for the .ipa's headers over HTTPS. Returns the page's URL."""
+    if not (isinstance(ttl_minutes, int) and 1 <= ttl_minutes <= OTA_MAX_TTL_MINUTES):
+        raise PullError(f"--ttl-minutes must be 1 to {OTA_MAX_TTL_MINUTES}")
+    if base_url is None:
+        conf = load_http_config(vault)
+        if not conf:
+            raise PullError("no hub/http.json: run install-listener first, or pass --base-url")
+        base_url = conf["url"]
+    parts = urllib.parse.urlsplit(base_url)
+    if parts.scheme != "https" or not parts.hostname or parts.path not in ("", "/") or parts.query or parts.fragment:
+        if not (parts.scheme == "http" and parts.hostname in ("127.0.0.1", "localhost", "::1")):
+            raise PullError("--base-url must be the listener's https:// address (http only to this Mac, for a check)")
+    base_url = base_url.rstrip("/")
+    info = check_ota_app(app, run)
+    now = time.time() if now is None else now
+    os.makedirs(vault.root, exist_ok=True)
+    root = ensure_dir(vault.root, OTA_DIR)
+    staging = tempfile.mkdtemp(prefix=".staging-", dir=root)
+    try:
+        os.chmod(staging, 0o700)
+        ipa_tmp = os.path.join(staging, "Afterword.ipa")
+        package_ipa(os.path.abspath(app), ipa_tmp, run)
+        digest = hashlib.sha256()
+        with open(ipa_tmp, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                digest.update(chunk)
+        ipa_name = f"Afterword-{digest.hexdigest()[:12]}.ipa"
+        os.rename(ipa_tmp, os.path.join(staging, ipa_name))
+        token = secrets.token_urlsafe(OTA_TOKEN_BYTES)
+        page_url = f"{base_url}/ota/{token}/"
+        manifest_url, ipa_url = page_url + "manifest.plist", page_url + ipa_name
+        expires = now + ttl_minutes * 60
+        expires_text = datetime.datetime.fromtimestamp(expires).strftime("%-I:%M %p")
+        files = {"manifest.plist": ota_manifest(ipa_url, info["CFBundleIdentifier"], info["CFBundleShortVersionString"]),
+                 "index.html": ota_index_html("Afterword", info["CFBundleShortVersionString"], info["CFBundleVersion"],
+                                              manifest_url, expires_text).encode("utf-8")}
+        for name, data in files.items():
+            atomic_write(os.path.join(staging, name), data)
+        r = run(["plutil", "-lint", os.path.join(staging, "manifest.plist")], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise PullError("plutil -lint failed on the manifest")
+        for name in os.listdir(staging):
+            os.chmod(os.path.join(staging, name), 0o600)
+        size = os.path.getsize(os.path.join(staging, ipa_name))
+        write_json(os.path.join(staging, OTA_META), {
+            "schema": OTA_SCHEMA, "v": 1, "tokenSHA256": ota_token_digest(token), "createdAt": now,
+            "expiresAt": expires, "ipa": ipa_name, "bytes": size, "sha256": digest.hexdigest(),
+            "bundleID": info["CFBundleIdentifier"], "version": info["CFBundleShortVersionString"],
+            "build": info["CFBundleVersion"]})
+        final = ota_token_digest(token)
+        os.rename(staging, os.path.join(root, final))
+        staging = None
+    finally:
+        if staging:
+            shutil.rmtree(staging, ignore_errors=True)
+    prune_ota(vault, now, keep=final)
+    if verify:
+        verify_ota(page_url, manifest_url, ipa_url, size, fetch)
+    print(f"Afterword {info['CFBundleShortVersionString']} ({info['CFBundleVersion']}) is ready to install over the "
+          f"air until {expires_text} ({ttl_minutes} min). Open this on the iPhone in Safari (tailnet only):\n{page_url}",
+          file=out)
+    return page_url
+
+
+def ota_fetch(url, method="GET"):
+    """(status, headers, body) of one request, any status."""
+    import urllib.error
+    import urllib.request
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method=method), timeout=30) as r:
+            return r.status, dict(r.headers), r.read() if method != "HEAD" else b""
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), b""
+
+
+def verify_ota(page_url, manifest_url, ipa_url, size, fetch=None):
+    """The page and the manifest answer 200 (the manifest naming the .ipa), and HEAD on the .ipa answers 200 with its
+    length, as Safari and the installer will ask; PullError otherwise."""
+    fetch = fetch or ota_fetch
+    status, _, body = fetch(page_url)
+    if status != 200 or b"itms-services://" not in body:
+        raise PullError(f"the install page answered {status}")
+    status, _, body = fetch(manifest_url)
+    try:
+        listed = plistlib.loads(body)["items"][0]["assets"][0]["url"] if status == 200 else None
+    except Exception:
+        listed = None
+    if listed != ipa_url:
+        raise PullError(f"the manifest answered {status} without the .ipa's URL")
+    status, headers, _ = fetch(ipa_url, "HEAD")
+    length = {k.lower(): v for k, v in headers.items()}.get("content-length")
+    if status != 200 or length != str(size):
+        raise PullError(f"HEAD on the .ipa answered {status} (length {length}, expected {size})")
+
+
 class HubServer(http.server.ThreadingHTTPServer):
     """The tailnet listener: plain HTTP on the loopback, which `tailscale serve` fronts with HTTPS. `now` fixes the
     clock for tests; `log` gets one content-free line per request."""
@@ -2573,6 +2925,8 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         self.started = time.monotonic()
         self.body_pending = "Content-Length" in self.headers
         path = urllib.parse.urlsplit(self.path).path
+        if path.startswith("/ota/"):
+            return self.ota(path)
         self.route = path if path in ROUTES else "-"
         try:
             code, obj = self.answer(path)
@@ -2581,6 +2935,66 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         self.reply(code, obj)
 
     do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_GET
+
+    def do_HEAD(self):
+        """HEAD only for the over-the-air files (the installer asks for the .ipa's headers); every other path refuses it
+        as before."""
+        self.started = time.monotonic()
+        if urllib.parse.urlsplit(self.path).path.startswith("/ota/"):
+            return self.ota(urllib.parse.urlsplit(self.path).path)
+        self.send_error(http.HTTPStatus.NOT_IMPLEMENTED, f"Unsupported method ({self.command!r})")
+
+    def ota(self, path):
+        """`GET`/`HEAD /ota/<token>/` (the page), `.../manifest.plist` and `.../Afterword-<sha>.ipa`: no bearer token,
+        the URL's own expiring token instead (`ota_entry`). Anything else under /ota is a plain 404; the token is never
+        logged."""
+        self.route = "/ota"
+        if self.body_pending:
+            self.drain()
+        if self.command not in ("GET", "HEAD"):
+            return self.ota_send(405, "text/plain; charset=utf-8", b"method not allowed\n")
+        m = OTA_PATH_RE.fullmatch(path)
+        found = ota_entry(self.server.vault, m.group(1), self.server.now) if m else None
+        name = (m.group(2) or "index.html") if m else None
+        if not found or (name.endswith(".ipa") and name != found[1]["ipa"]):
+            return self.ota_send(404, "text/plain; charset=utf-8", b"not found\n")
+        self.route = "/ota/" + {"index.html": "page", "manifest.plist": "manifest"}.get(name, "ipa")
+        file_path = os.path.join(found[0], name)
+        try:
+            fd = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            return self.ota_send(404, "text/plain; charset=utf-8", b"not found\n")
+        with os.fdopen(fd, "rb") as f:
+            self.ota_send(200, OTA_CONTENT_TYPES[os.path.splitext(name)[1]], f, os.fstat(f.fileno()).st_size)
+
+    def ota_send(self, code, content_type, body, length=None):
+        """One OTA reply: `body` bytes, or an open file streamed in chunks; headers only for HEAD."""
+        length = len(body) if isinstance(body, bytes) else length
+        sent = 0
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(length))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Robots-Tag", "noindex")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                if isinstance(body, bytes):
+                    self.wfile.write(body)
+                    sent = len(body)
+                else:
+                    for chunk in iter(lambda: body.read(1 << 20), b""):
+                        self.wfile.write(chunk)
+                        sent += len(chunk)
+        except OSError:
+            self.close_connection = True  # the client went away
+        method = self.command if self.command in ("GET", "HEAD") else "-"
+        line = (f"{utc_iso(time.time())} {method} {self.route} {code} {sent}B - "
+                f"{int((time.monotonic() - self.started) * 1000)}ms\n")
+        with self.server.log_lock, contextlib.suppress(Exception):
+            self.server.log.write(line)
+            self.server.log.flush()
 
     def answer(self, path):
         want = ROUTES.get(path)
@@ -4519,6 +4933,184 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(os.listdir(mine), ["keyboard.log"])
         self.assertTrue(is_file(outside))
 
+    # over the air (DEC-89 Option 1b)
+    def ota_app(self, env="Development", marker=True):
+        app = os.path.join(self.tmp.name, "Afterword-iPhone.app")
+        shutil.rmtree(app, ignore_errors=True)
+        os.makedirs(os.path.join(app, "Frameworks"))
+        with open(os.path.join(app, "Info.plist"), "wb") as f:
+            plistlib.dump({"CFBundleIdentifier": "com.kmedved.afterword", "CFBundleExecutable": "Afterword-iPhone",
+                           "CFBundleShortVersionString": "1.0", "CFBundleVersion": "42",
+                           "CFBundleSupportedPlatforms": ["iPhoneOS"]}, f)
+        with open(os.path.join(app, "Afterword-iPhone"), "wb") as f:
+            f.write(b"\xcf\xfa\xed\xfe" + (OWNER_BUILD_MARKER + b"dictation" if marker else b"") + os.urandom(4096))
+        os.symlink("Afterword-iPhone", os.path.join(app, "Frameworks", "link"))
+
+        def run(cmd, **kw):
+            if cmd[0] == "codesign" and "--verify" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[0] == "codesign":
+                ents = {"com.apple.developer.icloud-container-environment": env} if env else {}
+                return subprocess.CompletedProcess(cmd, 0, plistlib.dumps(ents), b"")
+            return subprocess.run(cmd, **kw)
+        return app, run
+
+    def http_raw(self, port, method, path):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+        try:
+            conn.request(method, path)
+            r = conn.getresponse()
+            return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
+        finally:
+            conn.close()
+
+    def test_ota_capability_urls_on_the_listener(self):
+        port = self.hub_server()
+        base = f"http://127.0.0.1:{port}"
+        app, run = self.ota_app()
+        out = io.StringIO()
+        url = publish_ota(self.vault, app, base_url=base, run=run, now=NOW, out=out)  # verifies over HTTP too
+        self.assertIn(url, out.getvalue())
+        token = url.split("/")[-2]
+        self.assertGreaterEqual(len(token), 40)
+        folder = self.vault.p(OTA_DIR, ota_token_digest(token))
+        meta = read_json(os.path.join(folder, OTA_META))
+        self.assertEqual((meta["bundleID"], meta["version"], meta["build"], meta["expiresAt"]),
+                         ("com.kmedved.afterword", "1.0", "42", NOW + 3600))
+        self.assertNotIn(token, json.dumps(meta))  # only its hash is kept
+        self.assertEqual((stat.S_IMODE(os.stat(folder).st_mode), stat.S_IMODE(os.stat(self.vault.p(OTA_DIR)).st_mode)),
+                         (0o700, 0o700))
+        status, h, page = self.http_raw(port, "GET", f"/ota/{token}/")
+        self.assertEqual((status, h["content-type"], h["cache-control"]), (200, "text/html; charset=utf-8", "no-store"))
+        manifest_url = f"{base}/ota/{token}/manifest.plist"
+        self.assertIn(b"itms-services://?action=download-manifest&amp;url=" +
+                      urllib.parse.quote(manifest_url, safe="").encode(), page)
+        self.assertIn(b"Don't delete it first", page)
+        self.assertEqual(self.http_raw(port, "GET", f"/ota/{token}/index.html")[2], page)
+        status, h, body = self.http_raw(port, "GET", f"/ota/{token}/manifest.plist")
+        item = plistlib.loads(body)["items"][0]
+        self.assertEqual((status, item["metadata"]["bundle-identifier"], item["assets"][0]["url"]),
+                         (200, "com.kmedved.afterword", f"{base}/ota/{token}/{meta['ipa']}"))
+        status, h, body = self.http_raw(port, "HEAD", f"/ota/{token}/{meta['ipa']}")
+        self.assertEqual((status, h["content-length"], body), (200, str(meta["bytes"]), b""))
+        status, h, body = self.http_raw(port, "GET", f"/ota/{token}/{meta['ipa']}")
+        self.assertEqual((status, h["content-type"], hashlib.sha256(body).hexdigest()),
+                         (200, "application/octet-stream", meta["sha256"]))
+        with zipfile_open(body) as z:
+            names = z.namelist()
+            self.assertIn("Payload/Afterword-iPhone.app/Info.plist", names)
+            self.assertIn("Payload/Afterword-iPhone.app/Afterword-iPhone", names)
+        # Anything else under /ota is a plain 404: another token, a traversal, the meta file, another .ipa.
+        for path in (f"/ota/{secrets.token_urlsafe(32)}/", f"/ota/{token}/meta.json", f"/ota/{token}/../meta.json",
+                     f"/ota/{token}/%2e%2e/meta.json", f"/ota/{token}/Afterword-000000000000.ipa", f"/ota/{token}",
+                     f"/ota/{token[:-1]}/", "/ota/../hub/tokens.json", f"/ota/{token}//manifest.plist"):
+            status, h, body = self.http_raw(port, "GET", path)
+            self.assertEqual((status, body), (404, b"not found\n"), path)
+        self.assertEqual(self.http_raw(port, "HEAD", f"/ota/{token}/meta.json")[::2], (404, b""))
+        self.assertEqual(self.http_raw(port, "POST", f"/ota/{token}/")[0], 405)
+        # The bearer-token routes are as they were.
+        self.assertEqual(self.call(port, "GET", "/v1/ping"), (401, {"ok": False, "error": "not authorized"}))
+        self.assertEqual(self.http_raw(port, "HEAD", "/v1/ping")[0], 501)
+        self.assertEqual(self.call(port, "GET", f"/v1/ping/{token}")[0], 404)
+        self.assertNotIn(token, self.http_log.getvalue())
+        self.assertIn(" GET /ota/ipa 200 ", self.http_log.getvalue())
+        # A new publish replaces it: the old link is gone at once.
+        newer = publish_ota(self.vault, app, base_url=base, run=run, now=NOW, out=io.StringIO(), verify=False)
+        self.assertEqual(self.http_raw(port, "GET", f"/ota/{token}/")[0], 404)
+        self.assertFalse(os.path.exists(folder))
+        self.assertEqual(self.http_raw(port, "GET", f"/ota/{newer.split('/')[-2]}/")[0], 200)
+        # Expired: refused and deleted at the first request (the server's clock is NOW).
+        stale = publish_ota(self.vault, app, ttl_minutes=1, base_url=base, run=run, now=NOW - 61, out=io.StringIO(),
+                            verify=False)
+        self.assertEqual(self.http_raw(port, "GET", f"/ota/{stale.split('/')[-2]}/manifest.plist")[0], 404)
+        self.assertEqual(os.listdir(self.vault.p(OTA_DIR)), [])
+
+    def test_publish_ota_refuses_what_must_not_reach_the_phone(self):
+        for env, marker, why in (("Production", True, "CloudKit environment is Production"),
+                                 (None, True, "CloudKit environment is unset"),
+                                 ("Development", False, "not a personal build")):
+            app, run = self.ota_app(env, marker)
+            with self.assertRaises(PullError) as e:
+                publish_ota(self.vault, app, base_url="https://hub.tail.ts.net:10000", run=run, now=NOW, verify=False)
+            self.assertIn(why, str(e.exception))
+        app, run = self.ota_app()
+
+        def unsigned(cmd, **kw):
+            if cmd[:2] == ["codesign", "--verify"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "code object is not signed at all")
+            return run(cmd, **kw)
+        with self.assertRaises(PullError) as e:
+            publish_ota(self.vault, app, base_url="https://hub.tail.ts.net:10000", run=unsigned, now=NOW, verify=False)
+        self.assertIn("codesign --verify --deep --strict failed", str(e.exception))
+        for bad in (dict(ttl_minutes=0), dict(ttl_minutes=OTA_MAX_TTL_MINUTES + 1),
+                    dict(base_url="http://hub.tail.ts.net:10000"), dict(base_url="https://hub.tail.ts.net:10000/x")):
+            with self.assertRaises(PullError):
+                publish_ota(self.vault, app, **dict(dict(base_url="https://hub.tail.ts.net:10000"), **bad), run=run,
+                            now=NOW, verify=False)
+        with self.assertRaises(PullError):  # no base URL and no hub/http.json
+            publish_ota(self.vault, app, run=run, now=NOW, verify=False)
+        self.assertEqual([n for n in os.listdir(self.vault.p(OTA_DIR)) if not n.startswith(".")]
+                         if os.path.isdir(self.vault.p(OTA_DIR)) else [], [])
+
+    # cloud cleanup refused
+    def test_cleanup_refusals_alert_once_per_run_and_again_after_it_worked(self):
+        refused = {"cleanupStatus": "failed", "cleanupReason": "http_402", "cleanupEngine": "claude-sonnet-5-5",
+                   "cleanupTier": "anthropicCloud"}
+        self.dictation(1, NOW - 9000, extra={"cleanupStatus": "applied", "cleanupEngine": "claude-sonnet-5-5"})
+        self.dictation(2, NOW - 3000, extra=refused)
+        self.dictation(3, NOW - 2900, extra=dict(refused, cleanupReason="http_400"))  # not a key or credit problem
+        self.dictation(4, NOW - 2800, extra=refused)
+        self.pull()
+        self.assertEqual(self.notified, [])  # 2 refusals: not yet
+        self.dictation(5, NOW - 2700, extra=refused)
+        self.pull()
+        self.assertEqual(len(self.notified), 1)
+        self.assertIn("cloud cleanup (Anthropic) was refused with HTTP 402 on 3 of 4 dictations since", self.notified[0])
+        self.assertIn("Fix: add credits to the Anthropic account, or switch the cleanup provider in Afterword › "
+                      "Settings › Keyboard › Cleanup on the iPhone.", self.notified[0])
+        self.dictation(6, NOW - 2600, extra=refused)  # the same run: no second alert
+        self.pull()
+        self.assertEqual(len(self.notified), 1)
+        self.dictation(7, NOW - 2000, extra={"cleanupStatus": "applied", "cleanupEngine": "claude-sonnet-5-5"})
+        for n in (8, 9):  # it worked, then a new run (a structured status, as CBT-108 will send)
+            self.dictation(n, NOW - 1900 + n, extra={"cleanupStatus": "failed", "cleanupHTTPStatus": 401,
+                                                     "cleanupEngine": "gemini-3.5-flash-lite"})
+        self.pull()
+        self.assertEqual(len(self.notified), 1)
+        self.dictation(10, NOW - 1800, extra={"cleanupStatus": "failed", "cleanupError": "HTTP 403 Forbidden",
+                                              "cleanupEngine": "gemini-3.5-flash-lite"})
+        self.pull()
+        self.assertEqual(len(self.notified), 2)
+        self.assertIn("cloud cleanup (Google Gemini) was refused with HTTP 401/403 on 3 of 3 dictations",
+                      self.notified[1])
+        self.assertIn("Fix: update the Google Gemini API key, or switch the cleanup provider, in", self.notified[1])
+        log = read_bytes(self.vault.p(ALERTS))
+        self.assertEqual([o["kind"] for _, o, _ in jsonl(log)], ["cleanup", "cleanup"])
+        self.assertNotIn(b"secret", log)
+        self.assertEqual(check_alerts(self.vault, now=NOW, dry_run=True), [])
+
+    def test_cleanup_refusals_from_the_keyboard_log_count_once(self):
+        def line(at, cleanup, reason=None):
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))  # as the keyboard writes it
+            return (f"{stamp} [INFO] dictation: engine=cohere-nano result=text audio=3.1s cleanup={cleanup} "
+                    f"cleanupEngine=claude-sonnet-5-5 cleanupMs=452" + (f" cleanupReason={reason}" if reason else "")
+                    + " field=kb=0,ret=0 stop=page\n")
+        os.makedirs(self.vault.root, exist_ok=True)
+        folder = ensure_dir(self.vault.root, DIAGNOSTICS_DIR, DEV)
+        with open(os.path.join(folder, "keyboard.log"), "w") as f:
+            f.write(line(NOW - 5000, "applied") + "2025-12-12T15:00:00Z [INFO] typing model: loaded\n")
+            for at in (NOW - 600, NOW - 500):
+                f.write(line(at, "failed", "http_402"))
+        self.assertEqual(check_alerts(self.vault, now=NOW, dry_run=True), [])  # 2 in the log alone: not yet
+        self.dictation(1, NOW - 498, extra={"cleanupStatus": "failed", "cleanupReason": "http_402",
+                                            "cleanupEngine": "claude-sonnet-5-5"})  # the log's second one, kept
+        self.pull()
+        self.assertEqual(self.notified, [])  # still 2 dictations, not 3
+        with open(os.path.join(folder, "keyboard.log"), "a") as f:
+            f.write(line(NOW - 100, "failed", "http_402"))
+        alerts = check_alerts(self.vault, now=NOW, dry_run=True)
+        self.assertEqual([(a["kind"], a["count"], a["of"]) for a in alerts], [("cleanup", 3, 3)])
+
     def test_install_listener(self):
         home, ts, calls = self.home, "/fake/tailscale", []
         served = {"config": {}}
@@ -4619,6 +5211,11 @@ class TrainingPullTests(unittest.TestCase):
             uninstall_listener(self.vault, https_port=443, dry_run=True, out=io.StringIO(), run=fake_run, tailscale=ts)
         with self.assertRaises(PullError):
             serve_http(self.vault, 0, "0.0.0.0", log=io.StringIO())
+
+
+def zipfile_open(data):
+    import zipfile
+    return zipfile.ZipFile(io.BytesIO(data))
 
 
 def self_test():
@@ -4730,6 +5327,15 @@ def parse_args(argv):
     sh = sub.add_parser("serve-http", parents=[common], help="run the tailnet listener (the LaunchAgent's command)")
     sh.add_argument("--port", type=int, help=f"(default: hub/http.json's, else {DEFAULT_LISTEN_PORT})")
     sh.add_argument("--bind", default="127.0.0.1", help="loopback address to listen on (default 127.0.0.1)")
+    po = sub.add_parser("publish-ota", parents=[common],
+                        help="put a signed personal-build Afterword-iPhone.app on the tailnet listener for one "
+                             "over-the-air install (scripts/publish-ios-ota.sh builds one first)")
+    po.add_argument("--app", required=True, help="the signed Afterword-iPhone.app")
+    po.add_argument("--ttl-minutes", type=int, default=OTA_DEFAULT_TTL_MINUTES,
+                    help=f"how long the install link lives (default {OTA_DEFAULT_TTL_MINUTES}, at most "
+                         f"{OTA_MAX_TTL_MINUTES})")
+    po.add_argument("--base-url", help="the listener's https:// address (default: hub/http.json's)")
+    po.add_argument("--no-verify", action="store_true", help="don't fetch the page, manifest and .ipa headers after")
     sub.add_parser("self-test", help="run the offline unit tests")
     return ap.parse_args(argv)
 
@@ -4757,6 +5363,9 @@ def run_command(args):
         return authorize_mac(vault, sys.stdin.read(65536), args.authorized_keys, args.dry_run)
     if cmd == "serve-http":
         return serve_http(vault, args.port, args.bind)
+    if cmd == "publish-ota":
+        publish_ota(vault, args.app, args.ttl_minutes, args.base_url, verify=not args.no_verify)
+        return 0
     if cmd == "install-listener":
         install_listener(vault, args.port, args.https_port, args.dry_run)
     elif cmd == "uninstall-listener":
