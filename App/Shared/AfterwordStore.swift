@@ -1650,8 +1650,8 @@ final class AfterwordStore {
                 throw RecordingRepositoryError.recordingNotFound(recordingID)
             }
             let generator = SummaryGenerator(provider: provider, generate: try summaryModel(for: provider, transcript: transcript))
-            let text = try await generator.summarize(transcript, preset: preset) { done, planned in
-                Task { @MainActor [weak self] in
+            let text = try await generator.summarize(transcript, preset: preset) { [weak self] done, planned in
+                Task { @MainActor in
                     if self?.summaryJobs[key]?.isRunning == true {
                         self?.summaryJobs[key]?.progress = Double(done) / Double(max(1, planned))
                     }
