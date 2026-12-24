@@ -15,17 +15,46 @@ public enum KeyboardMicrophoneSetting {
 
     /// The warm app owns its audio session. The extension can only express a preference
     /// on its own inactive session. WebKit decides what it actually opens.
+    /// A2DP keeps the headset's listening link alongside its microphone; once the category is
+    /// set, the headset's own input is preferred (`preferHeadsetInput`).
     public static func configureBluetooth(_ session: AVAudioSession) throws {
-        let options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker, .allowBluetoothHFP]
+        let options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP, .allowBluetoothHFP]
         if #available(iOS 26.0, *) {
             do {
                 try session.setCategory(.playAndRecord, mode: .default, options: options.union(.bluetoothHighQualityRecording))
+                preferHeadsetInput(session)
                 return
             } catch {
                 // Some routes reject full-bandwidth recording. Keep the headset's call mic.
             }
         }
         try session.setCategory(.playAndRecord, mode: .default, options: options)
+        preferHeadsetInput(session)
+    }
+
+    /// The connected headset's microphone among the session's inputs: its exact name, else the
+    /// only Bluetooth input whose name differs from it only by case.
+    public static func headsetInput(_ session: AVAudioSession, headsetName: String? = connectedHeadset) -> AVAudioSessionPortDescription? {
+        guard let name = headsetName else { return nil }
+        let bluetooth = (session.availableInputs ?? []).filter { [.bluetoothHFP, .bluetoothLE].contains($0.portType) }
+        if let exact = bluetooth.first(where: { $0.portName == name }) { return exact }
+        let similar = bluetooth.filter { $0.portName.caseInsensitiveCompare(name) == .orderedSame }
+        return similar.count == 1 ? similar[0] : nil
+    }
+
+    /// Prefer the headset's microphone, never while speaking. Nothing changes when it's already
+    /// the route's input or the preferred one.
+    public static func preferHeadsetInput(_ session: AVAudioSession, headsetName: String? = connectedHeadset) {
+        guard let mic = headsetInput(session, headsetName: headsetName),
+              session.currentRoute.inputs.first?.uid != mic.uid, session.preferredInput?.uid != mic.uid else { return }
+        try? session.setPreferredInput(mic)
+    }
+
+    /// Drop a Bluetooth input preference left from an earlier headset (none connected now, or
+    /// this press goes to the iPhone mic), so it never fights the choice made at touch-down.
+    public static func clearHeadsetPreference(_ session: AVAudioSession) {
+        guard let preferred = session.preferredInput, [.bluetoothHFP, .bluetoothLE].contains(preferred.portType) else { return }
+        try? session.setPreferredInput(nil)
     }
 
     // Ignore the old unbounded headsetDropout flag. It counted Bluetooth startup padding.
