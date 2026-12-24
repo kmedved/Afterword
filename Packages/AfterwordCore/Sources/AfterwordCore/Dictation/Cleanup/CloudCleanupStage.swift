@@ -7,21 +7,26 @@ public struct CloudCleanupStage: DictationCleanupStage {
     private let apiKeyProvider: @Sendable (DictationCloudProvider) -> String?
     private let client: CloudTextClient
     private let warn: (@Sendable (String) -> Void)?
+    private let onOutcome: (@Sendable (DictationCloudProvider, Result<Void, any Error>) -> Void)?
 
     /// `extraDeniedBundleIDs`: refused beside `DictationPrivacyDenyList`'s own, which refuses an app it can't name.
     /// Nil on the iPhone, where iOS doesn't tell a keyboard the app it types into.
+    /// `onOutcome`: how each request to the provider went (whatever Automatic does next), so a rejected key or an
+    /// empty account can be shown (`CloudCleanupFailureStore`) and cleared by the next cleanup that works.
     public init(
         config: DictationCloudCleanupConfig,
         extraDeniedBundleIDs: [String]?,
         apiKeyProvider: @escaping @Sendable (DictationCloudProvider) -> String?,
         client: CloudTextClient = CloudTextClient(),
-        warn: (@Sendable (String) -> Void)? = nil
+        warn: (@Sendable (String) -> Void)? = nil,
+        onOutcome: (@Sendable (DictationCloudProvider, Result<Void, any Error>) -> Void)? = nil
     ) {
         self.config = config
         self.extraDeniedBundleIDs = extraDeniedBundleIDs
         self.apiKeyProvider = apiKeyProvider
         self.client = client
         self.warn = warn
+        self.onOutcome = onOutcome
     }
 
     public func cleanup(_ request: DictationCleanupRequest) async throws -> String {
@@ -34,10 +39,15 @@ public struct CloudCleanupStage: DictationCleanupStage {
         guard let apiKey = apiKeyProvider(provider), !apiKey.isEmpty else { throw CloudTextError.missingAPIKey }
         let prompt = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: config.sendSurroundingContext)
         do {
-            return try await client.cleanup(prompt: prompt, apiKey: apiKey, config: config)
+            let reply = try await client.cleanup(prompt: prompt, apiKey: apiKey, config: config)
+            onOutcome?(provider, .success(()))
+            return reply
         } catch {
             // Automatic cleans up on-device after most of these, so only this line shows a dead key.
-            if !Task.isCancelled { warn?("Cloud cleanup failed (\(provider.shortName) \(CloudTextError.label(for: error)))") }
+            if !Task.isCancelled {
+                warn?("Cloud cleanup failed (\(provider.shortName) \(CloudTextError.label(for: error)))")
+                onOutcome?(provider, .failure(error))
+            }
             throw error
         }
     }

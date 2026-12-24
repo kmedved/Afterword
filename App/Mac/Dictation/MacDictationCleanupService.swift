@@ -191,7 +191,8 @@ enum MacDictationCleanupFactory {
         isSecure: Bool,
         hasSelectionForEdit: Bool,
         hasConfiguredCloudKey: Bool = false,
-        log: AppLog? = nil
+        log: AppLog? = nil,
+        onCloudOutcome: (@Sendable (DictationCloudProvider, Result<Void, any Error>) -> Void)? = nil
     ) -> Resolution {
         guard !isSecure else { return Resolution() }
         var tier = preferences.resolvedCleanupTier(
@@ -240,7 +241,8 @@ enum MacDictationCleanupFactory {
                     defer { MacKeychainKeyCache.shared.refresh(provider) }
                     return MacKeychainKeyCache.shared.key(for: provider)
                 },
-                warn: { log?.warning($0) }
+                warn: { log?.warning($0) },
+                onOutcome: onCloudOutcome
             )
             // Automatic goes on to the on-device model when the provider can't be used.
             let isAutomatic = preferences.requestedCleanupTier(forBundleID: targetBundleID) == .automatic

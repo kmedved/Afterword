@@ -159,6 +159,122 @@ struct Phase4CleanupTests {
         }
     }
 
+    @Test("A 401, 402 or 403 is kept with its provider until a cleanup works, the provider changes or the key does")
+    func cloudCleanupFailureStore() throws {
+        let suite = "afterword.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = CloudCleanupFailureStore(defaults: defaults)
+        let at = Date(timeIntervalSince1970: 1_798_000_000)
+
+        #expect(store.current() == nil)
+        for ignored in [400, 404, 408, 429, 500, 503] {
+            #expect(store.record(provider: .anthropic, statusCode: ignored, now: at) == nil)
+            #expect(store.current() == nil)
+        }
+        for status in [401, 402, 403] {
+            #expect(CloudCleanupFailure.isAuthOrBillingStatus(status))
+            #expect(store.record(provider: .anthropic, statusCode: status, now: at)?.statusCode == status)
+            #expect(store.current() == CloudCleanupFailure(provider: .anthropic, statusCode: status, recordedAt: at))
+        }
+        // Another app (the keyboard, the warm session) sees the same failure through the same defaults.
+        #expect(CloudCleanupFailureStore(defaults: defaults).current(for: .anthropic)?.statusCode == 403)
+        #expect(store.current(for: .google) == nil)
+
+        // Only that provider's success, key change or a provider switch clears it.
+        store.note(provider: .anthropic, outcome: .failure(CloudTextError.httpError(402, "credit balance is too low")), now: at)
+        store.note(provider: .anthropic, outcome: .failure(CloudTextError.httpError(500, "overloaded")), now: at)
+        store.note(provider: .anthropic, outcome: .failure(URLError(.notConnectedToInternet)), now: at)
+        #expect(store.current()?.statusCode == 402)
+        store.note(provider: .google, outcome: .success(()))
+        store.clear(for: .openai)
+        #expect(store.current()?.provider == .anthropic)
+        store.note(provider: .anthropic, outcome: .success(()))
+        #expect(store.current() == nil)
+        store.record(provider: .google, statusCode: 401)
+        store.clear(for: .google)
+        #expect(store.current() == nil)
+        store.record(provider: .openai, statusCode: 403)
+        store.clear()
+        #expect(store.current() == nil)
+        #expect(CloudCleanupFailureStore(defaults: nil).record(provider: .google, statusCode: 401) == nil)
+
+        let billing = CloudCleanupFailure(provider: .anthropic, statusCode: 402, recordedAt: at)
+        #expect(billing.bannerMessage(fallback: "Fast Local") == "Anthropic Claude cleanup failed (HTTP 402 — billing/credits). "
+            + "Falling back to Fast Local until you switch providers or update your API key.")
+        #expect(CloudCleanupFailure(provider: .google, statusCode: 401).bannerMessage().contains("HTTP 401 — invalid API key"))
+        #expect(CloudCleanupFailure(provider: .openai, statusCode: 403).bannerMessage().contains("HTTP 403 — access denied"))
+        #expect(billing.bannerMessage().contains("Falling back to local cleanup"))
+    }
+
+    @Test("CloudCleanupStage reports the provider's answer, so a 402 is kept while Automatic still cleans up locally")
+    func cloudCleanupStageReportsOutcome() async throws {
+        let suite = "afterword.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = CloudCleanupFailureStore(defaults: defaults)
+        let status = Mutex(402)
+        let client = CloudTextClient { request in
+            let code = status.withLock { $0 }
+            let body = code == 200
+                ? #"{"stop_reason":"end_turn","content":[{"type":"text","text":"Ship it tomorrow."}]}"#
+                : #"{"type":"error","error":{"message":"Your credit balance is too low"}}"#
+            return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
+        }
+        let heard = Mutex<[String]>([])
+        let cloud = CloudCleanupStage(
+            config: DictationCloudCleanupConfig(model: .sonnet55), extraDeniedBundleIDs: nil, apiKeyProvider: { _ in "key" },
+            client: client,
+            onOutcome: { provider, outcome in
+                store.note(provider: provider, outcome: outcome)
+                let label = switch outcome {
+                case .success: "ok"
+                case .failure(let error): CloudTextError.httpStatus(of: error).map { "http_\($0)" } ?? "other"
+                }
+                heard.withLock { $0.append("\(provider.rawValue):\(label)") }
+            }
+        )
+        struct Local: DictationCleanupStage {
+            func cleanup(_ request: DictationCleanupRequest) async throws -> String { "local: \(request.text)" }
+        }
+        let automatic = AutomaticCleanupStage(cloud: cloud, local: { Local() })
+        let request = DictationCleanupRequest(text: "ship it tomorrow", style: .clean, appBundleID: nil, vocabulary: DictationVocabulary())
+
+        #expect(try await automatic.cleanup(request) == "local: ship it tomorrow")
+        #expect(store.current()?.provider == .anthropic && store.current()?.statusCode == 402)
+        status.withLock { $0 = 500 }
+        #expect(try await automatic.cleanup(request) == "local: ship it tomorrow")
+        #expect(store.current()?.statusCode == 402)
+        status.withLock { $0 = 200 }
+        #expect(try await automatic.cleanup(request) == "Ship it tomorrow.")
+        #expect(store.current() == nil)
+        #expect(heard.withLock { $0 } == ["anthropic:http_402", "anthropic:http_500", "anthropic:ok"])
+
+        // No key: no request, so nothing to report.
+        let keyless = CloudCleanupStage(
+            config: DictationCloudCleanupConfig(model: .sonnet55), extraDeniedBundleIDs: nil, apiKeyProvider: { _ in nil },
+            client: client, onOutcome: { _, _ in heard.withLock { $0.append("unexpected") } }
+        )
+        await #expect(throws: CloudTextError.missingAPIKey) { try await keyless.cleanup(request) }
+        #expect(heard.withLock { $0.count } == 3)
+    }
+
+    @Test("Training records carry a cloud cleanup's HTTP status and provider; older lines decode without them")
+    func trainingRecordCleanupFailureFields() throws {
+        var record = TrainingDictationRecord(id: "d1", capturedAt: 1_798_000_000, source: .iosKeyboard, rawText: "ship it")
+        record.cleanupEngine = "fast-local"
+        record.cleanupHTTPStatus = 402
+        record.cleanupProvider = DictationCloudProvider.anthropic.rawValue
+        let data = try JSONEncoder().encode(record)
+        let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(json["cleanupHTTPStatus"] as? Int == 402 && json["cleanupProvider"] as? String == "anthropic")
+        #expect(try JSONDecoder().decode(TrainingDictationRecord.self, from: data) == record)
+
+        let older = #"{"schema":"afterword.training.dictation","v":1,"id":"d0","capturedAt":1,"generation":0,"source":"ios-keyboard","rawText":"hi"}"#
+        let decoded = try JSONDecoder().decode(TrainingDictationRecord.self, from: Data(older.utf8))
+        #expect(decoded.cleanupHTTPStatus == nil && decoded.cleanupProvider == nil)
+    }
+
     @Test("Cloud refusal or offline error cleanly falls back to on-device formatted text")
     func offlineAndRefusalFallback() async {
         struct RefusingStage: DictationCleanupStage {

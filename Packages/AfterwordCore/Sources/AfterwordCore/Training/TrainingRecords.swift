@@ -183,6 +183,10 @@ public struct TrainingDictationRecord: Codable, Equatable, Sendable {
     public var cleanupStatus: String?
     public var cleanupMs: Int?
     public var cleanupReason: String?
+    /// The HTTP status a cloud cleanup attempt failed with (401, 402, 429, 5xx…), even when Automatic then cleaned
+    /// up on-device, and the provider asked (`DictationCloudProvider.rawValue`). Optional and additive.
+    public var cleanupHTTPStatus: Int?
+    public var cleanupProvider: String?
     public var delivery: String?
     /// Non-PII field traits (keyboard type, return key, autocorrection, capitals, content type).
     public var fieldTraits: String?
