@@ -46,4 +46,42 @@ public struct KeyboardCleanupBackground: Equatable, Sendable {
             domainPhrases: domainPhrases, activeWorkContext: activeWorkContext
         )
     }
+
+    #if !AFTERWORD_DISTRIBUTION
+    /// How long a dictation waits for a hub that already has its audio.
+    public static func hubDeadline(audioSeconds: Double, preferences: KeyboardPreferences) -> Duration {
+        cleansUpInCloud(preferences) ? HubTranscriptionClient.phonePipelinedDeadline(audioSeconds: audioSeconds)
+            : HubTranscriptionClient.phoneDeadline(audioSeconds: audioSeconds)
+    }
+
+    /// What the hub is asked for: with a cloud model chosen, to clean the text up too, as this iPhone would
+    /// (`request`). It adds its own domain phrases and work context.
+    public func hubMetadata(
+        style: DictationStyle, preferences: KeyboardPreferences, isSearchOrURLField: Bool = false, deadline: Duration
+    ) -> HubFinishMetadata {
+        guard Self.cleansUpInCloud(preferences) else { return HubFinishMetadata() }
+        var request = HubCleanupRequest()
+        request.wantsCleanup = true
+        request.style = style
+        request.options = preferences.formatting
+        request.vocabulary = preferences.vocabulary
+        request.textBefore = textBefore
+        request.textAfter = textAfter
+        request.isSearchOrURLField = isSearchOrURLField
+        request.projectSymbols = projectSymbols
+        request.recentDictations = recentDictations
+        request.cleanupTier = preferences.effectiveHostCleanupTier
+        request.cloudModel = preferences.hostCloudModel
+        request.useCloudInAutomatic = preferences.hostUsesCloudInAutomatic
+        request.sendSurroundingContext = preferences.hostSendsSurroundingContext
+        request.cleanupTimeoutMs = HubTranscriptionClient.pipelinedCleanupTimeoutMs(within: deadline)
+        return HubFinishMetadata(cleanup: request)
+    }
+
+    private static func cleansUpInCloud(_ preferences: KeyboardPreferences) -> Bool {
+        HubCleanupRequest.usesCloud(
+            tier: preferences.effectiveHostCleanupTier, useCloudInAutomatic: preferences.hostUsesCloudInAutomatic
+        )
+    }
+    #endif
 }

@@ -16,11 +16,14 @@ public enum HubTranscriptionMissReason: String, Codable, Equatable, Sendable {
     case tooLong = "too-long"
     /// The keyboard had no room to hold the clip's PCM beside the local recognizer racing it.
     case lowMemory = "low-memory"
+    /// The network fell too far behind the speaker to stream the audio.
+    case slowUpload = "slow-upload"
 }
 
-/// Outcome of one `POST /v1/transcribe` attempt against the owner's M5 Hub over Tailscale.
+/// Outcome of one attempt (`POST /v1/transcribe`, or a stream's `/finish`) against the owner's M5 Hub over Tailscale.
 public enum HubTranscriptionAttempt: Equatable, Sendable {
-    case hit(text: String, engine: String, asrMs: Int, totalMs: Int)
+    /// `text` is what was heard; `cleanup`, what the hub made of it when the device asked for that.
+    case hit(text: String, engine: String, asrMs: Int, totalMs: Int, cleanup: HubPipelinedCleanup? = nil)
     case miss(reason: HubTranscriptionMissReason, totalMs: Int, statusCode: Int? = nil)
 
     public var isHit: Bool {
@@ -30,7 +33,7 @@ public enum HubTranscriptionAttempt: Equatable, Sendable {
 
     public var totalMs: Int {
         switch self {
-        case .hit(_, _, _, let ms), .miss(_, let ms, _):
+        case .hit(_, _, _, let ms, _), .miss(_, let ms, _):
             return ms
         }
     }
@@ -47,7 +50,7 @@ public enum HubTranscriptionAttempt: Equatable, Sendable {
 
 /// Winner of racing the hub's Cohere 2B against the device's local recognizer.
 public enum HubTranscriptionRaceResult<LocalValue: Sendable>: Sendable {
-    case hub(text: String, engine: String, asrMs: Int, totalMs: Int)
+    case hub(text: String, engine: String, asrMs: Int, totalMs: Int, cleanup: HubPipelinedCleanup? = nil)
     case local(value: LocalValue, hub: HubTranscriptionAttempt)
 }
 
@@ -102,9 +105,11 @@ public enum HubTranscriptionRacer {
 
             for await event in stream {
                 switch event {
-                case .hub(.hit(let text, let engine, let asrMs, let totalMs)):
+                case .hub(.hit(let text, let engine, let asrMs, let totalMs, let cleanup)):
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty { return .hub(text: trimmed, engine: engine, asrMs: asrMs, totalMs: totalMs) }
+                    if !trimmed.isEmpty {
+                        return .hub(text: trimmed, engine: engine, asrMs: asrMs, totalMs: totalMs, cleanup: cleanup)
+                    }
                     hubMiss = .miss(reason: .empty, totalMs: totalMs)
                 case .hub(let miss): hubMiss = miss
                 case .localSuccess(let value): localResult = .success(value)
@@ -128,7 +133,7 @@ public enum HubTranscriptionRacer {
 
 }
 
-private extension ContinuousClock.Instant {
+extension ContinuousClock.Instant {
     var elapsedMilliseconds: Int { duration(to: .now).milliseconds }
 }
 
@@ -157,6 +162,8 @@ public final class HubTranscriptionClient: @unchecked Sendable {
     public static let defaultPhoneDeadline: Duration = .milliseconds(1_000)
     public static let maxPhoneDeadline: Duration = .milliseconds(2_000)
     public static let defaultMacDeadline: Duration = .milliseconds(350)
+    /// The Mac's deadline when the hub also cleans up: its answer then replaces a cleanup this device would wait for.
+    public static let macPipelinedDeadline: Duration = .milliseconds(1_200)
     public static let warmThrottleSeconds: TimeInterval = 15
 
     public enum AudioEncodeResult: Sendable {
@@ -207,6 +214,18 @@ public final class HubTranscriptionClient: @unchecked Sendable {
     /// second of audio (about 1.3 s for 20 s, 1.9 s for 60 s), never more than `maxPhoneDeadline`.
     public static func phoneDeadline(audioSeconds: Double) -> Duration {
         .milliseconds(min(2_000, 1_000 + Int((max(0, audioSeconds) * 15).rounded())))
+    }
+
+    /// The phone's deadline when the hub also cleans up. The audio is already there, so a long clip adds little: 1.4 s
+    /// plus 5 ms per second, never more than `maxPhoneDeadline`.
+    public static func phonePipelinedDeadline(audioSeconds: Double) -> Duration {
+        .milliseconds(min(2_000, 1_400 + Int((max(0, audioSeconds) * 5).rounded())))
+    }
+
+    /// What the hub's cleanup may take of `deadline`, so that when it's late the raw text still arrives in time: the
+    /// rest is for the round trip and the recognizer.
+    public static func pipelinedCleanupTimeoutMs(within deadline: Duration) -> Int {
+        max(0, deadline.milliseconds - 300)
     }
 
     /// Bytes of 16 kHz mono Int16 PCM `audioSeconds` of audio encodes to.
@@ -282,10 +301,7 @@ public final class HubTranscriptionClient: @unchecked Sendable {
         guard !Task.isCancelled else {
             return .miss(reason: .cancelled, totalMs: 0)
         }
-        if let expectedAbortGeneration, currentAbortGeneration() != expectedAbortGeneration {
-            return .miss(reason: .cancelled, totalMs: 0)
-        }
-        guard endpoint.isUsable, let base = URL(string: endpoint.url) else {
+        guard endpoint.isUsable else {
             return .miss(reason: .notConfigured, totalMs: 0)
         }
         guard !pcm16kInt16.isEmpty, pcm16kInt16.count % 2 == 0 else {
@@ -295,19 +311,31 @@ public final class HubTranscriptionClient: @unchecked Sendable {
             return .miss(reason: .tooLong, totalMs: 0)
         }
 
-        var request = URLRequest(url: base.appendingPathComponent("v1").appendingPathComponent("transcribe"))
-        request.httpMethod = "POST"
-        request.timeoutInterval = max(0.25, timeout.seconds)
-        request.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        request.setValue(String(Self.sampleRate), forHTTPHeaderField: "X-Afterword-Sample-Rate")
-        if let locale = Self.sanitizedLocale(locale) {
-            request.setValue(locale, forHTTPHeaderField: "X-Afterword-Locale")
-        }
-        request.httpBody = pcm16kInt16
+        var headers = ["X-Afterword-Sample-Rate": String(Self.sampleRate)]
+        headers["X-Afterword-Locale"] = Self.sanitizedLocale(locale)
+        let answer = await post(
+            "transcribe", body: pcm16kInt16, headers: headers, endpoint: endpoint, timeout: timeout,
+            abortGeneration: expectedAbortGeneration
+        )
+        return Self.attempt(answer, started: started)
+    }
 
+    /// What a POST to the hub came back with.
+    enum Answer: Sendable {
+        case reply(statusCode: Int, body: Data)
+        case miss(HubTranscriptionMissReason)
+    }
+
+    /// POSTs `body` to `<hub>/v1/<path>`. `abortActiveRequests()` cancels it, and stops one that would start with an
+    /// `abortGeneration` from before.
+    func post(
+        _ path: String, body: Data, contentType: String = "application/octet-stream", headers: [String: String],
+        endpoint: TrainingHubEndpoint, timeout: Duration, abortGeneration expectedAbortGeneration: UInt64?
+    ) async -> Answer {
+        guard let request = Self.request(path, body: body, contentType: contentType, headers: headers, endpoint: endpoint, timeout: timeout) else {
+            return .miss(.notConfigured)
+        }
         let token = UUID(), session = session
-        let data: Data, response: URLResponse
         do {
             let task: Task<(Data, URLResponse), any Error> = try lock.withLock {
                 guard expectedAbortGeneration == nil || abortGeneration == expectedAbortGeneration else { throw CancellationError() }
@@ -316,45 +344,81 @@ public final class HubTranscriptionClient: @unchecked Sendable {
                 return task
             }
             defer { lock.withLock { _ = activeTasks.removeValue(forKey: token) } }
-            (data, response) = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+            let (data, response) = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+            note(answered: true, by: endpoint)
+            guard let http = response as? HTTPURLResponse else { return .miss(.invalidReply) }
+            return .reply(statusCode: http.statusCode, body: data)
         } catch {
             let code = (error as? URLError)?.code
             let reason: HubTranscriptionMissReason = Task.isCancelled || error is CancellationError || code == .cancelled ? .cancelled
                 : code == .timedOut ? .deadlineExceeded : .offline
             if reason != .cancelled { note(answered: false, by: endpoint) }
-            return .miss(reason: reason, totalMs: started.elapsedMilliseconds)
+            return .miss(reason)
         }
+    }
 
-        note(answered: true, by: endpoint)
+    /// Tells the hub to forget a stream. Nothing waits for it, and `abortActiveRequests()` doesn't stop it.
+    func postAbort(streamID: String, endpoint: TrainingHubEndpoint) {
+        guard let request = Self.request(
+            "transcribe/abort", body: Data(), headers: ["X-Afterword-Stream-ID": streamID], endpoint: endpoint, timeout: .seconds(3)
+        ) else { return }
+        session.dataTask(with: request).resume()
+    }
+
+    private static func request(
+        _ path: String, body: Data, contentType: String = "application/octet-stream", headers: [String: String],
+        endpoint: TrainingHubEndpoint, timeout: Duration
+    ) -> URLRequest? {
+        guard endpoint.isUsable, let base = URL(string: endpoint.url) else { return nil }
+        var request = URLRequest(url: base.appendingPathComponent("v1").appendingPathComponent(path))
+        request.httpMethod = "POST"
+        request.timeoutInterval = max(0.25, timeout.seconds)
+        request.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
+        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        request.httpBody = body
+        return request
+    }
+
+    /// The transcription in `answer`, or why there's none.
+    static func attempt(_ answer: Answer, started: ContinuousClock.Instant) -> HubTranscriptionAttempt {
         let totalMs = started.elapsedMilliseconds
-        guard let http = response as? HTTPURLResponse else {
-            return .miss(reason: .invalidReply, totalMs: totalMs)
+        let statusCode: Int, body: Data
+        switch answer {
+        case .miss(let reason): return .miss(reason: reason, totalMs: totalMs)
+        case .reply(let code, let data): (statusCode, body) = (code, data)
         }
-        let reply = try? JSONDecoder().decode(Reply.self, from: data)
-        switch http.statusCode {
-        case 200:
-            guard reply?.ok == true, let text = reply?.text else {
-                return .miss(reason: .invalidReply, totalMs: totalMs, statusCode: 200)
-            }
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else {
-                return .miss(reason: .empty, totalMs: totalMs, statusCode: 200)
-            }
-            return .hit(
-                text: trimmed,
-                engine: reply?.engine ?? CohereModelCatalog.cohere2BID,
-                asrMs: reply?.asrMs ?? totalMs,
-                totalMs: totalMs
-            )
-        case 401:
-            return .miss(reason: .unauthorized, totalMs: totalMs, statusCode: 401)
-        case 413:
-            return .miss(reason: .tooLong, totalMs: totalMs, statusCode: 413)
-        case 503:
-            let reason: HubTranscriptionMissReason = reply?.code == "busy" ? .busy : .unavailable
-            return .miss(reason: reason, totalMs: totalMs, statusCode: 503)
-        default:
-            return .miss(reason: .httpError, totalMs: totalMs, statusCode: http.statusCode)
+        let reply = try? JSONDecoder().decode(Reply.self, from: body)
+        guard statusCode == 200 else {
+            return .miss(reason: missReason(statusCode: statusCode, code: reply?.code), totalMs: totalMs, statusCode: statusCode)
+        }
+        guard reply?.ok == true, let text = reply?.text else {
+            return .miss(reason: .invalidReply, totalMs: totalMs, statusCode: 200)
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .miss(reason: .empty, totalMs: totalMs, statusCode: 200)
+        }
+        return .hit(
+            text: trimmed,
+            engine: reply?.engine ?? CohereModelCatalog.cohere2BID,
+            asrMs: reply?.asrMs ?? totalMs,
+            totalMs: totalMs,
+            cleanup: try? JSONDecoder().decode(HubPipelinedCleanup.self, from: body)
+        )
+    }
+
+    /// Why the hub refused a request.
+    static func missReason(statusCode: Int, body: Data) -> HubTranscriptionMissReason {
+        missReason(statusCode: statusCode, code: (try? JSONDecoder().decode(Reply.self, from: body))?.code)
+    }
+
+    private static func missReason(statusCode: Int, code: String?) -> HubTranscriptionMissReason {
+        switch statusCode {
+        case 401: .unauthorized
+        case 413: .tooLong
+        case 503: code == "busy" ? .busy : .unavailable
+        default: .httpError
         }
     }
 

@@ -253,6 +253,17 @@ public enum DictationPipeline {
         }
     }
 
+    /// A dictation that was formatted and cleaned up before it got here, with these same preferences and target.
+    public struct Prepared: Sendable {
+        public var formattedText: String
+        public var cleaned: DictationCleanupResult
+
+        public init(formattedText: String, cleaned: DictationCleanupResult) {
+            self.formattedText = formattedText
+            self.cleaned = cleaned
+        }
+    }
+
     public struct Output: Sendable, Equatable {
         public var style: DictationStyle
         /// After the formatter (before cleanup).
@@ -325,17 +336,19 @@ public enum DictationPipeline {
     ///   keeps list markers ("1. a 2. b", "- a - b"), which still read as a list on one line.
     /// - Trailing whitespace and line breaks are dropped before the join, so the inserted text
     ///   never ends with a newline.
+    /// - `prepared` takes the place of the formatter and the cleanup slot; the rest still runs.
     public static func process(
         _ input: Input,
         cleanup: (any DictationCleanupStage)? = nil,
-        cleanupDeadline: Duration = .milliseconds(1_500)
+        cleanupDeadline: Duration = .milliseconds(1_500),
+        prepared: Prepared? = nil
     ) async -> Output {
         let preferences = input.preferences
         let resolved = preferences.resolvedProfile(forBundleID: input.appBundleID)
         let style = resolved.style
 
         let formatStart = ContinuousClock.now
-        let formatted = DictationFormatter.format(
+        let formatted = prepared?.formattedText ?? DictationFormatter.format(
             input.rawText,
             style: style,
             vocabulary: preferences.vocabulary,
@@ -375,7 +388,10 @@ public enum DictationPipeline {
             isCommonWord: input.isWord
         )
         var cleaned = slot.keepingText(.skipped, nil)
-        if let cleanup, !isTooLong {
+        if let prepared {
+            cleaned = prepared.cleaned
+            if cleaned.outcome != .failed { cleaned.reason = nil }
+        } else if let cleanup, !isTooLong {
             cleaned = await slot.run(cleanup, deadline: cleanupDeadline)
             if cleaned.outcome != .failed { cleaned.reason = nil }
             if cleaned.outcome == .timedOut, Task.isCancelled { cleaned.outcome = .failed }

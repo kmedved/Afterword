@@ -24,8 +24,8 @@ clips the hub flags as damaged, which it sends to a Codex audio model ([TRAINING
 
 Machines: the Mac Studio is the daily Mac. The M5 Max MacBook Pro is the always-on hub: it transcribes the
 library in the background and runs the Training Capture agents. In personal builds the iPhone keyboard, and a Mac
-without Cohere 2B, also send each dictation to the hub and use whichever answer comes first
-(`HubTranscriptionRacer`). Agents usually run on the hub, beside the owner's live app.
+without Cohere 2B, also stream each dictation to the hub as it's spoken and use whichever answer comes first
+(`HubStreamingSession`, `HubTranscriptionRacer`). Agents usually run on the hub, beside the owner's live app.
 
 ## Personal builds have no privacy limits (DEC-101, the owner's standing rule, 2026-12-26)
 
