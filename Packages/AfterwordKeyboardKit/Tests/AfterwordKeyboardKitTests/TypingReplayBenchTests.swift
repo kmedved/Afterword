@@ -39,16 +39,27 @@ final class TypingReplayBenchTests: XCTestCase {
         let apply: @MainActor (FullKeyboardEngine) -> Void
     }
 
-    /// The first is the keyboard the recorded taps were typed on: replay fidelity is measured
-    /// against it, and every other configuration is compared with it word by word and tap by tap.
+    /// A configuration that changes the decoder's parameters (`TypingDecoder.Parameters`).
+    static func decoder(_ change: @escaping @MainActor (inout TypingDecoder.Parameters) -> Void) -> @MainActor (FullKeyboardEngine) -> Void {
+        { engine in
+            if var decoder = engine.autocorrect.decoder {
+                change(&decoder.parameters)
+                engine.autocorrect.decoder = decoder
+            }
+        }
+    }
+
+    /// The first is the keyboard as shipped: replay fidelity is measured against it, and every
+    /// other configuration is compared with it word by word and tap by tap. Add a candidate as
+    /// `Config(name:apply:)`, e.g. `decoder { $0.validMargin = 6 }`; tune on the earlier half
+    /// (`training`) and judge on the held-out later half.
     static let configs: [Config] = [
+        Config(name: "main") { _ in },
+        // CBT-57's letter odds as they were, for reference: their gain on the latest taps.
         Config(name: "before CBT-57 (5 pt, 0.8)") { engine in
             engine.letterReach = 5
             engine.letterOddsPerPoint = 0.8
         },
-        Config(name: "shipped (12 pt, 0.5)") { _ in },
-        // Your own centres in the hit test too (Settings › Labs › Shift key targets).
-        Config(name: "shipped + Shift key targets") { $0.adaptiveHitTest = true },
     ]
 
     enum Outcome: String {
@@ -64,6 +75,9 @@ final class TypingReplayBenchTests: XCTestCase {
         /// The keys or autocorrect changed the text before this word (the last word's repair):
         /// the word is still scored, read from the end of the field.
         var changedBefore = false
+        /// The word meant was among the strip's suggestions as the last letter went in.
+        var offered = false
+        var missClass: String?
         var micros: Double = 0
     }
 
@@ -149,6 +163,7 @@ final class TypingReplayBenchTests: XCTestCase {
             engine.adaptiveTouch?.beginSession()
             LearnedWordsStore.beginSession()
             keyboard.syncSpatialAutocorrect()
+            config.apply(engine)
             clock += 60
             for word in stretch.words {
                 if buffer.text != word.before {
@@ -166,6 +181,9 @@ final class TypingReplayBenchTests: XCTestCase {
                     keyboard.plane.began(id: touch, sample: KeyTouchSample(point: point, timestamp: clock))
                     keyboard.plane.ended(id: touch, sample: KeyTouchSample(point: point, timestamp: clock + 0.05))
                 }
+                // The strip's worker answers for the finished word before space is read.
+                RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+                let strip = engine.suggestions.map { Self.normalized($0.replacement) }
                 let typed: String? = buffer.text.hasPrefix(word.before)
                     ? String(buffer.text.dropFirst(word.before.count))
                     : Self.lastWords(buffer.text, count: 1)
@@ -192,6 +210,13 @@ final class TypingReplayBenchTests: XCTestCase {
                     } else {
                         result.outcome = letters == want ? .undone : .wrongFix
                     }
+                    result.offered = strip.contains(want)
+                    if result.outcome == .missed || result.outcome == .wrongFix {
+                        result.missClass = Self.missClass(
+                            typed: letters, label: want, taps: word.taps, layout: engine.layout,
+                            typedKnown: engine.autocorrect.knowsAsTyped(letters), labelKnown: engine.autocorrect.knowsAsTyped(want),
+                            offered: result.offered)
+                    }
                     let typedLetters = Array(typed.lowercased()), wanted = Array(label.lowercased())
                     if typedLetters.count == wanted.count, typedLetters.count == word.taps.count {
                         result.tapWrong = zip(typedLetters, wanted).map { $0 != $1 }
@@ -201,6 +226,29 @@ final class TypingReplayBenchTests: XCTestCase {
             }
         }
         return out
+    }
+
+    static func missClass(typed: String, label: String, taps: [[Double]], layout: KeyboardLayout,
+                          typedKnown: Bool, labelKnown: Bool, offered: Bool) -> String {
+        var parts = [typedKnown ? "realWord" : "unknown", labelKnown ? "labelKnown" : "labelUnknown", offered ? "offered" : "notOffered"]
+        let t = Array(typed), l = Array(label)
+        if label.contains(" ") {
+            parts.append("multiWord")
+        } else if t.count == l.count {
+            let diffs = t.indices.filter { t[$0] != l[$0] }
+            if diffs.count == 1, let i = diffs.first, i < taps.count,
+               let a = layout.key(.character(String(l[i])))?.frame, let b = layout.key(.character(String(t[i])))?.frame {
+                let vx = b.midX - a.midX, vy = b.midY - a.midY, len2 = vx * vx + vy * vy
+                let proj = len2 > 0 ? ((taps[i][0] - a.midX) * vx + (taps[i][1] - a.midY) * vy) / len2 : 1
+                parts.append(proj < 0.65 ? "oneSubBorder" : (len2 < 3600 ? "oneSubDeep" : "oneSubFar"))
+            } else {
+                parts.append("sameLen\(diffs.count)sub")
+            }
+        } else {
+            parts.append("len\(l.count - t.count > 0 ? "+" : "")\(l.count - t.count)")
+        }
+        parts.append(l.count >= 6 ? "long" : "short")
+        return parts.joined(separator: "|")
     }
 
     static func lastWords(_ text: String, count: Int) -> String? {
@@ -264,12 +312,18 @@ final class TypingReplayBenchTests: XCTestCase {
                 }
                 return counts
             }
+            let offeredMissed = holdout.filter { rows[$0].outcome == .missed && rows[$0].offered }.count
             configs.append([
+                "offeredWhenMissedHoldout": offeredMissed,
                 "name": config.name,
+                "training": card(rows, only: Set(scoredIndices).subtracting(holdout)),
                 "holdout": card(rows, only: holdout),
                 "all": card(rows, only: nil),
                 "p95ms": micros.isEmpty ? 0 : micros[min(micros.count - 1, Int(Double(micros.count) * 0.95))] / 1000,
-                "pairedVsBaseline": ["holdout": paired(holdout.sorted()), "all": paired(scoredIndices)],
+                "pairedVsBaseline": [
+                    "training": paired(scoredIndices.filter { !holdout.contains($0) }),
+                    "holdout": paired(holdout.sorted()), "all": paired(scoredIndices),
+                ],
                 "changedPreviousWord": rows.filter(\.changedBefore).count,
             ])
         }
@@ -284,6 +338,14 @@ final class TypingReplayBenchTests: XCTestCase {
                 "layout": Double(layoutChecks.matched) / Double(max(layoutChecks.total, 1)),
             ],
             "configs": configs,
+            // What the first configuration still gets wrong on the earlier half, by kind (counts only).
+            "missClassesTrainingHalf": {
+                var counts: [String: Int] = [:]
+                let training = Set(scoredIndices.prefix(scoredIndices.count / 2))
+                for i in training { if let c = results[0][i].missClass { counts[c, default: 0] += 1 } }
+                return counts
+            }(),
+            "missedHoldout": holdout.filter { results[0][$0].outcome == .missed }.count,
         ]
     }
 }
