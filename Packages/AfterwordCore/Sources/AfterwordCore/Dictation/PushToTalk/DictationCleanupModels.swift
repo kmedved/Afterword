@@ -1058,7 +1058,9 @@ public enum DictationCleanupPromptBuilder {
         let words = Set(topic.joined(separator: " ").lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count > 3 })
         var related: [String] = [], rest: [String] = []
         for symbol in request.projectSymbols {
-            let isRelated = ProjectVocabularyScanner.spokenWords(of: symbol)?.contains { words.contains($0.lowercased()) } == true
+            let selectedIdentifier = request.selectedText != nil && words.contains(symbol.lowercased())
+            let isRelated = selectedIdentifier
+                || ProjectVocabularyScanner.spokenWords(of: symbol)?.contains { words.contains($0.lowercased()) } == true
             if isRelated { related.append(symbol) } else { rest.append(symbol) }
         }
         return Array((related + rest).prefix(maxProjectSymbols))
