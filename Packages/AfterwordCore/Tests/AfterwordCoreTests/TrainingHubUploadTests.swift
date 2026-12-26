@@ -443,7 +443,9 @@ struct TrainingHubUploadTests {
         #expect(trReply.contains(#""text":"socket works""#))
     }
 
-    static func sendUnixRequest(to url: URL, header: String, payload: Data) throws -> String {
+    static func sendUnixRequest(
+        to url: URL, header: String, payload: Data, afterSend: (Int32) -> Void = { _ in }
+    ) throws -> String {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         #expect(fd >= 0)
         defer { Darwin.close(fd) }
@@ -472,6 +474,7 @@ struct TrainingHubUploadTests {
                 off += n
             }
         }
+        afterSend(fd)
         var out = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
         while true {

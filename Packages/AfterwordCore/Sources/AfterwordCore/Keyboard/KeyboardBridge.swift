@@ -88,6 +88,21 @@ public final class KeyboardBridge: @unchecked Sendable {
         }
     }
 
+    /// The keyboard can write its own preferences while the app awaits the sync ledger.
+    public func applySyncedCloudSettings(
+        _ pending: DictationCloudSettings, ifUnchangedFrom local: DictationCloudSettings
+    ) -> Bool {
+        withExclusiveAccess(onLockFailure: { false }) {
+            var value: KeyboardPreferences = unlockedRead(.preferences) ?? .default
+            guard value.cloudSettings == local else { return false }
+            value.cloudSettings = pending
+            unlockedWrite(value, to: .preferences)
+            // A refused App Group write must be tried again next time.
+            let stored: KeyboardPreferences? = unlockedRead(.preferences)
+            return stored?.cloudSettings.hasSameChoices(as: pending) == true
+        }
+    }
+
     // MARK: Commands (keyboard -> app)
 
     /// Appends a command to the queue (the newest `commandQueueLimit` are kept), so a quick

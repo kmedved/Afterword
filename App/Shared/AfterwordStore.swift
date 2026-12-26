@@ -1001,10 +1001,11 @@ final class AfterwordStore {
             startedFrom: dictationAtLaunch
         )
         dictationAtLaunch = nil
-        let settings = await cloudSync.exchangeCloudSettings(dictation.preferences.cloudSettings)
+        let localSettings = dictation.preferences.cloudSettings
+        let settings = await cloudSync.exchangeCloudSettings(localSettings)
         hasLocalChanges = hasLocalChanges || settings.hasLocalChanges
         guard applyingLedger else { return hasLocalChanges }
-        if let pending = settings.pending {
+        if let pending = settings.pending, dictation.preferences.cloudSettings == localSettings {
             dictation.applySyncedCloudSettings(pending)
             await cloudSync.didApplyCloudSettings(pending)
         }
@@ -1017,17 +1018,14 @@ final class AfterwordStore {
             appProfiles: nil,
             atLaunch: atLaunch
         )
-        let settings = await cloudSync.exchangeCloudSettings(bridge.preferences.cloudSettings)
+        let localSettings = bridge.preferences.cloudSettings
+        let settings = await cloudSync.exchangeCloudSettings(localSettings)
         hasLocalChanges = hasLocalChanges || settings.hasLocalChanges
         guard applyingLedger else { return hasLocalChanges }
-        if let pending = settings.pending {
-            _ = bridge.updatePreferences { $0.cloudSettings = pending }
-            // Read back: a write the App Group refused (e.g., lock failure) must be tried again next time.
-            if bridge.preferences.cloudSettings.hasSameChoices(as: pending) {
-                KeyboardBridgeSignal.preferences.post()
-                await cloudSync.didApplyCloudSettings(pending)
-                log.info("Applied CloudKit cleanup settings (\(pending.cleanupTier.rawValue), \(pending.cloudModel.rawValue))")
-            }
+        if let pending = settings.pending, bridge.applySyncedCloudSettings(pending, ifUnchangedFrom: localSettings) {
+            KeyboardBridgeSignal.preferences.post()
+            await cloudSync.didApplyCloudSettings(pending)
+            log.info("Applied CloudKit cleanup settings (\(pending.cleanupTier.rawValue), \(pending.cloudModel.rawValue))")
         }
         let before = bridge.preferences
         var projected = before

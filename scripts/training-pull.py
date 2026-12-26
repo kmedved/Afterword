@@ -2824,7 +2824,7 @@ def provision_mac_endpoint(vault, dev_id, now=None):
         return 0, {"ok": True, "endpoint": endpoint_body(conf["url"], mint_token(vault, dev_id, now), dev_id, now)}
 
 
-def hub_socket_request(sock_path, header, payload=b"", timeout=TRANSCRIBE_TIMEOUT):
+def hub_socket_request(sock_path, header, payload=b"", timeout=TRANSCRIBE_TIMEOUT, downstream=None):
     """Sends one JSON header line + optional binary PCM payload to Afterword-Mac's local `hub-transcribe.sock` and
     reads back one JSON reply line."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -2834,7 +2834,15 @@ def hub_socket_request(sock_path, header, payload=b"", timeout=TRANSCRIBE_TIMEOU
         if payload:
             s.sendall(payload)
         buf = bytearray()
+        deadline = time.monotonic() + timeout
         while len(buf) < (1 << 20):
+            if downstream is not None:
+                # This is one HTTP request per connection and the body has already been read.
+                ready, _, _ = select.select([s, downstream], [], [], max(0, deadline - time.monotonic()))
+                if downstream in ready:
+                    raise ConnectionAbortedError("dictation client disconnected")
+                if not ready:
+                    raise socket.timeout
             chunk = s.recv(65536)
             if not chunk:
                 break
@@ -3484,7 +3492,8 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         try:
             if not self.server.hub_socket:
                 raise ConnectionRefusedError
-            reply = hub_socket_request(self.server.hub_socket, header, pcm, timeout=timeout)
+            downstream = self.connection if header.get("cleanup") else None
+            reply = hub_socket_request(self.server.hub_socket, header, pcm, timeout=timeout, downstream=downstream)
         except socket.timeout:
             return 504, {"ok": False, "code": "timeout", "error": "hub engine timed out"}
         except OSError:
@@ -5361,6 +5370,13 @@ class TrainingPullTests(unittest.TestCase):
                     seen.append((hdr, bytes(rest)))
                     if hdr.get("op") == "warm":
                         c.sendall(b'{"ok":true}\n')
+                    elif "wait_for_disconnect" in mode:
+                        started, disconnected = mode["wait_for_disconnect"]
+                        started.set()
+                        c.settimeout(2)
+                        with contextlib.suppress(socket.timeout):
+                            if c.recv(1) == b"":
+                                disconnected.set()
                     else:
                         c.sendall(dump_line(mode["reply"]))
 
@@ -5536,6 +5552,18 @@ class TrainingPullTests(unittest.TestCase):
         log = self.http_log.getvalue()
         for text in ("shot clock", "shock walk", "stream-0001", phone):
             self.assertNotIn(text, log)
+
+        # A local winner closes the pending HTTP finish. The Mac socket must close before its reply.
+        started, disconnected = threading.Event(), threading.Event()
+        mode["wait_for_disconnect"] = started, disconnected
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+        headers = self.stream_headers("short-0004", 0, Authorization=f"Bearer {phone}")
+        try:
+            conn.request("POST", "/v1/transcribe/finish", body=self.finish_body({"cleanup": cleanup}, tail), headers=headers)
+            self.assertTrue(started.wait(2))
+        finally:
+            conn.close()
+        self.assertTrue(disconnected.wait(1))
 
     def test_stream_header_fits_the_app(self):
         header, context = {"v": 1, "bytes": 2}, {"domainPhrases": ["shot clock"]}

@@ -28,6 +28,15 @@ struct CleanupContextTests {
         #expect(SoundAlikeSpelling.apply(["Bern"], to: "We asked Vern about it.") == "We asked Vern about it.")
     }
 
+    @Test("Cleanup preserves complete, case-sensitive command flags and paths")
+    func preservesLiteralCommandTokens() {
+        #expect(verdict("git branch -d topic", "git branch -D topic").reason == "flag_dropped")
+        #expect(verdict("Check ./config", "Check ./config.bak").reason == "path_changed")
+        #expect(verdict("Check ./Config", "Check ./config").reason == "path_changed")
+        #expect(verdict("Check ./config", "Check `./config`.") == .ok)
+        #expect(verdict("Check ./config", "Check “./config”.") == .ok)
+    }
+
     @Test("The guard takes sound-alike repairs of short dictations", arguments: [
         ("Shut clockwork.", "Shot clock work."),
         ("Shock walk.", "Shot clock."),
@@ -309,6 +318,19 @@ struct CleanupContextTests {
     }
 
     // MARK: Shared settings
+
+    @Test("A settings edit made while CloudKit is suspended survives the pending update")
+    func pendingSettingsPreserveLocalEdit() {
+        let bridge = KeyboardBridge(directory: folder.url)
+        let snapshot = bridge.preferences.cloudSettings
+        let pending = DictationCloudSettings(cleanupTier: .anthropicCloud, modifiedAt: .now)
+        let edited = bridge.updatePreferences { $0.hostCleanupTier = .rulesOnly }.cloudSettings
+
+        #expect(!bridge.applySyncedCloudSettings(pending, ifUnchangedFrom: snapshot))
+        #expect(bridge.preferences.cloudSettings == edited)
+        #expect(bridge.applySyncedCloudSettings(pending, ifUnchangedFrom: edited))
+        #expect(bridge.preferences.cloudSettings.hasSameChoices(as: pending))
+    }
 
     @Test("The latest edit of the cleanup settings wins on every device, and a device nobody touched has no say")
     func cloudSettingsLedger() throws {
