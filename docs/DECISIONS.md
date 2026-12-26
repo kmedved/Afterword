@@ -690,6 +690,43 @@ An audit of 241 real dictations found the iPhone still on "Claude by name" from 
 
 ---
 
+## 38. Keyboard: Undone Was Mostly the Bench; Three Precision Fixes Tried and Dropped (CBT-121 / DEC-99, 2026-12-26)
+
+The owner approved a pass to cut Undone (1.6 per 100 words held out in §32) and Wrong fix (2.2). Every autocorrection on the earlier half was clustered first, with nothing from the held-out half looked at.
+
+**Most of the 1.6 was the replay, not the keyboard.** Three gaps in what the bench replayed caused it:
+- **Space slides:** a thumb that lands low on the bottom row and slides onto the bar is read as space when it lifts (`rowTwoSlideToSpace`). The bench replayed only where the space touch lifted, as a tap, so it typed the letter: "all" became "alln". That accounted for 9 of 17 Undone and 3 of 22 Wrong fixes on the earlier half.
+- **Shift:** capitals typed with Shift ("AAG", "NBA", "IP") went in lowercase, so autocorrect changed acronyms the phone's all-caps rule leaves alone.
+- **Reverts:** when the owner took back a correction, the phone learned to keep that word. The bench never replayed that.
+
+The bench now replays all three: the space touch from where it went down, Shift as typed, and a revert (the pull-down undo path) right after a correction of a word typed right. The revert only teaches the keyboard for later words, so nothing leaks backward. Fidelity against the phone rose from 97.4% to 98.7% of committed words.
+
+**The faithful baseline** (`dd46d9c`'s keyboard; 3,091 scored words through Dec 26, 38M model loaded; per 100 words):
+
+| | Tap error | Missed | Wrong fix | Undone |
+|---|---|---|---|---|
+| Earlier half (1,545 words) | 6.2% | 3.7 | 1.2 | 0.3 |
+| Held out (1,546 words, 5,530 taps) | 7.2% | 4.5 | 1.9 | 0.3 |
+
+Undone is already under 0.5. What's left on the earlier half:
+- **Undone (3 real):**
+  - a six-letter name split into three two-letter words;
+  - "xhigh" with its first letter dropped;
+  - "agy" made into another word.
+- **Wrong fix (19):** roughly half are rewrites or labels that don't line up. The real ones:
+  - domain tokens turned into common words: "frc", "gpt";
+  - near-ties where the second reading was meant: it/to, watched/watcher, apply/Apple, she's/sues;
+  - a few others, each different.
+
+**Tried and dropped** (none changed the held-out half for the better):
+- **A realistic precision test for the two deliberate-word guards.** These are the "unknown capitalised word is a name" rule and the "dropping a precise first letter" rule. Their `TypingDecoder.areCentered` test needs a tap within 0.01 pt of a key's centre, which only test taps ever meet. Using `arePrecise` instead: at 0.25 of a pitch nothing changed; at 0.35, 1 word was worse on each half.
+- **No three-to-six-word splits under 8 letters:** 1 earlier-half word better (the name), none held out.
+- **Breaking near-ties with the 38M model** (second reading within 1–2 nats, the model preferring it by 1–2 nats): 1 earlier-half word worse at the looser setting, nothing otherwise.
+
+**Kept:** the three replay fixes, and a count of how many reverts the bench replayed. The `areCentered` guards stay as Hex has them: the realistic version doesn't help on the owner's taps.
+
+---
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |

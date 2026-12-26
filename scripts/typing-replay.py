@@ -192,6 +192,7 @@ def label(stretches):
         width = None
         height = None
         last_touch = None
+        downs = {}
         words = []
         for ei, event in enumerate(record["events"]):
             kind = event["kind"]
@@ -199,6 +200,8 @@ def label(stretches):
                 layout = event
             elif kind == "geometry":
                 width, height = event.get("w"), event.get("h")
+            elif kind == "touch" and event.get("phase") == "began":
+                downs[event.get("id")] = event
             elif kind == "touch" and event.get("phase") == "ended":
                 last_touch = event
             elif kind == "word_decision":
@@ -236,6 +239,10 @@ def label(stretches):
                     "typed": typed,
                     "taps": taps,
                     "space": [last_touch["x"], last_touch["y"]],
+                    # Where that touch went down: a thumb that lands low on the bottom row and slides
+                    # onto the bar is read as space when it lifts (`rowTwoSlideToSpace`).
+                    "spaceDown": [downs[last_touch.get("id")]["x"], downs[last_touch.get("id")]["y"]]
+                    if last_touch.get("id") in downs else None,
                     "live": live,
                     "label": final,
                     "labelKind": kind_,
