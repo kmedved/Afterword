@@ -792,6 +792,9 @@ struct iPhoneKeyboardSettingsView: View {
         let isOn = diagnostics?.isEnabled == true
         let hasData = (diagnostics?.totalBytes ?? 0) > 0
         return Section {
+            #if AFTERWORD_OWNER_BUILD
+            RecentDictationsView(defaults: KeyboardKitStorage.defaults)
+            #endif
             Toggle(
                 "Record Local Diagnostics (7 Days)",
                 isOn: Binding(

@@ -18,6 +18,9 @@ public final class KeyboardDictationDelivery {
         /// A held in-keyboard dictation (else a warm-session result).
         public let held: Bool
         public let style: DictationStyle?
+        #if !AFTERWORD_DISTRIBUTION
+        public private(set) var pipelineDiagnostic: RecentDictationDiagnostic?
+        #endif
 
         public init(id: String, text: String, held: Bool, style: DictationStyle?) {
             self.id = id
@@ -28,10 +31,16 @@ public final class KeyboardDictationDelivery {
 
         init(_ result: KeyboardResult) {
             self.init(id: result.id, text: result.text, held: false, style: result.style)
+            #if !AFTERWORD_DISTRIBUTION
+            self.pipelineDiagnostic = result.recentDictationDiagnostic
+            #endif
         }
 
         init(_ held: KeyboardHeldDictation) {
             self.init(id: held.id, text: held.text, held: true, style: held.style)
+            #if !AFTERWORD_DISTRIBUTION
+            self.pipelineDiagnostic = held.recentDictationDiagnostic
+            #endif
         }
     }
 
@@ -73,6 +82,15 @@ public final class KeyboardDictationDelivery {
         public var finishedJobInserted = false
         /// Results and held dictations that went in by themselves.
         public var insertedIDs: [String] = []
+        #if !AFTERWORD_DISTRIBUTION
+        public fileprivate(set) var insertedDiagnostics: [String: RecentDictationDiagnostic] = [:]
+
+        fileprivate mutating func noteInsertion(_ id: String, diagnostic: RecentDictationDiagnostic?) {
+            guard var diagnostic else { return }
+            diagnostic.didInsert()
+            insertedDiagnostics[id] = diagnostic
+        }
+        #endif
         /// Optional strip notice from the warm session when cloud cleanup failed or is paused.
         public var finishedJobCleanupNotice: KeyboardFallbackNotice?
 
@@ -129,6 +147,9 @@ public final class KeyboardDictationDelivery {
                         if bridge.claimResult(result.id) {
                             insert(result.text, result.style)
                             report.insertedIDs.append(result.id)
+                            #if !AFTERWORD_DISTRIBUTION
+                            report.noteInsertion(result.id, diagnostic: result.recentDictationDiagnostic)
+                            #endif
                             report.finishedJobInserted = true
                         }
                     } else {
@@ -150,6 +171,9 @@ public final class KeyboardDictationDelivery {
                 if bridge.clearHeldDictation(id: held.id) {
                     insert(held.text, held.style)
                     report.insertedIDs.append(held.id)
+                    #if !AFTERWORD_DISTRIBUTION
+                    report.noteInsertion(held.id, diagnostic: held.recentDictationDiagnostic)
+                    #endif
                 }
             case .insert, .offer:
                 if next == nil { next = Offer(held) }

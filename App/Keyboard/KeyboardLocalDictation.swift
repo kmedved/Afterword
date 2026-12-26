@@ -818,6 +818,9 @@ final class KeyboardLocalDictation {
         }
         // Stop to the page's last buffer (the fallback when the page never answers).
         let flush = stoppedAt.duration(to: .now).seconds
+        #if AFTERWORD_OWNER_BUILD
+        let stopDate = Date().addingTimeInterval(-flush)
+        #endif
         // Audio an interruption took (`KeyboardCaptureLossMeter`), a write that failed, or a
         // capture that ended the dictation itself: the capture is incomplete, and the strip says so.
         let capture = KeyboardTranscriptionContext.Capture(
@@ -908,6 +911,10 @@ final class KeyboardLocalDictation {
                 return
             }
             let outcome = finished.outcome
+            #if AFTERWORD_OWNER_BUILD
+            var pipelineDiagnostic = finished.pipelineDiagnostic
+            pipelineDiagnostic?.timestamp = stopDate
+            #endif
             let observed: String?
             if !disrupted, sound?.isCallLink == true {
                 observed = "airpods"
@@ -952,6 +959,12 @@ final class KeyboardLocalDictation {
                 self.finishIdle()
                 self.finishedFieldAllowsCapture = false
                 typed = self.onOutcome?(outcome) ?? false
+                #if AFTERWORD_OWNER_BUILD
+                if typed, var diagnostic = pipelineDiagnostic {
+                    diagnostic.stopToInsertMs = stoppedAt.duration(to: .now).milliseconds
+                    RecentDictationDiagnostics.record(diagnostic, in: KeyboardKitStorage.defaults)
+                }
+                #endif
                 finishedAllowsCapture = self.finishedFieldAllowsCapture
                 self.finishedFieldAllowsCapture = false
                 if case .text = outcome {
@@ -979,7 +992,14 @@ final class KeyboardLocalDictation {
             // bridge is this task's own, so a controller gone meanwhile loses nothing.
             let delivery: KeyboardPendingRecordingStore.Delivery
             if case .text(let text, let style) = outcome {
-                delivery = typed ? .typed : .hold(KeyboardHeldDictation(text: text, document: document, style: style))
+                let held = KeyboardHeldDictation(text: text, document: document, style: style)
+                #if AFTERWORD_OWNER_BUILD
+                var measured = held
+                measured.recentDictationDiagnostic = pipelineDiagnostic
+                delivery = typed ? .typed : .hold(measured)
+                #else
+                delivery = typed ? .typed : .hold(held)
+                #endif
             } else {
                 delivery = .none(keep: finished.keep)
             }
@@ -1201,6 +1221,7 @@ final class KeyboardLocalDictation {
         var localReadyMs: Int?
         #if AFTERWORD_OWNER_BUILD
         var hubReadyMs: Int?
+        var pipelineDiagnostic: RecentDictationDiagnostic?
         #endif
 
         /// The strip's notice when the cloud cleanup chosen didn't happen and won't by itself.
@@ -1310,6 +1331,9 @@ final class KeyboardLocalDictation {
         var localConfidence: CohereNanoConfidence?
         var localReadyMs: Int?
         #if AFTERWORD_OWNER_BUILD
+        var diagnosticContext = RecentDictationDiagnostic.Context()
+        var didFallBackToLocal = false
+        var cloudFallbackMs = 0
         var hubStatus: String?
         var hubMs: Int?
         var hubAsrMs: Int?
@@ -1428,6 +1452,9 @@ final class KeyboardLocalDictation {
                         trace.cleanupProvider = cloudAttempt?.provider?.rawValue
                         trace.cleanupHTTPStatus = cloudAttempt?.httpStatus
                         trace.isCloudCleanupPaused = cloudAttempt?.isPaused == true
+                        #if AFTERWORD_OWNER_BUILD
+                        trace.cloudFallbackMs = cloudAttempt?.priorCleanupMs ?? 0
+                        #endif
                     }
                     let cleaned: DictationCleanupResult
                     if cleanupTier == .foundationModels {
@@ -1441,7 +1468,20 @@ final class KeyboardLocalDictation {
                     } else {
                         cleaned = await KeyboardTaggerCleanup.run(cleanup, typingState: context.typingState)
                         trace.cleanupEngine = "fast-local"
+                        #if AFTERWORD_OWNER_BUILD
+                        trace.didFallBackToLocal = hubTriedCloud || cloudAttempt != nil
+                        #endif
                     }
+                    #if AFTERWORD_OWNER_BUILD
+                    if cleaned.outcome != .skipped, trace.cleanupEngine != "fast-local" || trace.didFallBackToLocal {
+                        trace.diagnosticContext = .init(
+                            cleanup.request, includesSurroundingContext: preferences.hostSendsSurroundingContext
+                        )
+                        if trace.cleanupEngine == "apple-fm" {
+                            trace.diagnosticContext = .init(surrounding: trace.diagnosticContext.surrounding)
+                        }
+                    }
+                    #endif
                     finalText = cleaned.text
                     trace.cleanup = cleaned.outcome.rawValue
                     trace.cleanupMs = cleaned.milliseconds
@@ -1488,6 +1528,32 @@ final class KeyboardLocalDictation {
         finished.localReadyMs = trace.localReadyMs
         #if AFTERWORD_OWNER_BUILD
         finished.hubReadyMs = trace.hubMs
+        if case .text = finished.outcome, let winner = RecentDictationDiagnostic.Winner(
+            engine: finished.engineID, streamed: trace.hubAsrMs != nil
+        ) {
+            let provider = trace.cleanupEngine == "fast-local" ? "local"
+                : trace.cleanupEngine == "apple-fm" ? "apple"
+                : trace.cleanupEngine.flatMap(CloudTextModel.init(rawValue:))?.provider.rawValue ?? trace.cleanupProvider
+            let hubContext = trace.hubCleanup?.reason == CloudTextError.label(for: CloudTextError.missingAPIKey)
+                ? nil : trace.hubCleanup?.context
+            finished.pipelineDiagnostic = .init(
+                winner: winner,
+                audioSeconds: record.seconds,
+                stopTailBytes: context.hubStream?.stopTailBytes,
+                asrMs: trace.hubAsrMs ?? trace.localReadyMs ?? 0,
+                cleanup: .init(
+                    provider: provider,
+                    model: trace.cleanupEngine,
+                    outcome: trace.cleanup.flatMap(DictationCleanupOutcome.init(rawValue:)),
+                    reason: trace.cleanupReason,
+                    httpStatus: trace.cleanupHTTPStatus,
+                    milliseconds: (trace.cleanupMs ?? 0) + trace.cloudFallbackMs
+                        + (trace.didFallBackToLocal ? trace.hubCleanup?.ms ?? 0 : 0),
+                    localFallback: trace.didFallBackToLocal
+                ),
+                context: hubContext ?? trace.diagnosticContext
+            )
+        }
         #endif
         finished.totalMs = started.duration(to: .now).milliseconds
         var fields: [(String, String?)] = [
@@ -1997,6 +2063,9 @@ enum KeyboardCloudCleanup {
         var provider: DictationCloudProvider?
         var httpStatus: Int?
         var isPaused = false
+        #if AFTERWORD_OWNER_BUILD
+        var priorCleanupMs = 0
+        #endif
     }
 
     static func run(_ cleanup: DictationCleanup, model: CloudTextModel, isAutomatic: Bool, sendsContext: Bool) async -> Attempt {
@@ -2062,6 +2131,9 @@ enum KeyboardCloudCleanup {
             ("ms", String(result.milliseconds)),
         ]))
         attempt.result = nil
+        #if AFTERWORD_OWNER_BUILD
+        attempt.priorCleanupMs = result.milliseconds
+        #endif
         return attempt
     }
 }

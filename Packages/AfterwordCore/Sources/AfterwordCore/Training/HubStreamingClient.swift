@@ -115,6 +115,13 @@ public final class HubStreamingSession: @unchecked Sendable {
     private let accepting = Atomic<Bool>(true)
 
     public var isAcceptingAudio: Bool { accepting.load(ordering: .relaxed) }
+    private let finishAudioBytes = Atomic<Int>(-1)
+
+    /// PCM bytes carried in the finish request, excluding the metadata envelope.
+    public var stopTailBytes: Int? {
+        let bytes = finishAudioBytes.load(ordering: .relaxed)
+        return bytes < 0 ? nil : bytes
+    }
 
     public init(endpoint: TrainingHubEndpoint, client: HubTranscriptionClient = .shared) {
         self.endpoint = endpoint
@@ -252,6 +259,7 @@ public final class HubStreamingSession: @unchecked Sendable {
         case .miss(let reason, let statusCode):
             return .miss(reason: reason, totalMs: started.elapsedMilliseconds, statusCode: statusCode)
         case .ready(let seq, let tail):
+            finishAudioBytes.store(tail.count, ordering: .relaxed)
             let answer = await client.post(
                 "transcribe/finish", body: metadata.envelope(tail: tail), contentType: "application/vnd.afterword.finish",
                 headers: headers(seq: seq), endpoint: endpoint, timeout: timeout - started.duration(to: .now),

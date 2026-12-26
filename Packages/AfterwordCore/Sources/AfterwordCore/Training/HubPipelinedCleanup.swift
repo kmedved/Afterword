@@ -20,6 +20,7 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
     /// The hub's cloud provider was unavailable (timeout, network error, 401/402/403/429/5xx, backoff),
     /// so Automatic may fall back to on-device cleanup; a guard rejection or refusal keeps the formatter's text.
     public var fallbackToLocal: Bool
+    public var context: RecentDictationDiagnostic.Context?
 
     public init(
         formattedText: String? = nil,
@@ -31,7 +32,8 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
         provider: DictationCloudProvider? = nil,
         httpStatus: Int? = nil,
         isPaused: Bool = false,
-        fallbackToLocal: Bool? = nil
+        fallbackToLocal: Bool? = nil,
+        context: RecentDictationDiagnostic.Context? = nil
     ) {
         self.formattedText = formattedText
         self.cleanedText = cleanedText
@@ -43,6 +45,7 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
         self.httpStatus = httpStatus
         self.isPaused = isPaused
         self.fallbackToLocal = fallbackToLocal ?? (status == .timedOut || isPaused)
+        self.context = context
     }
 
     /// The text to use as it is: a model cleaned it up, or it needed none ("Sounds good."). Nil otherwise.
@@ -85,6 +88,7 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
         case httpStatus = "cleanupHTTPStatus"
         case isPaused = "cleanupPaused"
         case fallbackToLocal = "cleanupFallbackToLocal"
+        case context = "cleanupContext"
     }
 
     /// Throws without a `cleanupStatus` (a reply with only the raw text).
@@ -100,6 +104,7 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
         reply.read(.provider, into: &provider)
         reply.read(.httpStatus, into: &httpStatus)
         reply.read(.isPaused, into: &isPaused)
+        reply.read(.context, into: &context)
         if reply.contains(.fallbackToLocal) {
             reply.read(.fallbackToLocal, into: &fallbackToLocal)
         } else {
@@ -377,7 +382,10 @@ public struct HubCleanupPipeline: Sendable {
             provider: heard.provider,
             httpStatus: heard.httpStatus,
             isPaused: isPaused,
-            fallbackToLocal: fallbackToLocal
+            fallbackToLocal: fallbackToLocal,
+            context: result.outcome == .skipped ? .init() : .init(
+                cleanup.request, includesSurroundingContext: request.sendSurroundingContext
+            )
         )
     }
 }

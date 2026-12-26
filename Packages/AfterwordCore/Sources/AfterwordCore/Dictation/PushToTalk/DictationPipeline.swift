@@ -275,6 +275,9 @@ public enum DictationPipeline {
         public var cleanup: DictationCleanupOutcome
         /// Why cleanup `failed` ("http_401", "over_trimmed", "timeout"); never any dictated text.
         public var cleanupReason: String?
+        #if !AFTERWORD_DISTRIBUTION
+        public var skippedShortClean = false
+        #endif
         public var formatMs: Int
         public var cleanupMs: Int
         /// A Select-to-Rewrite that gave no text: nothing goes in, so the spoken instruction never
@@ -390,12 +393,11 @@ public enum DictationPipeline {
         var cleaned = slot.keepingText(.skipped, nil)
         if let prepared {
             cleaned = prepared.cleaned
-            if cleaned.outcome != .failed { cleaned.reason = nil }
         } else if let cleanup, !isTooLong {
             cleaned = await slot.run(cleanup, deadline: cleanupDeadline)
-            if cleaned.outcome != .failed { cleaned.reason = nil }
-            if cleaned.outcome == .timedOut, Task.isCancelled { cleaned.outcome = .failed }
         }
+        let cleanupFailureReason = cleaned.outcome == .failed ? cleaned.reason : nil
+        if prepared == nil, cleaned.outcome == .timedOut, Task.isCancelled { cleaned.outcome = .failed }
 
         let flattens = resolved.flattensNewlines || (cleaned.outcome == .applied
             && preferences.flattensCleanupReply(forBundleID: input.appBundleID, windowTitle: input.windowTitle))
@@ -426,17 +428,24 @@ public enum DictationPipeline {
             )
         }
 
-        return Output(
+        let output = Output(
             style: style,
             formattedText: formatted,
             cleanedText: cleaned.text,
             insertionText: insertion,
             cleanup: cleaned.outcome,
-            cleanupReason: cleaned.reason,
+            cleanupReason: cleanupFailureReason,
             formatMs: formatMs,
             cleanupMs: cleaned.milliseconds,
             selectionRewriteFailed: selectionRewriteFailed
         )
+        #if !AFTERWORD_DISTRIBUTION
+        var diagnosed = output
+        diagnosed.skippedShortClean = cleaned.reason == "short_clean"
+        return diagnosed
+        #else
+        return output
+        #endif
     }
 
     /// `text` on one line (terminals): what the pipeline does for a flattening profile, also used

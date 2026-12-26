@@ -651,7 +651,7 @@ final class PhoneDictationSessionService {
             )
         case .stop:
             guard activeJob?.id == command.jobID else { return }
-            finish()
+            finish(stopSentAt: command.sentAt)
         case .cancel:
             guard activeJob?.id == command.jobID, state == .recording || state == .transcribing else { return }
             cancelActiveJob()
@@ -746,11 +746,12 @@ final class PhoneDictationSessionService {
         }
     }
 
-    private func finish() {
+    private func finish(stopSentAt: TimeInterval? = nil) {
         guard let job = activeJob, state == .recording else { return }
         let stoppedAt = ContinuousClock.now
         #if AFTERWORD_OWNER_BUILD
         let startedAt = recordingStartedAt ?? Date()
+        let stopDate = stopSentAt.map(Date.init(timeIntervalSince1970:)) ?? Date()
         let hubStream = hubStream
         self.hubStream = nil
         #endif
@@ -815,11 +816,19 @@ final class PhoneDictationSessionService {
             let background = Task.detached(priority: .userInitiated) {
                 KeyboardCleanupBackground.load(textBefore: job.textBefore, textAfter: job.textAfter, bridge: bridge)
             }
+            #if AFTERWORD_OWNER_BUILD
+            let recognitionStarted = ContinuousClock.now
+            let localASRMs = OSAllocatedUnfairLock(initialState: 0)
+            #endif
             let transcribeHere = { @MainActor @Sendable in
-                await self.transcribe(
+                let result = await self.transcribe(
                     captured.url, engine: job.engine, parakeetVariant: job.parakeetVariant,
                     verbatim: job.style == .verbatim, hints: preferences.vocabulary.recognitionHints
                 )
+                #if AFTERWORD_OWNER_BUILD
+                localASRMs.withLock { $0 = recognitionStarted.duration(to: .now).milliseconds }
+                #endif
+                return result
             }
             #if AFTERWORD_OWNER_BUILD
             let (outcome, hub) = await self.race(
@@ -836,6 +845,7 @@ final class PhoneDictationSessionService {
             var cleanedUp: PhoneDictationCleanup.Cleaned?
             #if AFTERWORD_OWNER_BUILD
             var training: TrainingDictationRecord?
+            var diagnosticContext = RecentDictationDiagnostic.Context()
             #endif
             if case .success(let raw) = outcome {
                 #if AFTERWORD_OWNER_BUILD
@@ -873,10 +883,22 @@ final class PhoneDictationSessionService {
                     if let prepared {
                         ran = PhoneDictationCleanup.Cleaned(result: prepared.cleaned)
                     } else {
+                        let inputs = await background.value
                         ran = await PhoneDictationCleanup.clean(
-                            text, style: job.style, background: await background.value, preferences: preferences,
+                            text, style: job.style, background: inputs, preferences: preferences,
                             skipsCloud: hubTriedCloud, log: self.log
                         )
+                        #if AFTERWORD_OWNER_BUILD
+                        if ran.result.outcome != .skipped, ran.engine != "fast-local" || ran.usedLocalFallback {
+                            diagnosticContext = .init(
+                                inputs.request(text: "", style: job.style, vocabulary: preferences.vocabulary),
+                                includesSurroundingContext: preferences.hostSendsSurroundingContext
+                            )
+                            if ran.engine == "apple-fm" {
+                                diagnosticContext = .init(surrounding: diagnosticContext.surrounding)
+                            }
+                        }
+                        #endif
                     }
                     #if AFTERWORD_OWNER_BUILD
                     // The provider that refused the hub, even when Fast Local then cleaned up here: the strip says so.
@@ -935,7 +957,7 @@ final class PhoneDictationSessionService {
                         defaults: KeyboardKitStorage.defaults
                     )
                 }
-                let result = KeyboardResult(
+                let baseResult = KeyboardResult(
                     jobID: job.id,
                     text: text,
                     style: job.style,
@@ -943,8 +965,45 @@ final class PhoneDictationSessionService {
                     cleanupNoticeTitle: cleanupNotice?.title,
                     cleanupNoticeDetail: cleanupNotice?.detail
                 )
+                #if AFTERWORD_OWNER_BUILD
+                var result = baseResult
+                if let winner = RecentDictationDiagnostic.Winner(
+                    engine: hub.won ? HubTranscriptionClient.hubCohere2BEngineID : job.engine.rawValue,
+                    streamed: hub.won
+                ) {
+                    let cleanup = cleanedUp?.result
+                    let model = cleanedUp?.engine
+                    let usedFastLocal = model == "fast-local"
+                    let hubTriedCloud = hub.cleanup?.triedCloud == true
+                    let fellBack = usedFastLocal && (hubTriedCloud || cleanedUp?.usedLocalFallback == true)
+                    let provider = usedFastLocal ? "local" : model == "apple-fm" ? "apple"
+                        : model.flatMap(CloudTextModel.init(rawValue:))?.provider.rawValue ?? cleanedUp?.provider?.rawValue
+                    let hubContext = hub.cleanup?.reason == CloudTextError.label(for: CloudTextError.missingAPIKey)
+                        ? nil : hub.cleanup?.context
+                    result.recentDictationDiagnostic = .init(
+                        timestamp: stopDate,
+                        winner: winner,
+                        audioSeconds: captured.duration,
+                        stopTailBytes: hubStream?.stopTailBytes,
+                        asrMs: hub.asrMs ?? localASRMs.withLock { $0 },
+                        cleanup: .init(
+                            provider: provider,
+                            model: model,
+                            outcome: cleanup?.outcome,
+                            reason: cleanup?.reason,
+                            httpStatus: cleanedUp?.httpStatus,
+                            milliseconds: (cleanup?.milliseconds ?? 0) + (fellBack ? hub.cleanup?.ms ?? 0 : 0),
+                            localFallback: fellBack
+                        ),
+                        context: hubContext ?? diagnosticContext
+                    )
+                }
+                #else
+                let result = baseResult
+                #endif
+                let publishedResult = result
                 ending = recovery.deliver(text, of: record) {
-                    let publish = { self.bridge?.publishResult(result) == true }
+                    let publish = { self.bridge?.publishResult(publishedResult) == true }
                     #if AFTERWORD_OWNER_BUILD
                     // Training Capture: the clip waits (moved, not deleted) for the keyboard to say the
                     // text went into a field capture allows; never from a search or URL field.
@@ -1124,6 +1183,7 @@ final class PhoneDictationSessionService {
         /// The text is the hub's.
         var won = false
         var ms: Int?
+        var asrMs: Int?
         /// What the hub made of its text, when that text won.
         var cleanup: HubPipelinedCleanup?
     }
@@ -1166,7 +1226,7 @@ final class PhoneDictationSessionService {
             switch raced {
             case .hub(let text, _, let asrMs, let totalMs, let cleanup):
                 log.info("Keyboard dictation heard by the hub: asr=\(asrMs)ms total=\(totalMs)ms")
-                return (.success(text), HubAnswer(won: true, ms: totalMs, cleanup: cleanup))
+                return (.success(text), HubAnswer(won: true, ms: totalMs, asrMs: asrMs, cleanup: cleanup))
             case .local(let text, let hub):
                 log.info("Keyboard dictation not heard by the hub: \(hub.missReason?.rawValue ?? "miss") \(hub.totalMs)ms")
                 return (.success(text), HubAnswer(ms: hub.totalMs))
@@ -1582,6 +1642,7 @@ enum PhoneDictationCleanup {
         var provider: DictationCloudProvider?
         var httpStatus: Int?
         var isCloudCleanupPaused = false
+        var usedLocalFallback = false
     }
 
     /// The formatter's text cleaned up by the chosen tier, or as it is when there's no cleanup to run. `skipsCloud`:
@@ -1641,7 +1702,8 @@ enum PhoneDictationCleanup {
                 engine: engine,
                 provider: heard.provider,
                 httpStatus: heard.httpStatus,
-                isCloudCleanupPaused: isPaused
+                isCloudCleanupPaused: isPaused,
+                usedLocalFallback: fallbackEngine == "fast-local"
             )
         }
         switch tier {

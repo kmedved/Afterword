@@ -170,6 +170,7 @@ struct HubStreamingTests {
         #expect(finish.seq == chunks.count && hub.sent("finish").count == 1 && hub.sent("abort").isEmpty)
         let (sentMetadata, tail) = try split(finish.body)
         #expect(sentMetadata == metadata)
+        #expect(session.stopTailBytes == tail.count)
         #expect(chunks.reduce(Data()) { $0 + $1.body } + tail == audio)
         for sent in hub.sent {
             #expect(sent.headers["X-Afterword-Stream-ID"] == session.streamID && sent.headers["X-Afterword-Sample-Rate"] == "16000")

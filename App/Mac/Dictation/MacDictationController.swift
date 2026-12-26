@@ -1482,7 +1482,7 @@ final class MacDictationController: ObservableObject {
         let summary = await captureDone.value
         #if AFTERWORD_OWNER_BUILD
         // Attached by then, so that even a single word reaches the hub.
-        _ = await dictation.hubStream?.value
+        let stream = await dictation.hubStream?.value
         #endif
         dictation.sink.close()
         let samples = dictation.sink.takeSamples()
@@ -1502,12 +1502,13 @@ final class MacDictationController: ObservableObject {
         let raceNote: String
         /// What the hub made of its text, when that text won.
         let hubCleanup: HubPipelinedCleanup?
+        let hubASRMs: Int?
         #else
         let raceNote = ""
         #endif
         do {
             #if AFTERWORD_OWNER_BUILD
-            (transcription, raceNote, hubCleanup) = try await transcribe(
+            (transcription, raceNote, hubCleanup, hubASRMs) = try await transcribe(
                 dictation, session: session, samples: samples, keyDownTarget: keyDownTarget, releaseTarget: releaseTargetRead
             )
             #else
@@ -1545,6 +1546,8 @@ final class MacDictationController: ObservableObject {
         let failures = cloudCleanupFailures
         let requestedTier = prefs.requestedCleanupTier(forBundleID: targetBundleID)
         #if AFTERWORD_OWNER_BUILD
+        let cleanupModel = OSAllocatedUnfairLock<CloudTextModel?>(initialState: nil)
+        let usedLocalFallback = OSAllocatedUnfairLock(initialState: false)
         let hubTriedCloud = hubCleanup?.triedCloud == true
         let prepared = hubCleanup?.prepared(for: requestedTier)
         if let hubCleanup, let provider = hubCleanup.provider {
@@ -1567,10 +1570,18 @@ final class MacDictationController: ObservableObject {
             hasConfiguredCloudKey: hasCloudKey,
             failures: failures,
             log: log,
-            onCloudOutcome: { [weak self] provider, outcome in
+            onCloudOutcome: { [weak self] model, outcome in
                 let status: Int? = if case .failure(let error) = outcome { CloudTextError.httpStatus(of: error) } else { nil }
-                cloudAsked.withLock { $0 = (provider, status) }
+                cloudAsked.withLock { $0 = (model.provider, status) }
+                #if AFTERWORD_OWNER_BUILD
+                cleanupModel.withLock { $0 = model }
+                #endif
                 Task { @MainActor in self?.refreshCloudCleanupFailure() }
+            },
+            onLocalFallback: {
+                #if AFTERWORD_OWNER_BUILD
+                usedLocalFallback.withLock { $0 = true }
+                #endif
             }
         )
         if cleanupResolution.usesCloud, !hasCloudKey, prepared == nil {
@@ -1699,6 +1710,50 @@ final class MacDictationController: ObservableObject {
             || DictationPrivacyDenyList.isDenied(bundleID: targetBundleID)
         if !isPrivacyBlocked { remember(finished.entry) }
         #if AFTERWORD_OWNER_BUILD
+        if let winner = RecentDictationDiagnostic.Winner(
+            engine: transcription.engineID, model: transcription.model, streamed: hubASRMs != nil
+        ) {
+            let usedFoundationFallback = usedLocalFallback.withLock { $0 }
+            let fellBack = usedFoundationFallback || (hubTriedCloud && prepared == nil
+                && cleanupResolution.stage != nil && output.cleanup != .skipped)
+            let attemptedModel = cleanupModel.withLock { $0 }?.rawValue ?? hubCleanup?.engine
+            let localModel: String? = switch cleanupResolution.stage {
+            case is FoundationModelsCleanupStage: "apple-fm"
+            case is LocalLLMCleanupStage: prefs.cloudCleanup.localLLMModel
+            case is CleanupTaggerStage: "fast-local"
+            default: nil
+            }
+            let model = prepared != nil ? nil : usedFoundationFallback ? "apple-fm" : localModel
+            let usedFullContext = cleanupResolution.usesCloud && (model == nil || attemptedModel != nil)
+            let localContext = RecentDictationDiagnostic.Context(
+                surrounding: model != "fast-local" && prefs.cloudCleanup.sendSurroundingContext
+                    && [destination.textBefore, destination.textAfter].contains { $0?.isEmpty == false },
+                recent: usedFullContext && !background.recentDictations.isEmpty,
+                symbols: usedFullContext && !projectSymbols.isEmpty,
+                hubT3: usedFullContext && background.activeWorkContext?.isEmpty == false
+            )
+            let hubContext = (prepared != nil || hubTriedCloud) ? hubCleanup?.context : nil
+            RecentDictationDiagnostics.record(.init(
+                timestamp: finished.entry.createdAt,
+                appName: releaseTarget.appName,
+                winner: winner,
+                audioSeconds: Double(transcription.audioDurationMs) / 1_000,
+                stopTailBytes: stream?.stopTailBytes,
+                asrMs: hubASRMs ?? transcription.finishMs,
+                cleanup: .init(
+                    provider: model == nil ? attemptedModel.flatMap(CloudTextModel.init(rawValue:))?.provider.rawValue
+                        ?? finished.cleanupProvider : model == "apple-fm" ? "apple" : "local",
+                    model: model ?? attemptedModel,
+                    outcome: output.cleanup,
+                    reason: output.skippedShortClean ? "short_clean" : output.cleanupReason,
+                    httpStatus: finished.cleanupHTTPStatus,
+                    milliseconds: output.cleanupMs + (prepared == nil && hubTriedCloud ? hubCleanup?.ms ?? 0 : 0),
+                    localFallback: fellBack
+                ),
+                stopToInsertMs: timings.releaseToInsertMs,
+                context: hubContext ?? (output.cleanup == .skipped ? .init() : localContext)
+            ), in: defaults)
+        }
         // Training Capture: only a dictation that went in, into the same non-secure target it
         // started in, outside the privacy deny list.
         if MacTrainingCapture.shared.isCapturing, !isPrivacyBlocked, sameTarget, !keyDownTarget.isSecure,
@@ -1778,14 +1833,14 @@ final class MacDictationController: ObservableObject {
     private func transcribe(
         _ dictation: Dictation, session: any MacDictationRecognitionSession, samples: [Float],
         keyDownTarget: MacDictationTarget, releaseTarget: Task<MacDictationTarget, Never>
-    ) async throws -> (MacDictationTranscription, raceNote: String, HubPipelinedCleanup?) {
+    ) async throws -> (MacDictationTranscription, raceNote: String, HubPipelinedCleanup?, hubASRMs: Int?) {
         guard let endpoint = await dictation.hubEndpoint?.value, let stream = await dictation.hubStream?.value else {
-            return (try await session.finish(), "", nil)
+            return (try await session.finish(), "", nil, nil)
         }
         let release = await releaseTarget.value
         guard hubMayHear(dictation, into: keyDownTarget), hubMayHear(dictation, into: release), !samples.isEmpty else {
             stream.abort()
-            return (try await session.finish(), "", nil)
+            return (try await session.finish(), "", nil, nil)
         }
         let localeID = dictation.preferences.locale?.identifier
         let destination = Destination(
@@ -1814,12 +1869,12 @@ final class MacDictationController: ObservableObject {
                 finishMs: totalMs
             )
             let cleaned = cleanup.map { " cleanup=\($0.status.rawValue) \($0.ms)ms" } ?? ""
-            return (transcription, ", hub=hit asr=\(asrMs)ms total=\(totalMs)ms\(cleaned)", cleanup)
+            return (transcription, ", hub=hit asr=\(asrMs)ms total=\(totalMs)ms\(cleaned)", cleanup, asrMs)
         case .local(let transcription, let hub):
             if hub.missReason == .unauthorized {
                 _ = MacTrainingCapture.shared.vault.localStore().removeHubEndpoint()
             }
-            return (transcription, ", hub=miss(\(hub.missReason?.rawValue ?? "miss")) \(hub.totalMs)ms", nil)
+            return (transcription, ", hub=miss(\(hub.missReason?.rawValue ?? "miss")) \(hub.totalMs)ms", nil, nil)
         }
     }
     #endif
