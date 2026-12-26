@@ -497,7 +497,6 @@ public enum DictationCleanupGuard {
             }
             if spoken.count * 2 < reply.count { return .reject("not_said") }
         }
-        if origContent.count >= 6, addsUnspokenWord(origWords: origWords, candWords: candWords) { return .reject("not_said") }
 
         if hasSelfCorrection {
             // A correction drops what it replaces, not most of the dictation.
@@ -587,6 +586,8 @@ public enum DictationCleanupGuard {
             }
         }
 
+        // Last, so that a changed path or a dropped clause is reported as that.
+        if origContent.count >= 6, addsUnspokenWord(origWords: origWords, candWords: candWords) { return .reject("not_said") }
         return .ok
     }
 

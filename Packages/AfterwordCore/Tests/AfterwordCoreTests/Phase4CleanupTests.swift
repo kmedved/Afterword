@@ -816,9 +816,11 @@ struct Phase4CleanupTests {
         #expect(legacyConfig.model == .opus55)
         #expect(!legacyConfig.useCloudInAutomatic)
 
-        // A translation-only model is no cleanup model.
-        let translationOnly = try JSONDecoder().decode(DictationCloudCleanupConfig.self, from: Data(#"{"model":"gpt-6.2-sol"}"#.utf8))
-        #expect(translationOnly.model == .gemini35FlashLite)
+        // A model this build doesn't know is no cleanup model; GPT-6.2 Sol is one.
+        let unknown = try JSONDecoder().decode(DictationCloudCleanupConfig.self, from: Data(#"{"model":"gpt-0"}"#.utf8))
+        #expect(unknown.model == .gemini35FlashLite)
+        let sol = try JSONDecoder().decode(DictationCloudCleanupConfig.self, from: Data(#"{"model":"gpt-6.2-sol"}"#.utf8))
+        #expect(sol.model == .gpt62Sol)
     }
 
     @Test("Automatic uses local fallback for missing keys and network loss, never a privacy block or cancellation")
