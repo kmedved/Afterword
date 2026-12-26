@@ -5,8 +5,8 @@ dictate: Mac push-to-talk (hold Right Option) and an iPhone keyboard. Swift 6, o
 Speech is transcribed on the owner's own devices. What leaves them: the text of a dictation, for cleanup and
 translation through the owner's API keys (a saved key turns on cloud cleanup in every app), with up to 80 personal
 dictionary words, a custom mode's instructions and, in Edit Mode, the selection, and unless "Send context" is off, the
-text around the cursor, the app and window names, the last five minutes' dictations and project identifiers, never the
-audio; a recording's transcript text when the owner asks for a summary
+text around the cursor, the app and window names, the last five minutes' dictations and project identifiers and, in
+personal builds, text on screen, what was just copied and the newest messages of a T3 Code thread, never the audio; a recording's transcript text when the owner asks for a summary
 from a cloud model (on demand only; Apple Intelligence on the device is the default); and, in personal builds only,
 clips the hub flags as damaged, which it sends to a Codex audio model ([TRAINING_CAPTURE.md](docs/TRAINING_CAPTURE.md)).
 

@@ -901,6 +901,10 @@ struct MacDictationSettingsView: View {
                 }
                 .padding(.vertical, 2)
             }
+
+            #if AFTERWORD_OWNER_BUILD
+            MacAutoDomainTermsRow(manualTerms: preferences.vocabulary.cleanedTerms)
+            #endif
         } header: {
             Text("Personal Dictionary")
         } footer: {
@@ -1454,4 +1458,60 @@ struct MacDictationAppInfo {
         return result
     }
 }
+
+#if AFTERWORD_OWNER_BUILD
+/// The terms the hub learned from the owner's dictations, each with a button to ignore it on this Mac.
+private struct MacAutoDomainTermsRow: View {
+    let manualTerms: [String]
+
+    @State private var learned: [String] = []
+    @State private var ignored = AutoDomainTermBlocklist.shared.terms
+
+    private var terms: [String] {
+        let known = Set((ignored + manualTerms).map { $0.lowercased() })
+        return learned.filter { !known.contains($0.lowercased()) }
+    }
+
+    var body: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 8) {
+                if terms.isEmpty {
+                    Text("Names and terms you use in several dictations appear here once this Mac reaches your hub.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    MacFlowLayout(spacing: 6) {
+                        ForEach(terms, id: \.self) { term in
+                            MacDictationTermChip(term: term) {
+                                AutoDomainTermBlocklist.shared.ignore(term)
+                                ignored = AutoDomainTermBlocklist.shared.terms
+                            }
+                        }
+                    }
+                }
+                if !ignored.isEmpty {
+                    Menu("\(ignored.count) ignored") {
+                        ForEach(ignored, id: \.self) { term in
+                            Button("Use “\(term)” Again") {
+                                AutoDomainTermBlocklist.shared.restore(term)
+                                ignored = AutoDomainTermBlocklist.shared.terms
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+            }
+            .padding(.top, 6)
+        } label: {
+            LabeledContent("Learned from your dictations", value: terms.isEmpty ? "" : "\(terms.count)")
+        }
+        .task {
+            let vault = MacTrainingCapture.shared.vault
+            let endpoint = await Task.detached { vault.localStore().hubEndpoint() }.value
+            learned = await HubContextClient.shared.fetch(endpoint: endpoint)?.autoDomainTerms ?? []
+        }
+    }
+}
+#endif
 #endif

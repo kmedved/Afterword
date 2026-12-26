@@ -402,21 +402,26 @@ private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandl
             log: log
         )
         let background = MacCleanupBackground.now(context.recentDictations)
+        var input = DictationPipeline.Input(
+            rawText: raw,
+            appBundleID: context.bundleID,
+            textBefore: context.request.draftContext?.textBefore,
+            textAfter: context.request.draftContext?.textAfter,
+            preferences: context.preferences,
+            projectSymbols: context.projectSymbols,
+            isWord: MacDictationController.continuationWordChecker(for: context.preferences),
+            applyCleanupGuards: true,
+            appName: context.appName,
+            recentDictations: background.recentDictations,
+            domainPhrases: background.domainPhrases,
+            activeWorkContext: background.activeWorkContext
+        )
+        #if AFTERWORD_OWNER_BUILD
+        input.activeThreadSnippet = background.activeThreadSnippet
+        input.autoDomainTerms = background.autoDomainTerms
+        #endif
         var output = await DictationPipeline.process(
-            DictationPipeline.Input(
-                rawText: raw,
-                appBundleID: context.bundleID,
-                textBefore: context.request.draftContext?.textBefore,
-                textAfter: context.request.draftContext?.textAfter,
-                preferences: context.preferences,
-                projectSymbols: context.projectSymbols,
-                isWord: MacDictationController.continuationWordChecker(for: context.preferences),
-                applyCleanupGuards: true,
-                appName: context.appName,
-                recentDictations: background.recentDictations,
-                domainPhrases: background.domainPhrases,
-                activeWorkContext: background.activeWorkContext
-            ),
+            input,
             cleanup: cleanup.stage,
             cleanupDeadline: cleanup.deadline
         )

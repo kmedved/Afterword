@@ -192,8 +192,10 @@ with minimal thinking, or the next provider with a key (OpenAI, then Claude) whe
 or refuses. A cloud provider gets the dictation's text and up to 80 personal dictionary words, plus
 the active custom mode's instructions and, in Edit Mode, the selection. Unless "Send context" is off
 it also gets the app and window names, 1,000 characters on each side of the cursor, the last five
-minutes' dictations, up to 80 project identifiers and, in personal builds, the hub's phrases and
-active T3 Code threads. Never audio. Offline, without a working key, or when the provider is down,
+minutes' dictations, up to 80 project identifiers and, in personal builds, the hub's phrases, learned
+terms, active T3 Code threads and the newest messages of the one the owner last wrote in; up to 600
+characters on screen around a field that holds fewer than 200 itself; and up to 400 characters copied
+in the last five minutes, unless they look like a password, key or code. Never audio. Offline, without a working key, or when the provider is down,
 Automatic uses Apple Foundation Models when available and otherwise keeps the local formatter's
 text. Password managers, secure fields and search fields are left alone, and a terminal's text goes
 on one line after cleanup. Saved choices take precedence.

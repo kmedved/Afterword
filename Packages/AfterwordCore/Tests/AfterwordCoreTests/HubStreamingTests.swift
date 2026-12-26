@@ -370,12 +370,17 @@ struct HubStreamingTests {
         wanted.appName = "T3 Code"
         wanted.windowTitle = "Research"
         wanted.textBefore = "Earlier text"
+        wanted.windowContext = "Visible ShotClock window text"
+        wanted.clipboardContext = "PR #1470"
+        wanted.ignoredTerms = ["ignoredterm"]
         wanted.projectSymbols = ["DeviceSymbol"]
         wanted.recentDictations = ["Said on the phone."]
         wanted.hubContext = HubContextSnapshot(
             activeT3: [.init(project: "nba_darko", title: "Shot Clock")],
+            activeT3Snippet: "nba_darko — Shot Clock | User: Check Collatz",
             recentDictations: [RecentDictation(text: "Said on the laptop."), RecentDictation(text: "Said on the phone.")],
-            domainPhrases: ["shot clock"]
+            domainPhrases: ["shot clock", "IgnoredTerm"],
+            autoDomainTerms: ["Collatz", "IgnoredTerm", "pbpstats"]
         )
         let cleaned = try #require(await hub.run("i built a shock walk parser into PvP stats", for: wanted))
         #expect(cleaned.status == .applied && cleaned.finalText == "I built a shot clock parser into pbpstats.")
@@ -383,9 +388,12 @@ struct HubStreamingTests {
         #expect(cleaned.engine == "gemini-3.5-flash-lite" && cleaned.provider == .google && cleaned.httpStatus == nil && !cleaned.isPaused)
         let prompt = try #require(asked.bodies.first)
         for part in ["T3 Code", "Research", "Earlier text", "DeviceSymbol", "ShotClockParser", "Said on the hub.", "Said on the laptop.",
-                     "Active T3 threads: nba_darko", "domain phrases: shot clock"] {
+                     "Active T3 threads: nba_darko", "active thread: nba_darko — Shot Clock | User: Check Collatz",
+                     "on screen: Visible ShotClock window text", "copied: PR #1470",
+                     "domain phrases: shot clock, Collatz"] {
             #expect(prompt.contains(part), "\(part)")
         }
+        #expect(!prompt.contains("IgnoredTerm"))
         #expect(prompt.components(separatedBy: "Said on the phone.").count == 2) // once
         #expect(recents.recent().last == "I built a shot clock parser into pbpstats.")
     }

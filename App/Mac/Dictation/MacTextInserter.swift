@@ -26,12 +26,64 @@ struct MacDictationTarget: @unchecked Sendable {
     /// beginning of a long selection, and nil when the app won't give it: `selectionLength` counts all of it.
     var selectedText: String?
     var selectionLength = 0
+    #if AFTERWORD_OWNER_BUILD
+    /// Text on screen around a field that holds little itself, and what the owner copied in the last few minutes.
+    var windowText: String?
+    var copiedText: String?
+    #endif
 
     static let unknown = MacDictationTarget(
         appBundleID: nil, appName: nil, processID: nil, windowTitle: nil,
         element: nil, isSecure: false, textBefore: nil, textAfter: nil, selectedText: nil
     )
 }
+
+#if AFTERWORD_OWNER_BUILD
+/// What the owner copied in the last few minutes, for cleanup.
+@MainActor
+final class MacClipboardContext {
+    static let shared = MacClipboardContext()
+
+    private var tracker = ClipboardRecencyTracker()
+    private var timer: Timer?
+
+    private init() {}
+
+    /// The pasteboard doesn't announce a copy, so this looks for one every few seconds.
+    func start() {
+        guard timer == nil else { return }
+        look()
+        let timer = Timer(timeInterval: 5, repeats: true) { _ in
+            MainActor.assumeIsolated { MacClipboardContext.shared.look() }
+        }
+        timer.tolerance = 2
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    func look() {
+        tracker.observe(changeCount: NSPasteboard.general.changeCount)
+    }
+
+    /// Afterword just wrote to the clipboard itself: a paste, or putting back what was there.
+    func noteOwnWrite() {
+        tracker.noteOwnWrite(changeCount: NSPasteboard.general.changeCount)
+    }
+
+    /// Nil for a password manager's copy, for Afterword's own paste, and for a copy made on another device, which
+    /// would have to come over the network first.
+    func recentCopy() -> String? {
+        look()
+        let pasteboard = NSPasteboard.general
+        guard tracker.isRecent(), let types = pasteboard.types, types.contains(.string),
+              !types.contains(where: { $0.rawValue.hasPrefix("org.nspasteboard.") || Self.skippedTypes.contains($0.rawValue) })
+        else { return nil }
+        return ClipboardSecretFilter.sanitizeForContext(pasteboard.string(forType: .string))
+    }
+
+    private static let skippedTypes: Set<String> = ["com.agilebits.onepassword", "com.apple.is-remote-clipboard"]
+}
+#endif
 
 enum MacInsertionOutcome: String, Sendable, Equatable {
     case accessibility
@@ -137,9 +189,11 @@ final class MacTextInserter {
     ///
     /// The selected text (Select-to-Rewrite Edit Mode) is read only when `readsSelection` says so
     /// for the focused app's bundle ID; nil never reads it. Secure fields never yield any text.
+    /// `readsSurroundings` (personal builds): also what is on screen around a field with little text, and a recent copy.
     func currentTarget(
         contextLength: Int = DictationCleanupPromptBuilder.surroundingCharacters,
-        readsSelection: (@Sendable (String?) -> Bool)? = nil
+        readsSelection: (@Sendable (String?) -> Bool)? = nil,
+        readsSurroundings: Bool = false
     ) async -> MacDictationTarget {
         let frontmost = NSWorkspace.shared.frontmostApplication
         let secureInput = IsSecureEventInputEnabled()
@@ -154,7 +208,8 @@ final class MacTextInserter {
             AXWorker.readFocus(
                 fallbackPID: fallbackPID,
                 contextLength: readContext ? contextLength : 0,
-                readsSelection: readsSelection
+                readsSelection: readsSelection,
+                readsWindow: readsSurroundings
             )
         }
         // Keystrokes go to the AX-focused element's process, which can differ from NSWorkspace's
@@ -172,9 +227,27 @@ final class MacTextInserter {
             target.textAfter = focus.textAfter
             target.selectedText = readsSelection == nil ? nil : focus.selectedText
             target.selectionLength = readsSelection == nil ? 0 : focus.selectionLength
+            #if AFTERWORD_OWNER_BUILD
+            if readsSurroundings {
+                target.windowText = focus.windowText
+                let started = ContinuousClock.now
+                target.copiedText = MacClipboardContext.shared.recentCopy()
+                let copyTime = started.duration(to: .now)
+                let screen = focus.windowTextTime.map {
+                    "\(focus.windowText?.count ?? 0) characters on screen in \(Self.milliseconds($0)) ms"
+                } ?? "the field had enough"
+                log.info("Dictation context: \(screen); \(target.copiedText?.count ?? 0) copied in \(Self.milliseconds(copyTime)) ms")
+            }
+            #endif
         }
         return target
     }
+
+    #if AFTERWORD_OWNER_BUILD
+    private static func milliseconds(_ duration: Duration) -> String {
+        String(format: "%.1f", duration / .milliseconds(1))
+    }
+    #endif
 
     /// Whether `a` and `b` are the same app and the same focused element (CFEqual; no IPC).
     nonisolated func isSameTarget(_ a: MacDictationTarget, _ b: MacDictationTarget) -> Bool {
@@ -383,6 +456,11 @@ final class MacTextInserter {
         expectedTarget: MacDictationTarget?
     ) async throws {
         let pasteboard = NSPasteboard.general
+        #if AFTERWORD_OWNER_BUILD
+        // What was copied while the owner spoke is still a copy; from here on the writes are ours.
+        MacClipboardContext.shared.look()
+        defer { MacClipboardContext.shared.noteOwnWrite() }
+        #endif
 
         // Back-to-back dictations inside the restore window: the pasteboard still holds our
         // previous item, so keep the user's original snapshot instead of snapshotting ourselves.
@@ -489,6 +567,9 @@ final class MacTextInserter {
             return
         }
         pending.snapshot.restore(to: pasteboard, log: log)
+        #if AFTERWORD_OWNER_BUILD
+        MacClipboardContext.shared.noteOwnWrite()
+        #endif
     }
 
     private static let commandFlags = CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | 0x0000_0008)
@@ -759,6 +840,11 @@ private struct FocusSnapshot: @unchecked Sendable {
     var textAfter: String?
     var selectedText: String?
     var selectionLength = 0
+    #if AFTERWORD_OWNER_BUILD
+    var windowText: String?
+    /// How long reading it took; nil when it wasn't needed.
+    var windowTextTime: Duration?
+    #endif
 }
 
 private enum AXInsertResult: Sendable {
@@ -799,12 +885,13 @@ private enum AXWorker {
     /// Focused element (system-wide, else the fallback app's), its process, window title, secure
     /// flag, and up to `contextLength` UTF-16 units of text on each side of the selection.
     /// `readsSelection` gets the focused app's bundle ID and says whether to read the selected
-    /// text; nil never reads it.
+    /// text; nil never reads it. `readsWindow` (personal builds): with little text there, also what is on screen around it.
     static func readFocus(
         fallbackPID: pid_t?,
         contextLength: Int,
         includeWindowTitle: Bool = true,
-        readsSelection: (@Sendable (String?) -> Bool)? = nil
+        readsSelection: (@Sendable (String?) -> Bool)? = nil,
+        readsWindow: Bool = false
     ) -> FocusSnapshot {
         let session = AXSession()
         let systemWide = AXUIElementCreateSystemWide()
@@ -835,8 +922,9 @@ private enum AXWorker {
         snapshot.isSecureField = subrole == kAXSecureTextFieldSubrole
         snapshot.isSearchOrURLField = subrole == kAXSearchFieldSubrole || subrole == "AXURLField"
 
+        var window: AXUIElement?
         if includeWindowTitle {
-            let window = session.element(element, kAXWindowAttribute)
+            window = session.element(element, kAXWindowAttribute)
                 ?? appElement.flatMap { session.element($0, kAXFocusedWindowAttribute) }
             snapshot.windowTitle = window.flatMap { session.string($0, kAXTitleAttribute) }
         }
@@ -852,9 +940,75 @@ private enum AXWorker {
             snapshot.textAfter = ctx.after
             snapshot.selectedText = ctx.selected
             snapshot.selectionLength = ctx.selectionLength
+            #if AFTERWORD_OWNER_BUILD
+            if readsWindow, let window, !session.timedOut,
+               WindowTextContextCollector.shouldWalk(textBefore: ctx.before, textAfter: ctx.after) {
+                let started = ContinuousClock.now
+                snapshot.windowText = textOnScreen(around: element, in: window)
+                snapshot.windowTextTime = started.duration(to: .now)
+            }
+            #endif
         }
         return snapshot
     }
+
+    #if AFTERWORD_OWNER_BUILD
+    private struct Node: Hashable {
+        let element: AXUIElement
+        static func == (a: Self, b: Self) -> Bool { CFEqual(a.element, b.element) }
+        func hash(into hasher: inout Hasher) { hasher.combine(CFHash(element)) }
+    }
+
+    /// Text on screen around `field`, within `WindowTextContextCollector.timeout` in all: every call to the app may take
+    /// only the time that is left.
+    private static func textOnScreen(around field: AXUIElement, in window: AXUIElement) -> String? {
+        let deadline = ContinuousClock.now + WindowTextContextCollector.timeout
+        let session = AXSession()
+        // The field is kept to insert into, and that needs the usual timeout.
+        defer { AXUIElementSetMessagingTimeout(field, 0) }
+
+        func hasTime(for node: Node) -> Bool {
+            let left = ContinuousClock.now.duration(to: deadline) / .seconds(1)
+            guard left > 0.001 else { return false }
+            AXUIElementSetMessagingTimeout(node.element, Float(left))
+            return true
+        }
+        func values(_ node: Node, _ attributes: [String]) -> [CFTypeRef?] {
+            hasTime(for: node) ? session.values(node.element, attributes) : attributes.map { _ in nil }
+        }
+        func frame(_ position: CFTypeRef?, _ size: CFTypeRef?) -> CGRect? {
+            var frame = CGRect.zero
+            guard let position, let size, CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID(),
+                  AXValueGetValue(position as! AXValue, .cgPoint, &frame.origin),
+                  AXValueGetValue(size as! AXValue, .cgSize, &frame.size), !frame.isEmpty else { return nil }
+            return frame
+        }
+        let windowPlace = values(Node(element: window), [kAXPositionAttribute, kAXSizeAttribute])
+        let bounds = frame(windowPlace[0], windowPlace[1])
+
+        return WindowTextContextCollector.collect(
+            around: Node(element: field), in: Node(element: window), deadline: deadline,
+            parent: { node in values(node, [kAXParentAttribute])[0].flatMap(AXSession.element).map(Node.init) },
+            read: { node in
+                let read = values(node, [kAXRoleAttribute, kAXSubroleAttribute, kAXChildrenAttribute, kAXPositionAttribute, kAXSizeAttribute])
+                return .init(
+                    role: read[0] as? String,
+                    subrole: read[1] as? String,
+                    children: (read[2] as? [CFTypeRef] ?? []).compactMap(AXSession.element).map(Node.init),
+                    isOnScreen: bounds.flatMap { bounds in frame(read[3], read[4]).map(bounds.intersects) } ?? true
+                )
+            },
+            text: { node, role in
+                // A terminal's whole scrollback takes too long: only its end.
+                if role == kAXTextAreaRole, let length = values(node, [kAXNumberOfCharactersAttribute])[0] as? Int, length > 5_000 {
+                    let end = CFRange(location: length - 1_000, length: 1_000)
+                    return hasTime(for: node) ? session.string(node.element, forRange: end) : nil
+                }
+                return values(node, [kAXValueAttribute, kAXTitleAttribute]).lazy.compactMap { $0 as? String }.first { !$0.isEmpty }
+            }
+        )
+    }
+    #endif
 
     private static func readContext(
         _ element: AXUIElement,
@@ -1016,9 +1170,25 @@ private final class AXSession {
     }
 
     func element(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
-        guard let value = copy(element, attribute), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        return (value as! AXUIElement)
+        copy(element, attribute).flatMap(Self.element)
     }
+
+    static func element(_ value: CFTypeRef) -> AXUIElement? {
+        CFGetTypeID(value) == AXUIElementGetTypeID() ? (value as! AXUIElement) : nil
+    }
+
+    #if AFTERWORD_OWNER_BUILD
+    /// Several attributes in one call to the app. One it doesn't have comes back as an `AXValue` holding the error.
+    func values(_ element: AXUIElement, _ attributes: [String]) -> [CFTypeRef?] {
+        var values: CFArray?
+        if !timedOut {
+            let error = AXUIElementCopyMultipleAttributeValues(element, attributes as CFArray, [], &values)
+            if error == .cannotComplete { timedOut = true }
+        }
+        let found = values as [CFTypeRef]? ?? []
+        return attributes.indices.map { $0 < found.count ? found[$0] : nil }
+    }
+    #endif
 
     func string(_ element: AXUIElement, _ attribute: String) -> String? {
         guard let value = copy(element, attribute), CFGetTypeID(value) == CFStringGetTypeID() else { return nil }

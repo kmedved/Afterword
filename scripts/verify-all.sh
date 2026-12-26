@@ -145,7 +145,7 @@ check_hygiene() {
 
 # The stores and the nightly analysis live in AfterwordCore. The `afterword` CLI links all of it:
 # build it both ways and check the Training Capture code is in the personal build only.
-TRAINING_MARKERS='afterword\.training\.|TrainingStore|TrainingNightly|TrainingAttributor|TrainingCandidates|TrainingHubUploader|training-upload|ios-warm-session|collectorName|hubHost'
+TRAINING_MARKERS='afterword\.training\.|TrainingStore|TrainingNightly|TrainingAttributor|TrainingCandidates|TrainingHubUploader|training-upload|ios-warm-session|collectorName|hubHost|clipboard_context|autoDomainTerms'
 check_core() {
   local mode="$1" scratch="$DERIVED_DATA/Core-$1" cli found; shift
   run_logged "$LOGS/core-$mode-build.log" swift build --package-path "$CORE" --scratch-path "$scratch" "$@"
