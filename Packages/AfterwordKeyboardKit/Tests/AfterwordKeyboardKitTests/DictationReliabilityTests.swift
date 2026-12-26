@@ -1431,14 +1431,16 @@ struct CloudCleanupNoticeTests {
         )
     }
 
-    @Test("A refused key or an empty account says so; a cleanup that worked, or trouble that passes, says nothing")
+    @Test("A refusal that leaves no key to ask says so; a cleanup that worked, or trouble that passes, says nothing")
     func refusals() {
-        #expect(notice(engine: "claude-sonnet-5-5", status: "failed", provider: .anthropic, http: 402)
+        #expect(notice(engine: "claude-sonnet-5-5", status: "failed", provider: .anthropic, http: 402, paused: true)
             == KeyboardFallbackNotice(title: "Cloud cleanup unavailable", detail: "Anthropic out of credit (HTTP 402) · Check Settings"))
-        #expect(notice(engine: "fast-local", status: "applied", provider: .google, http: 401)?.detail
+        #expect(notice(engine: "fast-local", status: "applied", provider: .google, http: 401, paused: true)?.detail
             == "Google refused the API key (HTTP 401) · Check Settings")
         // Gemini refused and GPT did the work.
         #expect(notice(engine: "gpt-6.1-terra", status: "applied", provider: .google, http: 402) == nil)
+        // One key refused, the backup only timed out: it's asked next time.
+        #expect(notice(engine: "fast-local", status: "applied", provider: .anthropic, http: 402) == nil)
         #expect(notice(engine: "fast-local", status: "applied", provider: .google, http: 503) == nil)
         #expect(notice(engine: "fast-local", status: "applied") == nil)
         #expect(notice(engine: nil, status: "skipped") == nil)

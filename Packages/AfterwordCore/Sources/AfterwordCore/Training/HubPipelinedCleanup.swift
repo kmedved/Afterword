@@ -15,7 +15,7 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
     public var reason: String?
     public var provider: DictationCloudProvider?
     public var httpStatus: Int?
-    /// Every provider with a key on the hub is in its 7-day backoff.
+    /// Every key on the hub that could have been asked is in its 7-day backoff.
     public var isPaused: Bool
     /// The hub's cloud provider was unavailable (timeout, network error, 401/402/403/429/5xx, backoff),
     /// so Automatic may fall back to on-device cleanup; a guard rejection or refusal keeps the formatter's text.
@@ -250,17 +250,17 @@ public struct HubCleanupPipeline: Sendable {
     private let projectSymbols: @Sendable () async -> [String]
     private let recentDictations: RecentDictationContextStore
     private let failures: CloudCleanupFailureStore
-    private let apiKeyProvider: @Sendable (DictationCloudProvider) -> String?
+    private let apiKeys: @Sendable (DictationCloudProvider) -> [CloudAPIKey]
     private let isCommonEnglishWord: (@Sendable (String) -> Bool)?
     private let client: CloudTextClient
     private let warn: (@Sendable (String) -> Void)?
 
-    /// `projectSymbols`, `recentDictations` and `failures` are the hub's own. `apiKeyProvider` must never prompt.
+    /// `projectSymbols`, `recentDictations` and `failures` are the hub's own. `apiKeys` must never prompt.
     public init(
         projectSymbols: @escaping @Sendable () async -> [String] = { [] },
         recentDictations: RecentDictationContextStore,
         failures: CloudCleanupFailureStore,
-        apiKeyProvider: @escaping @Sendable (DictationCloudProvider) -> String?,
+        apiKeys: @escaping @Sendable (DictationCloudProvider) -> [CloudAPIKey],
         isCommonEnglishWord: (@Sendable (String) -> Bool)? = nil,
         client: CloudTextClient = CloudTextClient(),
         warn: (@Sendable (String) -> Void)? = nil
@@ -268,7 +268,7 @@ public struct HubCleanupPipeline: Sendable {
         self.projectSymbols = projectSymbols
         self.recentDictations = recentDictations
         self.failures = failures
-        self.apiKeyProvider = apiKeyProvider
+        self.apiKeys = apiKeys
         self.isCommonEnglishWord = isCommonEnglishWord
         self.client = client
         self.warn = warn
@@ -276,9 +276,9 @@ public struct HubCleanupPipeline: Sendable {
 
     /// Opens the connection to the provider the next cleanup will ask, while the owner is still speaking.
     public func prewarm(primary: CloudTextModel, isAutomatic: Bool) {
-        let model = CloudCleanupFailover.prewarmModel(primary: primary, isAutomatic: isAutomatic, failures: failures) {
-            apiKeyProvider($0)?.isEmpty == false
-        }
+        let model = CloudCleanupFailover.prewarmModel(
+            primary: primary, isAutomatic: isAutomatic, failures: failures, apiKeys: apiKeys
+        )
         if let model { CloudTextClient.openConnection(for: model) }
     }
 
@@ -335,7 +335,7 @@ public struct HubCleanupPipeline: Sendable {
             isAutomatic: isAutomatic,
             // Checked above; the iPhone can't name the app.
             extraDeniedBundleIDs: nil,
-            apiKeyProvider: apiKeyProvider,
+            apiKeys: apiKeys,
             failures: failures,
             client: client,
             warn: warn,
@@ -359,10 +359,9 @@ public struct HubCleanupPipeline: Sendable {
         ))
         let isFinal = result.outcome == .applied || result.outcome == .skipped
         let heard = asked.withLock { $0 }
-        let keyed = (isAutomatic ? CloudCleanupFailover.orderedModels(primary: model) : [model])
-            .filter { apiKeyProvider($0.provider)?.isEmpty == false }
-        let isPaused = result.outcome != .skipped && !keyed.isEmpty
-            && keyed.allSatisfy { failures.isBackedOff(provider: $0.provider) }
+        let isPaused = result.outcome != .skipped && CloudCleanupFailover.isPaused(
+            primary: model, isAutomatic: isAutomatic, failures: failures, apiKeys: apiKeys
+        )
         let fallbackToLocal = result.outcome == .timedOut
             || isPaused
             || result.error.map(AutomaticCleanupStage.isUnavailable) == true

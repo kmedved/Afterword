@@ -159,45 +159,50 @@ struct Phase4CleanupTests {
         }
     }
 
-    @Test("A 401, 402 or 403 is kept with its provider until a cleanup works, the provider changes or the key does")
+    @Test("A 401, 402 or 403 backs its key off until a request with it works, the key is changed or a week passes")
     func cloudCleanupFailureStore() throws {
         let suite = "afterword.tests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let store = CloudCleanupFailureStore(defaults: defaults)
         let at = Date(timeIntervalSince1970: 1_798_000_000)
+        let claude = CloudAPIKey("sk-ant-1", for: .anthropic), gemini = CloudAPIKey("AIza-1", for: .google)
 
-        #expect(store.current() == nil)
+        #expect(store.active(now: at).isEmpty)
         for ignored in [400, 404, 408, 429, 500, 503] {
-            #expect(store.record(provider: .anthropic, statusCode: ignored, now: at) == nil)
-            #expect(store.current() == nil)
+            #expect(store.record(claude, statusCode: ignored, now: at) == nil)
+            #expect(store.active(now: at).isEmpty)
         }
         for status in [401, 402, 403] {
             #expect(CloudCleanupFailure.isAuthOrBillingStatus(status))
-            #expect(store.record(provider: .anthropic, statusCode: status, now: at)?.statusCode == status)
-            #expect(store.current() == CloudCleanupFailure(provider: .anthropic, statusCode: status, recordedAt: at))
+            #expect(store.record(claude, statusCode: status, now: at)?.statusCode == status)
+            #expect(store.active(now: at) == [claude.id: CloudCleanupFailure(provider: .anthropic, statusCode: status, recordedAt: at)])
         }
         // Another app (the keyboard, the warm session) sees the same failure through the same defaults.
-        #expect(CloudCleanupFailureStore(defaults: defaults).current(for: .anthropic)?.statusCode == 403)
-        #expect(store.current(for: .google) == nil)
+        #expect(CloudCleanupFailureStore(defaults: defaults).isBackedOff(claude, now: at))
+        #expect(!store.isBackedOff(gemini, now: at))
 
-        // Only that provider's success, key change or a provider switch clears it.
-        store.note(provider: .anthropic, outcome: .failure(CloudTextError.httpError(402, "credit balance is too low")), now: at)
-        store.note(provider: .anthropic, outcome: .failure(CloudTextError.httpError(500, "overloaded")), now: at)
-        store.note(provider: .anthropic, outcome: .failure(URLError(.notConnectedToInternet)), now: at)
-        #expect(store.current()?.statusCode == 402)
-        store.note(provider: .google, outcome: .success(()))
-        store.clear(for: .openai)
-        #expect(store.current()?.provider == .anthropic)
-        store.note(provider: .anthropic, outcome: .success(()))
-        #expect(store.current() == nil)
-        store.record(provider: .google, statusCode: 401)
-        store.clear(for: .google)
-        #expect(store.current() == nil)
-        store.record(provider: .openai, statusCode: 403)
-        store.clear()
-        #expect(store.current() == nil)
-        #expect(CloudCleanupFailureStore(defaults: nil).record(provider: .google, statusCode: 401) == nil)
+        // Only that key's success or change clears it.
+        store.note(claude, .failure(CloudTextError.httpError(402, "credit balance is too low")), now: at)
+        store.note(claude, .failure(CloudTextError.httpError(500, "overloaded")), now: at)
+        store.note(claude, .failure(URLError(.notConnectedToInternet)), now: at)
+        store.note(gemini, .success(()), now: at)
+        store.clear([gemini])
+        #expect(store.active(now: at)[claude.id]?.statusCode == 402)
+        store.note(claude, .success(()), now: at)
+        #expect(store.active(now: at).isEmpty && defaults.data(forKey: CloudCleanupFailureStore.defaultKey) == nil)
+        store.record(gemini, statusCode: 401, now: at)
+        store.clear([gemini])
+        #expect(store.active(now: at).isEmpty)
+        store.record(claude, statusCode: 402, now: at)
+        #expect(store.isBackedOff(claude, now: at.addingTimeInterval(7 * 86_400 - 1)))
+        #expect(!store.isBackedOff(claude, now: at.addingTimeInterval(7 * 86_400)))
+        #expect(CloudCleanupFailureStore(defaults: nil).record(gemini, statusCode: 401) == nil)
+
+        // An older build's, kept for the whole provider: which key it was isn't known, so each is asked again.
+        defaults.set(Data(#"{"byProvider":{"anthropic":{"provider":"anthropic","statusCode":402,"recordedAt":819692800}}}"#.utf8),
+                     forKey: CloudCleanupFailureStore.defaultKey)
+        #expect(store.active(now: at).isEmpty)
 
         let billing = CloudCleanupFailure(provider: .anthropic, statusCode: 402, recordedAt: at)
         #expect(billing.bannerMessage(fallback: "Fast Local") == "Anthropic Claude cleanup failed (HTTP 402 — billing/credits). "
@@ -205,9 +210,10 @@ struct Phase4CleanupTests {
         #expect(CloudCleanupFailure(provider: .google, statusCode: 401).bannerMessage().contains("HTTP 401 — invalid API key"))
         #expect(CloudCleanupFailure(provider: .openai, statusCode: 403).bannerMessage().contains("HTTP 403 — access denied"))
         #expect(billing.bannerMessage().contains("Falling back to local cleanup"))
+        #expect(billing.badge == "Paused (quota)")
     }
 
-    @Test("CloudCleanupStage reports the provider's answer, so a 402 is kept while Automatic still cleans up locally")
+    @Test("Each request's outcome is reported, and a 402 is kept while Automatic still cleans up locally")
     func cloudCleanupStageReportsOutcome() async throws {
         let suite = "afterword.tests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -222,40 +228,40 @@ struct Phase4CleanupTests {
             return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
         }
         let heard = Mutex<[String]>([])
-        let cloud = CloudCleanupStage(
-            config: DictationCloudCleanupConfig(model: .sonnet55), extraDeniedBundleIDs: nil, apiKeyProvider: { _ in "key" },
-            client: client,
-            onOutcome: { provider, outcome in
-                store.note(provider: provider, outcome: outcome)
-                let label = switch outcome {
-                case .success: "ok"
-                case .failure(let error): CloudTextError.httpStatus(of: error).map { "http_\($0)" } ?? "other"
+        let day = Mutex(Date(timeIntervalSince1970: 1_798_000_000)), key = CloudAPIKey("key", for: .anthropic)
+        func stage(_ keys: [CloudAPIKey]) -> CloudFailoverCleanupStage {
+            CloudFailoverCleanupStage(
+                config: DictationCloudCleanupConfig(model: .sonnet55), isAutomatic: false, extraDeniedBundleIDs: nil,
+                apiKeys: { _ in keys }, failures: store, client: client, now: { day.withLock { $0 } },
+                onModelOutcome: { model, outcome in
+                    let label = switch outcome {
+                    case .success: "ok"
+                    case .failure(let error): CloudTextError.httpStatus(of: error).map { "http_\($0)" } ?? "other"
+                    }
+                    heard.withLock { $0.append("\(model.provider.rawValue):\(label)") }
                 }
-                heard.withLock { $0.append("\(provider.rawValue):\(label)") }
-            }
-        )
+            )
+        }
         struct Local: DictationCleanupStage {
             func cleanup(_ request: DictationCleanupRequest) async throws -> String { "local: \(request.text)" }
         }
-        let automatic = AutomaticCleanupStage(cloud: cloud, local: { Local() })
+        let automatic = AutomaticCleanupStage(cloud: stage([key]), local: { Local() })
         let request = DictationCleanupRequest(text: "ship it tomorrow", style: .clean, appBundleID: nil, vocabulary: DictationVocabulary())
 
+        let start = day.withLock { $0 }
         #expect(try await automatic.cleanup(request) == "local: ship it tomorrow")
-        #expect(store.current()?.provider == .anthropic && store.current()?.statusCode == 402)
+        #expect(store.active(now: start)[key.id]?.statusCode == 402)
+        // A week on, it's asked again.
+        day.withLock { $0 += 7 * 86_400 }
         status.withLock { $0 = 500 }
         #expect(try await automatic.cleanup(request) == "local: ship it tomorrow")
-        #expect(store.current()?.statusCode == 402)
         status.withLock { $0 = 200 }
         #expect(try await automatic.cleanup(request) == "Ship it tomorrow.")
-        #expect(store.current() == nil)
+        #expect(store.active(now: start).isEmpty)
         #expect(heard.withLock { $0 } == ["anthropic:http_402", "anthropic:http_500", "anthropic:ok"])
 
         // No key: no request, so nothing to report.
-        let keyless = CloudCleanupStage(
-            config: DictationCloudCleanupConfig(model: .sonnet55), extraDeniedBundleIDs: nil, apiKeyProvider: { _ in nil },
-            client: client, onOutcome: { _, _ in heard.withLock { $0.append("unexpected") } }
-        )
-        await #expect(throws: CloudTextError.missingAPIKey) { try await keyless.cleanup(request) }
+        await #expect(throws: CloudTextError.missingAPIKey) { try await stage([]).cleanup(request) }
         #expect(heard.withLock { $0.count } == 3)
     }
 
@@ -1250,7 +1256,7 @@ struct Phase4CleanupTests {
             config: DictationCloudCleanupConfig(model: .gemini35FlashLite),
             isAutomatic: true,
             extraDeniedBundleIDs: nil,
-            apiKeyProvider: { provider in provider == .google || provider == .anthropic ? "key-\(provider.rawValue)" : nil },
+            apiKeys: { $0 == .openai ? [] : [CloudAPIKey("key", for: $0)] },
             failures: store,
             client: client,
             now: { clock.withLock { $0 } },
@@ -1263,12 +1269,14 @@ struct Phase4CleanupTests {
         // Day 0: Google returns out-of-quota 429 -> normalized 402 -> backed off 7 days -> fails over immediately to Sonnet.
         let first = try await stage.cleanup(request)
         #expect(first == "Ship it with Sonnet.")
-        #expect(store.isBackedOff(provider: .google, now: day0))
-        #expect(!store.isBackedOff(provider: .anthropic, now: day0))
+        let googleKey = CloudAPIKey("key", for: .google)
+        #expect(store.isBackedOff(googleKey, now: day0))
+        #expect(!store.isBackedOff(CloudAPIKey("key", for: .anthropic), now: day0))
         #expect(state.withLock { $0.calls } == ["google", "anthropic"])
         #expect(seenModels.withLock { $0 } == [.sonnet55])
         #expect(CloudCleanupFailover.prewarmModel(
-            primary: .gemini35FlashLite, isAutomatic: true, failures: store, hasAPIKey: { $0 != .openai }, now: day0
+            primary: .gemini35FlashLite, isAutomatic: true, failures: store,
+            apiKeys: { $0 == .openai ? [] : [CloudAPIKey("key", for: $0)] }, now: day0
         ) == .sonnet55)
 
         // Day 3: Google is skipped completely (0 calls to Google), Sonnet answers directly.
@@ -1282,7 +1290,7 @@ struct Phase4CleanupTests {
             config: DictationCloudCleanupConfig(model: .gemini35FlashLite),
             isAutomatic: false,
             extraDeniedBundleIDs: nil,
-            apiKeyProvider: { _ in "key" },
+            apiKeys: { [CloudAPIKey("key", for: $0)] },
             failures: store,
             client: client,
             now: { clock.withLock { $0 } }
@@ -1297,8 +1305,7 @@ struct Phase4CleanupTests {
         clock.withLock { $0 = day0.addingTimeInterval(7 * 86_400 + 1) }
         let third = try await stage.cleanup(request)
         #expect(third == "Ship it with Gemini.")
-        #expect(!store.isBackedOff(provider: .google, now: clock.withLock { $0 }))
-        #expect(store.current(for: .google) == nil)
+        #expect(!store.isBackedOff(googleKey, now: day0))
         #expect(state.withLock { $0.calls } == ["google", "anthropic", "anthropic", "google"])
 
         // No key for the selected provider: Automatic goes on to one that has a key.
@@ -1306,7 +1313,7 @@ struct Phase4CleanupTests {
             config: DictationCloudCleanupConfig(model: .gemini35FlashLite),
             isAutomatic: true,
             extraDeniedBundleIDs: nil,
-            apiKeyProvider: { provider in provider == .anthropic ? "key-anthropic" : nil },
+            apiKeys: { $0 == .anthropic ? [CloudAPIKey("key", for: $0)] : [] },
             failures: store,
             client: client,
             now: { clock.withLock { $0 } }
@@ -1314,7 +1321,8 @@ struct Phase4CleanupTests {
         #expect(try await noGoogleKey.cleanup(request) == "Ship it with Sonnet.")
         #expect(state.withLock { $0.calls.count } == 5)
         #expect(CloudCleanupFailover.prewarmModel(
-            primary: .gemini35FlashLite, isAutomatic: true, failures: store, hasAPIKey: { $0 == .anthropic }, now: clock.withLock { $0 }
+            primary: .gemini35FlashLite, isAutomatic: true, failures: store,
+            apiKeys: { $0 == .anthropic ? [CloudAPIKey("key", for: $0)] : [] }, now: clock.withLock { $0 }
         ) == .sonnet55)
     }
 }

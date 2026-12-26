@@ -100,10 +100,10 @@ final class MacDictationController: ObservableObject {
     @Published private var cleansUpInCloud: Bool?
     /// True when Select-to-Rewrite Edit Mode is rewriting a non-empty selection.
     @Published private(set) var isEditModeActive = false
-    @Published private(set) var configuredCloudProviders: Set<DictationCloudProvider> = []
-    /// The cloud provider's last auth or billing failure (HTTP 401, 402 or 403), until a cleanup works again, the
-    /// provider changes or its key is saved or removed.
-    @Published private(set) var cloudCleanupFailure: CloudCleanupFailure?
+    /// Every provider with an API key, and its keys in the order they're asked.
+    @Published private(set) var cloudKeys: [DictationCloudProvider: [CloudAPIKey]] = [:]
+    /// The keys backed off after an auth or billing failure (HTTP 401, 402 or 403), until one works again or is replaced.
+    @Published private(set) var cloudKeyFailures: [CloudAPIKey.ID: CloudCleanupFailure] = [:]
     @Published private(set) var foundationModelsStatus: String = "Checking…"
     @Published private(set) var diagnosticSummary = MacDictationDiagnosticCapture.Summary.empty
     /// Active microphone reported by `MacDictationAudioCapture` (e.g. "AirPods Pro", "MacBook Pro Microphone").
@@ -116,6 +116,8 @@ final class MacDictationController: ObservableObject {
     @Published private(set) var isMicrophoneKeptWarm = false
     /// A capture started cold and hasn't delivered audio yet: when it began.
     private var coldStartBegan: ContinuousClock.Instant?
+
+    var configuredCloudProviders: Set<DictationCloudProvider> { Set(cloudKeys.keys) }
 
     var hasSelectedCloudAPIKey: Bool {
         configuredCloudProviders.contains(preferences.cloudCleanup.model.provider)
@@ -258,9 +260,8 @@ final class MacDictationController: ObservableObject {
         self.syncedProjectSymbols = synced
         self.projectSymbols = Self.combinedProjectSymbols(local: [], synced: synced)
         // Keys load on the Keychain's own queue (CBT-92); a prompt there never holds up launch.
-        self.configuredCloudProviders = MacKeychainKeyCache.shared.configuredProviders
-        self.cloudCleanupFailure = CloudCleanupFailureStore(defaults: defaults)
-            .current(for: preferences.cloudCleanup.model.provider)
+        self.cloudKeys = MacKeychainKeyCache.shared.allKeys
+        self.cloudKeyFailures = CloudCleanupFailureStore(defaults: defaults).active()
         self.foundationModelsStatus = FoundationModelsCleanupStage.availabilityDescription().label
         // Opt-in diagnostics past their 7 days are deleted at launch, whether or not they're still on.
         diagnostics.enforceExpiry()
@@ -268,8 +269,8 @@ final class MacDictationController: ObservableObject {
         mirrorSharedSpeechVocabulary()
         // The Keychain queue finished a read, save, delete or sync change (CBT-92). The cloud model is
         // never moved to another provider here: without its key, cleanup stays local (Option B).
-        MacKeychainKeyCache.shared.setOnChange { [weak self] providers in
-            self?.configuredCloudProviders = providers
+        MacKeychainKeyCache.shared.setOnChange { [weak self] keys in
+            self?.cloudKeys = keys
         }
         MacKeychainKeyCache.shared.refresh()
     }
@@ -333,12 +334,13 @@ final class MacDictationController: ObservableObject {
         return "No \(provider.displayName) key saved. Dictation uses Rules Only until you save a key."
     }
 
-    /// The selected provider rejected its key or the account (HTTP 401, 402 or 403) and is backed off for 7 days.
+    /// The selected provider rejected every key saved for it (HTTP 401, 402 or 403), each backed off for 7 days.
     var cloudCleanupFailureWarning: String? {
         let tier = preferences.effectiveCleanupTier
         let wantsCloud = tier.usesCloud || (tier == .automatic && preferences.cloudCleanup.useCloudInAutomatic)
-        guard wantsCloud, hasSelectedCloudAPIKey, let failure = cloudCleanupFailure,
-              failure.provider == preferences.cloudCleanup.model.provider else { return nil }
+        guard wantsCloud, let failure = CloudCleanupFailure.pausing(
+            cloudKeys[preferences.cloudCleanup.model.provider] ?? [], in: cloudKeyFailures
+        ) else { return nil }
         return failure.backoffBannerMessage(fallback: tier == .automatic ? automaticFallbackLabel : "Rules Only")
     }
 
@@ -348,26 +350,21 @@ final class MacDictationController: ObservableObject {
             primary: preferences.cloudCleanup.model,
             isAutomatic: true,
             failures: cloudCleanupFailures,
-            hasAPIKey: { configuredCloudProviders.contains($0) },
+            apiKeys: { cloudKeys[$0] ?? [] },
             localFallback: "on-device cleanup"
         )
     }
 
-    /// Re-reads the selected provider's failure (the dictation that heard it may have finished off the main actor).
-    func refreshCloudCleanupFailure() {
-        let current = cloudCleanupFailures.current(for: preferences.cloudCleanup.model.provider)
-        if cloudCleanupFailure != current { cloudCleanupFailure = current }
+    /// Re-reads which keys are backed off (the dictation that heard it may have finished off the main actor).
+    func refreshCloudKeyFailures() {
+        let active = cloudCleanupFailures.active()
+        if cloudKeyFailures != active { cloudKeyFailures = active }
     }
 
-    /// Clears the selected provider's 7-day backoff so the next dictation tries it again immediately.
-    func retryCloudCleanupNow() {
-        clearCloudCleanupFailure(for: preferences.cloudCleanup.model.provider)
-    }
-
-    /// Forgets `provider`'s failure (nil: any): its key changed, or another provider was chosen.
-    private func clearCloudCleanupFailure(for provider: DictationCloudProvider? = nil) {
-        cloudCleanupFailures.clear(for: provider)
-        refreshCloudCleanupFailure()
+    /// Ends the 7-day backoff of `keys`, so the next dictation tries them again.
+    func retryCloudAPIKeys(_ keys: [CloudAPIKey]) {
+        cloudCleanupFailures.clear(keys)
+        refreshCloudKeyFailures()
     }
 
     /// The model a dictation started now would use.
@@ -509,13 +506,14 @@ final class MacDictationController: ObservableObject {
                 recentDictations: recentDictations,
                 failures: cloudCleanupFailures,
                 // From memory, so a Keychain prompt can never hold up another device's dictation.
-                apiKeyProvider: { MacKeychainKeyCache.shared.key(for: $0) },
+                apiKeys: { MacKeychainKeyCache.shared.keys(for: $0) },
                 isCommonEnglishWord: { MacEnglishWordChecker.shared.isWord($0) },
                 warn: { log.warning("Hub: \($0)") }
             )
             let server = HubTranscribeSocketServer(
                 socketURL: hubSocketURL,
                 onWarm: { [weak self] in
+                    // Before each dictation, so a key just replaced on another device is the one this asks with.
                     MacKeychainKeyCache.shared.refreshSynced()
                     if let model = await self?.preferences.cloudCleanup.model { cleanup.prewarm(primary: model, isAutomatic: true) }
                     await transcriber.warmCohere2BForHub()
@@ -806,15 +804,9 @@ final class MacDictationController: ObservableObject {
     // MARK: - Phase 4 Cleanup, Keychain, & Custom Modes
 
     /// Keychain writes run on the Keychain's own queue (CBT-92); Settings updates when they finish.
-    func saveCloudAPIKey(_ key: String, for provider: DictationCloudProvider) {
-        let sync = preferences.cloudCleanup.syncKeyInICloudKeychain
-        MacKeychainKeyCache.shared.save(key, for: provider, synchronizable: sync)
-        clearCloudCleanupFailure(for: provider)
-    }
-
-    func clearCloudAPIKey(for provider: DictationCloudProvider) {
-        MacKeychainKeyCache.shared.delete(provider)
-        clearCloudCleanupFailure(for: provider)
+    func editCloudAPIKeys(_ edit: ProviderKeyEdit, for provider: DictationCloudProvider) {
+        MacKeychainKeyCache.shared.edit(edit, for: provider, synchronizable: preferences.cloudCleanup.syncKeyInICloudKeychain)
+        retryCloudAPIKeys(edit.touched(for: provider))
     }
 
     func updateCloudKeychainSync(_ synchronizable: Bool) {
@@ -1076,6 +1068,7 @@ final class MacDictationController: ObservableObject {
         #else
         let trainingCapturing = false
         #endif
+        MacKeychainKeyCache.shared.refreshSynced()
         return MacSharedSpeechIPCBridge.SessionSnapshot(
             preferences: preferences,
             projectSymbols: projectSymbols,
@@ -1280,6 +1273,8 @@ final class MacDictationController: ObservableObject {
                 return .failure(.engine(error.localizedDescription))
             }
         }
+        // A key added or replaced on another device since the last dictation is the one this asks with.
+        MacKeychainKeyCache.shared.refreshSynced()
         let selectionPolicy = Self.selectionReadPolicy(for: dictation.preferences)
         dictation.keyDownTarget = Task { @MainActor [weak self] in
             guard let self else { return .unknown }
@@ -1316,7 +1311,7 @@ final class MacDictationController: ObservableObject {
                         primary: dictation.preferences.cloudCleanup.model,
                         isAutomatic: requestedTier == .automatic,
                         failures: self.cloudCleanupFailures,
-                        hasAPIKey: { self.configuredCloudProviders.contains($0) }
+                        apiKeys: { self.cloudKeys[$0] ?? [] }
                     ) {
                         CloudTextClient.openConnection(for: targetModel)
                     }
@@ -1557,9 +1552,6 @@ final class MacDictationController: ObservableObject {
         let prepared: DictationPipeline.Prepared? = nil
         #endif
         let hasCloudKey = !hubTriedCloud && hasCloudKey(for: requestedTier)
-        if !hasCloudKey {
-            MacKeychainKeyCache.shared.refreshSynced()
-        }
         let cleanupResolution = MacDictationCleanupFactory.resolve(
             preferences: prefs,
             targetBundleID: targetBundleID,
@@ -1572,7 +1564,7 @@ final class MacDictationController: ObservableObject {
             onCloudOutcome: { [weak self] provider, outcome in
                 let status: Int? = if case .failure(let error) = outcome { CloudTextError.httpStatus(of: error) } else { nil }
                 cloudAsked.withLock { $0 = (provider, status) }
-                Task { @MainActor in self?.refreshCloudCleanupFailure() }
+                Task { @MainActor in self?.refreshCloudKeyFailures() }
             }
         )
         if cleanupResolution.usesCloud, !hasCloudKey, prepared == nil {
@@ -2235,7 +2227,7 @@ final class MacDictationController: ObservableObject {
         isApplyingSyncedLedger = true
         defer { isApplyingSyncedLedger = false }
         preferences.cloudSettings = settings
-        MacKeychainKeyCache.shared.refreshSynced(minInterval: 0)
+        MacKeychainKeyCache.shared.refreshSynced()
         log.info("Applied CloudKit cleanup settings (\(settings.cleanupTier.rawValue), \(settings.cloudModel.rawValue))")
     }
 
@@ -2262,9 +2254,6 @@ final class MacDictationController: ObservableObject {
         }
         if preferences.mayUseLocalTagger != oldValue.mayUseLocalTagger || preferences.isEnabled != oldValue.isEnabled {
             MacCleanupTaggerService.shared.sync(with: preferences)
-        }
-        if preferences.cloudCleanup.model.provider != oldValue.cloudCleanup.model.provider {
-            refreshCloudCleanupFailure()
         }
         guard isStarted else { return }
 

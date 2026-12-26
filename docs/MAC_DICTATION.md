@@ -40,7 +40,8 @@ Hex, and Superwhisper; the iPhone half is `Afterword-Keyboard`
   `MacKeychainKeyCache`'s own queue and kept in memory. A Keychain prompt (an item another tool
   created, a locked keychain) waits there, never on the main thread: push-to-talk, the T3 mic
   socket and the menu bar keep working, and until the prompt is answered dictations use the local
-  cleanup fallback.
+  cleanup fallback. iCloud Keychain's keys never prompt: they have a queue of their own and are read
+  again as each dictation starts, so a key replaced on another device is used at once (CBT-136).
 
 ## Pipeline
 

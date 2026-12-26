@@ -101,9 +101,9 @@ struct iPhoneKeyboardSettingsView: View {
     // Read when the page appears (`refresh`): Settings makes this view again each time it redraws its own list, and the
     // Keychain, the App Group and the diagnostics folder are not to be read for that.
     @State private var microphoneGranted = false
-    @State private var configuredCloudProviders: Set<DictationCloudProvider> = []
-    /// The cloud provider's last auth or billing failure, as the keyboard or the warm session kept it.
-    @State private var cloudCleanupFailure: CloudCleanupFailure?
+    @State private var cloudKeys: [DictationCloudProvider: [CloudAPIKey]] = [:]
+    /// The keys a provider refused, as the keyboard or the warm session kept them.
+    @State private var cloudKeyFailures: [CloudAPIKey.ID: CloudCleanupFailure] = [:]
     @State private var syncsCloudKeys = true
     @State private var diagnostics: KeyboardDiagnosticCapture.Summary?
     @State private var diagnosticExportURL: URL?
@@ -121,16 +121,17 @@ struct iPhoneKeyboardSettingsView: View {
         fullAccessReport = model.bridge?.fullAccessReport
         diagnostics = KeyboardDiagnosticCapture.shared.summary()
         microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
-        configuredCloudProviders = PhoneKeychainStore.configuredProviders()
+        cloudKeys = PhoneCloudKeys.all()
         syncsCloudKeys = PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain
-        if syncsCloudKeys { PhoneKeychainStore.syncSavedKeys() }
-        reloadCloudCleanupFailure()
+        if syncsCloudKeys { ProviderKeyStore.syncSavedKeys() }
+        reloadCloudKeyFailures()
     }
 
-    private func reloadCloudCleanupFailure() {
-        cloudCleanupFailure = CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults)
-            .current(for: model.preferences.hostCloudModel.provider)
+    private func reloadCloudKeyFailures() {
+        cloudKeyFailures = PhoneCloudKeys.failures.active()
     }
+
+    private var configuredCloudProviders: Set<DictationCloudProvider> { Set(cloudKeys.keys) }
 
     private var isSetupComplete: Bool {
         model.bridge != nil && fullAccessReport?.isOn == true && microphoneGranted
@@ -183,7 +184,7 @@ struct iPhoneKeyboardSettingsView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in refresh() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
-            reloadCloudCleanupFailure()
+            reloadCloudKeyFailures()
         }
     }
 
@@ -559,7 +560,6 @@ struct iPhoneKeyboardSettingsView: View {
 
     private func selectCloudModel(_ choice: CloudTextModel) {
         model.update { $0.hostCloudModel = choice }
-        reloadCloudCleanupFailure()
     }
 
     @ViewBuilder
@@ -585,8 +585,7 @@ struct iPhoneKeyboardSettingsView: View {
         if tier == .automatic {
             let active = CloudCleanupFailover.candidateModels(
                 primary: cloudModel, isAutomatic: true,
-                failures: CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults),
-                hasAPIKey: { configuredCloudProviders.contains($0) }
+                failures: PhoneCloudKeys.failures, apiKeys: { cloudKeys[$0] ?? [] }
             ).first
             let usesCloud = model.preferences.hostUsesCloudInAutomatic
             Toggle("Use Cloud AI", isOn: model.binding(\.hostUsesCloudInAutomatic))
@@ -629,28 +628,32 @@ struct iPhoneKeyboardSettingsView: View {
                     Text(choice.displayName).tag(choice)
                 }
             }
-            CloudKeyRow(
-                provider: provider, configured: $configuredCloudProviders, allowsRemoval: true,
-                onKeyChange: reloadCloudCleanupFailure
+            let keys = cloudKeys[provider] ?? []
+            CloudKeyList(
+                provider: provider, keys: keys, failures: cloudKeyFailures,
+                edit: { edit in
+                    PhoneCloudKeys.edit(edit, for: provider)
+                    cloudKeys = PhoneCloudKeys.all()
+                    reloadCloudKeyFailures()
+                },
+                retry: { key in
+                    PhoneCloudKeys.failures.clear([key])
+                    reloadCloudKeyFailures()
+                }
             )
-            if configuredCloudProviders.contains(provider), let failure = cloudCleanupFailure, failure.provider == provider {
-                let failureStore = CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults)
+            .id(provider)
+            if let failure = CloudCleanupFailure.pausing(keys, in: cloudKeyFailures) {
                 let activeFallback = CloudCleanupFailover.activeFallbackLabel(
                     primary: cloudModel,
                     isAutomatic: tier == .automatic,
-                    failures: failureStore,
-                    hasAPIKey: { configuredCloudProviders.contains($0) },
+                    failures: PhoneCloudKeys.failures,
+                    apiKeys: { cloudKeys[$0] ?? [] },
                     localFallback: "Fast Local"
                 )
                 Label(failure.backoffBannerMessage(fallback: activeFallback),
                       systemImage: "exclamationmark.triangle")
                     .font(.caption)
                     .foregroundStyle(.orange)
-                Button("Retry \(provider.shortName) Now") {
-                    failureStore.clear(for: provider)
-                    reloadCloudCleanupFailure()
-                }
-                .font(.footnote)
                 if let fallback = DictationCloudProvider.preferredReconciliationOrder.first(where: {
                     $0 != provider && configuredCloudProviders.contains($0)
                 }) {
@@ -684,12 +687,8 @@ struct iPhoneKeyboardSettingsView: View {
     private func syncCloudKeys(_ syncs: Bool) {
         syncsCloudKeys = syncs
         PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain = syncs
-        for provider in DictationCloudProvider.allCases {
-            if let key = PhoneKeychainStore.loadAPIKey(for: provider) {
-                PhoneKeychainStore.saveAPIKey(key, for: provider, synchronizable: syncs)
-            }
-        }
-        configuredCloudProviders = PhoneKeychainStore.configuredProviders()
+        for provider in DictationCloudProvider.allCases { ProviderKeyStore.save(nil, for: provider, synchronizable: syncs) }
+        cloudKeys = PhoneCloudKeys.all()
     }
 
     // MARK: - Personal dictionary
@@ -1082,50 +1081,16 @@ private struct KeyboardEngineRow<Explanation: View>: View {
     }
 }
 
-/// A cloud provider's API key: saved in the Keychain, or a field to save one from. Saving or removing one
-/// forgets that provider's cleanup failure (`CloudCleanupFailureStore`).
-private struct CloudKeyRow: View {
-    let provider: DictationCloudProvider
-    @Binding var configured: Set<DictationCloudProvider>
-    var allowsRemoval = false
-    var onKeyChange: (() -> Void)?
-    @State private var draft = ""
+/// The API keys as Settings shows and changes them.
+private enum PhoneCloudKeys {
+    static var failures: CloudCleanupFailureStore { CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults) }
 
-    private func keyChanged() {
-        CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults).clear(for: provider)
-        configured = PhoneKeychainStore.configuredProviders()
-        onKeyChange?()
-    }
+    static func all() -> [DictationCloudProvider: [CloudAPIKey]] { ProviderKeyStore.allKeys() }
 
-    var body: some View {
-        HStack {
-            if configured.contains(provider) {
-                Label("\(provider.displayName) key saved in Keychain", systemImage: "key.fill")
-                    .font(.footnote)
-                    .foregroundStyle(libraryTint)
-                if allowsRemoval {
-                    Spacer()
-                    Button("Remove", role: .destructive) {
-                        PhoneKeychainStore.deleteAPIKey(for: provider)
-                        keyChanged()
-                    }
-                    .font(.footnote)
-                }
-            } else {
-                SecureField(provider.keyPlaceholder, text: $draft)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                Button("Save") {
-                    PhoneKeychainStore.saveAPIKey(
-                        draft, for: provider, synchronizable: PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain
-                    )
-                    draft = ""
-                    keyChanged()
-                }
-                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .onChange(of: provider) { draft = "" }
+    /// A key entered or taken away loses its backoff.
+    static func edit(_ edit: ProviderKeyEdit, for provider: DictationCloudProvider) {
+        ProviderKeyStore.save(edit, for: provider, synchronizable: PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain)
+        failures.clear(edit.touched(for: provider))
     }
 }
 
@@ -1135,7 +1100,7 @@ private struct CloudKeyRow: View {
 /// keep consistent, and what the strip shows after translating.
 private struct KeyboardTranslationSettingsView: View {
     @ObservedObject var model: KeyboardSettingsModel
-    @State private var configuredProviders: Set<DictationCloudProvider> = []
+    @State private var cloudKeys: [DictationCloudProvider: [CloudAPIKey]] = [:]
     @State private var newEnglish = ""
     @State private var newChinese = ""
 
@@ -1169,7 +1134,7 @@ private struct KeyboardTranslationSettingsView: View {
         }
         .navigationTitle("Translation")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { configuredProviders = PhoneKeychainStore.configuredProviders() }
+        .onAppear { cloudKeys = PhoneCloudKeys.all() }
     }
 
     @ViewBuilder
@@ -1180,8 +1145,12 @@ private struct KeyboardTranslationSettingsView: View {
             Picker("Translator", selection: model.binding(\.translation.model)) {
                 ForEach(CloudTextModel.forTranslation) { Text($0.translationName).tag($0) }
             }
-            CloudKeyRow(provider: provider, configured: $configuredProviders)
-            if !configuredProviders.contains(provider) {
+            CloudKeyList(provider: provider, keys: cloudKeys[provider] ?? [], allowsChanges: false, edit: { edit in
+                PhoneCloudKeys.edit(edit, for: provider)
+                cloudKeys = PhoneCloudKeys.all()
+            })
+            .id(provider)
+            if cloudKeys[provider] == nil {
                 Label(
                     settings.onDeviceFallback && onDevice.available
                         ? "No \(provider.displayName) key yet: translations run on this iPhone until one is saved."

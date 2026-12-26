@@ -1192,7 +1192,7 @@ final class KeyboardLocalDictation {
         var cleanupReason: String?
         var cleanupHTTPStatus: Int?
         var cleanupProvider: String?
-        /// Every cloud provider with a key is backed off after refusing it.
+        /// Every cloud key that could have been asked is backed off after its provider refused it.
         var isCloudCleanupPaused = false
         var totalMs: Int?
         var localConfidence: CohereNanoConfidence?
@@ -1973,11 +1973,12 @@ enum KeyboardCloudCleanup {
     static func openConnection(for model: CloudTextModel, isAutomatic: Bool) {
         Task.detached(priority: .utility) {
             let failures = CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults)
+            let keys = ProviderKeyStore.allKeys()
             guard let target = CloudCleanupFailover.prewarmModel(
                 primary: model,
                 isAutomatic: isAutomatic,
                 failures: failures,
-                hasAPIKey: { ProviderKeyStore.loadAPIKey(for: $0) != nil }
+                apiKeys: { keys[$0] ?? [] }
             ) else { return }
             CloudTextClient.openConnection(for: target)
         }
@@ -1985,7 +1986,7 @@ enum KeyboardCloudCleanup {
 
     /// One cloud cleanup: its result (nil: Automatic runs Fast Local instead), the cloud model that ran (which
     /// may be another provider's while the selected one is backed off), the provider asked, any HTTP error status
-    /// observed, and whether every provider with a key is backed off.
+    /// observed, and whether every key that could be asked is backed off.
     struct Attempt {
         var result: DictationCleanupResult?
         var model: CloudTextModel?
@@ -1997,11 +1998,15 @@ enum KeyboardCloudCleanup {
     static func run(_ cleanup: DictationCleanup, model: CloudTextModel, isAutomatic: Bool, sendsContext: Bool) async -> Attempt {
         if let skipped = cleanup.skipped { return Attempt(result: skipped, model: model) }
         let failures = CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults)
+        let keys = ProviderKeyStore.allKeys()
+        func isPaused() -> Bool {
+            CloudCleanupFailover.isPaused(primary: model, isAutomatic: isAutomatic, failures: failures, apiKeys: { keys[$0] ?? [] })
+        }
         if !isAutomatic {
-            guard ProviderKeyStore.loadAPIKey(for: model.provider) != nil else {
+            guard keys[model.provider] != nil else {
                 return Attempt(result: cleanup.keepingText(.skipped, "missing_key_\(model.provider.rawValue)"), model: model)
             }
-            if failures.isBackedOff(provider: model.provider) {
+            if isPaused() {
                 return Attempt(
                     result: cleanup.keepingText(.skipped, "backed_off_\(model.provider.rawValue)"),
                     model: model,
@@ -2017,7 +2022,7 @@ enum KeyboardCloudCleanup {
             config: DictationCloudCleanupConfig(model: model, timeoutMs: deadlineMs, sendSurroundingContext: sendsContext),
             isAutomatic: isAutomatic,
             extraDeniedBundleIDs: nil,
-            apiKeyProvider: { ProviderKeyStore.loadAPIKey(for: $0) },
+            apiKeys: { keys[$0] ?? [] },
             failures: failures,
             onModelOutcome: { attempted, result in
                 outcome.withLock { state in
@@ -2045,7 +2050,7 @@ enum KeyboardCloudCleanup {
             provider: heard.provider,
             httpStatus: heard.httpStatus ?? result.error.flatMap(CloudTextError.httpStatus(of:))
         )
-        if case .backedOff? = result.error as? CloudTextError { attempt.isPaused = true }
+        attempt.isPaused = result.outcome != .applied && isPaused()
         // Fast Local takes 10-20 ms, so a slow network, dead key or exhausted backoff still gets a cleanup.
         let isUnusable = result.outcome == .timedOut || result.error.map(AutomaticCleanupStage.isUnavailable) == true
         guard isAutomatic, isUnusable, !Task.isCancelled else { return attempt }

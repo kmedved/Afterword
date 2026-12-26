@@ -1,9 +1,9 @@
 import Foundation
 
-/// The cloud provider rejected the key or the account (HTTP 401, 402 or 403), so cloud cleanup backs off that
-/// provider for `backoffDuration` (7 days) until the backoff expires, the owner updates the key, or a cleanup works.
+/// A provider rejected a key or its account (HTTP 401, 402 or 403), so cloud cleanup backs off that key for
+/// `backoffDuration` (7 days), until the backoff expires, the owner replaces the key, or a request with it works.
 public struct CloudCleanupFailure: Codable, Equatable, Sendable {
-    /// How long a provider is backed off after an auth, billing, or out-of-tokens failure (one week).
+    /// How long a key is backed off after an auth, billing, or out-of-tokens failure (one week).
     public static let backoffDuration: TimeInterval = 7 * 86_400
 
     public var provider: DictationCloudProvider
@@ -21,7 +21,13 @@ public struct CloudCleanupFailure: Codable, Equatable, Sendable {
         statusCode == 401 || statusCode == 402 || statusCode == 403
     }
 
-    /// When this provider's backoff expires.
+    /// The provider refused the key, or it was backed off already: another key or provider may still answer.
+    static func isRefusal(_ error: any Error) -> Bool {
+        if case .backedOff? = error as? CloudTextError { return true }
+        return CloudTextError.httpStatus(of: error).map(isAuthOrBillingStatus) == true
+    }
+
+    /// When this key's backoff expires.
     public var backoffUntil: Date {
         recordedAt.addingTimeInterval(Self.backoffDuration)
     }
@@ -41,6 +47,19 @@ public struct CloudCleanupFailure: Codable, Equatable, Sendable {
         case 403: "access denied"
         default: "error"
         }
+    }
+
+    /// A paused key's badge in Settings.
+    public var badge: String { statusCode == 402 ? "Paused (quota)" : "Paused (\(detail))" }
+
+    /// What pauses the provider of `keys`: nil while one of them can be asked, or without any, else the failure in
+    /// `failures` whose backoff ends first.
+    public static func pausing(
+        _ keys: [CloudAPIKey], in failures: [CloudAPIKey.ID: CloudCleanupFailure]
+    ) -> CloudCleanupFailure? {
+        let refused = keys.compactMap { failures[$0.id] }
+        guard refused.count == keys.count else { return nil }
+        return refused.min { $0.recordedAt < $1.recordedAt }
     }
 
     /// Settings' warning: `fallback` names the cleanup dictations use meanwhile.
@@ -73,13 +92,14 @@ extension CloudTextError {
     }
 }
 
-/// Per-provider auth/billing/quota failures of cloud cleanup, in `defaults` (the App Group's on the iPhone,
-/// so the keyboard and the app share the same 7-day backoff state). Decodes older single-failure entries too.
+/// The keys providers refused, in `defaults` (the App Group's on the iPhone, so the keyboard and the app share the same
+/// 7-day backoffs), by `CloudAPIKey.id` and never by the key itself. An older build's failures, kept for a whole provider,
+/// don't decode: its keys are asked once more.
 public struct CloudCleanupFailureStore: @unchecked Sendable {
     public static let defaultKey = "dictation.cloudCleanupFailure.v1"
 
     private struct StorePayload: Codable {
-        var byProvider: [String: CloudCleanupFailure]
+        var byKey: [CloudAPIKey.ID: CloudCleanupFailure]
     }
 
     private let defaults: UserDefaults?
@@ -90,100 +110,130 @@ public struct CloudCleanupFailureStore: @unchecked Sendable {
         self.key = key
     }
 
-    private func loadAll() -> [String: CloudCleanupFailure] {
+    private func load() -> [CloudAPIKey.ID: CloudCleanupFailure] {
         guard let data = defaults?.data(forKey: key) else { return [:] }
-        if let payload = try? JSONDecoder().decode(StorePayload.self, from: data) {
-            return payload.byProvider
-        }
-        if let legacy = try? JSONDecoder().decode(CloudCleanupFailure.self, from: data) {
-            return [legacy.provider.rawValue: legacy]
-        }
-        return [:]
+        return (try? JSONDecoder().decode(StorePayload.self, from: data))?.byKey ?? [:]
     }
 
-    private func saveAll(_ map: [String: CloudCleanupFailure]) {
-        guard let defaults else { return }
-        if map.isEmpty {
-            defaults.removeObject(forKey: key)
+    private func save(_ failures: [CloudAPIKey.ID: CloudCleanupFailure]) {
+        guard !failures.isEmpty, let data = try? JSONEncoder().encode(StorePayload(byKey: failures)) else {
+            defaults?.removeObject(forKey: key)
             return
         }
-        guard let data = try? JSONEncoder().encode(StorePayload(byProvider: map)) else { return }
-        defaults.set(data, forKey: key)
+        defaults?.set(data, forKey: key)
     }
 
-    /// Keeps a 401, 402 or 403 from `provider`; any other status is ignored and returns nil.
+    /// The failures inside their 7-day backoff at `now`.
+    public func active(now: Date = Date()) -> [CloudAPIKey.ID: CloudCleanupFailure] {
+        load().filter { $0.value.isBackedOff(at: now) }
+    }
+
+    /// True while `key` is backed off at `now`.
+    public func isBackedOff(_ key: CloudAPIKey, now: Date = Date()) -> Bool {
+        active(now: now)[key.id] != nil
+    }
+
+    /// Backs `key` off after a 401, 402 or 403; any other status is ignored and returns nil.
     @discardableResult
-    public func record(provider: DictationCloudProvider, statusCode: Int, now: Date = Date()) -> CloudCleanupFailure? {
+    public func record(_ key: CloudAPIKey, statusCode: Int, now: Date = Date()) -> CloudCleanupFailure? {
         guard CloudCleanupFailure.isAuthOrBillingStatus(statusCode), defaults != nil else { return nil }
-        let failure = CloudCleanupFailure(provider: provider, statusCode: statusCode, recordedAt: now)
-        var map = loadAll()
-        map[provider.rawValue] = failure
-        saveAll(map)
+        let failure = CloudCleanupFailure(provider: key.provider, statusCode: statusCode, recordedAt: now)
+        var failures = active(now: now)
+        failures[key.id] = failure
+        save(failures)
         return failure
     }
 
-    /// Forgets the failure: any (nil), or only `provider`'s.
-    public func clear(for provider: DictationCloudProvider? = nil) {
-        guard let defaults else { return }
-        guard let provider else {
-            defaults.removeObject(forKey: key)
-            return
-        }
-        var map = loadAll()
-        guard map.removeValue(forKey: provider.rawValue) != nil else { return }
-        saveAll(map)
+    /// Lets `keys` be asked again at once.
+    public func clear(_ keys: [CloudAPIKey]) {
+        let failures = load(), ids = Set(keys.map(\.id))
+        let kept = failures.filter { !ids.contains($0.key) }
+        if kept.count != failures.count { save(kept) }
     }
 
-    /// The failure kept: most recent across providers (nil), or only `provider`'s.
-    public func current(for provider: DictationCloudProvider? = nil) -> CloudCleanupFailure? {
-        let map = loadAll()
-        if let provider { return map[provider.rawValue] }
-        return map.values.max { ($0.recordedAt, $0.provider.rawValue) < ($1.recordedAt, $1.provider.rawValue) }
-    }
-
-    /// The failure for `provider` when it is still inside its 7-day backoff window at `now`.
-    public func activeBackoff(for provider: DictationCloudProvider, now: Date = Date()) -> CloudCleanupFailure? {
-        guard let failure = current(for: provider), failure.isBackedOff(at: now) else { return nil }
-        return failure
-    }
-
-    /// True while `provider` is backed off at `now`.
-    public func isBackedOff(provider: DictationCloudProvider, now: Date = Date()) -> Bool {
-        activeBackoff(for: provider, now: now) != nil
-    }
-
-    /// What `CloudCleanupStage`'s `onOutcome` heard: a cleanup that worked clears `provider`'s failure, an auth
-    /// or billing failure is kept, and anything else (offline, 429, 5xx) leaves it as it was.
-    public func note(provider: DictationCloudProvider, outcome: Result<Void, any Error>, now: Date = Date()) {
+    /// How a request with `key` went: one that worked ends its backoff, an auth or billing failure starts one, and
+    /// anything else (offline, 429, 5xx) leaves it as it was.
+    func note(_ key: CloudAPIKey, _ outcome: Result<Void, any Error>, now: Date) {
         switch outcome {
         case .success:
-            clear(for: provider)
+            clear([key])
         case .failure(let error):
-            if let status = CloudTextError.httpStatus(of: error) { record(provider: provider, statusCode: status, now: now) }
+            if let status = CloudTextError.httpStatus(of: error) { record(key, statusCode: status, now: now) }
         }
+    }
+
+    /// `request` with each of a provider's `keys` in turn: one refused (HTTP 401, 402 or 403) is backed off for 7 days and
+    /// the next is asked at once. Any other failure (offline, 429, 5xx) is the answer.
+    ///
+    /// Throws the first refusal when every key is refused, or `backedOff` when they all were already. `asksPaused` asks
+    /// the backed-off ones after the others instead of not at all: for what the owner taps and waits for.
+    /// `onOutcome` hears each request once its backoff is saved.
+    public func rotate<Reply>(
+        through keys: [CloudAPIKey],
+        asksPaused: Bool = false,
+        now: Date = Date(),
+        onOutcome: ((Result<Void, any Error>) -> Void)? = nil,
+        _ request: (CloudAPIKey) async throws -> Reply
+    ) async throws -> Reply {
+        guard let provider = keys.first?.provider else { throw CloudTextError.missingAPIKey }
+        let failures = active(now: now)
+        let paused = keys.filter { failures[$0.id] != nil }
+        var refusal: (any Error)?
+        for key in keys.filter({ failures[$0.id] == nil }) + (asksPaused ? paused : []) {
+            do {
+                let reply = try await request(key)
+                note(key, .success(()), now: now)
+                onOutcome?(.success(()))
+                return reply
+            } catch {
+                guard !Task.isCancelled else { throw error }
+                note(key, .failure(error), now: now)
+                onOutcome?(.failure(error))
+                guard CloudCleanupFailure.isRefusal(error) else { throw error }
+                refusal = refusal ?? error
+            }
+        }
+        throw refusal ?? CloudTextError.backedOff(provider)
     }
 }
 
-/// Automatic's failover policy: when the primary provider (e.g. Google Gemini Flash-Lite) has no key, is out of API
-/// tokens or was rejected (backed off for a week), the next keyed provider takes over in the meantime.
-/// Manual named cloud models never substitute another model (Invariant 5), but still skip backed-off calls.
+/// Which models cloud cleanup may ask. Each provider's own keys are tried in order first (`CloudCleanupFailureStore.rotate`).
+/// Automatic then goes on to the next provider with a key while the selected one's are all refused; a model chosen by name
+/// is never substituted (Invariant 5).
 public enum CloudCleanupFailover {
     /// Automatic's models: `primary`, then the other providers' in this order.
     public static func orderedModels(primary: CloudTextModel) -> [CloudTextModel] {
         [primary] + [.gemini35FlashLite, .gpt61Terra, .sonnet55].filter { $0.provider != primary.provider }
     }
 
-    /// Ordered cloud models to consider right now, skipping any provider without a key or in its 7-day backoff window.
+    static func models(primary: CloudTextModel, isAutomatic: Bool) -> [CloudTextModel] {
+        isAutomatic ? orderedModels(primary: primary) : [primary]
+    }
+
+    /// Ordered cloud models to consider right now: those of providers with a key that isn't in its 7-day backoff.
     public static func candidateModels(
         primary: CloudTextModel,
         isAutomatic: Bool,
         failures: CloudCleanupFailureStore,
-        hasAPIKey: (DictationCloudProvider) -> Bool,
+        apiKeys: (DictationCloudProvider) -> [CloudAPIKey],
         now: Date = Date()
     ) -> [CloudTextModel] {
-        (isAutomatic ? orderedModels(primary: primary) : [primary]).filter {
-            hasAPIKey($0.provider) && !failures.isBackedOff(provider: $0.provider, now: now)
+        let paused = failures.active(now: now)
+        return models(primary: primary, isAutomatic: isAutomatic).filter { model in
+            apiKeys(model.provider).contains { paused[$0.id] == nil }
         }
+    }
+
+    /// Every key of every model that may be asked is backed off. False without a key.
+    public static func isPaused(
+        primary: CloudTextModel,
+        isAutomatic: Bool,
+        failures: CloudCleanupFailureStore,
+        apiKeys: (DictationCloudProvider) -> [CloudAPIKey],
+        now: Date = Date()
+    ) -> Bool {
+        let keys = models(primary: primary, isAutomatic: isAutomatic).flatMap { apiKeys($0.provider) }
+        return CloudCleanupFailure.pausing(keys, in: failures.active(now: now)) != nil
     }
 
     /// The cloud model whose TLS connection should be prewarmed, or nil when no cloud model will be called.
@@ -191,10 +241,10 @@ public enum CloudCleanupFailover {
         primary: CloudTextModel,
         isAutomatic: Bool,
         failures: CloudCleanupFailureStore,
-        hasAPIKey: (DictationCloudProvider) -> Bool,
+        apiKeys: (DictationCloudProvider) -> [CloudAPIKey],
         now: Date = Date()
     ) -> CloudTextModel? {
-        candidateModels(primary: primary, isAutomatic: isAutomatic, failures: failures, hasAPIKey: hasAPIKey, now: now).first
+        candidateModels(primary: primary, isAutomatic: isAutomatic, failures: failures, apiKeys: apiKeys, now: now).first
     }
 
     /// Human-readable fallback label for Settings when `primary` is backed off.
@@ -202,13 +252,13 @@ public enum CloudCleanupFailover {
         primary: CloudTextModel,
         isAutomatic: Bool,
         failures: CloudCleanupFailureStore,
-        hasAPIKey: (DictationCloudProvider) -> Bool,
+        apiKeys: (DictationCloudProvider) -> [CloudAPIKey],
         localFallback: String,
         manualFallback: String = "Rules Only",
         now: Date = Date()
     ) -> String {
         guard isAutomatic else { return manualFallback }
-        return candidateModels(primary: primary, isAutomatic: true, failures: failures, hasAPIKey: hasAPIKey, now: now)
+        return candidateModels(primary: primary, isAutomatic: true, failures: failures, apiKeys: apiKeys, now: now)
             .first { $0.provider != primary.provider }?.displayName ?? localFallback
     }
 }
