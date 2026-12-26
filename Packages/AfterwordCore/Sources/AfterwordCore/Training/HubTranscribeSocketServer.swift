@@ -1,6 +1,7 @@
 #if os(macOS) && !AFTERWORD_DISTRIBUTION
 import Darwin
 import Foundation
+import Dispatch
 import Synchronization
 
 /// Local same-UID Unix-domain socket (`~/Library/Application Support/Afterword/shared-speech/hub-transcribe.sock`)
@@ -150,7 +151,8 @@ public final class HubTranscribeSocketServer: Sendable {
         switch await onTranscribe(Self.decodeInt16LEToFloat(pcm), locale.isEmpty ? nil : Locale(identifier: locale)) {
         case .ok(let text, let engine, let asrMs, let audioMs):
             var reply: [String: Any] = ["ok": true, "text": text, "engine": engine, "asrMs": asrMs, "audioMs": audioMs]
-            if let cleanup = header.cleanup, let onCleanup, let cleaned = await onCleanup(text, cleanup),
+            if let cleanup = header.cleanup, let onCleanup,
+               let cleaned = await Self.cleanWhileConnected(fd, cleanup: { await onCleanup(text, cleanup) }),
                let data = try? JSONEncoder().encode(cleaned),
                let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 reply.merge(fields) { mine, _ in mine }
@@ -159,6 +161,29 @@ public final class HubTranscribeSocketServer: Sendable {
         case .error(let code, let message):
             return failure(code, message)
         }
+    }
+
+    /// This protocol carries one request per connection. Once the body is read, readability means
+    /// the relay is gone or the peer broke the protocol. Either way, stop the paid cleanup.
+    private static func cleanWhileConnected(
+        _ fd: Int32, cleanup: @escaping @Sendable () async -> HubPipelinedCleanup?
+    ) async -> HubPipelinedCleanup? {
+        var peer = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        guard poll(&peer, 1, 0) == 0 else { return nil }
+
+        // The source owns its descriptor until its asynchronous cancellation handler runs.
+        let watchedFD = fcntl(fd, F_DUPFD_CLOEXEC, 0)
+        guard watchedFD >= 0 else { return nil }
+        let source = DispatchSource.makeReadSource(fileDescriptor: watchedFD, queue: .global(qos: .userInitiated))
+        let work = Task { await cleanup() }
+        source.setEventHandler {
+            work.cancel()
+            source.cancel()
+        }
+        source.setCancelHandler { Darwin.close(watchedFD) }
+        source.resume()
+        defer { source.cancel() }
+        return await work.value
     }
 
     /// Appends what is waiting on `fd`, at most a `chunk` (it blocks for some, up to the socket's timeout). False at the

@@ -21,6 +21,18 @@ struct DictationDeliveryTests {
 
     init() { bridge = makeBridge(in: folder) }
 
+    @Test("Stop holds the selected engine even after the controller's preferences are gone")
+    func stopSnapshotsEngine() {
+        var controllerPreferences: KeyboardPreferences? = .default
+        controllerPreferences?.automaticEngine = false
+        controllerPreferences?.warmEngine = .appleSpeech
+        let stopped = KeyboardDictationStop { controllerPreferences ?? .default }
+
+        controllerPreferences = nil
+        #expect(stopped.preferences.warmEngine == .appleSpeech)
+        #expect(!stopped.preferences.automaticEngine)
+    }
+
     @Test("A result offered after a field switch stays offered across polls, then pastes exactly once and clears")
     func offerSurvivesPolls() throws {
         let started = UUID()

@@ -63,6 +63,11 @@ public enum HubTranscriptionRaceResult<LocalValue: Sendable>: Sendable {
 /// - If local is still running past `hubDeadline` (e.g. cold compile or long clip), keeps racing
 ///   until whichever finishes first; if local fails, lets hub finish within `rescueDeadline`.
 public enum HubTranscriptionRacer {
+    /// An empty local result leaves the hub a chance to rescue the dictation.
+    public static func requireSpeech(in text: String, orThrow error: any Error) throws {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw error }
+    }
+
     private enum Event<LocalValue: Sendable>: Sendable {
         case hub(HubTranscriptionAttempt)
         case localSuccess(LocalValue)
