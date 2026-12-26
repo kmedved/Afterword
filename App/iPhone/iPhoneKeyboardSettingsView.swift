@@ -564,10 +564,10 @@ struct iPhoneKeyboardSettingsView: View {
 
     @ViewBuilder
     private var cleanupControls: some View {
-        let tier = model.preferences.hostCleanupTier
+        let tier = model.preferences.effectiveHostCleanupTier
         let cloudModel = model.preferences.hostCloudModel
         Picker("Text Cleanup", selection: Binding(
-            get: { model.preferences.hostCleanupTier },
+            get: { model.preferences.effectiveHostCleanupTier },
             set: { choice in
                 model.update { $0.hostCleanupTier = choice }
                 if choice == .localTagger || choice == .automatic {

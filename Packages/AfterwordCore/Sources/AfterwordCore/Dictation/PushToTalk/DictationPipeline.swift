@@ -381,7 +381,7 @@ public enum DictationPipeline {
             if cleaned.outcome == .timedOut, Task.isCancelled { cleaned.outcome = .failed }
         }
 
-        let flattens = resolved.flattensNewlines || (cleaned.outcome == .applied && effectiveSelectedText == nil
+        let flattens = resolved.flattensNewlines || (cleaned.outcome == .applied
             && preferences.flattensCleanupReply(forBundleID: input.appBundleID, windowTitle: input.windowTitle))
         var text = flattens ? flatteningNewlines(cleaned.text) : cleaned.text
         while let last = text.last, last.isWhitespace || last.isNewline {
@@ -394,10 +394,12 @@ public enum DictationPipeline {
             insertion = ""
         } else if effectiveSelectedText != nil, let selected = input.selectedText {
             // Select-to-Rewrite replaces the exact selected range directly without extra join spaces, and keeps
-            // the spaces and line breaks at its ends (a triple-click selects the paragraph's own).
+            // the spaces and line breaks at its ends (a triple-click selects the paragraph's own) unless the
+            // target flattens newlines (terminals / remote viewers must never receive a Return).
             let before = selected.prefix { $0.isWhitespace }
             let after = String(selected.reversed().prefix { $0.isWhitespace }.reversed())
-            insertion = before + text + after
+            let rewritten = String(before) + text + after
+            insertion = flattens ? flatteningNewlines(rewritten) : rewritten
         } else {
             insertion = DictationFormatter.insertionText(
                 for: text,

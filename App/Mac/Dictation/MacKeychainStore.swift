@@ -23,6 +23,7 @@ final class MacKeychainKeyCache: Sendable {
         /// Cleared in Settings, the Keychain delete still queued (maybe behind a prompt): never
         /// offered meanwhile, whatever an earlier read finds.
         var deleting: Set<DictationCloudProvider> = []
+        var lastSyncedRefresh: TimeInterval = 0
         var onChange: (@MainActor @Sendable (Set<DictationCloudProvider>) -> Void)?
     }
 
@@ -59,6 +60,28 @@ final class MacKeychainKeyCache: Sendable {
         queue.async { [self] in
             state.withLockUnchecked { _ = $0.queued.remove(provider) }
             publish(provider, ProviderKeyStore.readAPIKey(for: provider))
+        }
+    }
+
+    /// Checks only the Data Protection Keychain (never the legacy login keychain, so zero prompts)
+    /// for providers not yet cached, picking up iCloud Keychain keys synced after launch.
+    func refreshSynced(minInterval: TimeInterval = 60) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let missing: [DictationCloudProvider] = state.withLockUnchecked { state in
+            if minInterval > 0, now - state.lastSyncedRefresh < minInterval { return [] }
+            let toCheck = DictationCloudProvider.allCases.filter {
+                state.keys[$0] == nil && !state.deleting.contains($0) && state.queued.insert($0).inserted
+            }
+            if !toCheck.isEmpty { state.lastSyncedRefresh = now }
+            return toCheck
+        }
+        for provider in missing {
+            queue.async { [self] in
+                state.withLockUnchecked { _ = $0.queued.remove(provider) }
+                if case .found(let key) = ProviderKeyStore.readSyncedAPIKey(for: provider) {
+                    publish(provider, .found(key))
+                }
+            }
         }
     }
 

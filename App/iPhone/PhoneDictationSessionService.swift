@@ -818,14 +818,14 @@ final class PhoneDictationSessionService {
                 record.style = job.style.rawValue
                 record.audioSeconds = captured.duration
                 record.formattedText = formatted
-                record.cleanupTier = preferences.hostCleanupTier.rawValue
+                record.cleanupTier = preferences.effectiveHostCleanupTier.rawValue
                 record.appBuild = TrainingDictationRecord.currentAppBuild
                 training = record
                 #endif
                 // Text-only cleanup in the host app. If all available stages fail, keep the
                 // formatter's text.
                 // Never in a field that keeps dictation as heard (logins, URLs, search, terminals).
-                if let text = formatted, !text.isEmpty, preferences.hostCleanupTier != .rulesOnly, !job.blocksCleanup {
+                if let text = formatted, !text.isEmpty, preferences.effectiveHostCleanupTier != .rulesOnly, !job.blocksCleanup {
                     let bridge = self.bridge
                     let background = await Task.detached(priority: .userInitiated) {
                         KeyboardCleanupBackground.load(textBefore: job.textBefore, textAfter: job.textAfter, bridge: bridge)
@@ -837,7 +837,7 @@ final class PhoneDictationSessionService {
                     let cleaned = ran.result
                     guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
                     formatted = cleaned.text
-                    self.log.info("Keyboard dictation cleanup (\(preferences.hostCleanupTier.rawValue)): \(cleaned.outcome.rawValue) in \(cleaned.milliseconds) ms")
+                    self.log.info("Keyboard dictation cleanup (\(preferences.effectiveHostCleanupTier.rawValue)): \(cleaned.outcome.rawValue) in \(cleaned.milliseconds) ms")
                     #if AFTERWORD_OWNER_BUILD
                     training?.cleanedText = formatted
                     training?.cleanupStatus = cleaned.outcome.rawValue
@@ -871,7 +871,24 @@ final class PhoneDictationSessionService {
                 }
                 var heard = calibrationResult
                 heard?.text = text
-                let result = KeyboardResult(jobID: job.id, text: text, style: job.style, document: job.document)
+                let cleanupNotice = cleanedUp.flatMap { ran in
+                    KeyboardCleanupNotice.notice(
+                        engine: ran.engine,
+                        status: ran.result.outcome.rawValue,
+                        provider: ran.provider,
+                        httpStatus: ran.httpStatus,
+                        isPaused: ran.isCloudCleanupPaused,
+                        defaults: KeyboardKitStorage.defaults
+                    )
+                }
+                let result = KeyboardResult(
+                    jobID: job.id,
+                    text: text,
+                    style: job.style,
+                    document: job.document,
+                    cleanupNoticeTitle: cleanupNotice?.title,
+                    cleanupNoticeDetail: cleanupNotice?.detail
+                )
                 ending = recovery.deliver(text, of: record) {
                     let publish = { self.bridge?.publishResult(result) == true }
                     #if AFTERWORD_OWNER_BUILD
@@ -1368,7 +1385,7 @@ final class PhoneCleanupTaggerInstaller: ObservableObject {
 enum PhoneDictationCleanup {
     /// Loads Fast Local's model ahead of a dictation when it's the tier (a no-op once loaded).
     static func prepareLocalTaggerIfSelected() {
-        let selected = KeyboardBridge.shared()?.preferences.hostCleanupTier ?? .automatic
+        let selected = KeyboardBridge.shared()?.preferences.effectiveHostCleanupTier ?? .automatic
         guard selected == .localTagger || selected == .automatic else { return }
         SharedSpeechModels.cleanupTagger.prepare()
     }
@@ -1401,6 +1418,7 @@ enum PhoneDictationCleanup {
         var engine: String?
         var provider: DictationCloudProvider?
         var httpStatus: Int?
+        var isCloudCleanupPaused = false
     }
 
     /// The formatter's text cleaned up by the chosen tier, or as it is when there's no cleanup to run.
@@ -1423,7 +1441,8 @@ enum PhoneDictationCleanup {
             initialState: (nil, nil, nil)
         )
         let failures = CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults)
-        let isAutomatic = preferences.hostCleanupTier == .automatic
+        let tier = preferences.effectiveHostCleanupTier
+        let isAutomatic = tier == .automatic
         let cloud = CloudFailoverCleanupStage(
             config: config, isAutomatic: isAutomatic, extraDeniedBundleIDs: nil,
             apiKeyProvider: { ProviderKeyStore.loadAPIKey(for: $0) },
@@ -1450,9 +1469,18 @@ enum PhoneDictationCleanup {
         func cloudCleaned(_ result: DictationCleanupResult, fallbackEngine: String?) -> Cleaned {
             let heard = asked.withLock { $0 }
             let engine = fallbackEngine ?? heard.model?.rawValue ?? config.model.rawValue
-            return Cleaned(result: result, engine: engine, provider: heard.provider, httpStatus: heard.httpStatus)
+            let models = isAutomatic ? CloudCleanupFailover.orderedModels(primary: config.model) : [config.model]
+            let keyed = models.filter { ProviderKeyStore.loadAPIKey(for: $0.provider) != nil }
+            let isPaused = !keyed.isEmpty && keyed.allSatisfy { failures.isBackedOff(provider: $0.provider) }
+            return Cleaned(
+                result: result,
+                engine: engine,
+                provider: heard.provider,
+                httpStatus: heard.httpStatus,
+                isCloudCleanupPaused: isPaused
+            )
         }
-        switch preferences.hostCleanupTier {
+        switch tier {
         case .rulesOnly, .localLLM:
             break
         case .localTagger,
@@ -1463,7 +1491,11 @@ enum PhoneDictationCleanup {
         case .foundationModels:
             // The on-device model's first token can take a moment after a cold start.
             if AppleFoundationModels.unavailable() == nil {
-                let result = await cleanup.run(FoundationModelsCleanupStage(), deadline: max(timeout, .milliseconds(3_500)))
+                let stage = FoundationModelsCleanupStage(
+                    includeSurroundingContext: config.sendSurroundingContext,
+                    locale: cleanup.options.language.map(Locale.init(identifier:))
+                )
+                let result = await cleanup.run(stage, deadline: max(timeout, .milliseconds(3_500)))
                 return Cleaned(result: result, engine: "apple-fm")
             }
         case .automatic:

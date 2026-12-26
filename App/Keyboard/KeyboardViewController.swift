@@ -1172,6 +1172,9 @@ final class KeyboardViewController: UIInputViewController {
             if report.finishedHandoff { Self.handoffJob = nil }
             settledJobIDs.insert(job)
             if job == warmJobID { settleWarmJob() }
+            if let notice = report.finishedJobCleanupNotice {
+                showFallbackNotice(notice)
+            }
         }
         let text = delivery.offer?.text
         if model.offeredDictation != text { model.offeredDictation = text }

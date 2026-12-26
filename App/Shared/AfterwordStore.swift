@@ -741,7 +741,7 @@ final class AfterwordStore {
                 speechModel = id
             }
         }
-        let wantsTagger = (preferences.hostCleanupTier == .localTagger || preferences.hostCleanupTier == .automatic)
+        let wantsTagger = (preferences.effectiveHostCleanupTier == .localTagger || preferences.effectiveHostCleanupTier == .automatic)
             && PhoneCleanupTaggerInstaller.shared.status == .notInstalled
             && !keyboardModelAutoDownloads.contains("cleanup-tagger")
         guard speechModel != nil || wantsTagger else { return }
@@ -1021,9 +1021,9 @@ final class AfterwordStore {
         hasLocalChanges = hasLocalChanges || settings.hasLocalChanges
         guard applyingLedger else { return hasLocalChanges }
         if let pending = settings.pending {
-            let updated = bridge.updatePreferences { $0.cloudSettings = pending }
-            // Read back: a write the App Group refused is tried again next time.
-            if updated.cloudSettings == bridge.preferences.cloudSettings {
+            _ = bridge.updatePreferences { $0.cloudSettings = pending }
+            // Read back: a write the App Group refused (e.g., lock failure) must be tried again next time.
+            if bridge.preferences.cloudSettings.hasSameChoices(as: pending) {
                 KeyboardBridgeSignal.preferences.post()
                 await cloudSync.didApplyCloudSettings(pending)
                 log.info("Applied CloudKit cleanup settings (\(pending.cleanupTier.rawValue), \(pending.cloudModel.rawValue))")

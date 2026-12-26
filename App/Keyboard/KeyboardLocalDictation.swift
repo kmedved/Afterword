@@ -294,11 +294,11 @@ final class KeyboardLocalDictation {
         startLivePreviewIfWanted()
         let prefs = preferences()
         if !isSearchOrURLField, style != .verbatim {
-            switch prefs.hostCleanupTier {
+            switch prefs.effectiveHostCleanupTier {
             case .foundationModels: KeyboardFoundationCleanup.prewarm(style: style, preferences: prefs)
             case .automatic where !prefs.hostUsesCloudInAutomatic: break
             case .automatic, .anthropicCloud:
-                KeyboardCloudCleanup.openConnection(for: prefs.hostCloudModel, isAutomatic: prefs.hostCleanupTier == .automatic)
+                KeyboardCloudCleanup.openConnection(for: prefs.hostCloudModel, isAutomatic: prefs.effectiveHostCleanupTier == .automatic)
             case .rulesOnly, .localTagger, .localLLM: break
             }
         }
@@ -1330,7 +1330,7 @@ final class KeyboardLocalDictation {
             }.value
             formattedCaptured = formatted
             var finalText = formatted
-            let cleanupTier = preferences.hostCleanupTier
+            let cleanupTier = preferences.effectiveHostCleanupTier
             let wantsInKeyboardCleanup = cleanupTier == .automatic || cleanupTier == .foundationModels
                 || cleanupTier == .anthropicCloud || cleanupTier == .localTagger
             if !formatted.isEmpty, wantsInKeyboardCleanup {
@@ -1363,7 +1363,9 @@ final class KeyboardLocalDictation {
                     }
                     let cleaned: DictationCleanupResult
                     if cleanupTier == .foundationModels {
-                        cleaned = await KeyboardFoundationCleanup.run(cleanup)
+                        cleaned = await KeyboardFoundationCleanup.run(
+                            cleanup, sendsContext: preferences.hostSendsSurroundingContext
+                        )
                         trace.cleanupEngine = "apple-fm"
                     } else if let cloud = cloudAttempt?.result {
                         cleaned = cloud
@@ -1406,7 +1408,7 @@ final class KeyboardLocalDictation {
         finished.formattedText = formattedCaptured
         finished.cleanedText = cleanedCaptured
         finished.levels = await levels?.value
-        finished.cleanupTier = preferences.hostCleanupTier.rawValue
+        finished.cleanupTier = preferences.effectiveHostCleanupTier.rawValue
         finished.cleanupEngine = trace.cleanupEngine
         finished.cleanupStatus = trace.cleanup
         finished.cleanupMs = trace.cleanupMs
@@ -1909,10 +1911,13 @@ enum KeyboardFoundationCleanup {
         )
     }
 
-    static func run(_ cleanup: DictationCleanup) async -> DictationCleanupResult {
+    static func run(_ cleanup: DictationCleanup, sendsContext: Bool) async -> DictationCleanupResult {
         if let skipped = cleanup.skipped { return skipped }
         guard KeyboardLocalDictation.hasHeadroom(headroom) else { return cleanup.keepingText(.skipped, "low_memory") }
-        let stage = FoundationModelsCleanupStage(locale: cleanup.options.language.map(Locale.init(identifier:)))
+        let stage = FoundationModelsCleanupStage(
+            includeSurroundingContext: sendsContext,
+            locale: cleanup.options.language.map(Locale.init(identifier:))
+        )
         var result = await cleanup.run(stage, deadline: deadline)
         if let why = result.error as? AppleFoundationModels.Unavailable {
             return cleanup.keepingText(why == .unsupportedLocale ? .skipped : .unavailable, why.rawValue)

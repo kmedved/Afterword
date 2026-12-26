@@ -31,6 +31,14 @@ public enum ProviderKeyStore {
         #endif
     }
 
+    #if os(macOS)
+    /// Reads only the Data Protection Keychain (where iCloud Keychain-synced items land on macOS),
+    /// never touching the legacy login keychain so background checks can never pop an ACL prompt.
+    public static func readSyncedAPIKey(for provider: DictationCloudProvider) -> Read {
+        readKey(query: item(for: provider, dataProtection: true))
+    }
+    #endif
+
     private static func readKey(query base: [String: Any]) -> Read {
         var query = base
         query[kSecReturnData as String] = true

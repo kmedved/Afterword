@@ -391,7 +391,8 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
     /// terminal, where a highlighted command or scrollback must not become an LLM rewrite). The
     /// pipeline applies exactly this rule; callers use it before reading or sending a selection.
     public func editModeApplies(forBundleID bundleID: String?, isSecureTarget: Bool) -> Bool {
-        editModeEnabled && !isSecureTarget && !flattensNewlines(forBundleID: bundleID)
+        let builtInTerminal = bundleID.flatMap { DictationAppProfiles.builtInDefaults[$0]?.flattensNewlines } == true
+        return editModeEnabled && !isSecureTarget && !builtInTerminal && !flattensNewlines(forBundleID: bundleID)
     }
 
     public func resolvedProfile(forBundleID bundleID: String?) -> ResolvedProfile {

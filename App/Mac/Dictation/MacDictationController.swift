@@ -1520,6 +1520,9 @@ final class MacDictationController: ObservableObject {
         let cloudAsked = OSAllocatedUnfairLock<(provider: DictationCloudProvider, httpStatus: Int?)?>(initialState: nil)
         let failures = cloudCleanupFailures
         let hasCloudKey = hasCloudKey(for: prefs.requestedCleanupTier(forBundleID: targetBundleID))
+        if !hasCloudKey {
+            MacKeychainKeyCache.shared.refreshSynced()
+        }
         let cleanupResolution = MacDictationCleanupFactory.resolve(
             preferences: prefs,
             targetBundleID: targetBundleID,
@@ -2137,6 +2140,7 @@ final class MacDictationController: ObservableObject {
         isApplyingSyncedLedger = true
         defer { isApplyingSyncedLedger = false }
         preferences.cloudSettings = settings
+        MacKeychainKeyCache.shared.refreshSynced(minInterval: 0)
         log.info("Applied CloudKit cleanup settings (\(settings.cleanupTier.rawValue), \(settings.cloudModel.rawValue))")
     }
 

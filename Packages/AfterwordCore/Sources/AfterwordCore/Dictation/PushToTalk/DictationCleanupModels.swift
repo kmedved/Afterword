@@ -471,7 +471,7 @@ public enum DictationCleanupGuard {
         // "What is the capital of France?". A word also counts when it sounds like what was said (a homophone, or
         // a misheard name spelled right), and so do neighbouring words that together sound like something said
         // ("shot clock" for "shock walk").
-        if (1..<6).contains(origContent.count) {
+        if !origWords.isEmpty, origContent.count < 6 {
             let said = withDigits(origWords)
             let reply = uniqueContentTokens(candWords).filter { !fillerWords.contains(String($0.prefix { $0 != "'" })) }
             let spans = (1...3).flatMap { length in
@@ -503,6 +503,9 @@ public enum DictationCleanupGuard {
             if origStrongNegCount > candAnyNegCount {
                 return .reject("negation_dropped")
             }
+            if candAnyNegCount == 0, hasSubstantiveSoftNegation(original: original, origWords: origWords) {
+                return .reject("negation_dropped")
+            }
             if candStrongNegCount > origAnyNegCount {
                 return .reject("negation_added")
             }
@@ -516,6 +519,31 @@ public enum DictationCleanupGuard {
                     || (!digitRun.isEmpty && candNumeric.contains { $0.filter(\.isNumber) == digitRun })
                 if !kept {
                     return .reject("number_dropped")
+                }
+            }
+
+            // Preserve literal CLI flags (--dry-run, -f) and filesystem paths when the speaker did not self-correct.
+            let origFlags = cliFlags(original)
+            let candFlags = cliFlags(trimmed)
+            if !origFlags.isSubset(of: candFlags) {
+                return .reject("flag_dropped")
+            }
+            let addedFlags = candFlags.subtracting(origFlags)
+            if !addedFlags.isEmpty {
+                let origWordSet = Set(origWords)
+                let spokeFlagCue = origWordSet.contains("dash") || origWordSet.contains("flag") || origWordSet.contains("option")
+                for flag in addedFlags {
+                    let parts = normalizedTokens(flag)
+                    guard spokeFlagCue, !parts.isEmpty, parts.allSatisfy({ origWordSet.contains($0) }) else {
+                        return .reject("flag_added")
+                    }
+                }
+            }
+            let origPaths = literalPaths(original)
+            if !origPaths.isEmpty {
+                let candLower = trimmed.lowercased()
+                for path in origPaths where !candLower.contains(path) {
+                    return .reject("path_changed")
                 }
             }
 
@@ -564,6 +592,77 @@ public enum DictationCleanupGuard {
             pair == ("make", "it")
                 && (next.first!.isNumber || numberWords[next] != nil || correctedTimes.contains(next))
         }
+    }
+
+    /// Catches dropped soft negations ("No rush." -> "Rush.", "There is no bug." -> "There is a bug.",
+    /// "None of them worked." -> "All of them worked.") without tripping on mid-sentence comma restarts
+    /// like "Tuesday, no, Wednesday."
+    private static func hasSubstantiveSoftNegation(original: String, origWords: [String]) -> Bool {
+        if origWords.contains(where: { $0 == "none" || $0 == "unable" || $0 == "impossible" }) {
+            return true
+        }
+        guard origWords.contains("no") else { return false }
+        let rawTokens = original.split(whereSeparator: \.isWhitespace).map(String.init)
+        for (idx, raw) in rawTokens.enumerated() {
+            let lower = raw.lowercased()
+            let core = lower.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+            guard core == "no" else { continue }
+            let precededByComma = idx > 0 && rawTokens[idx - 1].hasSuffix(",")
+            let followedByComma = lower.hasSuffix(",")
+            if idx == 0, !followedByComma || rawTokens.count == 1 { return true }
+            if !precededByComma, !followedByComma, idx + 1 < rawTokens.count {
+                let nextCore = rawTokens[idx + 1].lowercased().trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+                if !nextCore.isEmpty, !fillerWords.contains(nextCore) { return true }
+            }
+        }
+        return false
+    }
+
+    private static func cliFlags(_ text: String) -> Set<String> {
+        let trailingPunct = CharacterSet(charactersIn: ".,;:?!)]}\"'`")
+        let leadingWrap = CharacterSet(charactersIn: "([{\"'`")
+        var flags = Set<String>()
+        for raw in text.split(whereSeparator: \.isWhitespace) {
+            var tok = String(raw).trimmingCharacters(in: trailingPunct)
+            while let first = tok.unicodeScalars.first, leadingWrap.contains(first) {
+                tok.removeFirst()
+            }
+            guard tok.hasPrefix("-") else { continue }
+            let lower = tok.lowercased()
+            if lower.hasPrefix("--") {
+                let rest = lower.dropFirst(2)
+                if let first = rest.first, first.isLetter,
+                   rest.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "=" || $0 == "." || $0 == "/" }) {
+                    flags.insert(lower)
+                }
+            } else if (2...4).contains(lower.count), lower.dropFirst().allSatisfy(\.isLetter) {
+                flags.insert(lower)
+            }
+        }
+        return flags
+    }
+
+    private static func literalPaths(_ text: String) -> Set<String> {
+        let trailingPunct = CharacterSet(charactersIn: ".,;:?!)]}\"'`")
+        let leadingWrap = CharacterSet(charactersIn: "([{\"'`")
+        var paths = Set<String>()
+        for raw in text.split(whereSeparator: \.isWhitespace) {
+            var tok = String(raw)
+            while let last = tok.unicodeScalars.last, trailingPunct.contains(last) {
+                tok.removeLast()
+            }
+            while let first = tok.unicodeScalars.first, leadingWrap.contains(first) {
+                tok.removeFirst()
+            }
+            guard tok.count >= 3, tok.contains("/"), !tok.contains("://") else { continue }
+            let lower = tok.lowercased()
+            let slashCount = lower.filter { $0 == "/" }.count
+            let hasPathPrefix = lower.hasPrefix("/") || lower.hasPrefix("./") || lower.hasPrefix("../") || lower.hasPrefix("~/")
+            if hasPathPrefix || slashCount >= 2 {
+                paths.insert(lower)
+            }
+        }
+        return paths
     }
 
     /// A dictation can itself start like a refusal or a preamble ("I can't make it tonight", "Here's the plan").

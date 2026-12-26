@@ -44,9 +44,23 @@ struct CleanupContextTests {
         ("Quabina Mensah", "Oluwaseun Adeyemi"),
         ("Help.", "How can I help you?"),
         ("Shot clock.", "Basketball dataset."),
+        ("Wait.", "Ship it."),
     ])
     func rejectsInventions(heard: String, reply: String) {
         #expect(verdict(heard, reply).reason == "not_said")
+    }
+
+    @Test("The guard protects literal CLI flags, filesystem paths and soft negations")
+    func protectsFlagsPathsAndSoftNegations() {
+        #expect(verdict("git push --dry-run", "git push").reason == "flag_dropped")
+        #expect(verdict("git push", "git push --force").reason == "flag_added")
+        #expect(verdict("git push", "git push -f").reason == "flag_added")
+        #expect(verdict("run git status dash dash short", "Run git status --short") == .ok)
+        #expect(verdict("check ./scripts/verify-all.sh", "Check ./scripts/verify.sh").reason == "path_changed")
+        #expect(verdict("check ./scripts/verify-all.sh", "Check ./scripts/verify-all.sh.") == .ok)
+        #expect(verdict("No rush.", "Rush.").reason == "negation_dropped")
+        #expect(verdict("There is no bug.", "There is a bug.").reason == "negation_dropped")
+        #expect(verdict("Tuesday, no, Wednesday.", "Wednesday.") == .ok)
     }
 
     @Test("Dictation 06138833 (2026-12-26): Cohere Nano's mishearings may be repaired, with or without the hub's phrases")
@@ -345,6 +359,28 @@ struct CleanupContextTests {
         (mac.cloudSettings, phone.cloudSettings) = (chosen, chosen)
         #expect(try JSONDecoder().decode(MacDictationPreferences.self, from: JSONEncoder().encode(mac)).cloudSettings == chosen)
         #expect(try JSONDecoder().decode(KeyboardPreferences.self, from: JSONEncoder().encode(phone)).cloudSettings == chosen)
+
+        // A Mac's localLLM tier syncs without ping-ponging while iPhone effectively runs Automatic.
+        phone.cloudSettings = DictationCloudSettings(cleanupTier: .localLLM)
+        #expect(phone.cloudSettings.cleanupTier == .localLLM)
+        #expect(phone.effectiveHostCleanupTier == .automatic)
+    }
+
+    @Test("Terminal Edit Mode stays disabled even with a custom per-app Terminal override, and remote-viewer rewrites stay on one line")
+    func terminalEditModeAndRemoteViewerSafety() async {
+        var prefs = MacDictationPreferences()
+        prefs.editModeEnabled = true
+        prefs.appProfiles = DictationAppProfiles(overrides: ["com.apple.Terminal": DictationAppProfile(style: .clean, codeSymbols: true)])
+        #expect(!prefs.editModeApplies(forBundleID: "com.apple.Terminal", isSecureTarget: false))
+
+        let remoteOutput = await DictationPipeline.process(
+            .init(
+                rawText: "make it shorter", appBundleID: "com.apple.ScreenSharing", textBefore: nil, textAfter: nil,
+                selectedText: "git status\n", selectionLength: 11, preferences: prefs, applyCleanupGuards: true
+            ),
+            cleanup: Reply(text: "git status --short\n")
+        )
+        #expect(!remoteOutput.insertionText.contains("\n"))
     }
 
     @Test("A warm-session command and a handoff carry the text around the cursor; older ones decode without it")

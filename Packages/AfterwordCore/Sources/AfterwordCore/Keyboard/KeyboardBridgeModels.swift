@@ -148,6 +148,9 @@ public struct KeyboardResult: Codable, Equatable, Sendable, Identifiable {
     /// The field the dictation started in, when the keyboard named one. A keyboard inserts the
     /// result by itself only into that same field (`KeyboardDocument.isSameField`).
     public let document: UUID?
+    /// Optional strip notice when warm-session cloud cleanup failed (auth/billing refusal or pause).
+    public let cleanupNoticeTitle: String?
+    public let cleanupNoticeDetail: String?
 
     public init(
         id: String = UUID().uuidString,
@@ -155,7 +158,9 @@ public struct KeyboardResult: Codable, Equatable, Sendable, Identifiable {
         text: String,
         style: DictationStyle,
         finishedAt: TimeInterval = Date().timeIntervalSince1970,
-        document: UUID? = nil
+        document: UUID? = nil,
+        cleanupNoticeTitle: String? = nil,
+        cleanupNoticeDetail: String? = nil
     ) {
         self.id = id
         self.jobID = jobID
@@ -163,6 +168,8 @@ public struct KeyboardResult: Codable, Equatable, Sendable, Identifiable {
         self.style = style
         self.finishedAt = finishedAt
         self.document = document
+        self.cleanupNoticeTitle = cleanupNoticeTitle
+        self.cleanupNoticeDetail = cleanupNoticeDetail
     }
 
     /// A result the keyboard didn't insert by itself stays on offer (as "Paste dictation") this long.
@@ -359,6 +366,12 @@ extension KeyboardPreferences {
         saved.read(.hostUsesCloudInAutomatic, into: &hostUsesCloudInAutomatic)
         saved.read(.hostSendsSurroundingContext, into: &hostSendsSurroundingContext)
         saved.read(.translation, into: &translation)
+    }
+
+    /// The cleanup tier the iPhone runs: iOS has no local loopback LLM endpoint, so a Mac's
+    /// `.localLLM` choice stays stored for CloudKit round-tripping while iPhone uses `.automatic`.
+    public var effectiveHostCleanupTier: DictationCleanupTier {
+        hostCleanupTier == .localLLM ? .automatic : hostCleanupTier
     }
 
     /// The cleanup choices every device shares (`DictationCloudSettings`; setting ignores `modifiedAt`).
