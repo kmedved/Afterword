@@ -1,6 +1,7 @@
 #if !AFTERWORD_DISTRIBUTION
 import AVFoundation
 import Foundation
+import Synchronization
 
 /// Turns mono audio of any sample rate into the hub's 16 kHz mono little-endian Int16 PCM, a chunk at a time. The
 /// converter keeps its state between chunks, so they join without a click wherever they were cut.
@@ -110,6 +111,10 @@ public final class HubStreamingSession: @unchecked Sendable {
     private var failure: (reason: HubTranscriptionMissReason, statusCode: Int?)?
     /// `finish`, waiting for the chunk on its way.
     private var finishing: CheckedContinuation<Ending, Never>?
+    /// Lock-free gate checked from real-time audio callbacks so closed/failed streams stop allocating immediately.
+    private let accepting = Atomic<Bool>(true)
+
+    public var isAcceptingAudio: Bool { accepting.load(ordering: .relaxed) }
 
     public init(endpoint: TrainingHubEndpoint, client: HubTranscriptionClient = .shared) {
         self.endpoint = endpoint
@@ -210,6 +215,7 @@ public final class HubStreamingSession: @unchecked Sendable {
         guard failure == nil else { return }
         failure = (reason, statusCode)
         isClosed = true
+        accepting.store(false, ordering: .relaxed)
         buffer = Data()
         resampler = nil
         if statusCode == nil, seq > 0 || upload != nil { client.postAbort(streamID: streamID, endpoint: endpoint) }
@@ -262,6 +268,7 @@ public final class HubStreamingSession: @unchecked Sendable {
             return continuation.resume(returning: .miss(.cancelled, statusCode: nil)) // finished before
         }
         finishing = continuation
+        accepting.store(false, ordering: .relaxed)
         if failure == nil { drainResampler() }
         guard failure == nil, upload != nil else { return end() }
         isClosed = true

@@ -1785,28 +1785,24 @@ final class MacDictationController: ObservableObject {
         guard let endpoint = await dictation.hubEndpoint?.value, let stream = await dictation.hubStream?.value else {
             return (try await session.finish(), "", nil)
         }
-        guard hubMayHear(dictation, into: keyDownTarget), !samples.isEmpty else {
+        let release = await releaseTarget.value
+        guard hubMayHear(dictation, into: keyDownTarget), hubMayHear(dictation, into: release), !samples.isEmpty else {
             stream.abort()
             return (try await session.finish(), "", nil)
         }
         let localeID = dictation.preferences.locale?.identifier
-        // Known before the release target is: whether these preferences have a cloud model clean up here at all.
-        let keyDown = Destination(keyDown: keyDownTarget, release: keyDownTarget, sameTarget: true, preferences: dictation.preferences)
-        let deadline = hubCleanupRequest(for: dictation, into: keyDown) != nil
+        let destination = Destination(
+            keyDown: keyDownTarget, release: release,
+            sameTarget: inserter.isSameTarget(keyDownTarget, release), preferences: dictation.preferences
+        )
+        let cleanupRequest = hubCleanupRequest(for: dictation, into: destination)
+        let deadline = cleanupRequest != nil
             ? HubTranscriptionClient.macPipelinedDeadline : HubTranscriptionClient.defaultMacDeadline
-        let inserter = inserter
         let raced = try await HubTranscriptionRacer.race(
             // A hub that didn't answer when last asked (the press's ping, a chunk) isn't waited for.
             hubDeadline: HubTranscriptionClient.isAnswering(endpoint) ? deadline : .zero,
-            hub: { [weak self] in
-                let release = await releaseTarget.value
-                let destination = Destination(
-                    keyDown: keyDownTarget, release: release,
-                    sameTarget: inserter.isSameTarget(keyDownTarget, release), preferences: dictation.preferences
-                )
-                return await stream.finish(metadata: HubFinishMetadata(
-                    locale: localeID, cleanup: await self?.hubCleanupRequest(for: dictation, into: destination)
-                ))
+            hub: {
+                await stream.finish(metadata: HubFinishMetadata(locale: localeID, cleanup: cleanupRequest))
             },
             local: { try await session.finish() }
         )

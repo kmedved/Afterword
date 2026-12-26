@@ -347,8 +347,14 @@ struct HubStreamingTests {
             let unkeyed = hub(.failed, reason: CloudTextError.label(for: CloudTextError.missingAPIKey))
             #expect(!unkeyed.triedCloud && unkeyed.prepared(for: tier) == nil)
         }
-        // Late: Automatic goes on to Fast Local; a model asked for by name isn't asked twice.
+        // Late or unavailable provider: Automatic goes on to Fast Local; a model asked for by name isn't asked twice.
         #expect(hub(.timedOut).triedCloud && hub(.timedOut).prepared(for: .automatic) == nil)
+        let billed = HubPipelinedCleanup(formattedText: "Formatted.", status: .failed, ms: 90, reason: "http_402", httpStatus: 402, fallbackToLocal: true)
+        #expect(billed.triedCloud && billed.prepared(for: .automatic) == nil)
+        // Guard rejection / refusal: cloud answered, so Automatic keeps the deterministic formatter instead of a second rewrite.
+        let guardRejected = hub(.failed, reason: "negation_dropped")
+        #expect(guardRejected.triedCloud && !guardRejected.fallbackToLocal)
+        #expect(guardRejected.prepared(for: .automatic)?.cleaned.text == "Formatted.")
         let named = hub(.timedOut).prepared(for: .anthropicCloud)
         #expect(named?.cleaned.text == "Formatted." && named?.cleaned.outcome == .timedOut)
     }

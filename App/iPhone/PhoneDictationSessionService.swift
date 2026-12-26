@@ -1132,6 +1132,10 @@ final class PhoneDictationSessionService {
         let message: String
     }
 
+    /// Treated as a local failure during the race so an empty local transcript never cancels a hub
+    /// request still transcribing/cleaning real speech before the rescue deadline.
+    private struct EmptyLocalTranscript: Error {}
+
     /// The dictation's text from this iPhone's model (`local`), raced by the hub's better one. The hub already has the
     /// audio, and cleans its text up too when it can.
     private func race(
@@ -1152,7 +1156,11 @@ final class PhoneDictationSessionService {
                 },
                 local: {
                     switch await local() {
-                    case .success(let text): return text
+                    case .success(let text):
+                        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                            throw EmptyLocalTranscript()
+                        }
+                        return text
                     case .failure(let message): throw LocalFailure(message: message)
                     }
                 }
@@ -1165,6 +1173,8 @@ final class PhoneDictationSessionService {
                 log.info("Keyboard dictation not heard by the hub: \(hub.missReason?.rawValue ?? "miss") \(hub.totalMs)ms")
                 return (.success(text), HubAnswer(ms: hub.totalMs))
             }
+        } catch is EmptyLocalTranscript {
+            return (.success(""), HubAnswer())
         } catch {
             return (.failure((error as? LocalFailure)?.message ?? "Couldn't transcribe"), HubAnswer())
         }
@@ -1347,15 +1357,22 @@ final class DictationTapWriter: @unchecked Sendable {
     }
 
     nonisolated func append(_ buffer: AVAudioPCMBuffer) {
+        #if AFTERWORD_OWNER_BUILD
+        var activeStream: HubStreamingSession?
+        var streamRate: Double = 0
+        #endif
         lock.lock()
-        defer { lock.unlock() }
-        guard let file else { return }
+        guard let file else {
+            lock.unlock()
+            return
+        }
         do {
             try file.write(from: buffer)
             // Only audio that reached the file counts toward the dictation's length.
             frames += AVAudioFramePosition(buffer.frameLength)
         } catch {
             writeErrors += 1
+            lock.unlock()
             return
         }
         if let channels = buffer.floatChannelData {
@@ -1374,13 +1391,22 @@ final class DictationTapWriter: @unchecked Sendable {
             peak = max(peak, bufferPeak)
             loudest = max(loudest, bufferPeak)
             #if AFTERWORD_OWNER_BUILD
-            if let stream {
-                let samples = channelCount == 1 ? Array(UnsafeBufferPointer(start: channels[0], count: frameCount))
-                    : (0..<frameCount).map { index in (0..<channelCount).reduce(0) { $0 + channels[$1][index] } / Float(channelCount) }
-                stream.appendFloat(samples, sampleRate: sampleRate)
+            if let stream, stream.isAcceptingAudio {
+                activeStream = stream
+                streamRate = sampleRate
             }
             #endif
         }
+        lock.unlock()
+        #if AFTERWORD_OWNER_BUILD
+        if let activeStream, let channels = buffer.floatChannelData {
+            let channelCount = max(1, Int(buffer.format.channelCount))
+            let frameCount = Int(buffer.frameLength)
+            let samples = channelCount == 1 ? Array(UnsafeBufferPointer(start: channels[0], count: frameCount))
+                : (0..<frameCount).map { index in (0..<channelCount).reduce(0) { $0 + channels[$1][index] } / Float(channelCount) }
+            activeStream.appendFloat(samples, sampleRate: streamRate)
+        }
+        #endif
     }
 
     /// The loudest sample since the last call (0…1).
