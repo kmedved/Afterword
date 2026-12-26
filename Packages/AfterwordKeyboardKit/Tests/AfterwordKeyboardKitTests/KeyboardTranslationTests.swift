@@ -692,6 +692,8 @@ struct TranslateHoldTests {
 @MainActor
 @Suite("Keyboard translation: the keyboard's translator")
 struct KeyboardTranslatorTests {
+    private let noFailures = CloudCleanupFailureStore(defaults: nil)
+
     @Test("The keyboard's translator sends the message to the chosen model with the saved key")
     func cloudPath() async {
         let client = CloudTextClient { request in
@@ -699,7 +701,7 @@ struct KeyboardTranslatorTests {
             let data = try JSONSerialization.data(withJSONObject: ["stop_reason": "end_turn", "content": [["type": "text", "text": "在路上了。"]]])
             return (data, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         }
-        let translator = KeyboardTranslator(client: client, loadKey: { $0 == .anthropic ? "sk-ant-test" : nil }, registry: .init())
+        let translator = KeyboardTranslator(client: client, loadKeys: { $0 == .anthropic ? [CloudAPIKey("sk-ant-test", for: $0)] : [] }, failures: noFailures, registry: .init())
         var settings = enabled
         settings.onDeviceFallback = false
         let outcome = await translator.translate("On my way", settings: settings)
@@ -708,10 +710,29 @@ struct KeyboardTranslatorTests {
         #expect(engine == .cloud(.sonnet55))
     }
 
+    @Test("A refused key gives way to the backup in the same translation")
+    func backupKey() async {
+        let client = CloudTextClient { request in
+            let isBackup = request.value(forHTTPHeaderField: "x-api-key") == "sk-ant-backup"
+            let data = try JSONSerialization.data(withJSONObject: ["stop_reason": "end_turn", "content": [["type": "text", "text": "在路上了。"]]])
+            return (data, HTTPURLResponse(url: request.url!, statusCode: isBackup ? 200 : 402, httpVersion: nil, headerFields: nil)!)
+        }
+        let translator = KeyboardTranslator(
+            client: client, loadKeys: { [CloudAPIKey("sk-ant-spent", for: $0), CloudAPIKey("sk-ant-backup", for: $0)] },
+            failures: noFailures, registry: .init()
+        )
+        var settings = enabled
+        settings.onDeviceFallback = false
+        guard case .translated("在路上了", .cloud(.sonnet55), _) = await translator.translate("On my way", settings: settings) else {
+            Issue.record("not translated")
+            return
+        }
+    }
+
     @Test("Offline with the fallback off, the English stays and nothing else is tried")
     func offline() async {
         let client = CloudTextClient { _ in throw URLError(.notConnectedToInternet) }
-        let translator = KeyboardTranslator(client: client, loadKey: { _ in "key" }, registry: .init())
+        let translator = KeyboardTranslator(client: client, loadKeys: { [CloudAPIKey("key", for: $0)] }, failures: noFailures, registry: .init())
         var settings = enabled
         settings.onDeviceFallback = false
         #expect(await translator.translate("On my way", settings: settings) == .failed(cloud: "offline", onDevice: nil))
@@ -719,7 +740,7 @@ struct KeyboardTranslatorTests {
 
     @Test("No key for the chosen provider is said plainly")
     func noKey() async {
-        let translator = KeyboardTranslator(loadKey: { _ in nil }, registry: .init())
+        let translator = KeyboardTranslator(loadKeys: { _ in [] }, failures: noFailures, registry: .init())
         var settings = enabled
         settings.onDeviceFallback = false
         #expect(await translator.translate("On my way", settings: settings) == .failed(cloud: "missing_key_anthropic", onDevice: nil))

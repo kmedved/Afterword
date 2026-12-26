@@ -1737,14 +1737,20 @@ final class AfterwordStore {
         case .cloud(let model):
             #if os(macOS)
             MacKeychainKeyCache.shared.refresh(model.provider)
-            let key = MacKeychainKeyCache.shared.key(for: model.provider)
+            let keys = MacKeychainKeyCache.shared.keys(for: model.provider)
+            let failures = CloudCleanupFailureStore(defaults: defaults)
             #else
-            let key = ProviderKeyStore.loadAPIKey(for: model.provider)
+            let keys = ProviderKeyStore.keys(for: model.provider)
+            let failures = CloudCleanupFailureStore(defaults: KeyboardBridge.appGroupIdentifier().flatMap { UserDefaults(suiteName: $0) })
             #endif
-            guard let key else { throw CloudTextError.missingAPIKey }
+            guard !keys.isEmpty else { throw CloudTextError.missingAPIKey }
             let client = CloudTextClient()
             return { system, user, maxTokens in
-                try await client.generate(system: system, user: user, model: model, apiKey: key, maxTokens: maxTokens, timeout: 180)
+                try await failures.rotate(through: keys, asksPaused: true) { key in
+                    try await client.generate(
+                        system: system, user: user, model: model, apiKey: key.value, maxTokens: maxTokens, timeout: 180
+                    )
+                }
             }
         case .localLLM:
             #if os(macOS)

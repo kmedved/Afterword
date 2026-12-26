@@ -314,6 +314,7 @@ struct HubStreamingTests {
     private func pipeline(
         recents: RecentDictationContextStore = RecentDictationContextStore(),
         failures: CloudCleanupFailureStore? = nil,
+        apiKeys: @escaping @Sendable (DictationCloudProvider) -> [CloudAPIKey] = { [CloudAPIKey("key", for: $0)] },
         asked: Asked = Asked(),
         reply: @escaping @Sendable (_ provider: String) async throws -> (Int, String)
     ) -> HubCleanupPipeline {
@@ -321,7 +322,7 @@ struct HubStreamingTests {
             projectSymbols: { ["ShotClockParser"] },
             recentDictations: recents,
             failures: failures ?? failureStore(),
-            apiKeyProvider: { _ in "key" },
+            apiKeys: apiKeys,
             client: CloudTextClient { request in
                 let provider = request.url!.host!.contains("google") ? "google" : request.url!.host!.contains("openai") ? "openai" : "anthropic"
                 asked.append(provider, String(decoding: request.httpBody ?? Data(), as: UTF8.self))
@@ -401,9 +402,9 @@ struct HubStreamingTests {
         let first = pipeline(failures: failures, asked: automatic) { $0 == "google" ? (401, "{}") : (200, good) }
         let cleaned = try #require(await first.run("fix the shock walk", for: request()))
         #expect(automatic.providers == ["google", "openai"])
-        #expect(cleaned.finalText == "Fix the shot clock." && cleaned.engine == "gpt-6.1-terra")
+        #expect(cleaned.finalText == "Fix the shot clock." && cleaned.engine == "gpt-6.2-sol")
         #expect(cleaned.provider == .google && cleaned.httpStatus == 401 && !cleaned.isPaused)
-        #expect(failures.isBackedOff(provider: .google))
+        #expect(failures.isBackedOff(CloudAPIKey("key", for: .google)))
 
         // By name: Gemini is paused, and nobody else is asked.
         let named = Asked()
@@ -420,6 +421,30 @@ struct HubStreamingTests {
         unknown.cloudModel = nil
         #expect(await pipeline(asked: named) { _ in (200, good) }.run("fix the shock walk", for: unknown) == nil)
         #expect(named.providers == ["anthropic"])
+    }
+
+    @Test("A key replaced on another device is asked on the next dictation, without waiting out the old one's backoff")
+    func replacedKeyIsUsedAtOnce() async throws {
+        let failures = failureStore(), good = gemini("Fix the shot clock.")
+        // As `MacKeychainKeyCache` holds them: this hub's own key, from its login keychain.
+        let slots = Mutex(ProviderKeyStore.Slots(local: [0: "AIza-dead"]))
+        let asked = Asked(), refuses = Mutex(true)
+        let hub = pipeline(failures: failures, apiKeys: { provider in
+            provider == .google ? slots.withLock { $0.keys(for: provider) } : []
+        }, asked: asked) { _ in refuses.withLock { $0 } ? (402, "{}") : (200, good) }
+
+        let refused = try #require(await hub.run("fix the shock walk", for: request()))
+        #expect(refused.finalText == nil && refused.httpStatus == 402 && refused.isPaused)
+        refuses.withLock { $0 = false }
+        #expect(await hub.run("fix the shock walk", for: request())?.isPaused == true)
+        #expect(asked.providers == ["google"])
+
+        // iCloud Keychain brings the iPhone's replacement; the old key is still paused, and still in the login keychain.
+        slots.withLock { $0.synced = [0: "AIza-new"] }
+        let cleaned = try #require(await hub.run("fix the shock walk", for: request()))
+        #expect(cleaned.finalText == "Fix the shot clock." && !cleaned.isPaused && cleaned.httpStatus == nil)
+        #expect(asked.providers == ["google", "google"])
+        #expect(failures.isBackedOff(CloudAPIKey("AIza-dead", for: .google)))
     }
 
     @Test("No model for a verbatim, secure or password manager's text, or one whose cleanup stays on the device")
@@ -635,7 +660,7 @@ struct HubStreamingTests {
             config: DictationCloudCleanupConfig(),
             isAutomatic: true,
             extraDeniedBundleIDs: isMac ? [] : nil,
-            apiKeyProvider: { $0 == .google ? "key" : nil },
+            apiKeys: { $0 == .google ? [CloudAPIKey("key", for: .google)] : [] },
             failures: failureStore(),
             client: CloudTextClient { request in
                 asked.append("google", String(decoding: request.httpBody ?? Data(), as: UTF8.self))

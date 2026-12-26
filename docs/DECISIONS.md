@@ -557,7 +557,7 @@ Where an earlier section names another default, this one holds.
 ## 30. All-Clip Blind Listening, 7-Day Cloud Cleanup Failover, and Rejected Proposals (2026-12-25)
 
 - **All-clip blind listening (`--all`) and dual scoring:** Owner approved blind listening for all eligible phone and Mac dictation clips (not just flagged ones) to remove selection bias. Unflagged clips carry `selection: "unflagged"` and are pooled in a separate table from flagged clips. The 195-clip census (`141` iPhone + `54` Mac PTT; `118` paired iPhone Nano clips, `3,746` words) confirmed Cohere 2B beats Nano by `+0.77 pp` on wrong/extra words (`Sub+Ins`: `6.09%` vs `6.86%`, 95% CI `[+0.13, +1.51]`; 2B wins `27`, Nano wins `11`, ties `80`, and `59/77` ties on unflagged clips) and that raw verbatim WER misleads against Parakeet (`11.16%` vs `15.03%`) solely because clean-mode Cohere omits spoken fillers (`Sub+Ins`: Cohere 2B `6.09%`, Nano `6.86%` vs Parakeet `8.30%`). `TrainingAudibleScore` and `TrainingReportBuilder` now report Verbatim WER, Wrong+Extra (`Sub+Ins`), and No-filler WER side by side.
-- **Automatic cloud cleanup 7-day backoff + Gemini→Sonnet failover (three providers since section 31):** On an auth, billing, or out-of-tokens/quota exhaustion error (HTTP `401`/`402`/`403`, including Google/OpenAI quota-exhausted `429` bodies normalized to `402` while transient per-minute bursts stay `429`), `CloudCleanupFailureStore` records a per-provider 7-day backoff. In `Automatic` mode (when the primary provider has a saved key), `CloudFailoverCleanupStage` backs off the primary provider for 7 days and switches to `claude-sonnet-5-5` (or `gemini-3.5-flash-lite` if Anthropic was primary) in the meantime, falling back to `Fast Local` (iPhone) or Apple Foundation Models (Mac) if both are unavailable. Manual named cloud models preserve Invariant 5 (never silently swap models; skip backed-off network calls immediately).
+- **Automatic cloud cleanup 7-day backoff + Gemini→Sonnet failover (three providers since section 31):** On an auth, billing, or out-of-tokens/quota exhaustion error (HTTP `401`/`402`/`403`, including Google/OpenAI quota-exhausted `429` bodies normalized to `402` while transient per-minute bursts stay `429`), `CloudCleanupFailureStore` records a per-provider 7-day backoff (per key since section 34). In `Automatic` mode (when the primary provider has a saved key), `CloudFailoverCleanupStage` backs off the primary provider for 7 days and switches to `claude-sonnet-5-5` (or `gemini-3.5-flash-lite` if Anthropic was primary) in the meantime, falling back to `Fast Local` (iPhone) or Apple Foundation Models (Mac) if both are unavailable. Manual named cloud models preserve Invariant 5 (never silently swap models; skip backed-off network calls immediately).
 - **Confidence & race instrumentation (DEC-93 kept):** `TrainingDictationRecord` logs `appBuild`, Cohere Nano greedy `localMinLogProb`/`localMeanLogProb`/`localTokenCount`, and `localReadyMs`/`hubReadyMs` without changing live hub-race behavior. `DictationCleanupGuard` also rejects silent negation drops/additions (`negation_dropped`/`negation_added`) when the speaker did not self-correct.
 - **Rejected / skipped by owner:**
   - **Selective dark-library backfill (`DEC-33`):** Skipped — the 111.5 h of imported recordings are training/evaluation audio only, not a personal archive to index in the app.
@@ -577,7 +577,7 @@ Where an earlier section names another default, this one holds.
 - **The hub's `GET`/`POST /v1/context`** ([TRAINING_CAPTURE.md](TRAINING_CAPTURE.md)) is fetched in the background as a dictation starts; Stop reads whatever is in memory and never waits.
 - **Only everyday acknowledgements skip the model** ("yes", "sounds good", "got it"); any other short text goes through it, and the "was it said?" check now covers one-word dictations too.
 - **The guard lets phonetic repairs through:** b, p and v count as one consonant, and a phrase may match across word breaks ("shock walk" → "shot clock"), only when checking a model's reply, never in `SoundAlikeSpelling.apply`. Negation, numbers, profanity, refusals and the 70% clause floor are unchanged.
-- **Three providers in Automatic:** the selected model, then Gemini 3.5 Flash-Lite, GPT-6.1 Terra, Claude Sonnet 5.5, passing over any without a key or in its 7-day backoff, then on-device. This replaces section 30's rule that a missing key for the selected provider never spends another provider's.
+- **Three providers in Automatic:** the selected model, then Gemini 3.5 Flash-Lite, GPT-6.1 Terra (GPT-6.2 Sol since section 35), Claude Sonnet 5.5, passing over any without a key or in its 7-day backoff, then on-device. This replaces section 30's rule that a missing key for the selected provider never spends another provider's.
 - **One set of cleanup settings on every device:** `DictationCloudSettings` (`dictation-cloud-settings`, `Library` zone) syncs the tier, model, Automatic's cloud switch and the context switch; the latest edit wins. A device where nobody has edited them since this shipped uploads nothing and takes on what another one chose. New keys sync through iCloud Keychain by default.
 - **The keyboard says when cloud cleanup is out:** a refused key or empty account (401, 402, 403) at once, a running backoff every 10 minutes at most; Settings › Last dictation shows what cleanup did.
 
@@ -636,6 +636,31 @@ Until now a device uploaded the whole clip at Stop, waited for the hub's text, a
 - **The one-shot `/v1/transcribe` stays** for apps not updated yet.
 
 [TRAINING_CAPTURE.md](TRAINING_CAPTURE.md) has the endpoints, deadlines and limits.
+
+---
+
+## 34. Several API Keys per Provider, Each With Its Own Backoff (CBT-136, 2026-12-26)
+
+- **Keys:** a provider has up to five, asked in order. The first stays under the Keychain account a single key always had (`anthropic-api-key`), so saved keys and older builds keep working; backups are items of their own (`anthropic-api-key-2` and so on). One list in one item was rejected: an older build would send the whole list as the key, and two devices' edits would overwrite each other.
+- **Rotation (`CloudCleanupFailureStore.rotate`):** a key refused with HTTP 401, 402 or 403 (exhausted quotas are normalized to 402, section 30) rests for 7 days and the next one is asked in the same call. Only when a provider has none left does Automatic go on to the next provider. A model chosen by name uses its own provider's keys and no other's (Invariant 5). A rate limit (429), an outage or no connection doesn't rotate. Translation and summaries rotate too, but ask a resting key last instead of never.
+- **The backoff belongs to the key, not the provider.** It is kept by provider and the first 16 hex digits of the key's SHA-256, so a different key is never held back by the old one's failure. This replaces section 30's per-provider backoff; what an older build saved is dropped, and each key is asked once more.
+- **A key replaced on one device reaches the others on their next dictation.** `MacKeychainKeyCache` used to look for synced keys only for providers it had none for, so the hub kept a dead key. It now re-reads iCloud Keychain's keys as every dictation starts (one query of the Data Protection Keychain: about 2 ms, never a prompt, and not held up by one). A synced key wins over the same place's key in the login keychain.
+- **Warnings** (Settings' banner, the keyboard's notice) wait until no key is left to ask. A single resting key only has its own badge in Settings, with Retry Now.
+
+---
+
+## 35. Automatic's OpenAI Model Is GPT-6.2 Sol (CBT-135 / CBT-136, 2026-12-26)
+
+- **The change.** Where Automatic goes on to OpenAI, on the devices and on the hub, it asks `gpt-6.2-sol` (`service_tier: "default"`, reasoning effort `low`) instead of `gpt-6.1-terra`. Gemini 3.5 Flash-Lite stays first and Claude Sonnet 5.5 last. Terra chosen by name stays Terra (Invariant 5).
+- **Why.** On the 205 cleanup pairs, through the OpenAI API at `dd46d9c`, the strict scores are close to a tie, but only Sol repaired the mishearings `hm_01` and `hm_02`, and it is faster than Terra:
+
+| Model | Strict score | Full reply p50 / p95 | Cost per 1,000 dictations |
+|---|---:|---:|---:|
+| `gpt-6.2-sol` | 199/205 | 587 / 876 ms | $1.55 |
+| `gpt-6.1-terra` | 197/205 | 786 / 1,048 ms | $0.78 |
+| `gpt-6-luna` | 198/205 | 372 / 710 ms | $0.08 |
+
+- **The cost** is twice Terra's, paid only while Gemini has no key left to ask. Luna is the fastest and cheapest by far, but missed both `hm` pairs.
 
 ---
 

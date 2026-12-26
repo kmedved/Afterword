@@ -260,11 +260,11 @@ enum MacDictationCleanupFactory {
                 config: preferences.cloudCleanup,
                 isAutomatic: isAutomatic,
                 extraDeniedBundleIDs: [],
-                apiKeyProvider: { provider in
+                apiKeys: { provider in
                     // From memory; then re-read in the background so a key removed outside Afterword
                     // stops being used (CBT-92).
                     defer { MacKeychainKeyCache.shared.refresh(provider) }
-                    return MacKeychainKeyCache.shared.key(for: provider)
+                    return MacKeychainKeyCache.shared.keys(for: provider)
                 },
                 failures: failures,
                 warn: { log?.warning($0) },

@@ -223,8 +223,10 @@ struct CleanupContextTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let failures = CloudCleanupFailureStore(defaults: defaults)
-        #expect(CloudCleanupFailover.orderedModels(primary: .gemini35FlashLite) == [.gemini35FlashLite, .gpt61Terra, .sonnet55])
-        #expect(CloudCleanupFailover.orderedModels(primary: .opus55) == [.opus55, .gemini35FlashLite, .gpt61Terra])
+        #expect(CloudCleanupFailover.orderedModels(primary: .gemini35FlashLite) == [.gemini35FlashLite, .gpt62Sol, .sonnet55])
+        #expect(CloudCleanupFailover.orderedModels(primary: .opus55) == [.opus55, .gemini35FlashLite, .gpt62Sol])
+        // Terra chosen by name stays Terra.
+        #expect(CloudCleanupFailover.orderedModels(primary: .gpt61Terra) == [.gpt61Terra, .gemini35FlashLite, .sonnet55])
 
         let asked = Mutex<[String]>([])
         let client = CloudTextClient { request in
@@ -237,7 +239,7 @@ struct CleanupContextTests {
         func stage(_ keys: Set<DictationCloudProvider>, isAutomatic: Bool = true) -> CloudFailoverCleanupStage {
             CloudFailoverCleanupStage(
                 config: DictationCloudCleanupConfig(), isAutomatic: isAutomatic, extraDeniedBundleIDs: nil,
-                apiKeyProvider: { keys.contains($0) ? "key" : nil }, failures: failures, client: client
+                apiKeys: { keys.contains($0) ? [CloudAPIKey("key", for: $0)] : [] }, failures: failures, client: client
             )
         }
         #expect(try await stage([.google, .openai, .anthropic]).cleanup(request("ship it now")) == "Ship it now.")
@@ -253,7 +255,8 @@ struct CleanupContextTests {
         }
         #expect(asked.withLock { $0.count } == 4)
         #expect(CloudCleanupFailover.activeFallbackLabel(
-            primary: .gemini35FlashLite, isAutomatic: true, failures: failures, hasAPIKey: { _ in true }, localFallback: "Fast Local"
+            primary: .gemini35FlashLite, isAutomatic: true, failures: failures,
+            apiKeys: { [CloudAPIKey("key", for: $0)] }, localFallback: "Fast Local"
         ) == CloudTextModel.sonnet55.displayName)
     }
 

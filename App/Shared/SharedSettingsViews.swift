@@ -98,6 +98,103 @@ struct Pill: View {
     }
 }
 
+/// A provider's API keys in the order they're asked. One key is one row and a button to add a backup; the field shows only
+/// without a key, or to enter a backup or a replacement.
+struct CloudKeyList: View {
+    let provider: DictationCloudProvider
+    let keys: [CloudAPIKey]
+    /// The backed-off ones, which are passed over.
+    var failures: [CloudAPIKey.ID: CloudCleanupFailure] = [:]
+    /// Saved keys can be replaced and removed here, and backups added.
+    var allowsChanges = true
+    let edit: (ProviderKeyEdit) -> Void
+    var retry: (CloudAPIKey) -> Void = { _ in }
+
+    private enum Entry: Equatable {
+        case backup
+        case replacement(CloudAPIKey)
+    }
+
+    @State private var entry: Entry?
+    @State private var draft = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(keys) { row($0) }
+            if keys.isEmpty || entry != nil {
+                field
+            } else if allowsChanges, keys.count < ProviderKeyStore.maxKeys {
+                Button("Add Backup Key") { entry = .backup }
+            }
+        }
+        #if os(macOS)
+        .controlSize(.small)
+        #else
+        .font(.footnote)
+        // Otherwise a tap anywhere in the row presses every button in it.
+        .buttonStyle(.borderless)
+        .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+        #endif
+    }
+
+    private func row(_ key: CloudAPIKey) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Label {
+                    Text("\(key == keys.first ? provider.displayName : "Backup") key \(key.masked)")
+                } icon: {
+                    Image(systemName: "key.fill").foregroundStyle(.tint)
+                }
+                Spacer(minLength: 0)
+                if allowsChanges {
+                    Button("Replace") { entry = .replacement(key) }
+                    Button("Remove", role: .destructive) {
+                        end()
+                        edit(.remove(key))
+                    }
+                }
+            }
+            if let failure = failures[key.id] {
+                HStack(spacing: 8) {
+                    Pill(failure.badge, symbol: "pause.circle", tint: .orange)
+                    Button("Retry Now") { retry(key) }
+                }
+            }
+        }
+    }
+
+    private var field: some View {
+        HStack(spacing: 8) {
+            SecureField(prompt, text: $draft)
+                .autocorrectionDisabled()
+                #if os(macOS)
+                .textFieldStyle(.roundedBorder)
+                #else
+                .textInputAutocapitalization(.never)
+                #endif
+            Button("Save") {
+                if case .replacement(let key)? = entry { edit(.replace(key, with: draft)) } else { edit(.add(draft)) }
+                end()
+            }
+            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            if entry != nil { Button("Cancel", action: end) }
+        }
+    }
+
+    private var prompt: String {
+        switch entry {
+        case nil: provider.keyPlaceholder
+        case .backup: "Backup \(provider.keyPlaceholder)"
+        case .replacement(let key): "New key for \(key.masked)"
+        }
+    }
+
+    private func end() {
+        entry = nil
+        draft = ""
+    }
+}
+
 /// A progress bar with "42%" after it.
 struct PercentProgress: View {
     let value: Double

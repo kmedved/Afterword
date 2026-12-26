@@ -17,7 +17,6 @@ struct MacDictationSettingsView: View {
     @State private var newTerm = ""
     @State private var newReplacementFrom = ""
     @State private var newReplacementTo = ""
-    @State private var apiKeyInput = ""
     @State private var newModeName = ""
     @State private var newModePrompt = ""
     @State private var showsAppStyles = false
@@ -73,7 +72,7 @@ struct MacDictationSettingsView: View {
         .onAppear {
             controller.refreshPermissions()
             controller.refreshDiagnosticsSummary()
-            controller.refreshCloudCleanupFailure()
+            controller.refreshCloudKeyFailures()
             if !preferences.customModes.isEmpty { showsCustomModes = true }
         }
         // Coming back from System Settings after granting a permission.
@@ -611,14 +610,11 @@ struct MacDictationSettingsView: View {
             if preferences.cleanupTier == .anthropicCloud
                 || (preferences.cleanupTier == .automatic && preferences.cloudCleanup.useCloudInAutomatic) {
                 let selectedProvider = preferences.cloudCleanup.model.provider
-                let hasKey = controller.hasSelectedCloudAPIKey
+                let keys = controller.cloudKeys[selectedProvider] ?? []
                 Picker("Cloud Model", selection: $controller.preferences.cloudCleanup.model) {
                     ForEach(CloudTextModel.forCleanup) { model in
                         Text(model.displayName).tag(model)
                     }
-                }
-                .onChange(of: preferences.cloudCleanup.model.provider) { _, _ in
-                    apiKeyInput = ""
                 }
                 if let missingWarning = controller.missingCloudKeyWarning {
                     warning(missingWarning)
@@ -633,40 +629,21 @@ struct MacDictationSettingsView: View {
                 }
                 if let failureWarning = controller.cloudCleanupFailureWarning {
                     warning(failureWarning)
-                    HStack(spacing: 8) {
-                        Button("Retry \(selectedProvider.shortName) Now") {
-                            controller.retryCloudCleanupNow()
-                        }
-                        .controlSize(.small)
-                        if let configuredFallback = DictationCloudProvider.preferredReconciliationOrder.first(where: {
-                            $0 != selectedProvider && controller.configuredCloudProviders.contains($0)
-                        }) {
-                            Button("Switch to \(configuredFallback.defaultModel.displayName)") {
-                                controller.preferences.cloudCleanup.model = configuredFallback.defaultModel
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-                }
-                HStack(spacing: 8) {
-                    SecureField(
-                        hasKey ? "\(selectedProvider.displayName) key saved in Keychain (enter to replace)" : selectedProvider.keyPlaceholder,
-                        text: $apiKeyInput
-                    )
-                    .textFieldStyle(.roundedBorder)
-                    Button("Save") {
-                        controller.saveCloudAPIKey(apiKeyInput, for: selectedProvider)
-                        apiKeyInput = ""
-                    }
-                    .controlSize(.small)
-                    .disabled(apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    if hasKey {
-                        Button("Clear", role: .destructive) {
-                            controller.clearCloudAPIKey(for: selectedProvider)
+                    if let configuredFallback = DictationCloudProvider.preferredReconciliationOrder.first(where: {
+                        $0 != selectedProvider && controller.configuredCloudProviders.contains($0)
+                    }) {
+                        Button("Switch to \(configuredFallback.defaultModel.displayName)") {
+                            controller.preferences.cloudCleanup.model = configuredFallback.defaultModel
                         }
                         .controlSize(.small)
                     }
                 }
+                CloudKeyList(
+                    provider: selectedProvider, keys: keys, failures: controller.cloudKeyFailures,
+                    edit: { controller.editCloudAPIKeys($0, for: selectedProvider) },
+                    retry: { controller.retryCloudAPIKeys([$0]) }
+                )
+                .id(selectedProvider)
                 Toggle(
                     "Sync API keys via iCloud Keychain",
                     isOn: Binding(
@@ -679,7 +656,7 @@ struct MacDictationSettingsView: View {
                     isOn: $controller.preferences.cloudCleanup.sendSurroundingContext
                 )
                 if preferences.cleanupTier == .anthropicCloud {
-                    Text("Always uses the selected model, never another provider. Choose Automatic to go on to the next one, or on-device, when it can't be used.").caption()
+                    Text("Always uses the selected model, with your backup key when the first is refused, and never another provider. Choose Automatic to go on to the next one, or on-device, when it can't be used.").caption()
                 }
                 Text("The provider gets the dictation's text and up to 80 words from your personal dictionary, plus the active custom mode's instructions and the selected text in Edit Mode. With context on, it also gets the app and window names, up to 1,000 characters on each side of the cursor, your dictations of the last 5 minutes and names from pinned projects. Never audio. Keys stay in Keychain. Password managers and secure fields are blocked.").caption()
             }

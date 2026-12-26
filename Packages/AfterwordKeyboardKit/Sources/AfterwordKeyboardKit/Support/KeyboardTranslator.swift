@@ -26,7 +26,8 @@ public final class KeyboardTranslator: KeyboardTranslating {
     static let onDeviceMinimumBytes: UInt64 = 48 * 1024 * 1024
 
     private let client: CloudTextClient
-    private let loadKey: @MainActor (DictationCloudProvider) -> String?
+    private let loadKeys: @MainActor (DictationCloudProvider) -> [CloudAPIKey]
+    private let failures: CloudCleanupFailureStore
     /// Where its waits register: `TranslationPipeline.abortAll` (the keyboard hiding) ends them.
     private let registry: DictationCleanupDeadlineGate.Registry
     /// Diagnostics: engine, outcome and milliseconds, never text.
@@ -34,11 +35,13 @@ public final class KeyboardTranslator: KeyboardTranslating {
 
     public init(
         client: CloudTextClient = CloudTextClient(),
-        loadKey: @escaping @MainActor (DictationCloudProvider) -> String? = ProviderKeyStore.loadAPIKey(for:),
+        loadKeys: @escaping @MainActor (DictationCloudProvider) -> [CloudAPIKey] = ProviderKeyStore.keys(for:),
+        failures: CloudCleanupFailureStore = CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults),
         registry: DictationCleanupDeadlineGate.Registry = TranslationPipeline.registry
     ) {
         self.client = client
-        self.loadKey = loadKey
+        self.loadKeys = loadKeys
+        self.failures = failures
         self.registry = registry
     }
 
@@ -71,13 +74,14 @@ public final class KeyboardTranslator: KeyboardTranslating {
 
     private func cloudAttempt(_ settings: KeyboardTranslationSettings) -> TranslationAttempt {
         let model = settings.model
-        guard let key = loadKey(model.provider) else {
-            return .unavailable("missing_key_\(model.provider.rawValue)")
-        }
-        let client = client
+        let keys = loadKeys(model.provider)
+        guard !keys.isEmpty else { return .unavailable("missing_key_\(model.provider.rawValue)") }
+        let (client, failures) = (client, failures)
         let timeout = TimeInterval(Self.cloudDeadline.components.seconds)
         return TranslationAttempt(run: { prompt in
-            try await client.translate(prompt: prompt, model: model, apiKey: key, timeoutSeconds: timeout)
+            try await failures.rotate(through: keys, asksPaused: true) { key in
+                try await client.translate(prompt: prompt, model: model, apiKey: key.value, timeoutSeconds: timeout)
+            }
         }, deadline: Self.cloudDeadline)
     }
 

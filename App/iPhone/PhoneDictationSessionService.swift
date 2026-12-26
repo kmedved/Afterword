@@ -1670,7 +1670,7 @@ enum PhoneDictationCleanup {
         let isAutomatic = tier == .automatic
         let cloud = CloudFailoverCleanupStage(
             config: config, isAutomatic: isAutomatic, extraDeniedBundleIDs: nil,
-            apiKeyProvider: { ProviderKeyStore.loadAPIKey(for: $0) },
+            apiKeys: { ProviderKeyStore.keys(for: $0) },
             failures: failures,
             warn: { log.warning($0) },
             onModelOutcome: { attempted, outcome in
@@ -1694,9 +1694,10 @@ enum PhoneDictationCleanup {
         func cloudCleaned(_ result: DictationCleanupResult, fallbackEngine: String?) -> Cleaned {
             let heard = asked.withLock { $0 }
             let engine = fallbackEngine ?? heard.model?.rawValue ?? config.model.rawValue
-            let models = isAutomatic ? CloudCleanupFailover.orderedModels(primary: config.model) : [config.model]
-            let keyed = models.filter { ProviderKeyStore.loadAPIKey(for: $0.provider) != nil }
-            let isPaused = !keyed.isEmpty && keyed.allSatisfy { failures.isBackedOff(provider: $0.provider) }
+            let keys = ProviderKeyStore.allKeys()
+            let isPaused = CloudCleanupFailover.isPaused(
+                primary: config.model, isAutomatic: isAutomatic, failures: failures, apiKeys: { keys[$0] ?? [] }
+            )
             return Cleaned(
                 result: result,
                 engine: engine,
@@ -1757,6 +1758,3 @@ enum PhoneDictationCleanup {
         }
     }
 }
-
-/// The keys Settings saves and removes.
-typealias PhoneKeychainStore = ProviderKeyStore
