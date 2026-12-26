@@ -191,7 +191,7 @@ struct CloudKeyRotationTests {
         #expect(slots.keys(for: .google).map(\.value) == ["a", "b", "c"])
     }
 
-    @Test("Adding a local backup preserves synced items and removing the first key promotes in the same storage")
+    @Test("Adding a local backup preserves synced items, replacing keeps the original storage, and removing promotes")
     func editsPreserveStorage() throws {
         let initial = ProviderKeyStore.Slots(synced: [0: first.value, 1: backup.value])
         let added = try #require(ProviderKeyStore.editPlan(.add("local"), over: initial, synchronizable: false))
@@ -201,7 +201,19 @@ struct CloudKeyRotationTests {
         let replaced = try #require(ProviderKeyStore.editPlan(
             .replace(backup, with: "replacement"), over: removed, synchronizable: false
         ))
-        #expect(replaced == .init(local: [0: "replacement", 1: "local"]))
+        #expect(replaced == .init(synced: [0: "replacement"], local: added.local))
+        let local = CloudAPIKey("local", for: .anthropic)
+        let replacedLocal = try #require(ProviderKeyStore.editPlan(
+            .replace(local, with: "new-local"), over: replaced, synchronizable: true
+        ))
+        #expect(replacedLocal == .init(synced: replaced.synced, local: [1: "new-local"]))
+        let copies = ProviderKeyStore.Slots(
+            synced: [0: first.value, 1: backup.value, 2: backup.value], local: [0: backup.value]
+        )
+        let replacedCopies = try #require(ProviderKeyStore.editPlan(
+            .replace(backup, with: "replacement"), over: copies, synchronizable: false
+        ))
+        #expect(replacedCopies == .init(synced: [0: first.value, 1: "replacement"]))
         let promoted = try #require(ProviderKeyStore.editPlan(.remove(backup), over: removed, synchronizable: false))
         #expect(promoted == .init(local: [0: "local"]))
     }

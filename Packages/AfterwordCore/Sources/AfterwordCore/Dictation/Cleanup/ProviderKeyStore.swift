@@ -226,45 +226,38 @@ public enum ProviderKeyStore {
     static func editPlan(_ edit: ProviderKeyEdit, over current: Slots?, synchronizable: Bool) -> Slots? {
         guard let current else { return nil }
         var desired = current
-        let target: Storage = synchronizable ? .synced : .local
         switch edit {
         case .add(let raw):
             let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if key.isEmpty || desired.orderedKeys.contains(key) { return desired }
+            let target: Storage = synchronizable ? .synced : .local
             guard desired.orderedKeys.count < maxKeys, desired.append(key, to: target) else { return nil }
         case .replace(let old, let raw):
             let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if key.isEmpty || key == old.value { return desired }
-            guard desired.orderedKeys.contains(old.value) else { return nil }
-            if !desired.orderedKeys.contains(key) {
-                let matchingStorage = Storage.allCases.first { storage in
-                    storage.synchronizable == synchronizable && desired[storage].values.contains(old.value)
-                }
-                if let storage = matchingStorage,
-                   let slot = desired[storage].keys.sorted().first(where: { desired[storage][$0] == old.value }) {
-                    // Update the first copy in place. Other copies of the replaced key are removed below.
-                    desired[storage][slot] = key
-                } else {
-                    for storage in Storage.allCases { desired.remove(old.value, from: storage) }
-                    if old.value == current.orderedKeys.first, !desired.hasHigherPriorityKeys(than: target),
-                       desired[target][0] == nil {
-                        desired[target][0] = key
-                    } else {
-                        guard desired.append(key, to: target) else { return nil }
-                    }
-                }
-            }
+            guard let storage = Storage.allCases.first(where: { current[$0].values.contains(old.value) }),
+                  let slot = current[storage].keys.sorted().first(where: { current[storage][$0] == old.value })
+            else { return nil }
+            desired[storage][slot] = key
             for storage in Storage.allCases { desired.remove(old.value, from: storage) }
         case .remove(let old):
             for storage in Storage.allCases { desired.remove(old.value, from: storage) }
-        }
-        if let dropped = edit.dropped, dropped.value == current.orderedKeys.first {
-            desired.keepPrimaryAccount()
+            if old.value == current.orderedKeys.first { desired.keepPrimaryAccount() }
         }
         return desired
     }
 
-    /// Only an explicit sync setting change moves existing keys between storages. Keys that don't fit stay where they are.
+    #if os(iOS)
+    /// When settings opens with sync enabled, migrate older keys that are still only on this iPhone.
+    public static func syncSavedKeys() {
+        for (provider, slots) in readAll() ?? [:] {
+            guard slots.local.values.contains(where: { !slots.synced.values.contains($0) }) else { continue }
+            _ = updateSynchronizable(true, for: provider)
+        }
+    }
+    #endif
+
+    /// Moves existing keys between storages. Keys that don't fit stay where they are.
     public static func updateSynchronizable(_ synchronizable: Bool, for provider: DictationCloudProvider) -> Slots? {
         guard let current = readForWrite(provider) else { return nil }
         var desired = current
