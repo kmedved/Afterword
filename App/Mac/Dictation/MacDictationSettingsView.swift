@@ -1105,6 +1105,9 @@ struct MacDictationSettingsView: View {
 
                 Divider()
 
+                #if AFTERWORD_OWNER_BUILD
+                RecentDictationsView(defaults: .standard)
+                #endif
                 VStack(alignment: .leading, spacing: 6) {
                     Toggle(
                         "Record Local Diagnostics (7 Days)",

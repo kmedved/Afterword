@@ -40,8 +40,20 @@ public struct DictationCloudSettings: Codable, Equatable, Sendable {
 public struct DictationCloudSettingsLedger: Codable, Equatable, Sendable {
     public private(set) var current: DictationCloudSettings?
     private var base: DictationCloudSettings?
+    #if !AFTERWORD_DISTRIBUTION
+    private var migratedSendContextDefaultV1: Bool?
+    #endif
 
     public init() {}
+
+    /// Exchanges device preferences with the sync ledger, including one-time defaults.
+    public mutating func reconcileForSync(_ local: DictationCloudSettings, now: Date = Date()) -> Bool {
+        let edited = reconcileLocal(local, now: now)
+        #if !AFTERWORD_DISTRIBUTION
+        if migrateSendContextDefault(local, now: now) { return true }
+        #endif
+        return edited
+    }
 
     /// Compares the preferences with what they were when last in step. Returns true for an edit made here, which now
     /// has to be uploaded.
@@ -54,11 +66,29 @@ public struct DictationCloudSettingsLedger: Codable, Equatable, Sendable {
         guard !local.hasSameChoices(as: base) else { return false }
         self.base = local
         if let current, local.hasSameChoices(as: current) { return false }
-        var edited = local
+        stageEdit(local, now: now)
+        return true
+    }
+
+    #if !AFTERWORD_DISTRIBUTION
+    /// Stage the new default alongside the version flag in the same durable ledger write. The
+    /// usual pending-settings path saves it in preferences, including after an interrupted launch.
+    private mutating func migrateSendContextDefault(_ local: DictationCloudSettings, now: Date) -> Bool {
+        guard migratedSendContextDefaultV1 != true else { return false }
+        migratedSendContextDefaultV1 = true
+        guard !local.sendSurroundingContext else { return false }
+        var migrated = current ?? local
+        migrated.sendSurroundingContext = true
+        stageEdit(migrated, now: now)
+        return true
+    }
+    #endif
+
+    private mutating func stageEdit(_ settings: DictationCloudSettings, now: Date) {
+        var edited = settings
         // Later than what it replaces, even if the device that made that edit has a fast clock.
         edited.modifiedAt = AfterwordJSONCoding.millisecondRounded(max(now, current?.modifiedAt.addingTimeInterval(0.001) ?? now))
         current = edited
-        return true
     }
 
     /// Takes on a fetched record. Returns whether it won (also a tie, so both devices settle on the server's copy).

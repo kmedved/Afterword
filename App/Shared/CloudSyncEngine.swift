@@ -624,7 +624,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// returns what another device chose that `local` doesn't have yet (nil: in step).
     func exchangeCloudSettings(_ local: DictationCloudSettings) -> (pending: DictationCloudSettings?, hasLocalChanges: Bool) {
         var ledger = state.cloudSettings ?? DictationCloudSettingsLedger()
-        let isEdited = ledger.reconcileLocal(local)
+        let isEdited = ledger.reconcileForSync(local)
         if ledger != state.cloudSettings {
             state.cloudSettings = ledger
             if isEdited { state.dirtyCloudSettings = true }

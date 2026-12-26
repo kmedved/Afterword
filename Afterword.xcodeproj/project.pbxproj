@@ -31,6 +31,7 @@
 
 		/* iPhone Sources */
 		AF0000000000000000000201 /* AfterwordApp.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000001 /* AfterwordApp.swift */; };
+		AF0000000000000000000F31 /* RecentDictationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF0000000000000000000F30 /* RecentDictationsView.swift */; };
 		AF0000000000000000000202 /* AppLog.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000002 /* AppLog.swift */; };
 		AF0000000000000000000203 /* AppSettings.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000003 /* AppSettings.swift */; };
 		AF0000000000000000000204 /* AudioCaptureService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000004 /* AudioCaptureService.swift */; };
@@ -71,6 +72,7 @@
 
 		/* Mac Sources */
 		AF0000000000000000000241 /* AfterwordApp.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000001 /* AfterwordApp.swift */; };
+		AF0000000000000000000F32 /* RecentDictationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF0000000000000000000F30 /* RecentDictationsView.swift */; };
 		AF0000000000000000000242 /* AppLog.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000002 /* AppLog.swift */; };
 		AF0000000000000000000243 /* AppSettings.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000003 /* AppSettings.swift */; };
 		AF0000000000000000000244 /* AudioCaptureService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000004 /* AudioCaptureService.swift */; };
@@ -187,6 +189,7 @@
 
 /* Begin PBXFileReference section */
 		AF0000000000000000000001 /* AfterwordApp.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AfterwordApp.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000F30 /* RecentDictationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecentDictationsView.swift; sourceTree = "<group>"; };
 		AF0000000000000000000002 /* AppLog.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppLog.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000003 /* AppSettings.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppSettings.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000004 /* AudioCaptureService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AudioCaptureService.swift"; sourceTree = "<group>"; };
@@ -349,6 +352,7 @@
 		AF0000000000000000000803 /* Shared */ = {
 			isa = PBXGroup;
 			children = (
+				AF0000000000000000000F30 /* RecentDictationsView.swift */,
 				AF0000000000000000000002 /* AppLog.swift */,
 				AF0000000000000000000C02 /* SharedSpeechModels.swift */,
 				AF0000000000000000000003 /* AppSettings.swift */,
@@ -780,6 +784,7 @@
 				AF0000000000000000000D11 /* CohereNanoModelStore.swift in Sources */,
 				AF0000000000000000000D14 /* CohereNanoInstaller.swift in Sources */,
 				AF0000000000000000000201 /* AfterwordApp.swift in Sources */,
+				AF0000000000000000000F31 /* RecentDictationsView.swift in Sources */,
 				AF0000000000000000000202 /* AppLog.swift in Sources */,
 				AF0000000000000000000203 /* AppSettings.swift in Sources */,
 				AF0000000000000000000204 /* AudioCaptureService.swift in Sources */,
@@ -830,6 +835,7 @@
 				AF00000000000000000007B1 /* MacTrainingCapture.swift in Sources */,
 				AF00000000000000000007C2 /* MacTrainingNightly.swift in Sources */,
 				AF0000000000000000000241 /* AfterwordApp.swift in Sources */,
+				AF0000000000000000000F32 /* RecentDictationsView.swift in Sources */,
 				AF0000000000000000000242 /* AppLog.swift in Sources */,
 				AF0000000000000000000243 /* AppSettings.swift in Sources */,
 				AF0000000000000000000244 /* AudioCaptureService.swift in Sources */,

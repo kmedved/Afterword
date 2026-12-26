@@ -1160,6 +1160,13 @@ final class KeyboardViewController: UIInputViewController {
         let report = delivery.poll(bridge: bridge, context: context, at: now) { [weak self] text, style in
             inserted.append(self?.host?.insertDictation(text, style: style) ?? "")
         }
+        #if AFTERWORD_OWNER_BUILD
+        for (id, text) in zip(report.insertedIDs, inserted) where !text.isEmpty {
+            if let diagnostic = report.insertedDiagnostics[id] {
+                RecentDictationDiagnostics.record(diagnostic, in: KeyboardKitStorage.defaults)
+            }
+        }
+        #endif
         if let job = report.finishedJobID {
             #if AFTERWORD_OWNER_BUILD
             settleWarmTraining(job: job, inserted: report.finishedJobInserted ? inserted.first : nil)
@@ -1216,8 +1223,19 @@ final class KeyboardViewController: UIInputViewController {
 
     private func pasteOffered() {
         guard let bridge else { return }
+        #if AFTERWORD_OWNER_BUILD
+        let diagnostic = delivery.offer?.pipelineDiagnostic
+        #endif
         delivery.paste(bridge: bridge) { [weak self] text, style in
-            self?.host?.insertDictation(text, style: style)
+            let inserted = self?.host?.insertDictation(text, style: style)
+            #if AFTERWORD_OWNER_BUILD
+            if inserted?.isEmpty == false, var diagnostic {
+                diagnostic.didInsert()
+                RecentDictationDiagnostics.record(diagnostic, in: KeyboardKitStorage.defaults)
+            }
+            #else
+            _ = inserted
+            #endif
         }
         model.offeredDictation = delivery.offer?.text
     }

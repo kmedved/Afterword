@@ -215,7 +215,8 @@ enum MacDictationCleanupFactory {
         hasConfiguredCloudKey: Bool = false,
         failures: CloudCleanupFailureStore = CloudCleanupFailureStore(defaults: nil),
         log: AppLog? = nil,
-        onCloudOutcome: (@Sendable (DictationCloudProvider, Result<Void, any Error>) -> Void)? = nil
+        onCloudOutcome: (@Sendable (CloudTextModel, Result<Void, any Error>) -> Void)? = nil,
+        onLocalFallback: (@Sendable () -> Void)? = nil
     ) -> Resolution {
         guard !isSecure else { return Resolution() }
         var tier = preferences.resolvedCleanupTier(
@@ -268,12 +269,15 @@ enum MacDictationCleanupFactory {
                 },
                 failures: failures,
                 warn: { log?.warning($0) },
-                onModelOutcome: { model, outcome in onCloudOutcome?(model.provider, outcome) }
+                onModelOutcome: onCloudOutcome
             )
             // Automatic goes on to the next keyed provider when one has no key or is backed off, or on-device
             // when no cloud provider is usable.
             return Resolution(
-                stage: isAutomatic ? AutomaticCleanupStage(cloud: cloud, local: { foundationModels }) : cloud,
+                stage: isAutomatic ? AutomaticCleanupStage(cloud: cloud, local: {
+                    onLocalFallback?()
+                    return foundationModels
+                }) : cloud,
                 deadline: timeout,
                 usesCloud: true
             )

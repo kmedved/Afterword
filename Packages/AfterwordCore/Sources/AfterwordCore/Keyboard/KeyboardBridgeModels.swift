@@ -151,6 +151,9 @@ public struct KeyboardResult: Codable, Equatable, Sendable, Identifiable {
     /// Optional strip notice when warm-session cloud cleanup failed (auth/billing refusal or pause).
     public let cleanupNoticeTitle: String?
     public let cleanupNoticeDetail: String?
+    #if !AFTERWORD_DISTRIBUTION
+    public var recentDictationDiagnostic: RecentDictationDiagnostic?
+    #endif
 
     public init(
         id: String = UUID().uuidString,
@@ -190,6 +193,9 @@ public struct KeyboardHeldDictation: Codable, Equatable, Sendable {
     public let finishedAt: TimeInterval
     /// The style it was formatted in (Verbatim goes in with its indentation).
     public let style: DictationStyle?
+    #if !AFTERWORD_DISTRIBUTION
+    public var recentDictationDiagnostic: RecentDictationDiagnostic?
+    #endif
 
     public init(
         id: String = UUID().uuidString,
