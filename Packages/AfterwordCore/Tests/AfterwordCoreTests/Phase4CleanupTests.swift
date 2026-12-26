@@ -1157,6 +1157,24 @@ struct Phase4CleanupTests {
             original: "There is a bug.", candidate: "There is no bug.", style: .clean
         ).reason == "negation_added")
         #expect(DictationCleanupGuard.accepts(
+            original: "There is no bug.", candidate: "There is a bug.", style: .clean
+        ).reason == "negation_dropped")
+        #expect(DictationCleanupGuard.accepts(
+            original: "No rush.", candidate: "Rush.", style: .clean
+        ).reason == "negation_dropped")
+        #expect(DictationCleanupGuard.accepts(
+            original: "None of them worked.", candidate: "All of them worked.", style: .clean
+        ).reason == "negation_dropped")
+        #expect(DictationCleanupGuard.accepts(
+            original: "No that's fine", candidate: "No, that's fine.", style: .clean
+        ).accepted)
+        #expect(DictationCleanupGuard.accepts(
+            original: "No I don't think so", candidate: "No, I don't think so.", style: .clean
+        ).accepted)
+        #expect(DictationCleanupGuard.accepts(
+            original: "No no no, that's fine.", candidate: "No, that's fine.", style: .clean
+        ).accepted)
+        #expect(DictationCleanupGuard.accepts(
             original: "We don't, um, we don't deploy.", candidate: "We don't deploy.", style: .clean
         ).accepted)
 

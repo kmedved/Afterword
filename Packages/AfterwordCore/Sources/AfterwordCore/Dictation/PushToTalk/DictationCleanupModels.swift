@@ -591,13 +591,14 @@ public enum DictationCleanupGuard {
         guard words.contains("no") else { return count }
         let rawTokens = text.lowercased().split(whereSeparator: \.isWhitespace)
         let punctuation = CharacterSet.alphanumerics.inverted
-        for (idx, token) in rawTokens.enumerated() {
-            guard token.trimmingCharacters(in: punctuation) == "no" else { continue }
+        // An opening "no" keeps its polarity when punctuated or when repeated for emphasis.
+        let leadingNos = rawTokens.prefix { $0.trimmingCharacters(in: punctuation) == "no" }.count
+        if leadingNos > 0 { count += 1 }
+        for idx in rawTokens.indices.dropFirst(leadingNos) {
+            guard rawTokens[idx].trimmingCharacters(in: punctuation) == "no" else { continue }
             let precededByComma = idx > 0 && rawTokens[idx - 1].hasSuffix(",")
-            let followedByComma = token.hasSuffix(",")
-            if idx == 0, !followedByComma || rawTokens.count == 1 {
-                count += 1
-            } else if !precededByComma, !followedByComma, idx + 1 < rawTokens.count {
+            let followedByComma = rawTokens[idx].hasSuffix(",")
+            if !precededByComma, !followedByComma, idx + 1 < rawTokens.count {
                 let next = rawTokens[idx + 1].trimmingCharacters(in: punctuation)
                 if !next.isEmpty, !fillerWords.contains(next) { count += 1 }
             }
