@@ -289,6 +289,8 @@ public enum DictationPipeline {
         /// A Select-to-Rewrite that gave no text: nothing goes in, so the spoken instruction never
         /// overwrites the selection.
         public var selectionRewriteFailed: Bool
+        /// True when Select-to-Rewrite Edit Mode succeeded and `insertionText` replaces the selected text.
+        public var isSelectionRewrite: Bool
 
         public init(
             style: DictationStyle,
@@ -299,7 +301,8 @@ public enum DictationPipeline {
             cleanupReason: String? = nil,
             formatMs: Int,
             cleanupMs: Int,
-            selectionRewriteFailed: Bool = false
+            selectionRewriteFailed: Bool = false,
+            isSelectionRewrite: Bool = false
         ) {
             self.style = style
             self.formattedText = formattedText
@@ -310,6 +313,7 @@ public enum DictationPipeline {
             self.formatMs = formatMs
             self.cleanupMs = cleanupMs
             self.selectionRewriteFailed = selectionRewriteFailed
+            self.isSelectionRewrite = isSelectionRewrite
         }
     }
 
@@ -372,7 +376,7 @@ public enum DictationPipeline {
         let rewrites = preferences.editModeApplies(forBundleID: input.appBundleID, isSecureTarget: input.isSecureTarget)
             && isSelectionToRewrite(input.selectedText, length: input.selectionLength)
         let isTooLong = rewrites && isTooLong(input.selectedText, length: input.selectionLength)
-        let effectiveSelectedText = rewrites ? (input.selectedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        let effectiveSelectedText = rewrites ? (input.selectedText ?? "") : nil
         var request = DictationCleanupRequest(
             text: formatted,
             style: style,
@@ -404,13 +408,13 @@ public enum DictationPipeline {
             isCommonWord: input.isWord
         )
         var cleaned = slot.keepingText(.skipped, nil)
-        if let prepared {
+        if let prepared, !rewrites {
             cleaned = prepared.cleaned
         } else if let cleanup, !isTooLong {
             cleaned = await slot.run(cleanup, deadline: cleanupDeadline)
         }
         let cleanupFailureReason = cleaned.outcome == .failed ? cleaned.reason : nil
-        if prepared == nil, cleaned.outcome == .timedOut, Task.isCancelled { cleaned.outcome = .failed }
+        if prepared == nil || rewrites, cleaned.outcome == .timedOut, Task.isCancelled { cleaned.outcome = .failed }
 
         let flattens = resolved.flattensNewlines || (cleaned.outcome == .applied
             && preferences.flattensCleanupReply(forBundleID: input.appBundleID, windowTitle: input.windowTitle))
@@ -421,16 +425,20 @@ public enum DictationPipeline {
         let protectedTerms = preferences.vocabulary.cleanedTerms + input.projectSymbols
         let selectionRewriteFailed = effectiveSelectedText != nil && cleaned.outcome != .applied && !isBlank(formatted)
         let insertion: String
+        let isSelectionRewrite: Bool
         if text.isEmpty || selectionRewriteFailed {
             insertion = ""
+            isSelectionRewrite = false
         } else if effectiveSelectedText != nil, let selected = input.selectedText {
             // Select-to-Rewrite replaces the exact selected range directly without extra join spaces, and keeps
             // the spaces and line breaks at its ends (a triple-click selects the paragraph's own) unless the
             // target flattens newlines (terminals / remote viewers must never receive a Return).
-            let before = selected.prefix { $0.isWhitespace }
-            let after = String(selected.reversed().prefix { $0.isWhitespace }.reversed())
-            let rewritten = String(before) + text + after
-            insertion = flattens ? flatteningNewlines(rewritten) : rewritten
+            insertion = DictationEditMode.preserveWhitespace(
+                rewritten: cleaned.text,
+                matching: selected,
+                flattenNewlines: flattens
+            )
+            isSelectionRewrite = !insertion.isEmpty && cleaned.outcome == .applied
         } else {
             insertion = DictationFormatter.insertionText(
                 for: text,
@@ -439,6 +447,7 @@ public enum DictationPipeline {
                 isWord: input.isWord,
                 protectedTerms: protectedTerms
             )
+            isSelectionRewrite = false
         }
 
         let output = Output(
@@ -450,7 +459,8 @@ public enum DictationPipeline {
             cleanupReason: cleanupFailureReason,
             formatMs: formatMs,
             cleanupMs: cleaned.milliseconds,
-            selectionRewriteFailed: selectionRewriteFailed
+            selectionRewriteFailed: selectionRewriteFailed,
+            isSelectionRewrite: isSelectionRewrite
         )
         #if !AFTERWORD_DISTRIBUTION
         var diagnosed = output

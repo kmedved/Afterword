@@ -11,6 +11,7 @@ import SwiftUI
 final class MacDictationHUD {
     /// How long a result stays up before fading out.
     private static let insertedLinger: Duration = .milliseconds(950)
+    private static let editedLinger: Duration = .milliseconds(2_200)
     private static let problemLinger: Duration = .seconds(3)
     private static let fadeInDuration: TimeInterval = 0.12
     private static let fadeOutDuration: TimeInterval = 0.22
@@ -91,6 +92,9 @@ final class MacDictationHUD {
         case .inserted:
             show()
             scheduleHide(after: Self.insertedLinger)
+        case .edited:
+            show()
+            scheduleHide(after: Self.editedLinger)
         case .notInserted, .failed:
             show()
             scheduleHide(after: Self.problemLinger)
@@ -363,6 +367,8 @@ struct MacDictationHUDView: View {
             MacDictationHUDBadge(symbol: nil, tint: .white)
         case .inserted:
             MacDictationHUDBadge(symbol: "checkmark", tint: .green)
+        case .edited:
+            MacDictationHUDBadge(symbol: "wand.and.stars", tint: .purple)
         case .notInserted:
             MacDictationHUDBadge(symbol: "doc.on.clipboard", tint: .orange)
         case .failed:
@@ -382,6 +388,14 @@ struct MacDictationHUDView: View {
                     secondary("Release Space to resume")
                 } else {
                     title("Listening")
+                    if controller.isEditModeActive {
+                        Label("Edit", systemImage: "wand.and.stars")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.purple)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.purple.opacity(0.18)))
+                    }
                     if controller.isLatched {
                         MacDictationHUDKeyHint(prefix: "Tap", key: hotkeySymbol, suffix: "to stop")
                     }
@@ -409,6 +423,8 @@ struct MacDictationHUDView: View {
                 if let app = controller.targetAppName, !app.isEmpty {
                     secondary("into \(app)")
                 }
+            case .edited:
+                title("Edited — ⌘Z to undo")
             case .notInserted(let reason):
                 title("Not inserted")
                 if !reason.isEmpty { secondary(reason) }
@@ -439,6 +455,8 @@ struct MacDictationHUDView: View {
             caption(message.isEmpty ? "Something went wrong" : message, lines: 2)
         case .inserted(let outcome):
             caption(contextLine(prefix: outcome == .accessibility ? "Typed" : "Pasted", includesApp: false))
+        case .edited(let outcome):
+            caption(contextLine(prefix: outcome == .accessibility ? "Replaced" : "Pasted", includesApp: true))
         default:
             caption(contextLine(prefix: nil, includesApp: true))
         }
@@ -527,7 +545,7 @@ struct MacDictationHUDView: View {
 
     private static func isDisplayable(_ phase: Phase) -> Bool {
         switch phase {
-        case .listening, .transcribing, .inserted, .notInserted, .failed: true
+        case .listening, .transcribing, .inserted, .edited, .notInserted, .failed: true
         case .idle, .off, .unavailable: false
         }
     }

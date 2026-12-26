@@ -39,6 +39,8 @@ final class MacDictationController: ObservableObject {
         case listening
         case transcribing
         case inserted(MacInsertionOutcome)
+        /// Select-to-Rewrite Edit Mode replaced the selection (HUD hints ⌘Z to undo).
+        case edited(MacInsertionOutcome)
         /// Transcribed but not inserted (focus changed, secure field); kept for Paste Last.
         case notInserted(String)
         case failed(String)
@@ -98,12 +100,15 @@ final class MacDictationController: ObservableObject {
     @Published private(set) var vocabularyBoostError: String?
     /// Whether the dictation being cleaned up now goes to BYOK Cloud AI; nil between dictations.
     @Published private var cleansUpInCloud: Bool?
-    /// True when Select-to-Rewrite Edit Mode is rewriting a non-empty selection.
+    /// True when Select-to-Rewrite Edit Mode is armed or rewriting a non-empty selection.
     @Published private(set) var isEditModeActive = false
     /// Every provider with an API key, and its keys in the order they're asked.
     @Published private(set) var cloudKeys: [DictationCloudProvider: [CloudAPIKey]] = [:]
     /// The keys backed off after an auth or billing failure (HTTP 401, 402 or 403), until one works again or is replaced.
     @Published private(set) var cloudKeyFailures: [CloudAPIKey.ID: CloudCleanupFailure] = [:]
+    /// Most recent Edit Mode rewrite kept in memory for 1-step recovery of the exact pre-edit text.
+    @Published private(set) var lastEditUndo: DictationEditUndoRecord?
+    private var editUndoHistory = DictationEditUndoHistory()
     @Published private(set) var foundationModelsStatus: String = "Checking…"
     @Published private(set) var diagnosticSummary = MacDictationDiagnosticCapture.Summary.empty
     /// Active microphone reported by `MacDictationAudioCapture` (e.g. "AirPods Pro", "MacBook Pro Microphone").
@@ -398,13 +403,13 @@ final class MacDictationController: ObservableObject {
     }
 
     /// What the key-down read may capture for Select-to-Rewrite: nothing unless Edit Mode is on
-    /// (off by default), and never in an app whose profile flattens newlines (terminals: a
-    /// highlighted selection there is scrollback, never text to hand to a rewrite).
+    /// (off by default), and never in a terminal (including built-in terminals with custom profiles)
+    /// where a highlighted selection is scrollback, never text to hand to a rewrite.
     nonisolated static func selectionReadPolicy(
         for preferences: MacDictationPreferences
     ) -> (@Sendable (String?) -> Bool)? {
         guard preferences.editModeEnabled else { return nil }
-        return { bundleID in !preferences.flattensNewlines(forBundleID: bundleID) }
+        return { bundleID in preferences.editModeApplies(forBundleID: bundleID, isSecureTarget: false) }
     }
 
     /// Whether a dictation into `bundleID` may rewrite the selection (Select-to-Rewrite).
@@ -962,7 +967,7 @@ final class MacDictationController: ObservableObject {
         switch phase {
         case .listening, .transcribing:
             return
-        case .inserted, .notInserted, .failed:
+        case .inserted, .edited, .notInserted, .failed:
             // A result is on screen; `scheduleIdle` brings it back to rest.
             if phaseResetTask != nil { return }
         case .off, .unavailable, .idle:
@@ -1283,7 +1288,7 @@ final class MacDictationController: ObservableObject {
         MacKeychainKeyCache.shared.refreshSynced()
         let selectionPolicy = Self.selectionReadPolicy(for: dictation.preferences)
         let readsSurroundings = dictation.preferences.cloudCleanup.sendSurroundingContext
-            && !DictationPrivacyDenyList.isDenied(bundleID: frontBundle, extraDenied: dictation.preferences.deniedCloudBundleIDs)
+            && !DictationPrivacyDenyList.isDenied(bundleID: frontBundle)
         dictation.keyDownTarget = Task { @MainActor [weak self] in
             guard let self else { return .unknown }
             let target = await self.inserter.currentTarget(
@@ -1293,6 +1298,12 @@ final class MacDictationController: ObservableObject {
                 self.targetAppName = target.appName
                 let resolvedProfile = dictation.preferences.resolvedProfile(forBundleID: target.appBundleID)
                 self.activeStyle = resolvedProfile.style
+                let blocksSelectionEdit = target.isSecure || target.isSearchOrURLField
+                self.isEditModeActive = Self.allowsEditMode(
+                    dictation.preferences,
+                    bundleID: target.appBundleID,
+                    isSecure: blocksSelectionEdit
+                ) && DictationPipeline.isSelectionToRewrite(target.selectedText, length: target.selectionLength)
                 // Prewarm Apple Foundation Models while the user is still speaking so cold loads
                 // hide behind capture time.
                 let requestedTier = dictation.preferences.requestedCleanupTier(forBundleID: target.appBundleID)
@@ -1405,6 +1416,7 @@ final class MacDictationController: ObservableObject {
         if capturing === dictation {
             capturing = nil
             isMuted = false
+            isEditModeActive = false
             level = 0
             listeningSince = nil
             partialText = nil
@@ -1545,6 +1557,13 @@ final class MacDictationController: ObservableObject {
         let blocksCleanup = destination.blocksCleanup
         let selection = destination.selection
         let hasSelection = destination.hasSelection
+        let startedAsEdit = Self.allowsEditMode(
+            prefs, bundleID: keyDownTarget.appBundleID, isSecure: keyDownTarget.isSecure || keyDownTarget.isSearchOrURLField
+        ) && DictationPipeline.isSelectionToRewrite(keyDownTarget.selectedText, length: keyDownTarget.selectionLength)
+        if startedAsEdit, !hasSelection {
+            showResult(.notInserted("Selection changed, unchanged"), for: dictation)
+            return
+        }
         // What the provider answered, for the training record, even when Automatic then cleans up on-device; Settings
         // warns of a rejected key or an empty account until a cleanup works again.
         let cloudAsked = OSAllocatedUnfairLock<(provider: DictationCloudProvider, httpStatus: Int?)?>(initialState: nil)
@@ -1666,28 +1685,44 @@ final class MacDictationController: ObservableObject {
         var insertion: DictationHistoryEntry.Insertion = .notInserted
         var resultPhase: Phase
         if ownApp || movedDuringRead {
+            if output.isSelectionRewrite {
+                showResult(.notInserted("Selection changed, unchanged"), for: dictation)
+                return
+            }
             log.info("Dictation not inserted: focus changed before insertion")
             resultPhase = .notInserted("Focus changed — press \(pasteLastShortcutDisplay) to paste")
         } else {
             do {
                 let outcome = try await inserter.insert(
                     text, method: prefs.insertion, restoreClipboard: prefs.restoreClipboard,
-                    expectedTarget: releaseTarget
+                    expectedTarget: releaseTarget,
+                    expectedSelection: output.isSelectionRewrite ? keyDownTarget : nil
                 )
                 dictation.timings.insertEnd = ProcessInfo.processInfo.systemUptime
                 insertion = outcome == .accessibility ? .accessibility : .paste
-                resultPhase = .inserted(outcome)
+                resultPhase = output.isSelectionRewrite ? .edited(outcome) : .inserted(outcome)
             } catch MacTextInserter.InsertionError.secureField {
                 // Focus reached a password field (or secure input came on) after the checks above:
                 // nothing inserted, nothing remembered.
                 log.info("Dictation not inserted: secure input at insertion")
                 showResult(.notInserted(Self.secureMessage), for: dictation)
                 return
+            } catch MacTextInserter.InsertionError.selectionChanged {
+                showResult(.notInserted("Selection changed, unchanged"), for: dictation)
+                return
             } catch MacTextInserter.InsertionError.focusChanged {
+                if output.isSelectionRewrite {
+                    showResult(.notInserted("Selection changed, unchanged"), for: dictation)
+                    return
+                }
                 log.info("Dictation not inserted: focus changed before insertion")
                 resultPhase = .notInserted("Focus changed — press \(pasteLastShortcutDisplay) to paste")
             } catch {
                 log.warning("Dictation insertion failed: \(error.localizedDescription)")
+                if output.isSelectionRewrite {
+                    showResult(.notInserted("Rewrite failed, selection unchanged"), for: dictation)
+                    return
+                }
                 resultPhase = .notInserted("\(error.localizedDescription) — press \(pasteLastShortcutDisplay) to paste")
             }
         }
@@ -1717,7 +1752,19 @@ final class MacDictationController: ObservableObject {
         let isPrivacyBlocked = releaseTarget.isSecure
             || (keyDownTarget.isSecure && sameTarget)
             || DictationPrivacyDenyList.isDenied(bundleID: targetBundleID)
-        if !isPrivacyBlocked { remember(finished.entry) }
+        if !isPrivacyBlocked {
+            remember(finished.entry)
+            if output.isSelectionRewrite, insertion != .notInserted, let originalSelection = selection.0 {
+                editUndoHistory.record(DictationEditUndoRecord(
+                    originalSelection: originalSelection,
+                    rewrittenText: text,
+                    instruction: output.formattedText,
+                    appBundleID: releaseTarget.appBundleID,
+                    appName: releaseTarget.appName
+                ))
+                lastEditUndo = editUndoHistory.latest
+            }
+        }
         #if AFTERWORD_OWNER_BUILD
         if !isPrivacyBlocked {
             tellHub(finished.entry, heard: stream.map {
@@ -1953,9 +2000,12 @@ final class MacDictationController: ObservableObject {
         }
         partialText = nil
         setPhase(result)
-        if case .inserted = result {
+        switch result {
+        case .inserted:
             scheduleIdle(after: .milliseconds(1_500))
-        } else {
+        case .edited:
+            scheduleIdle(after: .milliseconds(2_600))
+        default:
             scheduleIdle(after: .seconds(4))
         }
     }
@@ -2060,6 +2110,15 @@ final class MacDictationController: ObservableObject {
         pasteboard.setString(entry.text, forType: .string)
     }
 
+    /// Copies the exact pre-edit selection replaced by the most recent Voice Edit Mode rewrite
+    /// for 1-step fallback recovery when ⌘Z isn't available in the target app.
+    func copyLastEditOriginal() {
+        guard let record = lastEditUndo else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(record.originalSelection, forType: .string)
+    }
+
     func deleteHistoryEntry(id: UUID) {
         history.remove(id: id)
         if lastDictation?.id == id {
@@ -2071,6 +2130,8 @@ final class MacDictationController: ObservableObject {
     func clearHistory() {
         history.removeAll()
         lastDictation = nil
+        editUndoHistory.clear()
+        lastEditUndo = nil
         saveHistory()
     }
 

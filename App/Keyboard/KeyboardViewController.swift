@@ -906,8 +906,16 @@ final class KeyboardViewController: UIInputViewController {
         case .needsFullAccess:
             host?.showFullAccessHint()
         case .warmSession:
+            if selectionTooLongForEdit {
+                showFailure("Selection too long to edit")
+                return
+            }
             startWarm()
         case .inKeyboard:
+            if selectionTooLongForEdit {
+                showFailure("Selection too long to edit")
+                return
+            }
             localJobDocument = currentDocument
             let local = makeLocalDictation()
             local.jobDocument = localJobDocument
@@ -922,7 +930,8 @@ final class KeyboardViewController: UIInputViewController {
                 isSearchOrURLField: isSearchOrURLTarget,
                 blocksCapture: !KeyboardCapturePolicy.allowsCapture(traits),
                 fieldTraits: nonPIIFieldTraitsSummary,
-                textAround: textAroundCursor
+                textAround: textAroundCursor,
+                selectedText: selectionForEdit
             ) {
                 model.dictationBlock = .memory
             }
@@ -932,6 +941,10 @@ final class KeyboardViewController: UIInputViewController {
             // Lockdown Mode: say why, with Open Afterword (which records there) and ✕.
             model.dictationBlock = .captureUnavailable(KeyboardCaptureAvailability.lockdownLine)
         case .openAppForWarmSession:
+            if selectionTooLongForEdit {
+                showFailure("Selection too long to edit")
+                return
+            }
             openAppToRecord()
         }
     }
@@ -955,6 +968,33 @@ final class KeyboardViewController: UIInputViewController {
             proxy.documentContextBeforeInput.map { String($0.suffix(limit)) },
             proxy.documentContextAfterInput.map { String($0.prefix(limit)) }
         )
+    }
+
+    /// Selected text for Select-to-Rewrite Voice Edit Mode when opted in on a non-literal, non-secure field.
+    private var selectionForEdit: String? {
+        let proxy = textDocumentProxy
+        guard preferences.editModeEnabled,
+              !model.translatesNextDictation,
+              !isSearchOrURLTarget,
+              KeyboardCapturePolicy.allowsCapture(KeyboardFieldTraits(proxy)),
+              let selected = proxy.selectedText,
+              selected.contains(where: { !$0.isWhitespace }),
+              selected.utf16.count <= DictationPipeline.maxSelectionLength else {
+            return nil
+        }
+        return selected
+    }
+
+    private var selectionTooLongForEdit: Bool {
+        let proxy = textDocumentProxy
+        guard preferences.editModeEnabled,
+              !model.translatesNextDictation,
+              !isSearchOrURLTarget,
+              KeyboardCapturePolicy.allowsCapture(KeyboardFieldTraits(proxy)),
+              let selected = proxy.selectedText else {
+            return false
+        }
+        return selected.utf16.count > DictationPipeline.maxSelectionLength
     }
 
     /// Privacy-safe summary of `UITextInputTraits` (never text) for keyboard diagnostics.
@@ -1033,7 +1073,8 @@ final class KeyboardViewController: UIInputViewController {
         let around = textAroundCursor
         bridge.send(
             .start, jobID: job, style: model.style, sentAt: warmJobSentAt, document: warmJobDocument,
-            blocksCleanup: isSearchOrURLTarget, textBefore: around.before, textAfter: around.after
+            blocksCleanup: isSearchOrURLTarget, textBefore: around.before, textAfter: around.after,
+            selectedText: selectionForEdit
         )
         KeyboardBridgeSignal.command.post()
         setPhase(.starting)
@@ -1055,7 +1096,7 @@ final class KeyboardViewController: UIInputViewController {
         guard bridge.registerHandoff(
             KeyboardHandoffIntent(
                 id: job, createdAt: now, document: document, blocksCleanup: isSearchOrURLTarget,
-                textBefore: around.before, textAfter: around.after
+                textBefore: around.before, textAfter: around.after, selectedText: selectionForEdit
             ),
             at: Date(timeIntervalSince1970: now)
         ) else {
@@ -1122,6 +1163,14 @@ final class KeyboardViewController: UIInputViewController {
                 },
             ]))
             setPhase(.idle)
+        case .edit(let replacement, let originalSelection, _):
+            let canInsert = KeyboardDocument.autoInserts(isShown: isShown, started: localJobDocument, current: currentDocument)
+            if canInsert, let host, host.insertEditRewrite(replacement, replacing: originalSelection) != nil {
+                typed = true
+                setPhase(.idle)
+            } else {
+                showFailure("Selection changed, unchanged")
+            }
         case .nothingHeard:
             showFailure("No speech heard")
         case .blocked(let block):
@@ -1157,8 +1206,15 @@ final class KeyboardViewController: UIInputViewController {
             handoffDocument: handoff?.document
         )
         var inserted: [String] = []
-        let report = delivery.poll(bridge: bridge, context: context, at: now) { [weak self] text, style in
+        let report = delivery.poll(bridge: bridge, context: context, at: now, insert: { [weak self] text, style in
             inserted.append(self?.host?.insertDictation(text, style: style) ?? "")
+        }, insertEdit: { [weak self] replacement, originalSelection in
+            guard let applied = self?.host?.insertEditRewrite(replacement, replacing: originalSelection) else { return false }
+            inserted.append(applied)
+            return true
+        })
+        if report.finishedJobEditSelectionChanged {
+            showFailure("Selection changed, unchanged")
         }
         #if AFTERWORD_OWNER_BUILD
         for (id, text) in zip(report.insertedIDs, inserted) where !text.isEmpty {

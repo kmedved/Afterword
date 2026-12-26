@@ -44,7 +44,7 @@ public struct RecentDictationDiagnostic: Codable, Equatable, Identifiable, Senda
                 case "rejected", "preamble_or_refusal", "empty_tokens", "expanded", "profanity_masked",
                      "profanity_softened", "profanity_dropped", "not_said", "clause_dropped", "negation_dropped",
                      "negation_added", "number_dropped", "flag_dropped", "flag_added", "path_changed", "url_changed",
-                     "over_trimmed":
+                     "over_trimmed", "prompt_leak", "refusal", "instruction_echo", "code_span_changed", "number_changed":
                     self = .guardRejected
                 default:
                     self = Status(rawValue: outcome?.rawValue ?? "") ?? .skipped

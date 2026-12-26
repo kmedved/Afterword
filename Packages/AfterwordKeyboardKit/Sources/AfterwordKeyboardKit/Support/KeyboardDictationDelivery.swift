@@ -95,6 +95,8 @@ public final class KeyboardDictationDelivery {
         #endif
         /// Optional strip notice from the warm session when cloud cleanup failed or is paused.
         public var finishedJobCleanupNotice: KeyboardFallbackNotice?
+        /// A Voice Edit Mode rewrite returned after the host selection changed or disappeared.
+        public var finishedJobEditSelectionChanged = false
 
         public init() {}
     }
@@ -115,13 +117,15 @@ public final class KeyboardDictationDelivery {
     }
 
     /// Reads the bridge's newest result and held dictation: types in what belongs in this field
-    /// (`insert`), and keeps the rest offered (`offer`).
+    /// (`insert`), applies Voice Edit Mode replacements while the original selection still matches
+    /// (`insertEdit`), and keeps the rest offered (`offer`).
     @discardableResult
     public func poll(
         bridge: KeyboardBridge,
         context: Context,
         at now: TimeInterval = Date().timeIntervalSince1970,
-        insert: (String, DictationStyle?) -> Void
+        insert: (String, DictationStyle?) -> Void,
+        insertEdit: ((String, String) -> Bool)? = nil
     ) -> Report {
         var report = Report()
         var next: Offer?
@@ -144,7 +148,23 @@ public final class KeyboardDictationDelivery {
                     let started = (isHandoff ? context.handoffDocument : nil)
                         ?? (isWarmJob ? context.warmJobDocument : nil)
                         ?? result.document
-                    if KeyboardDocument.autoInserts(isShown: context.isShown, started: started, current: context.currentDocument) {
+                    if let replaced = result.replacedSelection, !replaced.isEmpty {
+                        if bridge.claimResult(result.id) {
+                            let canApply = KeyboardDocument.autoInserts(
+                                isShown: context.isShown, started: started, current: context.currentDocument
+                            )
+                            if canApply, insertEdit?(result.text, replaced) == true {
+                                report.insertedIDs.append(result.id)
+                                #if !AFTERWORD_DISTRIBUTION
+                                report.noteInsertion(result.id, diagnostic: result.recentDictationDiagnostic)
+                                report.finishedJobHubDictation = result.hubDictation
+                                #endif
+                                report.finishedJobInserted = true
+                            } else {
+                                report.finishedJobEditSelectionChanged = true
+                            }
+                        }
+                    } else if KeyboardDocument.autoInserts(isShown: context.isShown, started: started, current: context.currentDocument) {
                         // Exactly one keyboard wins the claim; another one already typed it otherwise.
                         if bridge.claimResult(result.id) {
                             insert(result.text, result.style)
@@ -159,6 +179,9 @@ public final class KeyboardDictationDelivery {
                         offeredResultIDs.insert(result.id)
                         next = Offer(result)
                     }
+                } else if result.replacedSelection != nil {
+                    // A rewrite belongs only to the selection its own keyboard captured.
+                    bridge.claimResult(result.id)
                 } else {
                     // Another keyboard's job, or one this keyboard never saw start: offered.
                     next = Offer(result)

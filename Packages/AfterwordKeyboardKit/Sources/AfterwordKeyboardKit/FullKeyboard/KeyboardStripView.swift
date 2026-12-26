@@ -86,6 +86,7 @@ final class KeyboardStripView: UIView {
     private let slotButtons: [SlotButton] = [SlotButton(), SlotButton(), SlotButton()]
     private var currentSuggestions: [KeyboardSuggestion] = []
     private var showsUndo = false
+    private var showsEditUndo = false
     /// A translation that went in: Undo, "On-device" and one line, in place of the words.
     private var translation: KeyboardStripTranslation?
     /// Built for the first translation.
@@ -231,6 +232,7 @@ final class KeyboardStripView: UIView {
     func update(
         suggestions: [KeyboardSuggestion],
         showsUndo: Bool,
+        showsEditUndo: Bool = false,
         statusText: String?,
         clipboard: KeyboardClipboardOffer? = nil,
         fullAccessHint: Bool = false,
@@ -238,12 +240,14 @@ final class KeyboardStripView: UIView {
         translation: KeyboardStripTranslation? = nil
     ) {
         let changed = suggestions != currentSuggestions || showsUndo != self.showsUndo
+            || showsEditUndo != self.showsEditUndo
             || statusText != self.statusText || clipboard != self.clipboard
             || fullAccessHint != showsFullAccessHint || notice != self.notice
             || translation != self.translation
         guard changed else { return }
         currentSuggestions = suggestions
         self.showsUndo = showsUndo
+        self.showsEditUndo = showsEditUndo
         self.translation = translation
         self.statusText = statusText
         self.clipboard = clipboard
@@ -256,6 +260,13 @@ final class KeyboardStripView: UIView {
         if let notice { noticeView?.show(notice) }
         if let noticeView { show(noticeView, notice != nil && !fullAccessHint) }
         let showsHint = fullAccessHint || notice != nil
+        var undoConfig = undoChip.configuration
+        let undoTitle = showsEditUndo ? String(localized: "Undo edit") : String(localized: "Undo dictation")
+        if undoConfig?.title != undoTitle {
+            undoConfig?.title = undoTitle
+            undoChip.configuration = undoConfig
+            undoChip.accessibilityLabel = undoTitle
+        }
         show(undoChip, showsUndo && translation == nil && !showsHint)
         if let translation {
             if translationBar == nil { _ = makeTranslationBar() }

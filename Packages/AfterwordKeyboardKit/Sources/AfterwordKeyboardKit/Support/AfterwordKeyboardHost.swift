@@ -278,6 +278,32 @@ public final class AfterwordKeyboardHost {
         return insertion
     }
 
+    /// Replaces `originalSelection` in place with a Voice Edit Mode rewrite (`rewritten`) only while
+    /// the host field still holds that exact selection, and arms the strip's 1-step "Undo edit" chip
+    /// to restore `originalSelection` verbatim. Returns `rewritten` when applied, or nil if the
+    /// selection changed meanwhile (leaving the field untouched).
+    @discardableResult
+    public func insertEditRewrite(_ rewritten: String, replacing originalSelection: String) -> String? {
+        guard !rewritten.isEmpty, !originalSelection.isEmpty else { return nil }
+        if keyboard.routedTarget.isSearching { keyboard.closeEmojiPanel() }
+        keyboard.endTranslationCompose()
+        let target = keyboard.engine.target
+        guard KeyboardCapturePolicy.allowsCapture(KeyboardFieldTraits(target: target)),
+              DictationEditMode.selectionMatches(target.selectedText, original: originalSelection) else { return nil }
+        #if !AFTERWORD_DISTRIBUTION
+        if outcomeTracker.current != nil, outcomeFieldStillQualifies() {
+            let field = outcomeField()
+            outcomeTracker.observe(before: field.before, after: field.after, selected: field.selected, document: field.document)
+        }
+        outcomeTracker.freeze()
+        #endif
+        let before = target.documentContextBeforeInput ?? ""
+        let after = target.documentContextAfterInput ?? ""
+        target.insertText(rewritten)
+        keyboard.didInsertDictation(rewritten, before: before, after: after, replacedSelection: originalSelection)
+        return rewritten
+    }
+
     /// The text that goes in: trimmed, except that Verbatim keeps its leading indentation
     /// (only blank lines and trailing spaces go).
     static func insertableText(_ formatted: String, style: DictationStyle?) -> String {

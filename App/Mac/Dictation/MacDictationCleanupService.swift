@@ -242,6 +242,12 @@ enum MacDictationCleanupFactory {
         }
 
         let timeout = Duration.milliseconds(preferences.cloudCleanup.effectiveTimeoutMs)
+        // Multi-sentence Edit Mode rewrites generate more output tokens than short dictations.
+        let editTimeout = editModeApplies ? max(timeout, .milliseconds(4_000)) : timeout
+        var llmConfig = preferences.cloudCleanup
+        if editModeApplies {
+            llmConfig.timeoutMs = max(llmConfig.effectiveTimeoutMs, 4_000)
+        }
         let foundationModels = FoundationModelsCleanupStage(
             includeSurroundingContext: preferences.cloudCleanup.sendSurroundingContext,
             locale: preferences.locale
@@ -256,14 +262,14 @@ enum MacDictationCleanupFactory {
             )
         case .automatic, .foundationModels:
             guard AppleFoundationModels.unavailable() == nil else { return Resolution() }
-            return Resolution(stage: foundationModels, deadline: max(timeout, .milliseconds(2_000)))
+            return Resolution(stage: foundationModels, deadline: max(editTimeout, .milliseconds(2_000)))
         case .localLLM:
-            return Resolution(stage: LocalLLMCleanupStage(config: preferences.cloudCleanup), deadline: timeout)
+            return Resolution(stage: LocalLLMCleanupStage(config: llmConfig), deadline: editTimeout)
         case .anthropicCloud:
             guard !DictationPrivacyDenyList.isDenied(bundleID: targetBundleID) else { return Resolution() }
             let isAutomatic = preferences.requestedCleanupTier(forBundleID: targetBundleID) == .automatic
             let cloud = CloudFailoverCleanupStage(
-                config: preferences.cloudCleanup,
+                config: llmConfig,
                 isAutomatic: isAutomatic,
                 extraDeniedBundleIDs: [],
                 apiKeys: { provider in
@@ -283,7 +289,7 @@ enum MacDictationCleanupFactory {
                     onLocalFallback?()
                     return foundationModels
                 }) : cloud,
-                deadline: timeout,
+                deadline: editTimeout,
                 usesCloud: true
             )
         }

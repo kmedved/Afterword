@@ -179,12 +179,27 @@ public struct DictationCleanup: Sendable {
     }
 
     /// `reply` with the dictionary's spellings and the style restored, or the formatter's text when the guard
-    /// rejects it. A Select-to-Rewrite goes in as written.
+    /// rejects it. A Select-to-Rewrite strips accidental meta-preambles/fences and validates Edit Mode safety
+    /// guardrails without forcing dictation style/dictionary overrides.
     public func checked(_ reply: String, milliseconds: Int) -> DictationCleanupResult {
+        if let selected = request.selectedText {
+            let sanitized = DictationEditMode.sanitize(reply, selectedText: selected, instruction: request.text)
+            guard !sanitized.isEmpty else { return keepingText(.failed, "empty", milliseconds: milliseconds) }
+            if appliesGuards {
+                let verdict = DictationEditMode.validate(
+                    selectedText: selected,
+                    instruction: request.text,
+                    candidate: sanitized
+                )
+                guard verdict.accepted else {
+                    return keepingText(.failed, verdict.reason ?? "rejected", milliseconds: milliseconds)
+                }
+            }
+            return DictationCleanupResult(text: sanitized, outcome: .applied, milliseconds: milliseconds)
+        }
         let reply = Self.withoutWrappers(reply)
         guard !reply.isEmpty else { return keepingText(.failed, "empty", milliseconds: milliseconds) }
         var result = DictationCleanupResult(text: reply, outcome: .applied, milliseconds: milliseconds)
-        guard request.selectedText == nil else { return result }
         if appliesGuards {
             var topicPhrases = request.domainPhrases + request.projectSymbols
             #if !AFTERWORD_DISTRIBUTION

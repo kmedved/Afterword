@@ -682,6 +682,13 @@ struct iPhoneKeyboardSettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+        Toggle("Select-to-Rewrite Edit Mode", isOn: model.binding(\.editModeEnabled))
+        Text(
+            model.preferences.editModeEnabled
+                ? "Highlight text in a non-literal field, tap Dictate, and speak an instruction to rewrite it in place with 1-tap Strip Undo."
+                : "Off by default: dictating with text selected replaces it literally with what you said."
+        )
+        .caption()
     }
 
     /// Saves every key again, as one that iCloud Keychain syncs or not.
