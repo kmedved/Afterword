@@ -283,15 +283,27 @@ def print_results(path):
     head = f"{'configuration':<28}{'split':<9}{'words':>6}{'taps':>6}{'tap err':>9}{'Missed':>8}{'WrongFix':>9}{'Undone':>8}{'Wrong':>7}{'p95 ms':>8}"
     print("\n" + head + "\n" + "-" * len(head))
     for config in data["configs"]:
-        for split in ("holdout", "all"):
+        for split in ("training", "holdout", "all"):
+            if split not in config:
+                continue
             s = config[split]
             print(f"{config['name']:<28}{split:<9}{s['words']:>6}{s['taps']:>6}{s['tapError']:>8.1%} "
                   f"{s['missed']:>7.1f}{s['wrongFix']:>9.1f}{s['undone']:>8.1f}{s['wrong']:>7.1f}{config['p95ms']:>8.1f}")
+    print(f"\nheld-out words still missed ({data.get('missedHoldout', '-')} for {data['configs'][0]['name']}) but offered "
+          "in the strip before space: " + ", ".join(f"{c['name']} {c.get('offeredWhenMissedHoldout', '-')}" for c in data["configs"]))
+    classes = data.get("missClassesTrainingHalf") or {}
+    if classes:
+        print(f"\n{data['configs'][0]['name']}'s misses and wrong fixes on the earlier half, by kind "
+              "(typed a real word or not | the word meant known | offered in the strip | how it differs | length):")
+        for kind, count in sorted(classes.items(), key=lambda item: -item[1])[:12]:
+            print(f"  {count:>4}  {kind}")
     print("\nper 100 scored words; tap err over words typed letter-for-letter; "
           "previous word changed by the replay: " + ", ".join(f"{c['name']} {c.get('changedPreviousWord', 0)}" for c in data["configs"]))
     for config in data["configs"][1:]:
-        for split in ("holdout", "all"):
-            p = config["pairedVsBaseline"][split]
+        for split in ("training", "holdout", "all"):
+            p = config["pairedVsBaseline"].get(split)
+            if p is None:
+                continue
             print(f"{config['name']:<28} vs baseline ({split}): {p['better']} words better, {p['worse']} worse; "
                   f"taps {p['tapsFixed']} fixed, {p['tapsBroken']} broken")
 
