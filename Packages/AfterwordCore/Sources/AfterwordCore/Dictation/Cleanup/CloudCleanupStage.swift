@@ -53,6 +53,113 @@ public struct CloudCleanupStage: DictationCleanupStage {
     }
 }
 
+/// Runs cloud cleanup with per-provider 7-day backoff on auth/billing/out-of-tokens failures.
+///
+/// - In `Automatic` mode, when the primary provider (e.g. Google Gemini Flash-Lite) is backed off or returns an
+///   auth/billing/out-of-tokens error (401/402/403), records the 7-day backoff and immediately tries the backup
+///   cloud model (`CloudCleanupFailover.backupModel`, e.g. Claude Sonnet 5.5) if keyed and not backed off.
+/// - In manual mode (`isAutomatic == false`), respects Invariant 5: never silently swaps models, and skips calls
+///   while the chosen provider is backed off (`CloudTextError.backedOff`).
+public struct CloudFailoverCleanupStage: DictationCleanupStage {
+    private let config: DictationCloudCleanupConfig
+    private let isAutomatic: Bool
+    private let extraDeniedBundleIDs: [String]?
+    private let apiKeyProvider: @Sendable (DictationCloudProvider) -> String?
+    private let failures: CloudCleanupFailureStore
+    private let client: CloudTextClient
+    private let now: @Sendable () -> Date
+    private let warn: (@Sendable (String) -> Void)?
+    private let onModelOutcome: (@Sendable (CloudTextModel, Result<Void, any Error>) -> Void)?
+
+    public init(
+        config: DictationCloudCleanupConfig,
+        isAutomatic: Bool,
+        extraDeniedBundleIDs: [String]?,
+        apiKeyProvider: @escaping @Sendable (DictationCloudProvider) -> String?,
+        failures: CloudCleanupFailureStore,
+        client: CloudTextClient = CloudTextClient(),
+        now: @escaping @Sendable () -> Date = Date.init,
+        warn: (@Sendable (String) -> Void)? = nil,
+        onModelOutcome: (@Sendable (CloudTextModel, Result<Void, any Error>) -> Void)? = nil
+    ) {
+        self.config = config
+        self.isAutomatic = isAutomatic
+        self.extraDeniedBundleIDs = extraDeniedBundleIDs
+        self.apiKeyProvider = apiKeyProvider
+        self.failures = failures
+        self.client = client
+        self.now = now
+        self.warn = warn
+        self.onModelOutcome = onModelOutcome
+    }
+
+    public func cleanup(_ request: DictationCleanupRequest) async throws -> String {
+        guard !request.isSecureTarget else { throw CloudTextError.secureTarget }
+        if let extraDeniedBundleIDs,
+           DictationPrivacyDenyList.isDenied(bundleID: request.appBundleID, extraDenied: extraDeniedBundleIDs) {
+            throw CloudTextError.deniedApp
+        }
+        let timestamp = now()
+        let primary = config.model
+        guard let primaryKey = apiKeyProvider(primary.provider), !primaryKey.isEmpty else {
+            throw CloudTextError.missingAPIKey
+        }
+        if !isAutomatic {
+            if failures.isBackedOff(provider: primary.provider, now: timestamp) {
+                throw CloudTextError.backedOff(primary.provider)
+            }
+            return try await runSingle(model: primary, apiKey: primaryKey, request: request, now: timestamp)
+        }
+
+        let ordered = [primary, CloudCleanupFailover.backupModel(for: primary)]
+        var seen = Set<DictationCloudProvider>()
+        var lastError: (any Error)?
+        for model in ordered where seen.insert(model.provider).inserted {
+            if failures.isBackedOff(provider: model.provider, now: timestamp) {
+                lastError = CloudTextError.backedOff(model.provider)
+                continue
+            }
+            let apiKey = model.provider == primary.provider ? primaryKey : apiKeyProvider(model.provider)
+            guard let apiKey, !apiKey.isEmpty else {
+                if lastError == nil { lastError = CloudTextError.missingAPIKey }
+                continue
+            }
+            do {
+                return try await runSingle(model: model, apiKey: apiKey, request: request, now: timestamp)
+            } catch {
+                lastError = error
+                if Task.isCancelled { throw error }
+                // Only auth/billing/out-of-tokens errors trigger immediate failover to the backup cloud model;
+                // transient outages/timeouts let AutomaticCleanupStage drop straight to local cleanup.
+                if let status = CloudTextError.httpStatus(of: error), CloudCleanupFailure.isAuthOrBillingStatus(status) {
+                    continue
+                }
+                throw error
+            }
+        }
+        throw lastError ?? CloudTextError.missingAPIKey
+    }
+
+    private func runSingle(
+        model: CloudTextModel, apiKey: String, request: DictationCleanupRequest, now: Date
+    ) async throws -> String {
+        var modelConfig = config
+        modelConfig.model = model
+        let stage = CloudCleanupStage(
+            config: modelConfig,
+            extraDeniedBundleIDs: nil,
+            apiKeyProvider: { _ in apiKey },
+            client: client,
+            warn: warn,
+            onOutcome: { provider, outcome in
+                failures.note(provider: provider, outcome: outcome, now: now)
+                onModelOutcome?(model, outcome)
+            }
+        )
+        return try await stage.cleanup(request)
+    }
+}
+
 /// Keep the local attempt inside the same deadline and output guard as the cloud attempt.
 /// Refusals, field restrictions and cancellation must not start a second cleanup.
 public struct AutomaticCleanupStage: DictationCleanupStage {
@@ -77,7 +184,7 @@ public struct AutomaticCleanupStage: DictationCleanupStage {
     /// network. A malformed request (400) or a retired model (404) is a fault to fix, so it stays a failure.
     public static func isUnavailable(_ error: any Error) -> Bool {
         switch error as? CloudTextError {
-        case .missingAPIKey: return true
+        case .missingAPIKey, .backedOff: return true
         case .httpError(let status, _): return [401, 402, 403, 408, 429].contains(status) || (500...599).contains(status)
         default: break
         }

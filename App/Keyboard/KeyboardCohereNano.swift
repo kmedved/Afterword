@@ -32,6 +32,7 @@ final class KeyboardCohereNano {
 
     struct Transcript {
         let text: String
+        let confidence: CohereNanoConfidence?
     }
 
     struct Unavailable: Error {
@@ -319,8 +320,8 @@ final class KeyboardCohereNano {
         let runtime = loaded.runtime
         let started = Date()
         do {
-            let text = try await Task.detached(priority: .userInitiated) {
-                try runtime.transcribe(audioURL: url, verbatim: verbatim)
+            let output = try await Task.detached(priority: .userInitiated) {
+                try runtime.transcribeWithConfidence(audioURL: url, verbatim: verbatim)
             }.value
             ranOK = true
             let after = Self.memory()
@@ -328,7 +329,7 @@ final class KeyboardCohereNano {
                 format: "cohere-nano: dictation transcribe=%.2f s audio=%.1f s before %@ after %@",
                 Date().timeIntervalSince(started), audioSeconds, before.description, after.description
             ))
-            return .success(Transcript(text: text))
+            return .success(Transcript(text: output.text, confidence: output.confidence))
         } catch {
             KeyboardDiagnostics.log.error("cohere-nano: failed: \(error.localizedDescription) \(Self.memory())")
             return .failure(Unavailable(reason: "failed"))

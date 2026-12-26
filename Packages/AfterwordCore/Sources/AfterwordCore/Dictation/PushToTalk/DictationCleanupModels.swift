@@ -363,6 +363,39 @@ public enum DictationCleanupGuard {
         "darn", "heck", "shoot", "freaking", "fricking", "fudge", "bleep", "crud", "gosh",
     ]
 
+    private static let strongNegations: Set<String> = [
+        "not", "never", "cannot", "nothing", "nobody", "nowhere", "neither", "nor", "without",
+        "dont", "doesnt", "didnt", "wont", "cant", "isnt", "arent", "wasnt", "werent",
+        "shouldnt", "wouldnt", "couldnt", "havent", "hasnt", "hadnt", "aint", "mustnt",
+    ]
+    private static let softNegations: Set<String> = ["no", "none", "non", "unable", "impossible"]
+
+    private static func isStrongNegation(_ token: String) -> Bool {
+        strongNegations.contains(token) || (token.count >= 4 && token.hasSuffix("n't"))
+    }
+
+    private static func isAnyNegation(_ token: String) -> Bool {
+        isStrongNegation(token) || softNegations.contains(token)
+    }
+
+    /// Counts distinct (non-stuttered) strong negations: a repeated negation within a short
+    /// hesitation/restart window ("I can't, I can't come", "I don't, um, I don't think so") counts once.
+    private static func distinctStrongNegationCount(_ tokens: [String]) -> Int {
+        var count = 0
+        var lastIndex: Int?
+        var lastToken: String?
+        for (idx, tok) in tokens.enumerated() where isStrongNegation(tok) {
+            if let prev = lastIndex, let prevTok = lastToken, tok == prevTok, idx - prev <= 4 {
+                lastIndex = idx
+                continue
+            }
+            count += 1
+            lastIndex = idx
+            lastToken = tok
+        }
+        return count
+    }
+
     private static let numberWords = EnglishNumbers.digits.merging(EnglishNumbers.teens) { $1 }
         .merging(EnglishNumbers.tens) { $1 }.mapValues(String.init)
 
@@ -443,6 +476,20 @@ public enum DictationCleanupGuard {
             let kept = origContent.filter { tokenMatches($0, in: candExpanded) }.count
             if origContent.count >= 6, Double(kept) < Double(origContent.count) * 0.45 { return .reject("clause_dropped") }
         } else {
+            // Never silently flip sentence polarity when the speaker did not self-correct
+            // (counted so a multi-clause dictation can't drop a second negation, while a stuttered
+            // repeat like "I can't I can't come" collapses to one).
+            let origStrongNegCount = distinctStrongNegationCount(origWords)
+            let origAnyNegCount = origWords.filter(isAnyNegation).count
+            let candStrongNegCount = distinctStrongNegationCount(candWords)
+            let candAnyNegCount = candWords.filter(isAnyNegation).count
+            if origStrongNegCount > candAnyNegCount {
+                return .reject("negation_dropped")
+            }
+            if candStrongNegCount > origAnyNegCount {
+                return .reject("negation_added")
+            }
+
             // Preserve explicit numeric values when the speaker did not self-correct.
             let origDigits = Set(origWords.filter { $0.contains(where: \.isNumber) })
             let candNumeric = Set(candWords.map { numberWords[$0] ?? $0 })

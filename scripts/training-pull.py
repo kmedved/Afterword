@@ -343,10 +343,13 @@ def ensure_dir(root, *parts):
     path = root
     for part in parts:
         path = os.path.join(path, part)
-        if not is_dir(path):
-            if _mode(path) is not None:
-                raise PullError(f"refusing to write through non-directory or symlink {path}")
+        if is_dir(path):
+            continue
+        try:
             os.mkdir(path, 0o700)
+        except FileExistsError:
+            if not is_dir(path):
+                raise PullError(f"refusing to write through non-directory or symlink {path}")
     return path
 
 
@@ -1657,9 +1660,10 @@ def alerts_to_t3(vault, thread=None, t3=None, off=False, out=sys.stdout):
     return sent
 
 
-def listen_queue(vault, days=2.0, now=None):
-    """Flagged clips no listener has heard yet, newest first, for an audio-capable agent to hear blind: where the
-    audio is and why it was flagged, never what any engine wrote, what was edited or what the owner remembers."""
+def listen_queue(vault, days=2.0, now=None, include_unflagged=False):
+    """Clips no listener has heard yet, newest first, for an audio-capable agent to hear blind: where the audio is
+    and why it was flagged (empty when `include_unflagged` includes unflagged clips), never what any engine wrote,
+    what was edited or what the owner remembers."""
     now = time.time() if now is None else now
     out = []
     for dev, o, outcome in kept_dictations(vault, now, now - days * DAY):
@@ -1707,16 +1711,17 @@ def listen_queue(vault, days=2.0, now=None):
         attr = read_json(os.path.join(derived, f"{o['id']}.attr.json"))
         if attr and attr.get("inferred") is True:
             flags.append("engines disagree")
-        if not flags:
+        if not flags and not include_unflagged:
             continue
         dj = read_json(vault.p("devices", dev, "device.json")) or {}
         out.append({"id": o["id"], "deviceID": dev, "device": dj.get("name") or "A device",
                     "capturedAt": o["capturedAt"], "local": local_time(o["capturedAt"], now), "audio": path,
-                    "seconds": o.get("audioSeconds"), "sampleRate": o.get("sampleRate"), "flags": flags})
+                    "seconds": o.get("audioSeconds"), "sampleRate": o.get("sampleRate"), "flags": flags,
+                    "selection": "flagged" if flags else "unflagged"})
     return out
 
 
-def listen_record(vault, rid, listener, body, now=None):
+def listen_record(vault, rid, listener, body, now=None, selection=None):
     """Keeps what a listener heard in clip `rid` (JSON: transcript, defects, notes) as `derived/<id>.listen.json`
     beside the dictation, so it expires and is forgotten with it. Returns the path."""
     now = time.time() if now is None else now
@@ -1724,6 +1729,8 @@ def listen_record(vault, rid, listener, body, now=None):
         raise PullError("--record needs a dictation id")
     if not (isinstance(listener, str) and 0 < len(listener) <= 100):
         raise PullError("--listener needs a name")
+    if selection is not None and selection not in ("flagged", "unflagged"):
+        raise PullError("--selection must be flagged or unflagged")
     try:
         heard = json.loads(body)
     except ValueError:
@@ -1751,6 +1758,8 @@ def listen_record(vault, rid, listener, body, now=None):
                 record = {"schema": LISTEN_SCHEMA, "v": 1, "id": rid, "capturedAt": o["capturedAt"],
                           "generation": o["generation"], "at": now, "listener": listener, "transcript": transcript,
                           "defects": defects}
+                if selection is not None:
+                    record["selection"] = selection
                 if notes:
                     record["notes"] = notes
                 write_json(path, record)
@@ -1811,15 +1820,18 @@ def hear_clip(vault, clip, model, codex, run=subprocess.run, timeout=LISTEN_TIME
 
 
 def listen_auto(vault, codex=None, days=LISTEN_DAYS, max_clips=LISTEN_MAX, dry_run=False, now=None,
-                run=subprocess.run, clock=time.time, out=sys.stdout):
-    """Scheduled blind listening (CBT-69, DEC-56): every flagged clip nobody has heard yet goes to the first
+                run=subprocess.run, clock=time.time, out=sys.stdout, include_unflagged=False, workers=1):
+    """Scheduled blind listening (CBT-69, DEC-56): every eligible clip nobody has heard yet goes to the first
     listener in LISTENERS that isn't out of usage, and what it heard is kept beside the dictation (`listen_record`),
-    so it expires with it. A listener out of usage rests until the time it gave (else an hour) and the next one takes
-    over; with none left the clips wait for the next run. A clip Codex fails on costs it a try only in a run where
-    Codex answered for another (else Codex is down), and two in a row end the run. Prints one line per run: counts,
-    the listeners used and any out of usage, never the words."""
+    so it expires with it. With `include_unflagged=True` (`--all`), unflagged clips are heard too and tagged
+    `selection: "unflagged"` so reports keep flagged and unflagged error rates separate. A listener out of usage
+    rests until the time it gave (else an hour) and the next one takes over; with none left the clips wait for the
+    next run. A clip Codex fails on costs it a try only in a run where Codex answered for another (else Codex is
+    down), and two in a row end the run. Prints one line per run: counts, the listeners used and any out of usage,
+    never the words."""
     started = clock()
     now = started if now is None else now
+    workers = max(1, min(8, int(workers)))
     rec = {"at": now, "listeners": [], "queued": 0, "heard": 0, "failed": 0, "skipped": 0, "outOfUsage": {}}
     codex = codex or shutil.which("codex") or os.path.expanduser("~/.local/bin/codex")
     os.makedirs(vault.root, exist_ok=True)
@@ -1837,7 +1849,7 @@ def listen_auto(vault, codex=None, days=LISTEN_DAYS, max_clips=LISTEN_MAX, dry_r
         tries = {k: v for k, v in (state.get("tries") or {}).items() if is_int(v)}
         # In how many runs Codex has failed on each clip. The most-failed go last.
         failed_runs = {k: v for k, v in (state.get("refused") or {}).items() if is_int(v)}
-        queue = listen_queue(vault, days, now)
+        queue = listen_queue(vault, days, now, include_unflagged=include_unflagged)
         rec["queued"] = len(queue)
         todo = []
         for clip in queue:
@@ -1848,42 +1860,81 @@ def listen_auto(vault, codex=None, days=LISTEN_DAYS, max_clips=LISTEN_MAX, dry_r
                 todo.append(clip)
         todo = sorted(todo, key=lambda clip: failed_runs.get(clip["id"], 0))[:max_clips]
         refused, in_a_row, answered = [], 0, False
-        while todo and in_a_row < 2:
-            name, model = next((x for x in LISTENERS if x[0] not in blocked), (None, None))
-            if name is None:
-                rec["note"] = "every listener is out of usage; the clips wait for a later run"
-                break
-            clip = todo.pop(0)
-            if dry_run:
-                print(f"# would send {clip['id']} ({clip['device']}, {clip['local']}, {', '.join(clip['flags'])}) to {name}",
-                      file=out)
-                continue
-            try:
-                heard = hear_clip(vault, clip, model, codex, run)
+
+        def handle_outcome(clip, name, heard=None, err=None):
+            nonlocal in_a_row, answered
+            if err is None:
                 answered, in_a_row = True, 0
                 if not heard or heard.get("heard") is not True:
-                    raise PullError("couldn't hear the audio" if heard else "no answer")
-                body = json.dumps({k: heard.get(k) for k in ("transcript", "defects", "notes")})
-                listen_record(vault, clip["id"], name, body, now=now + (clock() - started))
-                rec["heard"] += 1
-                tries.pop(clip["id"], None)
-                failed_runs.pop(clip["id"], None)
-            except OutOfUsage as e:
-                until = now + (clock() - started) + usage_retry_after(str(e))
-                blocked[name] = {"until": until, "reason": "out of usage"}
-                todo.insert(0, clip)  # to the next listener
-                continue
-            except PullError as e:
+                    err = PullError("couldn't hear the audio" if heard else "no answer")
+                else:
+                    body = json.dumps({k: heard.get(k) for k in ("transcript", "defects", "notes")})
+                    sel = clip.get("selection") or ("flagged" if clip.get("flags") else "unflagged")
+                    listen_record(vault, clip["id"], name, body, now=now + (clock() - started), selection=sel)
+                    rec["heard"] += 1
+                    tries.pop(clip["id"], None)
+                    failed_runs.pop(clip["id"], None)
+            if err is not None:
+                if isinstance(err, OutOfUsage):
+                    until = now + (clock() - started) + usage_retry_after(str(err))
+                    blocked[name] = {"until": until, "reason": "out of usage"}
+                    todo.insert(0, clip)
+                    return False
                 rec["failed"] += 1
-                rec.setdefault("errors", []).append(str(e))
-                if isinstance(e, CodexFailed):
+                rec.setdefault("errors", []).append(str(err))
+                if isinstance(err, CodexFailed):
                     refused.append(clip["id"])
                     in_a_row += 1
                 else:
                     tries[clip["id"]] = tries.get(clip["id"], 0) + 1
             if name not in rec["listeners"]:
                 rec["listeners"].append(name)
-        if in_a_row == 2:
+            return True
+
+        if workers == 1 or dry_run:
+            while todo and in_a_row < 2:
+                name, model = next((x for x in LISTENERS if x[0] not in blocked), (None, None))
+                if name is None:
+                    rec["note"] = "every listener is out of usage; the clips wait for a later run"
+                    break
+                clip = todo.pop(0)
+                if dry_run:
+                    label = ", ".join(clip["flags"]) if clip["flags"] else "unflagged"
+                    print(f"# would send {clip['id']} ({clip['device']}, {clip['local']}, {label}) to {name}",
+                          file=out)
+                    continue
+                try:
+                    heard = hear_clip(vault, clip, model, codex, run)
+                    handle_outcome(clip, name, heard=heard)
+                except PullError as e:
+                    handle_outcome(clip, name, err=e)
+        else:
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                in_flight = {}
+                while todo or in_flight:
+                    while todo and len(in_flight) < workers and in_a_row < 2:
+                        name, model = next((x for x in LISTENERS if x[0] not in blocked), (None, None))
+                        if name is None:
+                            rec["note"] = "every listener is out of usage; the clips wait for a later run"
+                            todo.clear()
+                            break
+                        clip = todo.pop(0)
+                        fut = pool.submit(hear_clip, vault, clip, model, codex, run)
+                        in_flight[fut] = (clip, name)
+                    if in_a_row >= 2:
+                        todo.clear()
+                    if not in_flight:
+                        break
+                    done, _ = concurrent.futures.wait(in_flight, return_when=concurrent.futures.FIRST_COMPLETED)
+                    for fut in done:
+                        clip, name = in_flight.pop(fut)
+                        try:
+                            heard = fut.result()
+                            handle_outcome(clip, name, heard=heard)
+                        except PullError as e:
+                            handle_outcome(clip, name, err=e)
+        if in_a_row >= 2:
             rec["note"] = "Codex isn't answering; the clips wait for a later run"
         for rid in refused:
             failed_runs[rid] = failed_runs.get(rid, 0) + 1
@@ -3349,8 +3400,11 @@ def listener_agent(vault, port):
                  port=port, RunAtLoad=True, KeepAlive=True)
 
 
-def listen_agent(vault, interval, codex):
-    return agent(vault, LISTEN_LABEL, ["listen-auto", "--vault", vault.root, "--codex", codex], "listen.log",
+def listen_agent(vault, interval, codex, include_unflagged=False):
+    args = ["listen-auto", "--vault", vault.root, "--codex", codex]
+    if include_unflagged:
+        args.append("--all")
+    return agent(vault, LISTEN_LABEL, args, "listen.log",
                  EnvironmentVariables={"PATH": f"{os.path.dirname(codex)}:/usr/bin:/bin:/usr/sbin:/sbin"},
                  StartInterval=int(interval), RunAtLoad=True, ProcessType="Background")
 
@@ -3449,11 +3503,11 @@ def install_agent(vault, device, group, interval, dry_run, out=sys.stdout, night
     return agents
 
 
-def install_listen_agent(vault, interval, codex=None, dry_run=False, out=sys.stdout):
+def install_listen_agent(vault, interval, codex=None, dry_run=False, out=sys.stdout, include_unflagged=False):
     codex = os.path.abspath(os.path.expanduser(codex or shutil.which("codex") or "~/.local/bin/codex"))
     if not os.access(codex, os.X_OK):
         raise PullError(f"no Codex CLI at {codex} (pass --codex)")
-    install_agents(vault, [listen_agent(vault, interval, codex)], dry_run, out)
+    install_agents(vault, [listen_agent(vault, interval, codex, include_unflagged=include_unflagged)], dry_run, out)
 
 
 # ---------------------------------------------------------------------------------------------- self-test
@@ -4054,6 +4108,34 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(flags[uid(5)], ["noisy"])
         self.assertEqual(flags[uid(6)], ["voice processing"])
         self.assertNotIn(uid(7), flags)
+        all_clips = {c["id"]: c for c in listen_queue(self.vault, 2.0, now, include_unflagged=True)}
+        self.assertIn(uid(7), all_clips)
+        self.assertEqual(all_clips[uid(7)]["flags"], [])
+        self.assertEqual(all_clips[uid(7)]["selection"], "unflagged")
+        self.assertEqual(all_clips[uid(1)]["selection"], "flagged")
+
+    def test_listen_auto_all_tags_unflagged_clips_separately(self):
+        now = round(time.time())
+        self.dictation(1, now - 200)
+        self.dictation(2, now - 100)
+        self.put("outcomes.jsonl", {"schema": "afterword.training.outcome", "v": 1, "id": uid(2),
+                                    "capturedAt": now - 100, "observedAt": now - 95, "outcome": "undone"}, now - 100)
+        self.pull(now=now)
+
+        def fake(cmd, **kw):
+            if cmd[0] == "/usr/bin/afconvert":
+                shutil.copyfile(cmd[-2], cmd[-1])
+                return subprocess.CompletedProcess(cmd, 0)
+            with open(cmd[cmd.index("-o") + 1], "w") as f:
+                json.dump({"heard": True, "transcript": "hello world", "defects": [], "notes": ""}, f)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        rec = listen_auto(self.vault, codex="codex", now=now, run=fake, out=io.StringIO(),
+                          include_unflagged=True, workers=2)
+        self.assertEqual((rec["queued"], rec["heard"], rec["failed"]), (2, 2, 0))
+        d = self.vault.p("devices", DEV, utc_day(now - 200), "derived")
+        self.assertEqual(read_json(os.path.join(d, f"{uid(1)}.{LISTEN_SUFFIX}"))["selection"], "unflagged")
+        self.assertEqual(read_json(os.path.join(d, f"{uid(2)}.{LISTEN_SUFFIX}"))["selection"], "flagged")
 
     def test_alerts_go_to_t3_once_and_wait_while_it_is_down(self):
         sent, up = [], [True]
@@ -5278,20 +5360,25 @@ def parse_args(argv):
     at3.add_argument("--t3", help="t3 CLI (default: on PATH, else ~/.local/bin/t3)")
     at3.add_argument("--off", action="store_true", help="stop sending alerts to T3 Code")
     ls = sub.add_parser("listen", parents=[common],
-                        help="list flagged clips for a blind listener (paths and flags only), or keep what it heard")
+                        help="list clips for a blind listener (paths and flags only), or keep what it heard")
     ls.add_argument("--days", type=float, default=2.0, help="clips captured in the last N days (default 2)")
+    ls.add_argument("--all", action="store_true", help="include unflagged clips too")
     ls.add_argument("--record", metavar="ID", help="keep what a listener heard in this clip (JSON on stdin)")
     ls.add_argument("--listener", help="who listened (a model name), with --record")
+    ls.add_argument("--selection", choices=("flagged", "unflagged"), help="why this clip was chosen, with --record")
     la = sub.add_parser("listen-auto", parents=[common, dry],
-                        help="send flagged clips nobody has heard yet to an audio-capable model and keep what it "
+                        help="send clips nobody has heard yet to an audio-capable model and keep what it "
                              "heard (the listen agent's command)")
     la.add_argument("--days", type=float, default=LISTEN_DAYS, help=f"clips captured in the last N days (default "
                     f"{LISTEN_DAYS:g})")
     la.add_argument("--max", type=int, default=LISTEN_MAX, help=f"most clips this run (default {LISTEN_MAX})")
+    la.add_argument("--all", action="store_true", help="include unflagged clips too (tagged selection=unflagged)")
+    la.add_argument("--workers", type=int, default=1, help="concurrent Codex listeners (1-8, default 1)")
     la.add_argument("--codex", help="Codex CLI (default: on PATH, else ~/.local/bin/codex)")
     ila = sub.add_parser("install-listen-agent", parents=[common, dry],
-                         help="listen to flagged clips by themselves: run listen-auto hourly (LaunchAgent)")
+                         help="listen to clips by themselves: run listen-auto hourly (LaunchAgent)")
     ila.add_argument("--interval", type=interval, default=3600, help="seconds between runs (default 3600)")
+    ila.add_argument("--all", action="store_true", help="include unflagged clips too in hourly runs")
     ila.add_argument("--codex", help="Codex CLI (default: on PATH, else ~/.local/bin/codex)")
     sub.add_parser("uninstall-listen-agent", parents=[dry], help="stop listening by itself (keeps what was heard)")
     cal = sub.add_parser("calibration", parents=[common],
@@ -5381,7 +5468,7 @@ def run_command(args):
     elif cmd == "uninstall-listener":
         uninstall_listener(vault, args.https_port, args.dry_run)
     elif cmd == "install-listen-agent":
-        install_listen_agent(vault, args.interval, args.codex, args.dry_run)
+        install_listen_agent(vault, args.interval, args.codex, args.dry_run, include_unflagged=args.all)
     elif cmd == "install-agent":
         install_agent(vault, args.device, resolve_app_group(args.app_group), args.interval, args.dry_run,
                       nightly_at=None if args.no_nightly else args.nightly_at, app=args.app)
@@ -5406,12 +5493,13 @@ def run_command(args):
     elif cmd == "alerts-to-t3":
         alerts_to_t3(vault, args.thread, args.t3, args.off)
     elif cmd == "listen" and args.record:
-        print(listen_record(vault, args.record, args.listener, sys.stdin.read(1 << 20)))
+        print(listen_record(vault, args.record, args.listener, sys.stdin.read(1 << 20), selection=args.selection))
     elif cmd == "listen":
-        for clip in listen_queue(vault, args.days):
+        for clip in listen_queue(vault, args.days, include_unflagged=args.all):
             print(json.dumps(clip, sort_keys=True), flush=True)
     elif cmd == "listen-auto":
-        rec = listen_auto(vault, args.codex, max(0.0, args.days), max(0, args.max), args.dry_run)
+        rec = listen_auto(vault, args.codex, max(0.0, args.days), max(0, args.max), args.dry_run,
+                          include_unflagged=args.all, workers=args.workers)
         return 1 if rec["failed"] and not rec["heard"] else 0
     elif cmd == "calibration":
         calibration(vault, app=args.app, retranscribe=not args.no_retranscribe)

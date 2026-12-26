@@ -191,6 +191,7 @@ enum MacDictationCleanupFactory {
         isSecure: Bool,
         hasSelectionForEdit: Bool,
         hasConfiguredCloudKey: Bool = false,
+        failures: CloudCleanupFailureStore = CloudCleanupFailureStore(defaults: nil),
         log: AppLog? = nil,
         onCloudOutcome: (@Sendable (DictationCloudProvider, Result<Void, any Error>) -> Void)? = nil
     ) -> Resolution {
@@ -232,8 +233,10 @@ enum MacDictationCleanupFactory {
         case .anthropicCloud:
             let denied = preferences.deniedCloudBundleIDs
             guard !DictationPrivacyDenyList.isDenied(bundleID: targetBundleID, extraDenied: denied) else { return Resolution() }
-            let cloud = CloudCleanupStage(
+            let isAutomatic = preferences.requestedCleanupTier(forBundleID: targetBundleID) == .automatic
+            let cloud = CloudFailoverCleanupStage(
                 config: preferences.cloudCleanup,
+                isAutomatic: isAutomatic,
                 extraDeniedBundleIDs: denied,
                 apiKeyProvider: { provider in
                     // From memory; then re-read in the background so a key removed outside Afterword
@@ -241,11 +244,12 @@ enum MacDictationCleanupFactory {
                     defer { MacKeychainKeyCache.shared.refresh(provider) }
                     return MacKeychainKeyCache.shared.key(for: provider)
                 },
+                failures: failures,
                 warn: { log?.warning($0) },
-                onOutcome: onCloudOutcome
+                onModelOutcome: { model, outcome in onCloudOutcome?(model.provider, outcome) }
             )
-            // Automatic goes on to the on-device model when the provider can't be used.
-            let isAutomatic = preferences.requestedCleanupTier(forBundleID: targetBundleID) == .automatic
+            // Automatic goes on to the backup cloud model (e.g. Sonnet) during a 7-day backoff, or on-device
+            // when neither cloud provider is usable.
             return Resolution(
                 stage: isAutomatic ? AutomaticCleanupStage(cloud: cloud, local: { foundationModels }) : cloud,
                 deadline: timeout,

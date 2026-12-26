@@ -286,7 +286,8 @@ final class KeyboardLocalDictation {
         if !isSearchOrURLField, style != .verbatim {
             switch prefs.hostCleanupTier {
             case .foundationModels: KeyboardFoundationCleanup.prewarm(style: style, preferences: prefs)
-            case .automatic, .anthropicCloud: KeyboardCloudCleanup.openConnection(for: prefs.hostCloudModel)
+            case .automatic, .anthropicCloud:
+                KeyboardCloudCleanup.openConnection(for: prefs.hostCloudModel, isAutomatic: prefs.hostCleanupTier == .automatic)
             case .rulesOnly, .localTagger, .localLLM: break
             }
         }
@@ -1086,6 +1087,14 @@ final class KeyboardLocalDictation {
         if route?.echoCancellation != nil || route?.noiseSuppression != nil {
             kept.voiceProcessingApplied = route?.echoCancellation == true || route?.noiseSuppression == true
         }
+        kept.appBuild = TrainingDictationRecord.currentAppBuild
+        if let confidence = finished.localConfidence {
+            kept.localMinLogProb = (confidence.minLogProb * 10_000).rounded() / 10_000
+            kept.localMeanLogProb = (confidence.meanLogProb * 10_000).rounded() / 10_000
+            kept.localTokenCount = confidence.tokenCount
+        }
+        kept.localReadyMs = finished.localReadyMs
+        kept.hubReadyMs = finished.hubReadyMs
         return kept
     }
     #endif
@@ -1120,6 +1129,9 @@ final class KeyboardLocalDictation {
         var cleanupHTTPStatus: Int?
         var cleanupProvider: String?
         var totalMs: Int?
+        var localConfidence: CohereNanoConfidence?
+        var localReadyMs: Int?
+        var hubReadyMs: Int?
 
         /// Settings' "Last dictation" for it.
         func telemetry(
@@ -1212,6 +1224,8 @@ final class KeyboardLocalDictation {
         /// The cloud provider asked, and the HTTP status it failed with (even when Automatic then used Fast Local).
         var cleanupHTTPStatus: Int?
         var cleanupProvider: String?
+        var localConfidence: CohereNanoConfidence?
+        var localReadyMs: Int?
         #if AFTERWORD_OWNER_BUILD
         var hubStatus: String?
         var hubMs: Int?
@@ -1223,6 +1237,7 @@ final class KeyboardLocalDictation {
             engine = local.engine
             fallback = local.fallback
             waited = local.waited
+            localConfidence = local.confidence
         }
     }
 
@@ -1301,7 +1316,7 @@ final class KeyboardLocalDictation {
                         trace.cleanupEngine = "apple-fm"
                     } else if let cloud = cloudAttempt?.result {
                         cleaned = cloud
-                        trace.cleanupEngine = preferences.hostCloudModel.rawValue
+                        trace.cleanupEngine = cloudAttempt?.model?.rawValue ?? preferences.hostCloudModel.rawValue
                     } else {
                         cleaned = await KeyboardTaggerCleanup.run(cleanup, typingState: context.typingState)
                         trace.cleanupEngine = "fast-local"
@@ -1347,6 +1362,11 @@ final class KeyboardLocalDictation {
         finished.cleanupReason = trace.cleanupReason
         finished.cleanupHTTPStatus = trace.cleanupHTTPStatus
         finished.cleanupProvider = trace.cleanupProvider
+        finished.localConfidence = trace.localConfidence
+        finished.localReadyMs = trace.localReadyMs
+        #if AFTERWORD_OWNER_BUILD
+        finished.hubReadyMs = trace.hubMs
+        #endif
         finished.totalMs = started.duration(to: .now).milliseconds
         var fields: [(String, String?)] = [
             ("engine", trace.engine ?? "none"),
@@ -1370,6 +1390,10 @@ final class KeyboardLocalDictation {
             ("cleanupReason", trace.cleanupReason),
             ("cleanupHTTPStatus", trace.cleanupHTTPStatus.map(String.init)),
             ("cleanupProvider", trace.cleanupProvider),
+            ("nanoMinLP", trace.localConfidence.map { String(format: "%.3f", $0.minLogProb) }),
+            ("nanoMeanLP", trace.localConfidence.map { String(format: "%.3f", $0.meanLogProb) }),
+            ("nanoTokens", trace.localConfidence.map { String($0.tokenCount) }),
+            ("localReadyMs", trace.localReadyMs.map(String.init)),
             ("field", retry ? nil : context.fieldTraits),
         ]
         #if AFTERWORD_OWNER_BUILD
@@ -1409,6 +1433,7 @@ final class KeyboardLocalDictation {
         var engine: String
         var fallback: String?
         var waited: Duration?
+        var confidence: CohereNanoConfidence? = nil
     }
 
     /// Apple Speech took the dictation and failed, or heard nothing: `attempt` (no text) says why
@@ -1428,6 +1453,7 @@ final class KeyboardLocalDictation {
         retry: Bool = false,
         trace: inout Trace
     ) async throws -> String {
+        let recognitionStarted = ContinuousClock.now
         #if AFTERWORD_OWNER_BUILD
         // Never for Verbatim: the hub's model always cleans up as it transcribes.
         if !retry,
@@ -1437,6 +1463,7 @@ final class KeyboardLocalDictation {
            let endpoint = context.hubEndpoint,
            await MainActor.run(body: { context.isKeyboardShown() }) {
             let abortGen = HubTranscriptionClient.shared.currentAbortGeneration()
+            let localObserved = OSAllocatedUnfairLock<(readyMs: Int, confidence: CohereNanoConfidence?)?>(initialState: nil)
             let raced = try await HubTranscriptionRacer.race(
                 // Longer clips take longer to upload over cellular; a hub that isn't answering isn't waited for.
                 hubDeadline: HubTranscriptionClient.isAnswering(endpoint)
@@ -1483,9 +1510,13 @@ final class KeyboardLocalDictation {
                     }
                 },
                 local: {
-                    try await recognizeLocal(url, audioSeconds: audioSeconds, style: style, preferences: preferences)
+                    let result = try await recognizeLocal(url, audioSeconds: audioSeconds, style: style, preferences: preferences)
+                    let readyMs = recognitionStarted.duration(to: .now).milliseconds
+                    localObserved.withLock { $0 = (readyMs, result.confidence) }
+                    return result
                 }
             )
+            let observed = localObserved.withLock { $0 }
             switch raced {
             case .hub(let text, _, let asrMs, let totalMs):
                 trace.engine = HubTranscriptionClient.hubCohere2BEngineID
@@ -1493,9 +1524,12 @@ final class KeyboardLocalDictation {
                 trace.hubStatus = "hit"
                 trace.hubMs = totalMs
                 trace.hubAsrMs = asrMs
+                trace.localReadyMs = observed?.readyMs
+                trace.localConfidence = observed?.confidence
                 return text
             case .local(let local, let hubAttempt):
                 trace.taken(by: local)
+                trace.localReadyMs = observed?.readyMs
                 trace.hubStatus = hubAttempt.statusLabel
                 trace.hubMs = hubAttempt.totalMs
                 trace.hubReason = hubAttempt.missReason?.rawValue
@@ -1505,6 +1539,7 @@ final class KeyboardLocalDictation {
         #endif
         let local = try await recognizeLocal(url, audioSeconds: audioSeconds, style: style, preferences: preferences)
         trace.taken(by: local)
+        trace.localReadyMs = recognitionStarted.duration(to: .now).milliseconds
         return local.text
     }
 
@@ -1552,7 +1587,13 @@ final class KeyboardLocalDictation {
             }
             switch result {
             case .success(let transcript):
-                return LocalRecognitionResult(text: transcript.text, engine: KeyboardCohereNano.engineID, fallback: nil, waited: waited)
+                return LocalRecognitionResult(
+                    text: transcript.text,
+                    engine: KeyboardCohereNano.engineID,
+                    fallback: nil,
+                    waited: waited,
+                    confidence: transcript.confidence
+                )
             case .failure(let unavailable):
                 fallback = unavailable.reason
             }
@@ -1834,43 +1875,90 @@ enum KeyboardFoundationCleanup {
 enum KeyboardCloudCleanup {
     private static let deadlineMs = 2_000
 
-    /// Opens the provider's connection as a dictation starts, sending nothing of it, so its text
-    /// doesn't wait for the TLS handshake (about 150 ms on the iPhone Duo).
-    static func openConnection(for model: CloudTextModel) {
+    /// Opens the active provider's connection as a dictation starts, sending nothing of it, so its text
+    /// doesn't wait for the TLS handshake (about 150 ms on the iPhone Duo). During a 7-day backoff in
+    /// Automatic mode, warms the failover provider (e.g. Sonnet) instead of the paused one.
+    static func openConnection(for model: CloudTextModel, isAutomatic: Bool) {
         Task.detached(priority: .utility) {
-            if ProviderKeyStore.loadAPIKey(for: model.provider) != nil { CloudTextClient.openConnection(for: model) }
+            let failures = CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults)
+            guard let target = CloudCleanupFailover.prewarmModel(
+                primary: model,
+                isAutomatic: isAutomatic,
+                failures: failures,
+                hasAPIKey: { ProviderKeyStore.loadAPIKey(for: $0) != nil }
+            ) else { return }
+            CloudTextClient.openConnection(for: target)
         }
     }
 
-    /// One cloud cleanup: its result (nil: Automatic runs Fast Local instead), the provider asked (nil when none
-    /// was: no key, or nothing to clean up) and the HTTP status it failed with.
+    /// One cloud cleanup: its result (nil: Automatic runs Fast Local instead), the cloud model that ran (which
+    /// may be the failover model such as Sonnet while Google is backed off), the provider asked, and any HTTP
+    /// error status observed.
     struct Attempt {
         var result: DictationCleanupResult?
+        var model: CloudTextModel?
         var provider: DictationCloudProvider?
         var httpStatus: Int?
     }
 
     static func run(_ cleanup: DictationCleanup, model: CloudTextModel, isAutomatic: Bool) async -> Attempt {
-        if let skipped = cleanup.skipped { return Attempt(result: skipped) }
-        guard let apiKey = ProviderKeyStore.loadAPIKey(for: model.provider) else {
-            return Attempt(result: isAutomatic ? nil : cleanup.keepingText(.skipped, "missing_key_\(model.provider.rawValue)"))
+        if let skipped = cleanup.skipped { return Attempt(result: skipped, model: model) }
+        let failures = CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults)
+        if !isAutomatic {
+            guard ProviderKeyStore.loadAPIKey(for: model.provider) != nil else {
+                return Attempt(result: cleanup.keepingText(.skipped, "missing_key_\(model.provider.rawValue)"), model: model)
+            }
+            if failures.isBackedOff(provider: model.provider) {
+                return Attempt(
+                    result: cleanup.keepingText(.skipped, "backed_off_\(model.provider.rawValue)"),
+                    model: model,
+                    provider: model.provider,
+                    httpStatus: nil
+                )
+            }
         }
-        let stage = CloudCleanupStage(
+        let outcome = OSAllocatedUnfairLock<(model: CloudTextModel?, provider: DictationCloudProvider?, httpStatus: Int?)>(
+            initialState: (nil, nil, nil)
+        )
+        let stage = CloudFailoverCleanupStage(
             config: DictationCloudCleanupConfig(model: model, timeoutMs: deadlineMs),
+            isAutomatic: isAutomatic,
             extraDeniedBundleIDs: nil,
-            apiKeyProvider: { _ in apiKey },
-            // Settings warns of a rejected key or an empty account until a cleanup works again.
-            onOutcome: { CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults).note(provider: $0, outcome: $1) }
+            apiKeyProvider: { ProviderKeyStore.loadAPIKey(for: $0) },
+            failures: failures,
+            onModelOutcome: { attempted, result in
+                outcome.withLock { state in
+                    switch result {
+                    case .success:
+                        state.model = attempted
+                        if state.httpStatus == nil { state.provider = attempted.provider }
+                    case .failure(let error):
+                        if state.model == nil { state.model = attempted }
+                        if let status = CloudTextError.httpStatus(of: error) {
+                            state.provider = attempted.provider
+                            state.httpStatus = status
+                        } else if state.provider == nil {
+                            state.provider = attempted.provider
+                        }
+                    }
+                }
+            }
         )
         let result = await cleanup.run(stage, deadline: .milliseconds(deadlineMs))
-        var attempt = Attempt(result: result, provider: model.provider, httpStatus: result.error.flatMap(CloudTextError.httpStatus(of:)))
-        // Fast Local takes 10-20 ms, so a slow network still gets a cleanup.
+        let heard = outcome.withLock { $0 }
+        var attempt = Attempt(
+            result: result,
+            model: heard.model ?? model,
+            provider: heard.provider,
+            httpStatus: heard.httpStatus ?? result.error.flatMap(CloudTextError.httpStatus(of:))
+        )
+        // Fast Local takes 10-20 ms, so a slow network, dead key or exhausted backoff still gets a cleanup.
         let isUnusable = result.outcome == .timedOut || result.error.map(AutomaticCleanupStage.isUnavailable) == true
         guard isAutomatic, isUnusable, !Task.isCancelled else { return attempt }
-        // The dictation's own line reports Fast Local, so only this one shows a dead key or a slow network.
+        // The dictation's own line reports Fast Local, so only this one shows a dead key, backoff or slow network.
         KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("cloud cleanup:", [
             ("result", "unavailable"),
-            ("engine", model.rawValue),
+            ("engine", (heard.model ?? model).rawValue),
             ("reason", result.reason),
             ("ms", String(result.milliseconds)),
         ]))

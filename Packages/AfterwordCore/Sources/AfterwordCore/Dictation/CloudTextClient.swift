@@ -2,6 +2,7 @@ import Foundation
 
 public enum CloudTextError: Error, LocalizedError, Equatable, Sendable {
     case missingAPIKey
+    case backedOff(DictationCloudProvider)
     case deniedApp
     case secureTarget
     case httpError(Int, String)
@@ -15,6 +16,7 @@ public enum CloudTextError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .missingAPIKey: "No API key configured in Keychain for the selected cloud model."
+        case .backedOff(let provider): "\(provider.displayName) cleanup is paused after an account/quota failure."
         case .deniedApp: "Cloud cleanup is disabled for this app."
         case .secureTarget: "Cloud cleanup is disabled in secure fields."
         case .httpError(let code, let body): "The cloud model returned HTTP \(code): \(body.prefix(160))"
@@ -31,6 +33,7 @@ public enum CloudTextError: Error, LocalizedError, Equatable, Sendable {
     public static func label(for error: any Error) -> String {
         switch error {
         case CloudTextError.missingAPIKey: return "missing_key"
+        case CloudTextError.backedOff(let provider): return "backed_off_\(provider.rawValue)"
         case CloudTextError.deniedApp: return "denied_app"
         case CloudTextError.secureTarget: return "secure_target"
         case CloudTextError.httpError(let code, _): return "http_\(code)"
@@ -165,12 +168,8 @@ public struct CloudTextClient: Sendable {
     static func text(in data: Data, status: Int, from provider: DictationCloudProvider) throws -> String {
         guard (200...299).contains(status) else {
             let message = String(data: data, encoding: .utf8) ?? ""
-            // Gemini answers a rejected key, and Anthropic an empty balance or a reached spend limit, with 400. Reported
-            // as the 401 and 402 they are, so neither is taken for a malformed request.
-            let isRejectedKey = provider == .google && status == 400 && message.contains("API_KEY_INVALID")
-            let isOutOfCredit = provider == .anthropic && status == 400
-                && (message.contains("credit balance is too low") || message.contains("API usage limits"))
-            throw CloudTextError.httpError(isRejectedKey ? 401 : isOutOfCredit ? 402 : status, message)
+            let normalized = normalizedHTTPStatus(status: status, body: message, provider: provider)
+            throw CloudTextError.httpError(normalized, message)
         }
         guard let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw CloudTextError.invalidResponse }
 
@@ -205,6 +204,55 @@ public struct CloudTextClient: Sendable {
         let text = parts.compactMap { $0["text"] as? String }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw CloudTextError.emptyOutput }
         return text
+    }
+
+    /// Maps provider-specific invalid-key and out-of-tokens/quota/billing responses onto HTTP 401 and 402 so
+    /// account/quota exhaustion triggers the 7-day backoff while transient per-minute bursts stay 429.
+    static func normalizedHTTPStatus(status: Int, body: String, provider: DictationCloudProvider) -> Int {
+        let lower = body.lowercased()
+        if provider == .google, status == 400, body.contains("API_KEY_INVALID") {
+            return 401
+        }
+        if provider == .anthropic, status == 400 || status == 429,
+           lower.contains("credit balance is too low")
+            || lower.contains("api usage limits")
+            || lower.contains("spend limit")
+            || lower.contains("usage limit") {
+            return 402
+        }
+        if provider == .google, status == 400 || status == 403 || status == 429 {
+            let isTransientBurst = lower.contains("per minute")
+                || lower.contains("perminute")
+                || lower.contains("requestsperminute")
+                || lower.contains("tokensperminute")
+                || lower.contains("rate limit")
+            let isZeroOrHardLimit = lower.contains("limit: 0")
+                || lower.contains("billing_disabled")
+                || lower.contains("billing account")
+                || lower.contains("generaterequestsperday")
+                || lower.contains("requestsperday")
+                || lower.contains("tokensperday")
+                || lower.contains("out of api tokens")
+            if isTransientBurst && !isZeroOrHardLimit {
+                return status
+            }
+            let isQuotaOrBilling = isZeroOrHardLimit
+                || lower.contains("exceeded your current quota")
+                || lower.contains("plan and billing")
+                || lower.contains("free_tier")
+                || lower.contains("insufficient quota")
+                || lower.contains("quota")
+            if isQuotaOrBilling {
+                return 402
+            }
+        }
+        if provider == .openai, status == 403 || status == 429,
+           lower.contains("insufficient_quota")
+            || lower.contains("exceeded your current quota")
+            || lower.contains("billing") {
+            return 402
+        }
+        return status
     }
 }
 

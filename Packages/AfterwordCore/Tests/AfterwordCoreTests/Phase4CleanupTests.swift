@@ -1154,4 +1154,176 @@ struct Phase4CleanupTests {
         #expect(!commonWordEntry.accepted)
         #expect(commonWordEntry.reason == "clause_dropped")
     }
+
+    @Test("DictationCleanupGuard rejects silent negation drops and additions unless the speaker self-corrected")
+    func cleanupGuardProtectsNegationPolarity() {
+        let dropped = DictationCleanupGuard.accepts(
+            original: "I will not be able to make the meeting tomorrow.",
+            candidate: "I will be able to make the meeting tomorrow.",
+            style: .polished
+        )
+        #expect(!dropped.accepted)
+        #expect(dropped.reason == "negation_dropped")
+
+        let droppedContraction = DictationCleanupGuard.accepts(
+            original: "I didn't approve that change.",
+            candidate: "I approved that change.",
+            style: .clean
+        )
+        #expect(!droppedContraction.accepted)
+        #expect(droppedContraction.reason == "negation_dropped")
+
+        let droppedSecond = DictationCleanupGuard.accepts(
+            original: "Do not call Alice and do not call Bob.",
+            candidate: "Do not call Alice and do call Bob.",
+            style: .clean
+        )
+        #expect(!droppedSecond.accepted)
+        #expect(droppedSecond.reason == "negation_dropped")
+
+        let added = DictationCleanupGuard.accepts(
+            original: "We will join the call at three.",
+            candidate: "We won't join the call at three.",
+            style: .clean
+        )
+        #expect(!added.accepted)
+        #expect(added.reason == "negation_added")
+
+        // Legitimate contraction rewrites, equivalent negations, and self-corrections stay accepted.
+        #expect(DictationCleanupGuard.accepts(
+            original: "I do not want to go today.",
+            candidate: "I don't want to go today.",
+            style: .polished
+        ).accepted)
+        #expect(DictationCleanupGuard.accepts(
+            original: "I dont think that works.",
+            candidate: "I don't think that works.",
+            style: .clean
+        ).accepted)
+        #expect(DictationCleanupGuard.accepts(
+            original: "I did not have any time.",
+            candidate: "I had no time.",
+            style: .polished
+        ).accepted)
+        #expect(DictationCleanupGuard.accepts(
+            original: "I won't go, actually I will go.",
+            candidate: "I will go.",
+            style: .clean
+        ).accepted)
+    }
+
+    @Test("CloudTextClient normalizes Google/OpenAI quota exhaustion to 402 while keeping transient RPM bursts as 429")
+    func cloudQuotaNormalization() throws {
+        let googleQuota = #"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your current quota, please check your plan and billing details."}}"#
+        let googleBurst = #"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your current quota, please check your plan and billing details. Quota exceeded for metric: GenerateRequestsPerMinute, limit: 15"}}"#
+        let googleZeroLimit = #"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your current quota. Metric: GenerateRequestsPerMinute, limit: 0"}}"#
+        let openaiQuota = #"{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}"#
+
+        #expect(CloudTextClient.normalizedHTTPStatus(status: 429, body: googleQuota, provider: .google) == 402)
+        #expect(CloudTextClient.normalizedHTTPStatus(status: 429, body: googleBurst, provider: .google) == 429)
+        #expect(CloudTextClient.normalizedHTTPStatus(status: 429, body: googleZeroLimit, provider: .google) == 402)
+        #expect(CloudTextClient.normalizedHTTPStatus(status: 429, body: openaiQuota, provider: .openai) == 402)
+        #expect(CloudTextClient.normalizedHTTPStatus(status: 429, body: #"{"error":{"type":"rate_limit_error"}}"#, provider: .anthropic) == 429)
+    }
+
+    @Test("CloudFailoverCleanupStage backs off Google for 7 days on out-of-tokens and switches Automatic to Sonnet, while manual preserves Invariant 5")
+    func cloudCleanupSevenDayBackoffAndSonnetFailover() async throws {
+        let suite = "afterword.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = CloudCleanupFailureStore(defaults: defaults)
+
+        let googleQuotaBody = #"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your current quota, please check your plan and billing details."}}"#
+        let googleOKBody = #"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Ship it with Gemini."}]}}]}"#
+        let sonnetOKBody = #"{"stop_reason":"end_turn","content":[{"type":"text","text":"Ship it with Sonnet."}]}"#
+
+        let state = Mutex<(googleStatus: Int, calls: [String])>((429, []))
+        let client = CloudTextClient { request in
+            let host = request.url?.host ?? ""
+            let isGoogle = host.contains("googleapis.com")
+            let status = state.withLock { s -> Int in
+                s.calls.append(isGoogle ? "google" : "anthropic")
+                return isGoogle ? s.googleStatus : 200
+            }
+            let body = isGoogle ? (status == 200 ? googleOKBody : googleQuotaBody) : sonnetOKBody
+            return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+        }
+
+        let day0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let clock = Mutex(day0)
+        let seenModels = Mutex<[CloudTextModel]>([])
+
+        let stage = CloudFailoverCleanupStage(
+            config: DictationCloudCleanupConfig(model: .gemini35FlashLite),
+            isAutomatic: true,
+            extraDeniedBundleIDs: nil,
+            apiKeyProvider: { provider in provider == .google || provider == .anthropic ? "key-\(provider.rawValue)" : nil },
+            failures: store,
+            client: client,
+            now: { clock.withLock { $0 } },
+            onModelOutcome: { model, outcome in
+                if case .success = outcome { seenModels.withLock { $0.append(model) } }
+            }
+        )
+        let request = DictationCleanupRequest(text: "ship it", style: .clean, appBundleID: nil, vocabulary: DictationVocabulary())
+
+        // Day 0: Google returns out-of-quota 429 -> normalized 402 -> backed off 7 days -> fails over immediately to Sonnet.
+        let first = try await stage.cleanup(request)
+        #expect(first == "Ship it with Sonnet.")
+        #expect(store.isBackedOff(provider: .google, now: day0))
+        #expect(!store.isBackedOff(provider: .anthropic, now: day0))
+        #expect(state.withLock { $0.calls } == ["google", "anthropic"])
+        #expect(seenModels.withLock { $0 } == [.sonnet55])
+        #expect(CloudCleanupFailover.prewarmModel(
+            primary: .gemini35FlashLite, isAutomatic: true, failures: store, hasAPIKey: { _ in true }, now: day0
+        ) == .sonnet55)
+
+        // Day 3: Google is skipped completely (0 calls to Google), Sonnet answers directly.
+        clock.withLock { $0 = day0.addingTimeInterval(3 * 86_400) }
+        let second = try await stage.cleanup(request)
+        #expect(second == "Ship it with Sonnet.")
+        #expect(state.withLock { $0.calls } == ["google", "anthropic", "anthropic"])
+
+        // Manual mode during backoff: Invariant 5 — never calls Google or substitutes Sonnet, throws .backedOff(.google).
+        let manual = CloudFailoverCleanupStage(
+            config: DictationCloudCleanupConfig(model: .gemini35FlashLite),
+            isAutomatic: false,
+            extraDeniedBundleIDs: nil,
+            apiKeyProvider: { _ in "key" },
+            failures: store,
+            client: client,
+            now: { clock.withLock { $0 } }
+        )
+        await #expect(throws: CloudTextError.backedOff(.google)) {
+            _ = try await manual.cleanup(request)
+        }
+        #expect(state.withLock { $0.calls.count } == 3)
+
+        // Day 7 + 1 s: backoff expires, Google is tried again and clears its failure once healthy.
+        state.withLock { $0.googleStatus = 200 }
+        clock.withLock { $0 = day0.addingTimeInterval(7 * 86_400 + 1) }
+        let third = try await stage.cleanup(request)
+        #expect(third == "Ship it with Gemini.")
+        #expect(!store.isBackedOff(provider: .google, now: clock.withLock { $0 }))
+        #expect(store.current(for: .google) == nil)
+        #expect(state.withLock { $0.calls } == ["google", "anthropic", "anthropic", "google"])
+
+        // Missing primary key: never silently spends another provider's key (e.g. Anthropic saved for translation).
+        let noGoogleKey = CloudFailoverCleanupStage(
+            config: DictationCloudCleanupConfig(model: .gemini35FlashLite),
+            isAutomatic: true,
+            extraDeniedBundleIDs: nil,
+            apiKeyProvider: { provider in provider == .anthropic ? "key-anthropic" : nil },
+            failures: store,
+            client: client,
+            now: { clock.withLock { $0 } }
+        )
+        await #expect(throws: CloudTextError.missingAPIKey) {
+            _ = try await noGoogleKey.cleanup(request)
+        }
+        #expect(state.withLock { $0.calls.count } == 4)
+        #expect(CloudCleanupFailover.prewarmModel(
+            primary: .gemini35FlashLite, isAutomatic: true, failures: store, hasAPIKey: { $0 == .anthropic }, now: clock.withLock { $0 }
+        ) == nil)
+    }
 }

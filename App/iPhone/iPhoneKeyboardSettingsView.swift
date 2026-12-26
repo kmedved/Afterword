@@ -127,7 +127,8 @@ struct iPhoneKeyboardSettingsView: View {
     }
 
     private func reloadCloudCleanupFailure() {
-        cloudCleanupFailure = CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults).current()
+        cloudCleanupFailure = CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults)
+            .current(for: model.preferences.hostCloudModel.provider)
     }
 
     private var isSetupComplete: Bool {
@@ -556,15 +557,10 @@ struct iPhoneKeyboardSettingsView: View {
 
     private func selectCloudModel(_ choice: CloudTextModel) {
         var config = PhoneDictationCleanup.cloudConfig
-        let previousProvider = model.preferences.hostCloudModel.provider
         config.model = choice
         PhoneDictationCleanup.cloudConfig = config
         model.update { $0.hostCloudModel = choice }
-        // Another provider: the old one's failure no longer applies.
-        if choice.provider != previousProvider {
-            CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults).clear()
-            reloadCloudCleanupFailure()
-        }
+        reloadCloudCleanupFailure()
     }
 
     @ViewBuilder
@@ -632,10 +628,23 @@ struct iPhoneKeyboardSettingsView: View {
                 onKeyChange: reloadCloudCleanupFailure
             )
             if configuredCloudProviders.contains(provider), let failure = cloudCleanupFailure, failure.provider == provider {
-                Label(failure.bannerMessage(fallback: tier == .automatic ? "Fast Local" : "Rules Only"),
+                let failureStore = CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults)
+                let activeFallback = CloudCleanupFailover.activeFallbackLabel(
+                    primary: cloudModel,
+                    isAutomatic: tier == .automatic,
+                    failures: failureStore,
+                    hasAPIKey: { configuredCloudProviders.contains($0) },
+                    localFallback: "Fast Local"
+                )
+                Label(failure.backoffBannerMessage(fallback: activeFallback),
                       systemImage: "exclamationmark.triangle")
                     .font(.caption)
                     .foregroundStyle(.orange)
+                Button("Retry \(provider.shortName) Now") {
+                    failureStore.clear(for: provider)
+                    reloadCloudCleanupFailure()
+                }
+                .font(.footnote)
                 if let fallback = DictationCloudProvider.preferredReconciliationOrder.first(where: {
                     $0 != provider && configuredCloudProviders.contains($0)
                 }) {

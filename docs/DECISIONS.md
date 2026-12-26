@@ -554,6 +554,18 @@ Where an earlier section names another default, this one holds.
 
 ---
 
+## 30. All-Clip Blind Listening, 7-Day Cloud Cleanup Failover, and Rejected Proposals (2026-12-25)
+
+- **All-clip blind listening (`--all`) and dual scoring:** Owner approved blind listening for all eligible phone and Mac dictation clips (not just flagged ones) to remove selection bias. Unflagged clips carry `selection: "unflagged"` and are pooled in a separate table from flagged clips. The 195-clip census (`141` iPhone + `54` Mac PTT; `118` paired iPhone Nano clips, `3,746` words) confirmed Cohere 2B beats Nano by `+0.77 pp` on wrong/extra words (`Sub+Ins`: `6.09%` vs `6.86%`, 95% CI `[+0.13, +1.51]`; 2B wins `27`, Nano wins `11`, ties `80`, and `59/77` ties on unflagged clips) and that raw verbatim WER misleads against Parakeet (`11.16%` vs `15.03%`) solely because clean-mode Cohere omits spoken fillers (`Sub+Ins`: Cohere 2B `6.09%`, Nano `6.86%` vs Parakeet `8.30%`). `TrainingAudibleScore` and `TrainingReportBuilder` now report Verbatim WER, Wrong+Extra (`Sub+Ins`), and No-filler WER side by side.
+- **Automatic cloud cleanup 7-day backoff + Gemini→Sonnet failover:** On an auth, billing, or out-of-tokens/quota exhaustion error (HTTP `401`/`402`/`403`, including Google/OpenAI quota-exhausted `429` bodies normalized to `402` while transient per-minute bursts stay `429`), `CloudCleanupFailureStore` records a per-provider 7-day backoff. In `Automatic` mode (when the primary provider has a saved key), `CloudFailoverCleanupStage` backs off the primary provider for 7 days and switches to `claude-sonnet-5-5` (or `gemini-3.5-flash-lite` if Anthropic was primary) in the meantime, falling back to `Fast Local` (iPhone) or Apple Foundation Models (Mac) if both are unavailable. Manual named cloud models preserve Invariant 5 (never silently swap models; skip backed-off network calls immediately).
+- **Confidence & race instrumentation (DEC-93 kept):** `TrainingDictationRecord` logs `appBuild`, Cohere Nano greedy `localMinLogProb`/`localMeanLogProb`/`localTokenCount`, and `localReadyMs`/`hubReadyMs` without changing live hub-race behavior. `DictationCleanupGuard` also rejects silent negation drops/additions (`negation_dropped`/`negation_added`) when the speaker did not self-correct.
+- **Rejected / skipped by owner:**
+  - **Selective dark-library backfill (`DEC-33`):** Skipped — the 111.5 h of imported recordings are training/evaluation audio only, not a personal archive to index in the app.
+  - **External off-CloudKit backup (`CBT-39`):** Skipped for the same reason.
+  - **Dropping trailing periods on short dictations:** Rejected — owner prefers keeping the trailing period ("slightly more formal as a rule").
+
+---
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |

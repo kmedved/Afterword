@@ -633,13 +633,19 @@ struct MacDictationSettingsView: View {
                 }
                 if let failureWarning = controller.cloudCleanupFailureWarning {
                     warning(failureWarning)
-                    if let configuredFallback = DictationCloudProvider.preferredReconciliationOrder.first(where: {
-                        $0 != selectedProvider && controller.configuredCloudProviders.contains($0)
-                    }) {
-                        Button("Switch to \(configuredFallback.defaultModel.displayName)") {
-                            controller.preferences.cloudCleanup.model = configuredFallback.defaultModel
+                    HStack(spacing: 8) {
+                        Button("Retry \(selectedProvider.shortName) Now") {
+                            controller.retryCloudCleanupNow()
                         }
                         .controlSize(.small)
+                        if let configuredFallback = DictationCloudProvider.preferredReconciliationOrder.first(where: {
+                            $0 != selectedProvider && controller.configuredCloudProviders.contains($0)
+                        }) {
+                            Button("Switch to \(configuredFallback.defaultModel.displayName)") {
+                                controller.preferences.cloudCleanup.model = configuredFallback.defaultModel
+                            }
+                            .controlSize(.small)
+                        }
                     }
                 }
                 HStack(spacing: 8) {

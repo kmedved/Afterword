@@ -26,6 +26,8 @@ public struct TrainingListening: Codable, Equatable, Sendable {
     /// What's wrong with the audio itself ("cuts out at 0.8 s", "muffled", "wind").
     public var defects: [String]
     public var notes: String?
+    /// Why this clip was sent (`"flagged"` or `"unflagged"`); nil in older records means flagged.
+    public var selection: String? = nil
 }
 
 /// One reference word from a listener's transcript.
@@ -44,11 +46,53 @@ public struct TrainingAudibleScore: Codable, Equatable, Sendable {
     public var errors: Int
     /// Words heard for certain.
     public var words: Int
+    /// Breakdown of `errors` into substitutions, deletions, and insertions (nil in older reports).
+    public var substitutions: Int? = nil
+    public var deletions: Int? = nil
+    public var insertions: Int? = nil
+    /// Filler-stripped edits and certain words (nil in older reports), so clean-mode engines like
+    /// Cohere aren't penalized for intentionally omitting spoken fillers ("um", "uh").
+    public var cleanErrors: Int? = nil
+    public var cleanWords: Int? = nil
+
+    public init(
+        errors: Int,
+        words: Int,
+        substitutions: Int? = nil,
+        deletions: Int? = nil,
+        insertions: Int? = nil,
+        cleanErrors: Int? = nil,
+        cleanWords: Int? = nil
+    ) {
+        self.errors = errors
+        self.words = words
+        self.substitutions = substitutions
+        self.deletions = deletions
+        self.insertions = insertions
+        self.cleanErrors = cleanErrors
+        self.cleanWords = cleanWords
+    }
 
     public var rate: Double? { words > 0 ? Double(errors) / Double(words) : nil }
+
+    /// Wrong or hallucinated word rate (`(substitutions + insertions) / words`), separating real
+    /// mishearings from clean-mode omissions/filler drops.
+    public var subInsRate: Double? {
+        guard words > 0, let substitutions, let insertions else { return nil }
+        return Double(substitutions + insertions) / Double(words)
+    }
+
+    /// Filler-stripped word error rate.
+    public var cleanRate: Double? {
+        guard let cleanErrors, let cleanWords, cleanWords > 0 else { return nil }
+        return Double(cleanErrors) / Double(cleanWords)
+    }
 }
 
 public enum TrainingAudible {
+    /// Spoken disfluency fillers omitted by clean-mode ASR models (`<|clean|>`).
+    private static let fillers: Set<String> = ["um", "umm", "uh", "uhh", "er", "erm", "hmm", "mm", "ah", "ahh"]
+
     /// The listener's transcript as reference words.
     public static func words(_ transcript: String) -> [TrainingHeardWord] {
         var out: [TrainingHeardWord] = []
@@ -76,6 +120,30 @@ public enum TrainingAudible {
     /// for it (or if it wrote nothing), and an inaudible stretch takes any run of words for free.
     public static func score(_ text: String, heard: [TrainingHeardWord]) -> TrainingAudibleScore {
         let hyp = TrainingText.words(text)
+        let verbatim = align(heard: heard, hyp: hyp)
+        let cleanHeard = heard.filter { word in
+            if case .certain(let w) = word { return !fillers.contains(w) }
+            return true
+        }
+        let cleanHyp = hyp.filter { !fillers.contains($0) }
+        let clean = align(heard: cleanHeard, hyp: cleanHyp)
+        return TrainingAudibleScore(
+            errors: verbatim.errors,
+            words: verbatim.words,
+            substitutions: verbatim.substitutions,
+            deletions: verbatim.deletions,
+            insertions: verbatim.insertions,
+            cleanErrors: clean.errors,
+            cleanWords: clean.words
+        )
+    }
+
+    private static func align(
+        heard: [TrainingHeardWord], hyp: [String]
+    ) -> (errors: Int, substitutions: Int, deletions: Int, insertions: Int, words: Int) {
+        let words = heard.filter(\.isCertain).count
+        // Nothing heard for certain: nothing to score (extra words alone are no evidence).
+        guard words > 0 else { return (0, 0, 0, 0, 0) }
         let n = heard.count, m = hyp.count
         // cost[i][j]: the first i reference words against the first j engine words.
         var cost = [[Int]](repeating: [Int](repeating: 0, count: m + 1), count: n + 1)
@@ -101,9 +169,41 @@ public enum TrainingAudible {
                 }
             }
         }
-        let words = heard.filter(\.isCertain).count
-        // Nothing heard for certain: nothing to score (extra words alone are no evidence).
-        return TrainingAudibleScore(errors: words > 0 ? cost[n][m] : 0, words: words)
+        var i = n, j = m
+        var sub = 0, del = 0, ins = 0
+        while i > 0 || j > 0 {
+            if i == 0 {
+                ins += 1; j -= 1
+            } else {
+                switch heard[i - 1] {
+                case .certain(let w):
+                    let step = j > 0 && w == hyp[j - 1] ? 0 : 1
+                    if j > 0 && cost[i][j] == cost[i - 1][j - 1] + step {
+                        if step == 1 { sub += 1 }
+                        i -= 1; j -= 1
+                    } else if cost[i][j] == cost[i - 1][j] + 1 {
+                        del += 1; i -= 1
+                    } else {
+                        ins += 1; j -= 1
+                    }
+                case .uncertain:
+                    if j > 0 && cost[i][j] == cost[i - 1][j - 1] {
+                        i -= 1; j -= 1
+                    } else if cost[i][j] == cost[i - 1][j] {
+                        i -= 1
+                    } else {
+                        ins += 1; j -= 1
+                    }
+                case .inaudible:
+                    if cost[i][j] == cost[i - 1][j] {
+                        i -= 1
+                    } else {
+                        j -= 1
+                    }
+                }
+            }
+        }
+        return (cost[n][m], sub, del, ins, words)
     }
 }
 
@@ -138,6 +238,10 @@ public struct TrainingListenedClip: Codable, Equatable, Sendable {
     /// `capture` (audio measurably lost: digital silence inside, time never recorded, or captured
     /// short; noise the listener heard is in `defects`, not here), `fallback`, `recognition`, `cleanup`.
     public var kinds: [String]
+    /// `"flagged"` or `"unflagged"` (nil in older reports means flagged).
+    public var selection: String? = nil
+
+    public var isUnflagged: Bool { selection == "unflagged" }
 
     public static func make(_ item: TrainingAnalyzedDictation, listening: TrainingListening) -> TrainingListenedClip {
         let heard = TrainingAudible.words(listening.transcript)
@@ -171,7 +275,8 @@ public struct TrainingListenedClip: Codable, Equatable, Sendable {
             callBandDropDB: item.callBandDropDB,
             snrDB: TrainingClipHealth.snrDB(item.record),
             voiceProcessingRequested: item.record.voiceProcessingRequested,
-            kinds: kinds
+            kinds: kinds,
+            selection: listening.selection
         )
     }
 }

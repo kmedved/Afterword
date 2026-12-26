@@ -803,6 +803,7 @@ final class PhoneDictationSessionService {
                 record.audioSeconds = captured.duration
                 record.formattedText = formatted
                 record.cleanupTier = preferences.hostCleanupTier.rawValue
+                record.appBuild = TrainingDictationRecord.currentAppBuild
                 training = record
                 #endif
                 // Text-only cleanup in the host app. If all available stages fail, keep the
@@ -1386,21 +1387,39 @@ enum PhoneDictationCleanup {
         let config = cloudConfig
         let timeout = Duration.milliseconds(config.effectiveTimeoutMs)
         // What the provider answered, for the training record; Settings warns of a rejected key or an empty
-        // account until a cleanup works again.
-        let asked = OSAllocatedUnfairLock<(provider: DictationCloudProvider, httpStatus: Int?)?>(initialState: nil)
+        // account (backed off for 7 days) until a cleanup works again or the key changes.
+        let asked = OSAllocatedUnfairLock<(model: CloudTextModel?, provider: DictationCloudProvider?, httpStatus: Int?)>(
+            initialState: (nil, nil, nil)
+        )
         let failures = CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults)
-        let cloud = CloudCleanupStage(
-            config: config, extraDeniedBundleIDs: nil,
-            apiKeyProvider: { ProviderKeyStore.loadAPIKey(for: $0) }, warn: { log.warning($0) },
-            onOutcome: { provider, outcome in
-                failures.note(provider: provider, outcome: outcome)
-                let status: Int? = if case .failure(let error) = outcome { CloudTextError.httpStatus(of: error) } else { nil }
-                asked.withLock { $0 = (provider, status) }
+        let isAutomatic = preferences.hostCleanupTier == .automatic
+        let cloud = CloudFailoverCleanupStage(
+            config: config, isAutomatic: isAutomatic, extraDeniedBundleIDs: nil,
+            apiKeyProvider: { ProviderKeyStore.loadAPIKey(for: $0) },
+            failures: failures,
+            warn: { log.warning($0) },
+            onModelOutcome: { attempted, outcome in
+                asked.withLock { state in
+                    switch outcome {
+                    case .success:
+                        state.model = attempted
+                        if state.httpStatus == nil { state.provider = attempted.provider }
+                    case .failure(let error):
+                        if state.model == nil { state.model = attempted }
+                        if let status = CloudTextError.httpStatus(of: error) {
+                            state.provider = attempted.provider
+                            state.httpStatus = status
+                        } else if state.provider == nil {
+                            state.provider = attempted.provider
+                        }
+                    }
+                }
             }
         )
-        func cloudCleaned(_ result: DictationCleanupResult, engine: String) -> Cleaned {
+        func cloudCleaned(_ result: DictationCleanupResult, fallbackEngine: String?) -> Cleaned {
             let heard = asked.withLock { $0 }
-            return Cleaned(result: result, engine: engine, provider: heard?.provider, httpStatus: heard?.httpStatus)
+            let engine = fallbackEngine ?? heard.model?.rawValue ?? config.model.rawValue
+            return Cleaned(result: result, engine: engine, provider: heard.provider, httpStatus: heard.httpStatus)
         }
         switch preferences.hostCleanupTier {
         case .rulesOnly, .localLLM:
@@ -1422,9 +1441,9 @@ enum PhoneDictationCleanup {
                 if stage != nil { usedFastLocal.withLock { $0 = true } }
                 return stage
             }), deadline: timeout)
-            return cloudCleaned(result, engine: usedFastLocal.withLock { $0 } ? "fast-local" : config.model.rawValue)
+            return cloudCleaned(result, fallbackEngine: usedFastLocal.withLock { $0 } ? "fast-local" : nil)
         case .anthropicCloud:
-            return cloudCleaned(await cleanup.run(cloud, deadline: timeout), engine: config.model.rawValue)
+            return cloudCleaned(await cleanup.run(cloud, deadline: timeout), fallbackEngine: config.model.rawValue)
         }
         return Cleaned(result: cleanup.keepingText(.skipped, nil))
     }
