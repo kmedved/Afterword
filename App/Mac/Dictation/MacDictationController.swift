@@ -804,9 +804,12 @@ final class MacDictationController: ObservableObject {
     // MARK: - Phase 4 Cleanup, Keychain, & Custom Modes
 
     /// Keychain writes run on the Keychain's own queue (CBT-92); Settings updates when they finish.
-    func editCloudAPIKeys(_ edit: ProviderKeyEdit, for provider: DictationCloudProvider) {
-        MacKeychainKeyCache.shared.edit(edit, for: provider, synchronizable: preferences.cloudCleanup.syncKeyInICloudKeychain)
+    func editCloudAPIKeys(_ edit: ProviderKeyEdit, for provider: DictationCloudProvider) async -> Bool {
+        guard await MacKeychainKeyCache.shared.edit(
+            edit, for: provider, synchronizable: preferences.cloudCleanup.syncKeyInICloudKeychain
+        ) else { return false }
         retryCloudAPIKeys(edit.touched(for: provider))
+        return true
     }
 
     func updateCloudKeychainSync(_ synchronizable: Bool) {

@@ -11,28 +11,83 @@ import Security
 /// On a Mac any call can wait on a Keychain prompt except `readAll`, so the Mac app calls these only through
 /// `MacKeychainKeyCache` (CBT-92).
 public enum ProviderKeyStore {
-    /// Keys kept for a provider at most.
+    /// The most distinct keys offered for a provider.
     public static let maxKeys = 5
 
-    /// A provider's keys by place in its order.
+    enum Storage: CaseIterable {
+        case synced, protectedLocal, local
+
+        var synchronizable: Bool { self == .synced }
+        var dataProtection: Bool { self != .local }
+    }
+
+    /// Each storage can have its own item at the same account. Slot zero is the original account.
     public struct Slots: Equatable, Sendable {
-        /// iCloud Keychain's.
         public var synced: [Int: String]
-        /// This device's own: on a Mac the login keychain's, whose reads can prompt.
+        /// Non-syncing items in the Mac's Data Protection Keychain.
+        public var protectedLocal: [Int: String]
+        /// On Mac, the login keychain. On iPhone, non-syncing items.
         public var local: [Int: String]
 
-        public init(synced: [Int: String] = [:], local: [Int: String] = [:]) {
+        public init(synced: [Int: String] = [:], protectedLocal: [Int: String] = [:], local: [Int: String] = [:]) {
             self.synced = synced
+            self.protectedLocal = protectedLocal
             self.local = local
         }
 
-        /// In order, each once. A synced key wins over a local one in its place: that's how a key replaced on another
-        /// device arrives here.
-        public func keys(for provider: DictationCloudProvider) -> [CloudAPIKey] {
+        subscript(_ storage: Storage) -> [Int: String] {
+            get {
+                switch storage {
+                case .synced: synced
+                case .protectedLocal: protectedLocal
+                case .local: local
+                }
+            }
+            set {
+                switch storage {
+                case .synced: synced = newValue
+                case .protectedLocal: protectedLocal = newValue
+                case .local: local = newValue
+                }
+            }
+        }
+
+        var orderedKeys: [String] {
             var seen = Set<String>()
-            return (0..<maxKeys).compactMap { synced[$0] ?? local[$0] }
+            return Storage.allCases.flatMap { self[$0].sorted { $0.key < $1.key }.map(\.value) }
                 .filter { seen.insert($0).inserted }
-                .map { CloudAPIKey($0, for: provider) }
+        }
+
+        public func keys(for provider: DictationCloudProvider) -> [CloudAPIKey] {
+            orderedKeys.prefix(maxKeys).map { CloudAPIKey($0, for: provider) }
+        }
+
+        func hasHigherPriorityKeys(than storage: Storage) -> Bool {
+            Storage.allCases.prefix(while: { $0 != storage }).contains { !self[$0].isEmpty }
+        }
+
+        mutating func append(_ key: String, to storage: Storage, reservePrimary: Bool = true) -> Bool {
+            let slots = self[storage]
+            let next = (slots.keys.max() ?? -1) + 1
+            let first = reservePrimary && hasHigherPriorityKeys(than: storage) ? 1 : 0
+            let available = (first..<maxKeys).filter { slots[$0] == nil }
+            guard let slot = available.first(where: { $0 >= next }) ?? available.first else { return false }
+            self[storage][slot] = key
+            return true
+        }
+
+        mutating func remove(_ key: String, from storage: Storage) {
+            let slots = self[storage]
+            guard slots.values.contains(key) else { return }
+            let remaining = slots.sorted { $0.key < $1.key }.map(\.value).filter { $0 != key }
+            self[storage] = Dictionary(uniqueKeysWithValues: zip(slots.keys.sorted(), remaining))
+        }
+
+        mutating func keepPrimaryAccount() {
+            guard let storage = Storage.allCases.first(where: { !self[$0].isEmpty }),
+                  let first = self[storage].keys.min(), first != 0 else { return }
+            let key = self[storage].removeValue(forKey: first)
+            self[storage][0] = key
         }
     }
 
@@ -47,7 +102,9 @@ public enum ProviderKeyStore {
         query[kSecReturnData as String] = true
         var result: AnyObject?
         switch SecItemCopyMatching(query as CFDictionary, &result) {
-        case errSecSuccess: return slots(in: result as? [[String: Any]] ?? [])
+        case errSecSuccess:
+            guard let items = result as? [[String: Any]] else { return nil }
+            return slots(in: items)
         case errSecItemNotFound: return [:]
         default: return nil
         }
@@ -62,7 +119,11 @@ public enum ProviderKeyStore {
                     if item[kSecAttrSynchronizable as String] as? Bool == true {
                         all[provider, default: Slots()].synced[slot] = key
                     } else {
+                        #if os(macOS)
+                        all[provider, default: Slots()].protectedLocal[slot] = key
+                        #else
                         all[provider, default: Slots()].local[slot] = key
+                        #endif
                     }
                 }
             }
@@ -81,34 +142,53 @@ public enum ProviderKeyStore {
     }
 
     #if os(macOS)
-    /// The login keychain's keys for the places `known` has no synced one for. A read that fails (a prompt denied or
-    /// cancelled, a locked keychain) says nothing about whether there's a key, so it keeps what `known` had.
+    /// A missing login item clears the cache. An unreadable item keeps the last successful read.
     public static func readLocal(_ provider: DictationCloudProvider, known: Slots) -> [Int: String] {
+        readLoginKeys(provider, known: known).keys
+    }
+
+    private static func readLoginKeys(
+        _ provider: DictationCloudProvider, known: Slots, allowPrimaryPrompt: Bool = true
+    ) -> (keys: [Int: String], complete: Bool) {
         var local = known.local
+        var complete = true
         for slot in 0..<maxKeys {
-            guard known.synced[slot] == nil else {
-                local[slot] = nil
-                continue
-            }
             var query = item(account: account(provider, slot), dataProtection: false)
+            query[kSecAttrSynchronizable as String] = false
             query[kSecReturnData as String] = true
             query[kSecMatchLimit as String] = kSecMatchLimitOne
             var result: AnyObject?
-            switch SecItemCopyMatching(query as CFDictionary, &result) {
+            // Build 516 could prompt only for the primary login item with no Data Protection primary.
+            let allowPrompt = allowPrimaryPrompt && slot == 0 && known.synced[0] == nil && known.protectedLocal[0] == nil
+            let status = allowPrompt
+                ? SecItemCopyMatching(query as CFDictionary, &result)
+                : withoutLoginKeychainPrompt { SecItemCopyMatching(query as CFDictionary, &result) }
+            switch status {
             case errSecSuccess: local[slot] = text(result)
             case errSecItemNotFound: local[slot] = nil
-            default: break
+            default: complete = false
             }
         }
-        return local
+        return (local, complete)
+    }
+
+    private static func withoutLoginKeychainPrompt(_ operation: () -> OSStatus) -> OSStatus {
+        // The file-based keychain doesn't honor SecItem's per-query authentication UI option.
+        var allowed = DarwinBoolean(false)
+        let status = SecKeychainGetUserInteractionAllowed(&allowed)
+        guard status == errSecSuccess else { return status }
+        guard allowed.boolValue else { return operation() }
+        let disabled = SecKeychainSetUserInteractionAllowed(false)
+        guard disabled == errSecSuccess else { return disabled }
+        defer { SecKeychainSetUserInteractionAllowed(true) }
+        return operation()
     }
     #endif
 
-    private static func read(_ provider: DictationCloudProvider, known: Slots = Slots()) -> Slots {
-        var slots = known
-        if let all = readAll() { slots = Slots(synced: all[provider]?.synced ?? [:], local: all[provider]?.local ?? [:]) }
+    private static func read(_ provider: DictationCloudProvider) -> Slots {
+        var slots = readAll()?[provider] ?? Slots()
         #if os(macOS)
-        slots.local = readLocal(provider, known: Slots(synced: slots.synced, local: known.local))
+        slots.local = readLocal(provider, known: slots)
         #endif
         return slots
     }
@@ -120,79 +200,131 @@ public enum ProviderKeyStore {
 
     // MARK: Writing
 
-    /// Makes `edit` to `provider`'s keys (nil: saves them again as they are) and returns what the Keychain then holds.
-    /// `synchronizable` also keeps them in iCloud Keychain, or on this device alone when they can't be (a Mac build signed
-    /// without a keychain access group). `known`: a Mac's last reads, so editing doesn't read the login keychain first.
-    @discardableResult
+    /// Returns nil if the keys couldn't be read or the edit couldn't be completed.
     public static func save(
-        _ edit: ProviderKeyEdit?, for provider: DictationCloudProvider, known: Slots = Slots(), synchronizable: Bool
-    ) -> Slots {
-        var current = known
-        if let all = readAll() {
-            current.synced = all[provider]?.synced ?? [:]
-            #if os(iOS)
-            current.local = all[provider]?.local ?? [:]
-            #endif
-        }
-        let keys = current.keys(for: provider).map(\.value)
-        write(edit?.applied(to: keys) ?? keys, for: provider, over: current, synchronizable: synchronizable)
-        return read(provider, known: current)
+        _ edit: ProviderKeyEdit, for provider: DictationCloudProvider, synchronizable: Bool
+    ) -> Slots? {
+        let current = readForWrite(provider)
+        guard let desired = editPlan(edit, over: current, synchronizable: synchronizable),
+              let current,
+              write(desired, for: provider, over: current) else { return nil }
+        return desired
     }
 
-    #if os(iOS)
-    /// Puts keys saved while sync was off by default into iCloud Keychain. iOS never asks before an app reads its own
-    /// keys; a Mac can, so there only a key saved (or the switch turned) in Settings syncs.
-    public static func syncSavedKeys() {
-        for (provider, slots) in readAll() ?? [:] where slots.local.keys.contains(where: { slots.synced[$0] == nil }) {
-            write(slots.keys(for: provider).map(\.value), for: provider, over: slots, synchronizable: true)
-        }
+    private static func readForWrite(_ provider: DictationCloudProvider) -> Slots? {
+        guard let all = readAll() else { return nil }
+        var slots = all[provider] ?? Slots()
+        #if os(macOS)
+        let local = readLoginKeys(provider, known: slots, allowPrimaryPrompt: false)
+        guard local.complete else { return nil }
+        slots.local = local.keys
+        #endif
+        return slots
     }
-    #endif
 
-    /// Rewrites only the places that change, first to last, and stops at a write that fails: a key moving up is saved in
-    /// its new place before its old one goes.
-    private static func write(
-        _ keys: [String], for provider: DictationCloudProvider, over current: Slots, synchronizable: Bool
-    ) {
-        for slot in 0..<maxKeys {
-            let account = account(provider, slot)
-            let (synced, local) = (current.synced[slot], current.local[slot])
-            guard slot < keys.count else {
-                if synced != nil || local != nil { delete(account) }
-                continue
+    /// Plans the edit using all stored keys, including any outside the five offered in Settings.
+    static func editPlan(_ edit: ProviderKeyEdit, over current: Slots?, synchronizable: Bool) -> Slots? {
+        guard let current else { return nil }
+        var desired = current
+        let target: Storage = synchronizable ? .synced : .local
+        switch edit {
+        case .add(let raw):
+            let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if key.isEmpty || desired.orderedKeys.contains(key) { return desired }
+            guard desired.orderedKeys.count < maxKeys, desired.append(key, to: target) else { return nil }
+        case .replace(let old, let raw):
+            let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if key.isEmpty || key == old.value { return desired }
+            guard desired.orderedKeys.contains(old.value) else { return nil }
+            if !desired.orderedKeys.contains(key) {
+                let matchingStorage = Storage.allCases.first { storage in
+                    storage.synchronizable == synchronizable && desired[storage].values.contains(old.value)
+                }
+                if let storage = matchingStorage,
+                   let slot = desired[storage].keys.sorted().first(where: { desired[storage][$0] == old.value }) {
+                    // Update the first copy in place. Other copies of the replaced key are removed below.
+                    desired[storage][slot] = key
+                } else {
+                    for storage in Storage.allCases { desired.remove(old.value, from: storage) }
+                    if old.value == current.orderedKeys.first, !desired.hasHigherPriorityKeys(than: target),
+                       desired[target][0] == nil {
+                        desired[target][0] = key
+                    } else {
+                        guard desired.append(key, to: target) else { return nil }
+                    }
+                }
             }
-            let isInPlace = synchronizable ? synced == keys[slot] && local == nil : local == keys[slot] && synced == nil
-            guard isInPlace || write(keys[slot], account: account, synchronizable: synchronizable) else { return }
+            for storage in Storage.allCases { desired.remove(old.value, from: storage) }
+        case .remove(let old):
+            for storage in Storage.allCases { desired.remove(old.value, from: storage) }
         }
+        if let dropped = edit.dropped, dropped.value == current.orderedKeys.first {
+            desired.keepPrimaryAccount()
+        }
+        return desired
     }
 
-    private static func write(_ key: String, account: String, synchronizable: Bool) -> Bool {
-        delete(account)
-        #if os(macOS)
-        if synchronizable {
-            var synced = item(account: account, dataProtection: true)
-            synced[kSecAttrSynchronizable as String] = true
-            synced[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-            synced[kSecValueData as String] = Data(key.utf8)
-            if SecItemAdd(synced as CFDictionary, nil) == errSecSuccess { return true }
+    /// Only an explicit sync setting change moves existing keys between storages. Keys that don't fit stay where they are.
+    public static func updateSynchronizable(_ synchronizable: Bool, for provider: DictationCloudProvider) -> Slots? {
+        guard let current = readForWrite(provider) else { return nil }
+        var desired = current
+        let target: Storage = synchronizable ? .synced : .local
+        for key in current.orderedKeys {
+            let destinationHasKey = Storage.allCases.contains {
+                $0.synchronizable == synchronizable && desired[$0].values.contains(key)
+            }
+            guard destinationHasKey || desired.append(key, to: target, reservePrimary: false) else { continue }
+            for storage in Storage.allCases where storage.synchronizable != synchronizable {
+                desired.remove(key, from: storage)
+            }
         }
-        #endif
-        var attributes = item(account: account, dataProtection: false)
-        attributes[kSecAttrSynchronizable as String] = synchronizable
-        // Dictations also run in the background and right after an unlock.
-        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        attributes[kSecValueData as String] = Data(key.utf8)
-        if SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess { return true }
-        guard synchronizable else { return false }
-        attributes[kSecAttrSynchronizable as String] = false
-        return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
+        desired.keepPrimaryAccount()
+        return write(desired, for: provider, over: current) ? desired : nil
     }
 
-    private static func delete(_ account: String) {
+    private static func write(_ desired: Slots, for provider: DictationCloudProvider, over current: Slots) -> Bool {
+        // Add copies to their destination first. Compaction moves keys only towards the front within one storage.
+        for storage in Storage.allCases {
+            for slot in 0..<maxKeys where current[storage][slot] == nil {
+                guard let key = desired[storage][slot] else { continue }
+                guard change(key, at: account(provider, slot), in: storage, exists: false) else { return false }
+            }
+        }
+        for storage in Storage.allCases {
+            for slot in 0..<maxKeys {
+                guard let old = current[storage][slot], let key = desired[storage][slot], old != key else { continue }
+                guard change(key, at: account(provider, slot), in: storage, exists: true) else { return false }
+            }
+        }
+        for storage in Storage.allCases {
+            for slot in 0..<maxKeys where current[storage][slot] != nil && desired[storage][slot] == nil {
+                guard change(nil, at: account(provider, slot), in: storage, exists: true) else { return false }
+            }
+        }
+        return true
+    }
+
+    private static func change(_ key: String?, at account: String, in storage: Storage, exists: Bool) -> Bool {
+        var query = item(account: account, dataProtection: storage.dataProtection)
+        query[kSecAttrSynchronizable as String] = storage.synchronizable
+        let operation = {
+            guard let key else { return SecItemDelete(query as CFDictionary) }
+            let data = Data(key.utf8)
+            if exists {
+                return SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+            }
+            var attributes = query
+            attributes[kSecValueData as String] = data
+            // Dictations also run in the background and right after an unlock.
+            attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            return SecItemAdd(attributes as CFDictionary, nil)
+        }
         #if os(macOS)
-        SecItemDelete(item(account: account, dataProtection: true) as CFDictionary)
+        let status = storage == .local ? withoutLoginKeychainPrompt(operation) : operation()
+        #else
+        let status = operation()
         #endif
-        SecItemDelete(item(account: account, dataProtection: false) as CFDictionary)
+        return status == errSecSuccess || (key == nil && status == errSecItemNotFound)
     }
 
     static func account(_ provider: DictationCloudProvider, _ slot: Int) -> String {

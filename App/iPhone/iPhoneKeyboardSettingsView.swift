@@ -123,7 +123,6 @@ struct iPhoneKeyboardSettingsView: View {
         microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
         cloudKeys = PhoneCloudKeys.all()
         syncsCloudKeys = PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain
-        if syncsCloudKeys { ProviderKeyStore.syncSavedKeys() }
         reloadCloudKeyFailures()
     }
 
@@ -632,9 +631,10 @@ struct iPhoneKeyboardSettingsView: View {
             CloudKeyList(
                 provider: provider, keys: keys, failures: cloudKeyFailures,
                 edit: { edit in
-                    PhoneCloudKeys.edit(edit, for: provider)
+                    guard PhoneCloudKeys.edit(edit, for: provider) else { return false }
                     cloudKeys = PhoneCloudKeys.all()
                     reloadCloudKeyFailures()
+                    return true
                 },
                 retry: { key in
                     PhoneCloudKeys.failures.clear([key])
@@ -687,7 +687,9 @@ struct iPhoneKeyboardSettingsView: View {
     private func syncCloudKeys(_ syncs: Bool) {
         syncsCloudKeys = syncs
         PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain = syncs
-        for provider in DictationCloudProvider.allCases { ProviderKeyStore.save(nil, for: provider, synchronizable: syncs) }
+        for provider in DictationCloudProvider.allCases {
+            _ = ProviderKeyStore.updateSynchronizable(syncs, for: provider)
+        }
         cloudKeys = PhoneCloudKeys.all()
     }
 
@@ -1088,9 +1090,12 @@ private enum PhoneCloudKeys {
     static func all() -> [DictationCloudProvider: [CloudAPIKey]] { ProviderKeyStore.allKeys() }
 
     /// A key entered or taken away loses its backoff.
-    static func edit(_ edit: ProviderKeyEdit, for provider: DictationCloudProvider) {
-        ProviderKeyStore.save(edit, for: provider, synchronizable: PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain)
+    static func edit(_ edit: ProviderKeyEdit, for provider: DictationCloudProvider) -> Bool {
+        guard ProviderKeyStore.save(
+            edit, for: provider, synchronizable: PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain
+        ) != nil else { return false }
         failures.clear(edit.touched(for: provider))
+        return true
     }
 }
 
@@ -1146,8 +1151,9 @@ private struct KeyboardTranslationSettingsView: View {
                 ForEach(CloudTextModel.forTranslation) { Text($0.translationName).tag($0) }
             }
             CloudKeyList(provider: provider, keys: cloudKeys[provider] ?? [], allowsChanges: false, edit: { edit in
-                PhoneCloudKeys.edit(edit, for: provider)
+                guard PhoneCloudKeys.edit(edit, for: provider) else { return false }
                 cloudKeys = PhoneCloudKeys.all()
+                return true
             })
             .id(provider)
             if cloudKeys[provider] == nil {

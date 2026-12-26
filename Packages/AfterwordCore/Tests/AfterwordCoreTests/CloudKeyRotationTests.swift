@@ -185,25 +185,55 @@ struct CloudKeyRotationTests {
         #expect(several[.anthropic]?.keys(for: .anthropic).map(\.value) == [first.value, backup.value, "sk-ant-third"])
     }
 
-    @Test("A key synced from another device wins over this one's in the same place; a gap or a repeat is passed over")
-    func syncedWins() {
-        var slots = ProviderKeyStore.Slots(local: [0: "old", 1: "spare"])
-        #expect(slots.keys(for: .google).map(\.value) == ["old", "spare"])
-        slots.synced = [0: "new"]
-        #expect(slots.keys(for: .google).map(\.value) == ["new", "spare"])
-        slots = ProviderKeyStore.Slots(synced: [1: "a", 2: "a", 4: "b"])
-        #expect(slots.keys(for: .google).map(\.value) == ["a", "b"])
+    @Test("Gaps and repeated keys are passed over")
+    func gapsAndRepeats() {
+        let slots = ProviderKeyStore.Slots(synced: [1: "a", 2: "a", 4: "b"], local: [0: "a", 1: "c"])
+        #expect(slots.keys(for: .google).map(\.value) == ["a", "b", "c"])
+    }
+
+    @Test("Adding a local backup preserves synced items and removing the first key promotes in the same storage")
+    func editsPreserveStorage() throws {
+        let initial = ProviderKeyStore.Slots(synced: [0: first.value, 1: backup.value])
+        let added = try #require(ProviderKeyStore.editPlan(.add("local"), over: initial, synchronizable: false))
+        #expect(added == .init(synced: initial.synced, local: [1: "local"]))
+        let removed = try #require(ProviderKeyStore.editPlan(.remove(first), over: added, synchronizable: false))
+        #expect(removed == .init(synced: [0: backup.value], local: added.local))
+        let replaced = try #require(ProviderKeyStore.editPlan(
+            .replace(backup, with: "replacement"), over: removed, synchronizable: false
+        ))
+        #expect(replaced == .init(local: [0: "replacement", 1: "local"]))
+        let promoted = try #require(ProviderKeyStore.editPlan(.remove(backup), over: removed, synchronizable: false))
+        #expect(promoted == .init(local: [0: "local"]))
+    }
+
+    @Test("A local key sharing a synced slot is offered, and edits preserve keys outside the first five")
+    func keepsCollisionsAndOverflow() throws {
+        let local = [0: "local-a", 1: "local-b", 2: "local-c", 3: "local-d", 4: "local-e"]
+        let current = ProviderKeyStore.Slots(synced: [0: first.value, 1: backup.value], local: local)
+        #expect(current.keys(for: .anthropic).map(\.value) == [first.value, backup.value, "local-a", "local-b", "local-c"])
+        let edited = try #require(ProviderKeyStore.editPlan(.remove(first), over: current, synchronizable: false))
+        #expect(edited == .init(synced: [0: backup.value], local: local))
+        #expect(edited.keys(for: .anthropic).map(\.value) == [backup.value, "local-a", "local-b", "local-c", "local-d"])
+    }
+
+    @Test("An unreadable keychain cannot produce a plan to replace a backup")
+    func unreadableKeychain() {
+        #expect(ProviderKeyStore.editPlan(.replace(backup, with: "replacement"), over: nil, synchronizable: true) == nil)
     }
 
     @Test("Settings adds after, replaces in place and closes the gap; an edited key's backoff goes with it")
     func edits() async throws {
-        let keys = [first.value, backup.value]
-        #expect(ProviderKeyEdit.add(" third ").applied(to: keys) == keys + ["third"])
-        #expect(ProviderKeyEdit.add(first.value).applied(to: keys) == keys)
-        #expect(ProviderKeyEdit.add("  ").applied(to: []) == [])
-        #expect(ProviderKeyEdit.replace(first, with: "new").applied(to: keys) == ["new", backup.value])
-        #expect(ProviderKeyEdit.replace(gemini, with: "new").applied(to: keys) == keys + ["new"])
-        #expect(ProviderKeyEdit.remove(first).applied(to: keys) == [backup.value])
+        let slots = ProviderKeyStore.Slots(synced: [0: first.value, 1: backup.value])
+        func edited(_ edit: ProviderKeyEdit) -> [String]? {
+            ProviderKeyStore.editPlan(edit, over: slots, synchronizable: true)?.orderedKeys
+        }
+        let keys = slots.orderedKeys
+        #expect(edited(.add(" third ")) == keys + ["third"])
+        #expect(edited(.add(first.value)) == keys)
+        #expect(edited(.add("  ")) == keys)
+        #expect(edited(.replace(first, with: "new")) == ["new", backup.value])
+        #expect(edited(.replace(gemini, with: "new")) == nil)
+        #expect(edited(.remove(first)) == [backup.value])
 
         try await withStore { (failures, _) async throws in
             for key in [first, backup] { failures.record(key, statusCode: 402, now: day0) }

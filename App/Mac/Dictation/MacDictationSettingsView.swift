@@ -640,7 +640,7 @@ struct MacDictationSettingsView: View {
                 }
                 CloudKeyList(
                     provider: selectedProvider, keys: keys, failures: controller.cloudKeyFailures,
-                    edit: { controller.editCloudAPIKeys($0, for: selectedProvider) },
+                    edit: { await controller.editCloudAPIKeys($0, for: selectedProvider) },
                     retry: { controller.retryCloudAPIKeys([$0]) }
                 )
                 .id(selectedProvider)
