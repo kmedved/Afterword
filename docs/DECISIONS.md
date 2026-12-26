@@ -554,6 +554,48 @@ Where an earlier section names another default, this one holds.
 
 ---
 
+## 30. Keyboard: Context-Checked Real-Word Fixes, Two-Edit Words and Strip Offers Tried and Dropped (CBT-58 / DEC-47 Option 2, 2026-12-26)
+
+The owner approved DEC-47 Option 2 once the vault held enough typing: fix a real word typed as another one edit away when the sentence says so (border taps first), read long unknown words with two edits, and always offer the best alternative in the strip. Each piece was built behind a decoder parameter that was off by default and ran through the real-tap replay bench (§25). Thresholds were picked on the earlier half and judged on the held-out later half. The bench replayed 3,545 cover-screen words from Dec 14–25, 3,047 of them scored. Fidelity against the phone, with the shipped keyboard as the baseline: layout 100%, typed letters 97.5%, committed words 97.4%. All runs had the 38M typing model loaded, as on the phone.
+
+- **Baseline (`85ce75f`), per 100 words:**
+
+  | | Tap error | Missed | Wrong fix | Undone |
+  |---|---|---|---|---|
+  | Earlier half (1,523 words, 5,781 taps) | 6.2% | 3.6 | 1.4 | 1.1 |
+  | Held out (1,524 words, 5,440 taps) | 7.2% | 4.5 | 2.2 | 1.6 |
+
+  CBT-57's letter odds still help on the new taps: on the held-out half, 153 taps fixed and 25 broken; 8 words better and 3 worse.
+- **What is still missed (earlier half: 77 missed or wrongly fixed):**
+  - 46 were typed as another real word:
+    - 21 with a letter missing or added;
+    - 6 with a substitution deep in the wrong key;
+    - only 5 with a substitution on the key's border.
+  - 6 were missed spaces.
+  - About 5 were long unknown words two edits off.
+  - The word meant was in the strip before space for only 5 of the 68 held-out misses.
+- **Real-word fixes by context, dropped.**
+  - **How it worked:** every real word one edit from the one typed was scored by the 38M model on the sentence so far: a letter swapped where the tap nearly reached that key, one added or dropped, or two switched. The best was taken when the model liked it at least N nats better than the word typed.
+  - **Why it failed:** the slips that were meant scored 2–5 nats better, the same range as words typed correctly. At 3 nats or more, 4 real slips came with 29 correct words; at 5 nats or more, 2 with 5.
+  - **Held out:**
+    - at 6 nats: 0 words better, 2 worse (Undone 1.6 → 1.8);
+    - at 9 nats: 0 better, 1 worse;
+    - at 12 nats: no change.
+  - The stock-centre check on space (`SuggestionWorker`, with Adaptive touch on) also had to let such a fix through; it was measured that way.
+- **Two-edit readings for unknown words of 6+ letters, dropped.**
+  - **Earlier half:** 2 words better, 0 worse.
+  - **Held out:** 2 better, 2 worse; Undone 1.6 → 1.7.
+  - It was the same at both penalties tried (2 and 5 nats).
+- **Offering the real-word slip in the strip, dropped.**
+  - At 2 nats or more it reached the strip only 6 times: never the word meant, 4 times when the word typed was right.
+  - The held-out misses offered in the strip stayed at 5.
+- **Kept:** the bench's earlier-half split and its paired counts, the miss breakdown by kind, the "missed but offered in the strip" count, and the shipped keyboard as its baseline.
+- **Where the rest is:**
+  - Undone (1.1–1.6) and Wrong fix (1.4–2.2) together now cost about as much as Missed. Corrections of words typed right are the clearer next target.
+  - The real-word slips that are left need a stronger signal than one sentence's odds, such as a correction learned from the owner's own repeated fixes.
+
+---
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |
