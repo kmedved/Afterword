@@ -153,6 +153,7 @@ public struct KeyboardResult: Codable, Equatable, Sendable, Identifiable {
     public let cleanupNoticeDetail: String?
     #if !AFTERWORD_DISTRIBUTION
     public var recentDictationDiagnostic: RecentDictationDiagnostic?
+    public var hubDictation: HubHeardDictation?
     #endif
 
     public init(
@@ -371,6 +372,10 @@ extension KeyboardPreferences {
         hostCloudModel = CloudTextModel(saved: cloudModel, among: CloudTextModel.forCleanup) ?? hostCloudModel
         saved.read(.hostUsesCloudInAutomatic, into: &hostUsesCloudInAutomatic)
         saved.read(.hostSendsSurroundingContext, into: &hostSendsSurroundingContext)
+        #if !AFTERWORD_DISTRIBUTION
+        // Written before DEC-101, which added this switch. Read here so that the keyboard needs no launch of the app.
+        if !saved.contains(.hostUsesCloudInAutomatic) { cloudSettings.replaceEarlierClaudeChoice() }
+        #endif
         saved.read(.translation, into: &translation)
     }
 

@@ -2658,24 +2658,27 @@ class HubContext:
         self.vault, self.fixed_now = vault, now
         self.t3_database, self.vocabulary, self.words = t3_database, vocabulary, words
         self.lock = threading.Lock()
-        self.recent = []  # [{"text", "at", "source", "device"}], oldest first
+        self.recent = []  # [{"text", "at", "source", "device", "id"}], oldest first
         self.threads, self.threads_at = [], -math.inf
         self.phrases, self.phrases_at, self.refreshing = [], -math.inf, False
 
     def now(self):
         return time.time() if self.fixed_now is None else self.fixed_now
 
-    def record(self, device, text, source):
-        """Keeps a dictation five minutes. A device's finished text replaces what this hub heard for it moments ago."""
+    def record(self, device, text, source, dictation=None):
+        """Keeps a dictation five minutes. A device's finished text replaces what this hub heard of the same `dictation`
+        (its stream's id), or of the device's latest one when an older build doesn't say which."""
         text, now = one_line(text, CONTEXT_TEXT_CHARS), self.now()
         if not text:
             return
         with self.lock:
             kept = [r for r in self.recent if now - r["at"] < CONTEXT_RECENT_TTL and r["text"] != text]
-            heard = next((r for r in reversed(kept) if (r["device"], r["source"]) == (device, "transcribe")), None)
+            heard = next((r for r in reversed(kept) if (r["device"], r["source"]) == (device, "transcribe")
+                          and dictation in (None, r["id"])), None)
             if source == "dictation" and heard:
                 kept.remove(heard)
-            self.recent = (kept + [{"text": text, "at": now, "source": source, "device": device}])[-CONTEXT_RECENT:]
+            self.recent = (kept + [{"text": text, "at": now, "source": source, "device": device,
+                                    "id": dictation}])[-CONTEXT_RECENT:]
 
     def refresh_phrases(self):
         try:
@@ -3404,18 +3407,19 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
             threading.Thread(target=warm_hub_socket, args=(self.server.hub_socket,), daemon=True).start()
 
     def context(self, dev):
-        """What the owner is doing now, or a dictation a device just finished: {"text": "..."}."""
+        """What the owner is doing now, or a dictation a device just finished: {"text": "...", "dictationId": "..."}."""
         if self.command == "GET":
             return 200, self.server.context.answer()
         try:
-            text = json.loads(self.read_body(CONTEXT_BODY_MAX, TRANSCRIBE_TIMEOUT).getvalue().decode("utf-8"))["text"]
-            if not isinstance(text, str):
+            body = json.loads(self.read_body(CONTEXT_BODY_MAX, TRANSCRIBE_TIMEOUT).getvalue().decode("utf-8"))
+            text, dictation = body["text"], body.get("dictationId")
+            if not isinstance(text, str) or not isinstance(dictation, (str, type(None))):
                 raise TypeError
         except PullError as e:
             return e.status, {"ok": False, "error": str(e)}
         except (ValueError, KeyError, TypeError):
             return 400, {"ok": False, "error": "a JSON object with a text is required"}
-        self.server.context.record(dev, text, "dictation")
+        self.server.context.record(dev, text, "dictation", dictation)
         return 200, {"ok": True}
 
     def transcribe(self, dev):
@@ -3485,9 +3489,9 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
             header["locale"] = meta["locale"]
         if cleanup:
             header = stream_socket_header(header, cleanup, self.server.context.answer())
-        return self.relay(dev, header, pcm, STREAM_FINISH_TIMEOUT)
+        return self.relay(dev, header, pcm, STREAM_FINISH_TIMEOUT, stream_id)
 
-    def relay(self, dev, header, pcm, timeout):
+    def relay(self, dev, header, pcm, timeout, dictation=None):
         """One request to the Mac app (Cohere 2B, then cleanup when `header` asks for it) and its own reply."""
         try:
             if not self.server.hub_socket:
@@ -3504,7 +3508,7 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
             return 502, {"ok": False, "code": "failed", "error": "invalid hub engine reply"}
         if reply.get("ok") is True:
             if not header.get("cleanup", {}).get("blocksCleanup"):  # a secure field's text
-                self.server.context.record(dev, reply.get("cleanedText") or reply.get("text"), "transcribe")
+                self.server.context.record(dev, reply.get("cleanedText") or reply.get("text"), "transcribe", dictation)
             return 200, reply
         return {"busy": 503, "unavailable": 503, "invalid": 400}.get(str(reply.get("code")), 502), reply
 
@@ -5506,6 +5510,16 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual((hub_context["activeT3"], hub_context["domainPhrases"]), ([], []))
         self.assertEqual([r["text"] for r in context.answer()["recentDictations"]],
                          ["Look at the shot clock.", "The shot clock."])
+        # The phone inserted that, so it posts nothing. A dictation this hub never heard doesn't take its place; the
+        # phone's own text for the stream does.
+        for text, dictation in (("Heard on the phone.", uid(8)), ("The shot clock parser.", "stream-0001")):
+            self.assertEqual(self.call(port, "POST", "/v1/context", json.dumps(
+                {"text": text, "dictationId": dictation}).encode(), token=phone), (200, {"ok": True}))
+            if dictation != "stream-0001":
+                self.assertEqual([r["text"] for r in context.answer()["recentDictations"]],
+                                 ["Look at the shot clock.", "The shot clock.", "Heard on the phone."])
+        self.assertEqual([r["text"] for r in context.answer()["recentDictations"]],
+                         ["Look at the shot clock.", "Heard on the phone.", "The shot clock parser."])
         self.assertEqual([h for h, _ in seen if h.get("op")], [{"v": 1, "op": "warm"}])  # the first chunk woke it
         self.assertEqual(post("finish", self.finish_body({}, tail), seq=2)[0], 409)  # taken: nothing left to finish
 
@@ -5667,7 +5681,7 @@ class TrainingPullTests(unittest.TestCase):
         def recent():
             return [r["text"] for r in self.call(port, "GET", "/v1/context", token=mac)[1]["recentDictations"]]
         self.assertEqual(post("On the\n phone", phone), (200, {"ok": True}))
-        for bad in (b"", b"[]", b"{}", b'{"text":7}', b"\xff"):
+        for bad in (b"", b"[]", b"{}", b'{"text":7}', b'{"text":"a","dictationId":7}', b"\xff"):
             self.assertEqual(self.call(port, "POST", "/v1/context", bad, token=phone)[0], 400, bad)
         self.assertEqual(self.call(port, "POST", "/v1/context", b" " * (CONTEXT_BODY_MAX + 1), token=phone)[0], 413)
         context.fixed_now = NOW + 100

@@ -967,6 +967,7 @@ final class PhoneDictationSessionService {
                 )
                 #if AFTERWORD_OWNER_BUILD
                 var result = baseResult
+                result.hubDictation = hub.dictation
                 if let winner = RecentDictationDiagnostic.Winner(
                     engine: hub.won ? HubTranscriptionClient.hubCohere2BEngineID : job.engine.rawValue,
                     streamed: hub.won
@@ -1186,6 +1187,7 @@ final class PhoneDictationSessionService {
         var asrMs: Int?
         /// What the hub made of its text, when that text won.
         var cleanup: HubPipelinedCleanup?
+        var dictation: HubHeardDictation?
     }
 
     private struct LocalFailure: Error {
@@ -1226,10 +1228,14 @@ final class PhoneDictationSessionService {
             switch raced {
             case .hub(let text, _, let asrMs, let totalMs, let cleanup):
                 log.info("Keyboard dictation heard by the hub: asr=\(asrMs)ms total=\(totalMs)ms")
-                return (.success(text), HubAnswer(won: true, ms: totalMs, asrMs: asrMs, cleanup: cleanup))
+                return (.success(text), HubAnswer(
+                    won: true, ms: totalMs, asrMs: asrMs, cleanup: cleanup,
+                    dictation: HubHeardDictation(id: stream.streamID, raw: text, cleanup: cleanup)
+                ))
             case .local(let text, let hub):
                 log.info("Keyboard dictation not heard by the hub: \(hub.missReason?.rawValue ?? "miss") \(hub.totalMs)ms")
-                return (.success(text), HubAnswer(ms: hub.totalMs))
+                // It may have answered too late, and kept its own text.
+                return (.success(text), HubAnswer(ms: hub.totalMs, dictation: HubHeardDictation(id: stream.streamID)))
             }
         } catch is EmptyLocalTranscript {
             return (.success(""), HubAnswer())

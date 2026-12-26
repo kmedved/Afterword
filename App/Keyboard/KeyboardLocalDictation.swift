@@ -1010,7 +1010,12 @@ final class KeyboardLocalDictation {
             #if AFTERWORD_OWNER_BUILD
             var keptForTraining: TrainingDictationRecord?
             #endif
-            if !keepsNothing, calibration == nil, case .text(let text, _) = outcome { Self.remember(text) }
+            if !keepsNothing, calibration == nil, case .text(let text, _) = outcome {
+                Self.remember(text)
+                #if AFTERWORD_OWNER_BUILD
+                Self.tellHub(text, heard: finished.hubDictation)
+                #endif
+            }
             settlement = KeyboardPendingRecordingStore.settle(
                 record,
                 delivery: delivery,
@@ -1098,17 +1103,21 @@ final class KeyboardLocalDictation {
         }
     }
 
-    /// Keeps a finished dictation a few minutes as background for the next ones' cleanup, here, in the warm session and,
-    /// through the hub, on the owner's Macs. Never one from a field `KeyboardCapturePolicy` refuses.
+    /// Keeps a finished dictation a few minutes as background for the next ones' cleanup, here and in the warm session.
+    /// Never one from a field `KeyboardCapturePolicy` refuses.
     static func remember(_ text: String) {
         let bridge = KeyboardKitStorage.bridge
         Task.detached(priority: .utility) {
             if let bridge { RecentDictationContextStore(bridge: bridge).record(text, isSecureTarget: false) }
         }
-        #if AFTERWORD_OWNER_BUILD
-        HubContextClient.shared.post(text, endpoint: KeyboardTrainingCapture.shared?.store.hubEndpoint())
-        #endif
     }
+
+    #if AFTERWORD_OWNER_BUILD
+    /// The same for the owner's Macs. `heard`: what the hub has of it already.
+    static func tellHub(_ text: String, heard: HubHeardDictation?) {
+        HubContextClient.shared.post(text, heard: heard, endpoint: KeyboardTrainingCapture.shared?.store.hubEndpoint())
+    }
+    #endif
 
     /// Its audio went without its text: it couldn't be saved to try again.
     private static let notKept = Outcome.failed("Couldn't keep the dictation. Dictate it again")
@@ -1222,6 +1231,7 @@ final class KeyboardLocalDictation {
         #if AFTERWORD_OWNER_BUILD
         var hubReadyMs: Int?
         var pipelineDiagnostic: RecentDictationDiagnostic?
+        var hubDictation: HubHeardDictation?
         #endif
 
         /// The strip's notice when the cloud cleanup chosen didn't happen and won't by itself.
@@ -1340,6 +1350,7 @@ final class KeyboardLocalDictation {
         var hubReason: String?
         /// What the hub made of its text, when that text won.
         var hubCleanup: HubPipelinedCleanup?
+        var hubDictation: HubHeardDictation?
         #endif
 
         fileprivate mutating func taken(by local: LocalRecognitionResult) {
@@ -1528,6 +1539,7 @@ final class KeyboardLocalDictation {
         finished.localReadyMs = trace.localReadyMs
         #if AFTERWORD_OWNER_BUILD
         finished.hubReadyMs = trace.hubMs
+        finished.hubDictation = trace.hubDictation
         if case .text = finished.outcome, let winner = RecentDictationDiagnostic.Winner(
             engine: finished.engineID, streamed: trace.hubAsrMs != nil
         ) {
@@ -1673,6 +1685,7 @@ final class KeyboardLocalDictation {
                     trace.hubMs = totalMs
                     trace.hubAsrMs = asrMs
                     trace.hubCleanup = cleanup
+                    trace.hubDictation = HubHeardDictation(id: stream.streamID, raw: text, cleanup: cleanup)
                     trace.localReadyMs = observed?.readyMs
                     trace.localConfidence = observed?.confidence
                     return text
@@ -1682,6 +1695,8 @@ final class KeyboardLocalDictation {
                     trace.hubStatus = hubAttempt.statusLabel
                     trace.hubMs = hubAttempt.totalMs
                     trace.hubReason = hubAttempt.missReason?.rawValue
+                    // The hub may have answered too late, and kept its own text.
+                    trace.hubDictation = HubHeardDictation(id: stream.streamID)
                     return local.text
                 }
             }

@@ -93,6 +93,78 @@ struct CleanupContextTests {
         #expect(!verdict(dropped, "Send shot clock numbers.", topics: ["shot clock"]).accepted)
     }
 
+    @Test("A dictionary word heard as two earns credit for both halves, whichever ending it was heard with")
+    func splitCompounds() {
+        let names = ["RealGM", "Shamsports", "Spotrac"]
+        let heard = "Compare real gm, sham sport and spot tracking."
+        #expect(verdict(heard, "Compare RealGM, Shamsports and Spotrac.").reason == "clause_dropped")
+        #expect(verdict(heard, "Compare RealGM, Shamsports and Spotrac.", terms: names) == .ok)
+        #expect(verdict(heard, "Compare RealGM, Shamsports and Spotrac.", topics: names) == .ok)
+        // The credit covers only what the names were heard as.
+        #expect(verdict("Compare real gm, sham sport and spot tracking and cancel the dinner booking tomorrow.",
+                        "Compare RealGM, Shamsports and Spotrac.", terms: names).reason == "clause_dropped")
+        #expect(verdict("Real estate prices keep climbing across several northern suburbs.", "RealGM prices.", terms: names).reason == "clause_dropped")
+    }
+
+    @Test("A longer dictation's cleanup may not add a word nobody said", arguments: [
+        ("Can we test the Mac Air build before the release tomorrow", "Can we test the Mac or PC build before the release tomorrow?"),
+        ("Copy the game onto the console without a Mac Air intermediary", "Copy the game onto the console without using a Mac or PC as an intermediary."),
+        ("Send the draft contract over to Jordan before lunch tomorrow", "Please send the draft contract over to Jordan before lunch tomorrow, kindly."),
+        ("Move the planning call with Priya to Thursday afternoon", "Move the planning call with Priya to Thursday afternoon at the office."),
+    ])
+    func rejectsAddedWords(heard: String, reply: String) {
+        #expect(verdict(heard, reply).reason == "not_said")
+    }
+
+    @Test("One word put right for another, a join, a split or a small word is no addition", arguments: [
+        ("He keeps grinding on side lemons for the main theorem all week", "He keeps grinding on side lemmas for the main theorem all week."),
+        ("Ask GPG 6 Pro to review the main theorem draft tonight", "Ask GPT-6 Pro to review the main theorem draft tonight."),
+        ("Clear the cash and restart the staging server before the demo", "Clear the cache and restart the staging server before the demo."),
+        ("We gonna need bread milk eggs flower for the party tomorrow", "We're going to need bread, milk, eggs, and flour for the party tomorrow."),
+        ("Its alright to merge the parser work stream into staging tomorrow", "It's all right to merge the parser workstream into staging tomorrow."),
+        ("Growth was 50% across the northern stores during last quarter", "Growth was 50 percent across the northern stores during last quarter."),
+        ("Fix the shut clockwork parser before the release on Friday", "Fix the shot clock work parser before the release on Friday."),
+    ])
+    func acceptsRepairsOfLongerDictations(heard: String, reply: String) {
+        #expect(verdict(heard, reply) == .ok)
+    }
+
+    @Test("A hesitation before \"no\" and a comma put before one change no polarity", arguments: [
+        ("um no we should wait", "No, we should wait.", nil),
+        ("Um, no, we should wait.", "No, we should wait.", nil),
+        ("No problem no rush", "No problem, no rush.", nil),
+        ("Let's move dinner to Tuesday, no Wednesday", "Let's move dinner to Wednesday.", nil),
+        ("um no we should wait", "We should wait.", "negation_dropped"),
+        ("No problem no rush", "Problem, no rush.", "negation_dropped"),
+        ("There is no bug, no rush.", "There is a bug, no rush.", "negation_dropped"),
+        ("There is no rush.", "There is no bug, no rush.", "negation_added"),
+    ] as [(String, String, String?)])
+    func negationsKeepTheirPolarity(heard: String, reply: String, reason: String?) {
+        #expect(verdict(heard, reply).reason == reason)
+    }
+
+    @Test("A web address's host takes a dictionary term it sounds like; every other literal stays as it was")
+    func webAddressRepair() {
+        func respelled(_ text: String, _ terms: [String] = ["pbpstats"]) -> String { SoundAlikeSpelling.apply(terms, to: text) }
+        #expect(respelled("I am logged into tracking.pppstats.com.") == "I am logged into tracking.pbpstats.com.")
+        #expect(respelled("See https://tracking.PPPstats.com/api?q=pppstats, then go") == "See https://tracking.pbpstats.com/api?q=pppstats, then go")
+        for literal in [
+            "docs.example.com and www.example.org/pppstats", "me@pppstats.com", "~/pppstats.com/data", "/srv/tracking.pppstats.com/x",
+            "pppstats.py --pppstats", "tracking.pppstats.py",
+        ] {
+            #expect(respelled(literal) == literal)
+        }
+        #expect(respelled("Open tracking.pppstats.com", ["Afterword"]) == "Open tracking.pppstats.com")
+
+        // The guard lets a model make the same repair, and no other change to an address.
+        let heard = "Open tracking.pppstats.com and read it"
+        #expect(verdict(heard, "Open tracking.pbpstats.com and read it.", terms: ["pbpstats"]) == .ok)
+        #expect(verdict(heard, "Open tracking.pbpstats.com and read it.").reason == "url_changed")
+        #expect(verdict("Open docs.example.com and read it", "Open docs.sample.com and read it.", terms: ["pbpstats"]).reason == "url_changed")
+        #expect(verdict("Open https://a.example.com/Path/x", "Open https://a.example.com/path/x.").reason == "url_changed")
+        #expect(verdict("We use socket.io, then https://a.example.com/Path.", "We use Socket.IO, then https://a.example.com/Path.") == .ok)
+    }
+
     // MARK: Prompt
 
     @Test("Background goes in the user prompt as read-only blocks, and the system prompt doesn't change with it")
@@ -111,6 +183,9 @@ struct CleanupContextTests {
         #expect(prompt.systemPrompt == bare.systemPrompt)
         #expect(prompt.systemPrompt.contains("READ-ONLY") && prompt.systemPrompt.contains("NEVER replace a number or time"))
         #expect(prompt.systemPrompt.contains("topics the speaker talks about") && prompt.systemPrompt.contains("DARKO"))
+        // Real words that don't fit the topic are fair game only with background to tell; fluent prose isn't.
+        #expect(prompt.systemPrompt.contains("A real English word can be misheard too") && prompt.systemPrompt.contains("Otherwise leave clean, fluent prose untouched."))
+        #expect(!DictationCleanupPromptBuilder.build(request: full).systemPrompt.contains("A real English word can be misheard too"))
 
         let user = prompt.userPrompt
         for part in [
@@ -225,6 +300,13 @@ struct CleanupContextTests {
         let failures = CloudCleanupFailureStore(defaults: defaults)
         #expect(CloudCleanupFailover.orderedModels(primary: .gemini35FlashLite) == [.gemini35FlashLite, .gpt62Sol, .sonnet55])
         #expect(CloudCleanupFailover.orderedModels(primary: .opus55) == [.opus55, .gemini35FlashLite, .gpt62Sol])
+        // Settings' Switch button offers the same model, and a saved choice of it or of Terra comes back as chosen.
+        #expect(DictationCloudProvider.openai.defaultModel == .gpt62Sol)
+        for model in [CloudTextModel.gpt62Sol, .gpt61Terra] {
+            var phone = KeyboardPreferences()
+            phone.cloudSettings = DictationCloudSettings(cleanupTier: .anthropicCloud, cloudModel: model)
+            #expect(try JSONDecoder().decode(KeyboardPreferences.self, from: JSONEncoder().encode(phone)).hostCloudModel == model)
+        }
         // Terra chosen by name stays Terra.
         #expect(CloudCleanupFailover.orderedModels(primary: .gpt61Terra) == [.gpt61Terra, .gemini35FlashLite, .sonnet55])
 
@@ -504,7 +586,28 @@ struct CleanupContextTests {
         #expect(sent.allSatisfy { $0.path == "/v1/context" && $0.token == "Bearer secret" })
         let body = try #require(sent.first { $0.method == "POST" }?.body)
         let posted = try JSONDecoder().decode([String: String].self, from: body)
-        #expect(posted == ["text": "I built a shot clock parser."])
+        #expect(posted["text"] == "I built a shot clock parser.")
+        #expect(posted["dictationId"].flatMap(UUID.init(uuidString:)) != nil)
+    }
+
+    @Test("Text the hub already has isn't posted again; an edited one, or the device's own, goes under the dictation's id")
+    func hubContextPostsOnlyNewText() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [HubStub.self]
+        let client = HubContextClient(configuration: configuration)
+        let endpoint = TrainingHubEndpoint(url: "https://hub.example.ts.net:10000", token: "posts", deviceID: UUID().uuidString)
+        let cleaned = HubPipelinedCleanup(formattedText: "the shock walk", cleanedText: "The shot clock.", status: .applied)
+        client.post(" The shot  clock.\n", heard: HubHeardDictation(id: "won", raw: "the shock walk", cleanup: cleaned), endpoint: endpoint)
+        client.post("the shock walk", heard: HubHeardDictation(id: "raw", raw: "the shock walk", cleanup: nil), endpoint: endpoint)
+        client.post("The shot clock parser.", heard: HubHeardDictation(id: "edited", raw: "the shock walk", cleanup: cleaned), endpoint: endpoint)
+        client.post("The shot clock.", heard: HubHeardDictation(id: "local"), endpoint: endpoint)
+        func posted() throws -> [String: String] {
+            let bodies = HubStub.requests.withLock { $0.filter { $0.token == "Bearer posts" }.compactMap(\.body) }
+            return try bodies.map { try JSONDecoder().decode([String: String].self, from: $0) }
+                .reduce(into: [:]) { $0[$1["dictationId"] ?? ""] = $1["text"] }
+        }
+        for _ in 0..<200 where try posted().count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(try posted() == ["edited": "The shot clock parser.", "local": "The shot clock."])
     }
 
     @Test("A failed hub context request still throttles refreshes until the next interval")

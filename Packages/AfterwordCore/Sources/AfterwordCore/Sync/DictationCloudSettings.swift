@@ -31,6 +31,15 @@ public struct DictationCloudSettings: Codable, Equatable, Sendable {
         other.modifiedAt = modifiedAt
         return self == other
     }
+
+    #if !AFTERWORD_DISTRIBUTION
+    /// Claude chosen by name before DEC-101 becomes that decision's default: Automatic with Gemini 3.5 Flash-Lite, which
+    /// goes on to another provider where Claude alone left the text without cleanup. Callers know the choice is that old.
+    mutating func replaceEarlierClaudeChoice() {
+        guard cleanupTier == .anthropicCloud, cloudModel.provider == .anthropic else { return }
+        (cleanupTier, cloudModel, useCloudInAutomatic) = (.automatic, .gemini35FlashLite, true)
+    }
+    #endif
 }
 
 /// This device's copy of the shared cleanup settings, and what its own preferences last agreed with.
@@ -42,6 +51,7 @@ public struct DictationCloudSettingsLedger: Codable, Equatable, Sendable {
     private var base: DictationCloudSettings?
     #if !AFTERWORD_DISTRIBUTION
     private var migratedSendContextDefaultV1: Bool?
+    private var migratedClaudeChoiceV1: Bool?
     #endif
 
     public init() {}
@@ -50,7 +60,7 @@ public struct DictationCloudSettingsLedger: Codable, Equatable, Sendable {
     public mutating func reconcileForSync(_ local: DictationCloudSettings, now: Date = Date()) -> Bool {
         let edited = reconcileLocal(local, now: now)
         #if !AFTERWORD_DISTRIBUTION
-        if migrateSendContextDefault(local, now: now) { return true }
+        if migrateDefaults(local, now: now) { return true }
         #endif
         return edited
     }
@@ -71,14 +81,20 @@ public struct DictationCloudSettingsLedger: Codable, Equatable, Sendable {
     }
 
     #if !AFTERWORD_DISTRIBUTION
-    /// Stage the new default alongside the version flag in the same durable ledger write. The
-    /// usual pending-settings path saves it in preferences, including after an interrupted launch.
-    private mutating func migrateSendContextDefault(_ local: DictationCloudSettings, now: Date) -> Bool {
-        guard migratedSendContextDefaultV1 != true else { return false }
-        migratedSendContextDefaultV1 = true
-        guard !local.sendSurroundingContext else { return false }
+    /// Stages the new defaults, as one edit, alongside the version flags in the same durable ledger write. The
+    /// usual pending-settings path saves them in preferences, including after an interrupted launch.
+    private mutating func migrateDefaults(_ local: DictationCloudSettings, now: Date) -> Bool {
         var migrated = current ?? local
-        migrated.sendSurroundingContext = true
+        if migratedClaudeChoiceV1 != true {
+            migratedClaudeChoiceV1 = true
+            // No device has edited these settings since they began to sync, so the choice is older. One made since stays.
+            if current == nil { migrated.replaceEarlierClaudeChoice() }
+        }
+        if migratedSendContextDefaultV1 != true {
+            migratedSendContextDefaultV1 = true
+            if !local.sendSurroundingContext { migrated.sendSurroundingContext = true }
+        }
+        guard !migrated.hasSameChoices(as: current ?? local) else { return false }
         stageEdit(migrated, now: now)
         return true
     }

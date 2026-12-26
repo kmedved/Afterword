@@ -30,6 +30,23 @@ public struct HubContextSnapshot: Codable, Equatable, Sendable {
     }
 }
 
+/// What the hub has of a dictation streamed to it: the stream's id and, when the hub's answer was used, the text it kept
+/// for the owner's other devices as it gave that answer.
+public struct HubHeardDictation: Codable, Equatable, Sendable {
+    public var id: String
+    public var text: String?
+
+    public init(id: String, text: String? = nil) {
+        self.id = id
+        self.text = text
+    }
+
+    /// The hub's answer won: `raw`, unless the hub cleaned it up.
+    public init(id: String, raw: String, cleanup: HubPipelinedCleanup?) {
+        self.init(id: id, text: cleanup?.cleanedText ?? raw)
+    }
+}
+
 /// The hub's context, kept in memory. It is fetched in the background as a dictation starts, so cleanup reads whatever
 /// arrived by Stop and never waits for it.
 public final class HubContextClient: @unchecked Sendable {
@@ -73,11 +90,19 @@ public final class HubContextClient: @unchecked Sendable {
 
     /// Tells the hub what was just dictated, for the owner's other devices. Nothing waits for it, and a hub that can't be
     /// reached only misses this one. Callers pass nothing from a secure field or a password manager.
-    public func post(_ text: String, endpoint: TrainingHubEndpoint?) {
-        let text = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(RecentDictationContextStore.maxCharacters))
-        guard !text.isEmpty, let endpoint, var request = Self.request("POST", endpoint) else { return }
+    ///
+    /// `heard`: this dictation as the hub has it. The same text isn't sent again; any other replaces what the hub kept
+    /// under that id.
+    public func post(_ text: String, heard: HubHeardDictation? = nil, endpoint: TrainingHubEndpoint?) {
+        let words = text.split(whereSeparator: \.isWhitespace)
+        guard !words.isEmpty, words != heard?.text?.split(whereSeparator: \.isWhitespace),
+              let endpoint, var request = Self.request("POST", endpoint) else { return }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONEncoder().encode(["text": text])
+        request.httpBody = try? JSONEncoder().encode([
+            "text": String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(RecentDictationContextStore.maxCharacters)),
+            // One of its own when nothing was streamed, so it never takes another dictation's place.
+            "dictationId": heard?.id ?? UUID().uuidString,
+        ])
         session.dataTask(with: request).resume()
     }
 

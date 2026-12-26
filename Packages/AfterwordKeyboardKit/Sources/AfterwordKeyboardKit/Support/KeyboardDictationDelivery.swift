@@ -84,6 +84,8 @@ public final class KeyboardDictationDelivery {
         public var insertedIDs: [String] = []
         #if !AFTERWORD_DISTRIBUTION
         public fileprivate(set) var insertedDiagnostics: [String: RecentDictationDiagnostic] = [:]
+        /// What the hub has of that job's dictation.
+        public fileprivate(set) var finishedJobHubDictation: HubHeardDictation?
 
         fileprivate mutating func noteInsertion(_ id: String, diagnostic: RecentDictationDiagnostic?) {
             guard var diagnostic else { return }
@@ -149,6 +151,7 @@ public final class KeyboardDictationDelivery {
                             report.insertedIDs.append(result.id)
                             #if !AFTERWORD_DISTRIBUTION
                             report.noteInsertion(result.id, diagnostic: result.recentDictationDiagnostic)
+                            report.finishedJobHubDictation = result.hubDictation
                             #endif
                             report.finishedJobInserted = true
                         }

@@ -270,7 +270,7 @@ public enum CloudTextModel: String, Codable, Sendable, Identifiable {
     case gpt62Sol = "gpt-6.2-sol"
 
     /// In menu order.
-    public static let forCleanup: [CloudTextModel] = [.gemini35FlashLite, .sonnet55, .haiku55, .gemini4Hydrogen, .gpt61Terra, .opus55]
+    public static let forCleanup: [CloudTextModel] = [.gemini35FlashLite, .sonnet55, .haiku55, .gemini4Hydrogen, .gpt62Sol, .gpt61Terra, .opus55]
     public static let forTranslation: [CloudTextModel] = [.sonnet55, .haiku55, .gpt62Sol, .gemini35FlashLite, .gpt61Terra]
 
     /// A saved choice, if it is one of `models`.

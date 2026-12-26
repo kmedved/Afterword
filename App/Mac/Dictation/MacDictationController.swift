@@ -1702,6 +1702,12 @@ final class MacDictationController: ObservableObject {
             || DictationPrivacyDenyList.isDenied(bundleID: targetBundleID)
         if !isPrivacyBlocked { remember(finished.entry) }
         #if AFTERWORD_OWNER_BUILD
+        if !isPrivacyBlocked {
+            tellHub(finished.entry, heard: stream.map {
+                hubASRMs == nil ? HubHeardDictation(id: $0.streamID)
+                    : HubHeardDictation(id: $0.streamID, raw: transcription.rawText, cleanup: hubCleanup)
+            })
+        }
         if let winner = RecentDictationDiagnostic.Winner(
             engine: transcription.engineID, model: transcription.model, streamed: hubASRMs != nil
         ) {
@@ -1871,17 +1877,21 @@ final class MacDictationController: ObservableObject {
     }
     #endif
 
-    /// Keeps a finished dictation a few minutes as background for the next ones' cleanup, here and, through the hub, on
-    /// the owner's other devices. Callers pass none from a secure field or a denied app.
+    /// Keeps a finished dictation a few minutes as background for the next ones' cleanup. Callers pass none from a secure
+    /// field or a denied app.
     private func remember(_ entry: DictationHistoryEntry) {
         recentDictations.record(entry.text, isSecureTarget: false, appBundleID: entry.appBundleID, now: entry.createdAt)
-        #if AFTERWORD_OWNER_BUILD
+    }
+
+    #if AFTERWORD_OWNER_BUILD
+    /// The same for the owner's other devices. `heard`: what the hub has of it already.
+    private func tellHub(_ entry: DictationHistoryEntry, heard: HubHeardDictation? = nil) {
         let vault = MacTrainingCapture.shared.vault
         Task.detached(priority: .utility) {
-            HubContextClient.shared.post(entry.text, endpoint: vault.localStore().hubEndpoint())
+            HubContextClient.shared.post(entry.text, heard: heard, endpoint: vault.localStore().hubEndpoint())
         }
-        #endif
     }
+    #endif
 
     private func record(_ entry: DictationHistoryEntry, historyAllowed: Bool) {
         lastDictation = entry
@@ -1907,6 +1917,7 @@ final class MacDictationController: ObservableObject {
         let isDenied = DictationPrivacyDenyList.isDenied(bundleID: finished.entry.appBundleID)
         if !isDenied { remember(finished.entry) }
         #if AFTERWORD_OWNER_BUILD
+        if !isDenied { tellHub(finished.entry) }
         if trainingAllowed, MacTrainingCapture.shared.isCapturing, !isDenied {
             MacTrainingCapture.shared.keep(finished.trainingRecord(delivery: "ipc"), samples: finished.samples)
         }

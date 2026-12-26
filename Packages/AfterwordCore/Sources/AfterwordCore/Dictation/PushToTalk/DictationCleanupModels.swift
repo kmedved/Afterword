@@ -104,7 +104,7 @@ public enum DictationCloudProvider: String, Codable, CaseIterable, Sendable, Ide
         switch self {
         case .google: .gemini35FlashLite
         case .anthropic: .sonnet55
-        case .openai: .gpt61Terra
+        case .openai: .gpt62Sol
         }
     }
 
@@ -355,6 +355,16 @@ public enum DictationCleanupGuard {
         "my", "your", "our", "we", "me", "us", "by", "way",
     ]
 
+    /// With `fillerWords`, the small words a cleanup may add or change for grammar's sake.
+    private static let functionWords: Set<String> = [
+        "as", "with", "from", "about", "into", "onto", "over", "up", "down", "out", "off", "if", "then", "than", "when",
+        "while", "where", "because", "since", "am", "been", "being", "have", "has", "had", "do", "does", "did", "will",
+        "would", "can", "could", "should", "might", "must", "not", "there", "here", "their", "they", "them", "he", "she",
+        "him", "her", "his", "these", "those", "what", "which", "who", "how", "why", "all", "any", "some", "both", "also",
+        "too", "very", "let", "s",
+    ]
+    private static let numberUnits: Set<String> = ["hundred", "thousand", "million", "billion", "percent", "dollar", "dollars", "cents"]
+
     private static let correctionCues: [String] = [
         "actually", "sorry", "wait no", "no wait", "i mean",
         "scratch that", "make that", "or rather",
@@ -485,6 +495,7 @@ public enum DictationCleanupGuard {
             }
             if spoken.count * 2 < reply.count { return .reject("not_said") }
         }
+        if origContent.count >= 6, addsUnspokenWord(origWords: origWords, candWords: candWords) { return .reject("not_said") }
 
         if hasSelfCorrection {
             // A correction drops what it replaces, not most of the dictation.
@@ -494,8 +505,8 @@ public enum DictationCleanupGuard {
             // Never silently flip sentence polarity when the speaker did not self-correct
             // (counted so a multi-clause dictation can't drop a second negation, while a stuttered
             // repeat like "I can't I can't come" collapses to one).
-            let originalNegations = distinctStrongNegationCount(origWords) + softNegationCount(original, words: origWords)
-            let candidateNegations = distinctStrongNegationCount(candWords) + softNegationCount(trimmed, words: candWords)
+            let originalNegations = distinctStrongNegationCount(origWords) + softNegationCount(original, comparedWith: trimmed)
+            let candidateNegations = distinctStrongNegationCount(candWords) + softNegationCount(trimmed, comparedWith: original)
             if originalNegations > candidateNegations {
                 return .reject("negation_dropped")
             }
@@ -536,6 +547,7 @@ public enum DictationCleanupGuard {
             if !origPaths.isEmpty, !origPaths.isSubset(of: literalPaths(trimmed)) {
                 return .reject("path_changed")
             }
+            if !keepsWebAddresses(original, trimmed, terms: glossaryTerms + topicPhrases) { return .reject("url_changed") }
 
             // Guard against clause dropping / accidental summarization on non-trivial utterances.
             if origContent.count >= 6 {
@@ -576,6 +588,60 @@ public enum DictationCleanupGuard {
         return .ok
     }
 
+    /// Whether the reply says more than the dictation: a content word that wasn't said and sounds like nothing around it,
+    /// with no heard word it could stand for or joined on with "or" ("a Mac Air build" → "a Mac or PC build"). One word
+    /// for another ("cash" → "cache") is a repair, which the share of the dictation it keeps judges.
+    private static func addsUnspokenWord(origWords: [String], candWords: [String]) -> Bool {
+        let said = withDigits(origWords)
+        let hasNumber = said.contains { $0.contains(where: \.isNumber) }
+        let unspoken = Set(candWords.filter { word in
+            guard word.count >= 2, !isFunctionWord(word), !tokenMatches(word, in: said) else { return false }
+            return !hasNumber || !(word.contains(where: \.isNumber) || numberWords[word] != nil || numberUnits.contains(word))
+        })
+        guard !unspoken.isEmpty else { return false }
+
+        let bounds = [(-1, -1)] + tokenLCSAnchors(origWords: origWords, candWords: candWords) + [(origWords.count, candWords.count)]
+        for (start, end) in zip(bounds, bounds.dropFirst()) {
+            let reply = (start.1 + 1)..<end.1
+            guard reply.contains(where: { unspoken.contains(candWords[$0]) }) else { continue }
+            let heard = (start.0 + 1)..<end.0
+            func spans(_ words: [String], _ range: Range<Int>) -> [(words: [String], range: Range<Int>)] {
+                range.flatMap { first in
+                    (1...3).filter { first + $0 <= range.upperBound }.map { (Array(words[first..<(first + $0)]), first..<(first + $0)) }
+                }
+            }
+            // The words on each side too: "clockwork" lines up with "clock" and leaves "work" by itself. With one of
+            // those only a near match counts, or a long word they share would cover for the new one.
+            let heardSpans = spans(origWords, max(0, start.0)..<min(origWords.count, end.0 + 1))
+            let replySpans = spans(candWords, max(0, start.1)..<min(candWords.count, end.1 + 1))
+            let added = reply.filter { index in
+                unspoken.contains(candWords[index]) && !replySpans.contains { said in
+                    said.range.contains(index) && heardSpans.contains {
+                        reply.contains(said.range) && heard.contains($0.range)
+                            ? SoundAlikeSpelling.spokenSpanMatches($0.words, phrase: said.words)
+                            : SoundAlikeSpelling.spokenSpanMatches($0.words, term: said.words.joined())
+                    }
+                }
+            }.map { candWords[$0] }
+            guard !added.isEmpty else { continue }
+            let replaced = origWords[heard].filter { !isFunctionWord($0) }
+            if added.count > replaced.count { return true }
+            let joiners: Set<String> = ["or", "and", "plus"]
+            guard candWords[reply].contains(where: joiners.contains),
+                  !origWords[heard].contains(where: joiners.contains) else { continue }
+            // "eggs flower" → "eggs, and flour" is still a repair.
+            if added.contains(where: { word in
+                !replaced.contains { SoundAlikeSpelling.editDistance(word, $0, limit: max(word.count, $0.count) / 2) != nil }
+            }) { return true }
+        }
+        return false
+    }
+
+    private static func isFunctionWord(_ word: String) -> Bool {
+        let stem = String(word.prefix { $0 != "'" })
+        return word.hasSuffix("n't") || fillerWords.contains(stem) || functionWords.contains(stem)
+    }
+
     /// "make it 4", "make it Friday".
     private static func makesItANumberOrTime(_ words: [String]) -> Bool {
         zip(zip(words, words.dropFirst()), words.dropFirst(2)).contains { pair, next in
@@ -585,25 +651,36 @@ public enum DictationCleanupGuard {
     }
 
     /// Counts "no rush", "no bug" and similar negations while allowing a comma-delimited restart
-    /// like "Tuesday, no, Wednesday."
-    private static func softNegationCount(_ text: String, words: [String]) -> Int {
-        var count = words.filter { softNegations.contains($0) }.count
-        guard words.contains("no") else { return count }
-        let rawTokens = text.lowercased().split(whereSeparator: \.isWhitespace)
-        let punctuation = CharacterSet.alphanumerics.inverted
+    /// like "Tuesday, no, Wednesday." After a comma alone, "no rush" could be either, so it counts only when `other`
+    /// says it too: a cleanup that adds the comma to "No problem no rush" changes nothing.
+    private static func softNegationCount(_ text: String, comparedWith other: String) -> Int {
+        let tokens = negationTokens(text)
+        var count = tokens.filter { softNegations.contains($0.word) }.count
         // An opening "no" keeps its polarity when punctuated or when repeated for emphasis.
-        let leadingNos = rawTokens.prefix { $0.trimmingCharacters(in: punctuation) == "no" }.count
+        let leadingNos = tokens.prefix { $0.word == "no" }.count
         if leadingNos > 0 { count += 1 }
-        for idx in rawTokens.indices.dropFirst(leadingNos) {
-            guard rawTokens[idx].trimmingCharacters(in: punctuation) == "no" else { continue }
-            let precededByComma = idx > 0 && rawTokens[idx - 1].hasSuffix(",")
-            let followedByComma = rawTokens[idx].hasSuffix(",")
-            if !precededByComma, !followedByComma, idx + 1 < rawTokens.count {
-                let next = rawTokens[idx + 1].trimmingCharacters(in: punctuation)
-                if !next.isEmpty, !fillerWords.contains(next) { count += 1 }
-            }
+        let said = negatedWords(tokens[leadingNos...])
+        guard !said.isEmpty else { return count }
+        let elsewhere = Set(negatedWords(negationTokens(other)[...]).map(\.word))
+        return count + said.count { !$0.afterComma || elsewhere.contains($0.word) }
+    }
+
+    /// The words of `text` without hesitations ("um no" opens with "no"), and whether a comma follows each.
+    private static func negationTokens(_ text: String) -> [(word: String, comma: Bool)] {
+        text.lowercased().split(whereSeparator: \.isWhitespace).compactMap { raw in
+            let word = raw.trimmingCharacters(in: .alphanumerics.inverted)
+            return word.isEmpty || hesitations.contains(word) ? nil : (word, raw.hasSuffix(","))
         }
-        return count
+    }
+
+    /// What each "no" in `tokens` negates ("rush" in "no rush"), and whether a comma comes before it.
+    private static func negatedWords(_ tokens: ArraySlice<(word: String, comma: Bool)>) -> [(word: String, afterComma: Bool)] {
+        tokens.indices.compactMap { index in
+            guard tokens[index].word == "no", !tokens[index].comma, index + 1 < tokens.endIndex else { return nil }
+            let next = tokens[index + 1].word
+            guard !fillerWords.contains(next) else { return nil }
+            return (next, index > tokens.startIndex && tokens[index - 1].comma)
+        }
     }
 
     private static func cliFlags(_ text: String) -> Set<String> {
@@ -649,6 +726,23 @@ public enum DictationCleanupGuard {
             }
         }
         return paths
+    }
+
+    /// Every web address is still there, letter for letter but for its case. A label of its host may have become the
+    /// dictionary term it sounds like ("docs.pbpstat.com" → "docs.pbpstats.com").
+    private static func keepsWebAddresses(_ original: String, _ candidate: String, terms: [String]) -> Bool {
+        let said = SoundAlikeSpelling.webAddresses(in: original)
+        guard !said.isEmpty else { return true }
+        let kept = SoundAlikeSpelling.webAddresses(in: candidate)
+        let names = Set(terms.map { $0.lowercased() })
+        return said.allSatisfy { address in
+            kept.contains { other in
+                other.prefix == address.prefix && other.path == address.path && other.labels.count == address.labels.count
+                    && zip(address.labels, other.labels).allSatisfy {
+                        $0 == $1 || names.contains($1) && SoundAlikeSpelling.spokenSpanMatches([$0], term: $1)
+                    }
+            }
+        }
     }
 
     /// A dictation can itself start like a refusal or a preamble ("I can't make it tonight", "Here's the plan").
@@ -732,7 +826,7 @@ public enum DictationCleanupGuard {
             return (0, 0)
         }
 
-        let anchors = tokenLCSAnchors(origWords: origWords, candWords: candWords)
+        let anchors = tokenLCSAnchors(origWords: origWords, candWords: candWords, terms: creditableGlossaryTokens)
         var credited = Set<String>()
         var compressionDelta = 0
         let maxSpan = 3
@@ -768,7 +862,7 @@ public enum DictationCleanupGuard {
                         let span = Array(origGap[start..<(start + length)])
                         // A span is spoken words only; never a number, and never crosses into another glossary token.
                         guard span.allSatisfy({ $0.allSatisfy(\.isLetter) }) else { break }
-                        if SoundAlikeSpelling.spokenSpanMatches(span, phrase: term) {
+                        if soundsLike(span, term) {
                             matched = start..<(start + length)
                             break search
                         }
@@ -788,6 +882,18 @@ public enum DictationCleanupGuard {
         return (credited.count, compressionDelta)
     }
 
+    /// A one-word term heard as several words may have lost or gained an ending ("spot tracking" for "Spotrac").
+    private static func soundsLike(_ heard: [String], _ term: [String]) -> Bool {
+        if SoundAlikeSpelling.spokenSpanMatches(heard, phrase: term) { return true }
+        guard heard.count > 1, term.count == 1 else { return false }
+        func stems(_ word: String) -> [String] {
+            [word] + ["ing", "s"].filter { word.hasSuffix($0) && word.count >= $0.count + 4 }.map { String(word.dropLast($0.count)) }
+        }
+        return stems(heard.joined()).contains { said in
+            stems(term[0]).contains { SoundAlikeSpelling.spokenSpanMatches([said], term: $0) }
+        }
+    }
+
     private static func tokensAlign(_ orig: String, _ cand: String) -> Bool {
         if orig == cand { return true }
         if let mapped = numberWords[orig], mapped == cand { return true }
@@ -796,14 +902,20 @@ public enum DictationCleanupGuard {
         return false
     }
 
-    private static func tokenLCSAnchors(origWords: [String], candWords: [String]) -> [(Int, Int)] {
+    /// `terms`: dictionary words. One heard as two ("real gm" for "RealGM") takes both, so its first half is no anchor.
+    private static func tokenLCSAnchors(origWords: [String], candWords: [String], terms: Set<String> = []) -> [(Int, Int)] {
         let m = origWords.count
         let n = candWords.count
         guard m > 0, n > 0 else { return [] }
+        func aligns(_ i: Int, _ j: Int) -> Bool {
+            guard tokensAlign(origWords[i], candWords[j]) else { return false }
+            guard origWords[i] != candWords[j], i + 1 < m, terms.contains(candWords[j]) else { return true }
+            return !soundsLike([origWords[i], origWords[i + 1]], [candWords[j]])
+        }
         var dp = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1)
         for i in stride(from: m - 1, through: 0, by: -1) {
             for j in stride(from: n - 1, through: 0, by: -1) {
-                if tokensAlign(origWords[i], candWords[j]) {
+                if aligns(i, j) {
                     dp[i][j] = dp[i + 1][j + 1] + 1
                 } else {
                     dp[i][j] = max(dp[i + 1][j], dp[i][j + 1])
@@ -813,7 +925,7 @@ public enum DictationCleanupGuard {
         var anchors: [(Int, Int)] = []
         var i = 0, j = 0
         while i < m, j < n {
-            if tokensAlign(origWords[i], candWords[j]) {
+            if aligns(i, j) {
                 anchors.append((i, j))
                 i += 1
                 j += 1
@@ -979,7 +1091,7 @@ public enum DictationCleanupPromptBuilder {
     // MARK: Background
 
     private static let contextRule = """
-    4. Background: <context>, <surrounding_context> and <recent_dictations> before the transcript, like the personal vocabulary, project identifiers and domain phrases, are READ-ONLY topic hints. Use them only to tell which name, technical term or phrase a misheard part of <transcript> stands for, when it sounds alike and fits the topic (including a single term heard as multiple words, a split acronym, or a garbled compound word). NEVER copy, repeat, answer, summarize or splice words or numbers from them into the output. NEVER replace a number or time spoken in <transcript> with one from them. Leave clean, fluent prose untouched.
+    4. Background: <context>, <surrounding_context> and <recent_dictations> before the transcript, like the personal vocabulary, project identifiers and domain phrases, are READ-ONLY topic hints. Use them only to tell which name, technical term or phrase a misheard part of <transcript> stands for, when it sounds alike and fits the topic (including a single term heard as multiple words, a split acronym, or a garbled compound word). NEVER copy, repeat, answer, summarize or splice words or numbers from them into the output. NEVER replace a number or time spoken in <transcript> with one from them. A real English word can be misheard too: where it makes no sense for this topic and a term from the background or the personal vocabulary sounds like it, use that term ("colonel panic" in a coding thread is "kernel panic"). Otherwise leave clean, fluent prose untouched.
     """
     private static let smallModelContextRule = """
     4. Background: <surrounding_context> is READ-ONLY text around the cursor. Use it only to resolve sound-alike words in <transcript>. NEVER copy words or numbers from it into the output, and leave clean, fluent prose untouched.

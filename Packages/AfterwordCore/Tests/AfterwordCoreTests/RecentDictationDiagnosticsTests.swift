@@ -3,6 +3,7 @@ import Testing
 @testable import AfterwordCore
 
 struct DictationContextDefaultMigrationTests {
+    private let folder = TemporaryFolder()
     private let legacy = DictationCloudSettings(sendSurroundingContext: false)
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
@@ -56,6 +57,69 @@ struct DictationContextDefaultMigrationTests {
         #expect(ledger.current == optedOut)
     }
 
+    /// The iPhone whose Claude key ran out of credit: chosen by name before settings synced, so nothing ever fell back.
+    private let claude = DictationCloudSettings(cleanupTier: .anthropicCloud, cloudModel: .sonnet55, useCloudInAutomatic: false, sendSurroundingContext: false)
+
+    @Test func anEarlierClaudeChoiceBecomesAutomaticWithGeminiOnce() throws {
+        // An older build's ledger knows these preferences and no edit of them. No saved refusal is needed.
+        var ledger = DictationCloudSettingsLedger()
+        ledger.reconcileLocal(claude)
+        let didMigrate = ledger.reconcileForSync(claude, now: now)
+        #expect(didMigrate)
+        let migrated = try #require(ledger.pending)
+        #expect(migrated == DictationCloudSettings(modifiedAt: now)) // both defaults, in the one edit every device gets
+        ledger.didApply(migrated)
+
+        // Claude chosen by name from here on is kept.
+        let didChoose = ledger.reconcileForSync(claude, now: now.addingTimeInterval(60))
+        #expect(didChoose)
+        ledger = try reload(ledger)
+        let didEditAgain = ledger.reconcileForSync(claude, now: now.addingTimeInterval(120))
+        #expect(!didEditAgain && ledger.pending == nil)
+        #expect(ledger.current?.hasSameChoices(as: claude) == true)
+    }
+
+    @Test func aModelChosenSinceSettingsSyncedOrFromAnotherProviderStays() throws {
+        var chosen = claude
+        chosen.sendSurroundingContext = true
+        // Chosen here, or on another device, since settings began to sync.
+        var here = DictationCloudSettingsLedger(), elsewhere = DictationCloudSettingsLedger()
+        here.reconcileLocal(DictationCloudSettings())
+        let recorded = here.reconcileForSync(chosen, now: now)
+        #expect(recorded && here.current?.hasSameChoices(as: chosen) == true)
+        elsewhere.reconcileLocal(chosen)
+        chosen.modifiedAt = now
+        elsewhere.merge(chosen)
+        let changed = elsewhere.reconcileForSync(chosen, now: now.addingTimeInterval(60))
+        #expect(!changed && elsewhere.current == chosen)
+
+        for model in [CloudTextModel.gemini35FlashLite, .gpt61Terra, .gpt62Sol] {
+            var ledger = DictationCloudSettingsLedger()
+            let named = DictationCloudSettings(cleanupTier: .anthropicCloud, cloudModel: model)
+            let didMigrate = ledger.reconcileForSync(named, now: now)
+            #expect(!didMigrate && ledger.current == nil)
+        }
+    }
+
+    @Test func theKeyboardReadsAnEarlierClaudeChoiceAsAutomaticBeforeTheAppRuns() throws {
+        let bridge = KeyboardBridge(directory: folder.url)
+        let file = folder.url.appendingPathComponent("preferences.json")
+        let earlier = Data(#"{"style":"clean","hostCleanupTier":"anthropicCloud","hostCloudModel":"claude-sonnet-5-5"}"#.utf8)
+        try FileManager.default.createDirectory(at: folder.url, withIntermediateDirectories: true)
+        try earlier.write(to: file)
+        #expect(bridge.preferences.cloudSettings == DictationCloudSettings())
+
+        // The app then finds it changed, and every device gets it.
+        var ledger = DictationCloudSettingsLedger()
+        ledger.reconcileLocal(DictationCloudSettings(cleanupTier: .anthropicCloud, cloudModel: .sonnet55))
+        let isUploaded = ledger.reconcileForSync(bridge.preferences.cloudSettings, now: now)
+        #expect(isUploaded && ledger.current == DictationCloudSettings(modifiedAt: now))
+
+        // Chosen in this build, it stays.
+        bridge.updatePreferences { $0.cloudSettings = claude }
+        #expect(bridge.preferences.cloudSettings == claude)
+    }
+
     private func reload(_ ledger: DictationCloudSettingsLedger) throws -> DictationCloudSettingsLedger {
         try JSONDecoder().decode(DictationCloudSettingsLedger.self, from: JSONEncoder().encode(ledger))
     }
@@ -66,6 +130,10 @@ struct DictationContextDefaultMigrationTests {
         #expect(!didEdit)
         #expect(ledger.current == nil)
         #expect(ledger.pending == nil)
+
+        let claude = DictationCloudSettings(cleanupTier: .anthropicCloud, cloudModel: .sonnet55)
+        let didChange = ledger.reconcileForSync(claude, now: now)
+        #expect(didChange && ledger.current?.hasSameChoices(as: claude) == true)
     }
     #endif
 }

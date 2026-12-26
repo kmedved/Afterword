@@ -1175,6 +1175,9 @@ final class KeyboardViewController: UIInputViewController {
             if report.finishedJobInserted, let text = inserted.first,
                KeyboardCapturePolicy.allowsCapture(KeyboardFieldTraits(textDocumentProxy)) {
                 KeyboardLocalDictation.remember(text)
+                #if AFTERWORD_OWNER_BUILD
+                KeyboardLocalDictation.tellHub(text, heard: report.finishedJobHubDictation)
+                #endif
             }
             if report.finishedHandoff { Self.handoffJob = nil }
             settledJobIDs.insert(job)
