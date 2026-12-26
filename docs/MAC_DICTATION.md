@@ -20,8 +20,8 @@ Hex, and Superwhisper; the iPhone half is `Afterword-Keyboard`
   error in the HUD, never a different engine. The dictation model store never downloads and never
   deletes; Settings → Transcription manages models, and Remove unloads dictation's copy first.
   Cleanup is different by design: if its engine fails or is late, the formatter's text goes in.
-- **CloudKit gets small records only:** the dictionary, replacements, app profiles and project
-  symbols, in the `Library` zone. Nothing that makes an iPhone download audio.
+- **CloudKit gets small records only:** the dictionary, replacements, app profiles, project
+  symbols and the shared cleanup settings, in the `Library` zone. Nothing that makes an iPhone download audio.
 - **Never into a secure field.** Text bound for a password field is not inserted and not recorded.
 - **Never into the wrong place.** If focus changes between release and insertion, the text is kept
   for **Paste Last** (⌃⌥⌘V) instead of being typed elsewhere.
@@ -187,13 +187,16 @@ opt-in, blocked for secure fields and deny-listed apps.
 
 ### Phase 4 — cleanup and Edit Mode
 
-New profiles use Automatic. In chat, mail and notes apps, a saved Google key enables
-Gemini 3.5 Flash-Lite with minimal thinking. A cloud provider gets the dictation's text and up to
-80 personal dictionary words, plus the active custom mode's instructions and, in Edit Mode, the
-selection; never audio, and the text around the cursor only when that is turned on. Offline,
-without a working key, or when the provider is out of quota or down, Automatic uses Apple
-Foundation Models when available and otherwise keeps the local formatter's text. Coding
-tools, terminals, browsers and remote viewers use local rules. Saved choices take precedence.
+New profiles use Automatic, in every app ([DECISIONS.md §31](DECISIONS.md)): Gemini 3.5 Flash-Lite
+with minimal thinking, or the next provider with a key (OpenAI, then Claude) when that one has none
+or refuses. A cloud provider gets the dictation's text and up to 80 personal dictionary words, plus
+the active custom mode's instructions and, in Edit Mode, the selection. Unless "Send context" is off
+it also gets the app and window names, 1,000 characters on each side of the cursor, the last five
+minutes' dictations, up to 80 project identifiers and, in personal builds, the hub's phrases and
+active T3 Code threads. Never audio. Offline, without a working key, or when the provider is down,
+Automatic uses Apple Foundation Models when available and otherwise keeps the local formatter's
+text. Password managers, secure fields and search fields are left alone, and a terminal's text goes
+on one line after cleanup. Saved choices take precedence.
 
 Select-to-Rewrite Edit Mode is **off by default** (`editModeEnabled = false`, opt-in in
 Settings → Dictation) and blocked in terminals so

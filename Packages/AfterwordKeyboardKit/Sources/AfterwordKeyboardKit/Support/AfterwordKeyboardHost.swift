@@ -141,8 +141,13 @@ public final class AfterwordKeyboardHost {
     /// Frees optional memory (emoji index, haptics, an idle recording panel).
     public func handleMemoryWarning() {
         // First: the typing model is the cheapest of the keyboard's models to load again.
-        KeyboardNeuralLM.shared.handleMemoryWarning()
+        Self.handleSharedMemoryWarning()
         keyboard.handleMemoryWarning()
+    }
+
+    /// Drops process-wide typing-model memory even when no controller currently mounts a host view.
+    public static func handleSharedMemoryWarning() {
+        KeyboardNeuralLM.shared.handleMemoryWarning()
     }
 
     // MARK: - Smart context autocorrect (the neural typing model)

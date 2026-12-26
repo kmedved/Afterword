@@ -1,0 +1,90 @@
+#if !AFTERWORD_DISTRIBUTION
+import Foundation
+
+/// What the hub knows about what the owner is doing right now (`GET /v1/context`): active T3 Code threads, the last few
+/// minutes' dictations on every device, and recurring phrases of the owner's field.
+public struct HubContextSnapshot: Codable, Equatable, Sendable {
+    public struct Thread: Codable, Equatable, Sendable {
+        public var project: String
+        public var title: String
+
+        public init(project: String, title: String) {
+            self.project = project
+            self.title = title
+        }
+    }
+
+    public var activeT3: [Thread]
+    public var recentDictations: [RecentDictation]
+    public var domainPhrases: [String]
+
+    public init(activeT3: [Thread] = [], recentDictations: [RecentDictation] = [], domainPhrases: [String] = []) {
+        self.activeT3 = activeT3
+        self.recentDictations = recentDictations
+        self.domainPhrases = domainPhrases
+    }
+
+    /// "Active T3 threads: nba_darko — Shot Clock Research; Afterword — CBT-118".
+    public var activeWorkContext: String? {
+        activeT3.isEmpty ? nil : "Active T3 threads: " + activeT3.map { "\($0.project) — \($0.title)" }.joined(separator: "; ")
+    }
+}
+
+/// The hub's context, kept in memory. It is fetched in the background as a dictation starts, so cleanup reads whatever
+/// arrived by Stop and never waits for it.
+public final class HubContextClient: @unchecked Sendable {
+    public static let shared = HubContextClient()
+    /// A dictation started this soon after the last fetch doesn't fetch again.
+    static let refreshInterval: TimeInterval = 10
+    /// A snapshot older than this says nothing about what the owner is doing now.
+    static let maxAge: TimeInterval = 30 * 60
+
+    private let session: URLSession
+    private let lock = NSLock()
+    private var cached: (snapshot: HubContextSnapshot, at: Date)?
+    private var lastRefresh: Date?
+
+    public init(configuration: URLSessionConfiguration = HubTranscriptionClient.defaultConfiguration()) {
+        session = URLSession(configuration: configuration)
+    }
+
+    /// The last snapshot that arrived. Never touches the network.
+    public func snapshot(now: Date = Date()) -> HubContextSnapshot? {
+        lock.withLock { cached.flatMap { now.timeIntervalSince($0.at) < Self.maxAge ? $0.snapshot : nil } }
+    }
+
+    /// Fetches the context in the background.
+    public func refresh(endpoint: TrainingHubEndpoint?, now: Date = Date()) {
+        guard let endpoint, let request = Self.request("GET", endpoint) else { return }
+        let isDue = lock.withLock {
+            if let lastRefresh, now.timeIntervalSince(lastRefresh) < Self.refreshInterval { return false }
+            lastRefresh = now
+            return true
+        }
+        guard isDue else { return }
+        session.dataTask(with: request) { [self] data, response, _ in
+            guard (response as? HTTPURLResponse)?.statusCode == 200, let data,
+                  let snapshot = try? JSONDecoder().decode(HubContextSnapshot.self, from: data) else { return }
+            lock.withLock { cached = (snapshot, Date()) }
+        }.resume()
+    }
+
+    /// Tells the hub what was just dictated, for the owner's other devices. Nothing waits for it, and a hub that can't be
+    /// reached only misses this one. Callers pass nothing from a secure field or a password manager.
+    public func post(_ text: String, endpoint: TrainingHubEndpoint?) {
+        let text = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(RecentDictationContextStore.maxCharacters))
+        guard !text.isEmpty, let endpoint, var request = Self.request("POST", endpoint) else { return }
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONEncoder().encode(["text": text])
+        session.dataTask(with: request).resume()
+    }
+
+    private static func request(_ method: String, _ endpoint: TrainingHubEndpoint) -> URLRequest? {
+        guard endpoint.isUsable, let base = URL(string: endpoint.url) else { return nil }
+        var request = URLRequest(url: base.appendingPathComponent("v1").appendingPathComponent("context"), timeoutInterval: 3)
+        request.httpMethod = method
+        request.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
+        return request
+    }
+}
+#endif

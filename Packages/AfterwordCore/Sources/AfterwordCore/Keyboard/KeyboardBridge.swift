@@ -99,11 +99,14 @@ public final class KeyboardBridge: @unchecked Sendable {
         style: DictationStyle? = nil,
         sentAt: TimeInterval = Date().timeIntervalSince1970,
         document: UUID? = nil,
-        blocksCleanup: Bool = false
+        blocksCleanup: Bool = false,
+        textBefore: String? = nil,
+        textAfter: String? = nil
     ) -> KeyboardCommand {
         let style = style ?? preferences.style
         let command = KeyboardCommand(
-            kind: kind, jobID: jobID, style: style, sentAt: sentAt, document: document, blocksCleanup: blocksCleanup
+            kind: kind, jobID: jobID, style: style, sentAt: sentAt, document: document, blocksCleanup: blocksCleanup,
+            textBefore: textBefore, textAfter: textAfter
         )
         withExclusiveAccess(onLockFailure: { () }) {
             let queue: [KeyboardCommand] = (unlockedRead(.command) ?? []) + [command]

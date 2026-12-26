@@ -109,6 +109,8 @@ final class KeyboardLocalDictation {
     /// nothing of it (the field may have become a code or card field while it was spoken).
     var finishedFieldAllowsCapture = false
     private var fieldTraits: String?
+    /// The field's text on each side of the cursor as this dictation started, for its cleanup.
+    private var textAround: (before: String?, after: String?)
     #if AFTERWORD_OWNER_BUILD
     /// Set by the controller as it types this dictation, once its field passes the privacy check
     /// again: what went in, for Training Capture. Nil: not kept.
@@ -257,22 +259,30 @@ final class KeyboardLocalDictation {
         capture.start(microphone)
         microphone.didStart()
         #if AFTERWORD_OWNER_BUILD
-        if calibration == nil, preferences().automaticEngine {
-            HubTranscriptionClient.shared.warmUp(endpoint: KeyboardTrainingCapture.shared?.store.hubEndpoint())
+        if calibration == nil {
+            let hub = KeyboardTrainingCapture.shared?.store.hubEndpoint()
+            if preferences().automaticEngine { HubTranscriptionClient.shared.warmUp(endpoint: hub) }
+            // For this dictation's cleanup, if it's back by then; else for the next one's.
+            HubContextClient.shared.refresh(endpoint: hub)
         }
         #endif
         return true
     }
 
     /// The tap: the armed capture becomes a dictation (arming now if the touch-down didn't).
+    /// `textAround`: the field's text on each side of the cursor (nil in a field nothing may be kept of).
     @discardableResult
-    func begin(style: DictationStyle, isSearchOrURLField: Bool = false, blocksCapture: Bool = true, fieldTraits: String? = nil) -> Bool {
+    func begin(
+        style: DictationStyle, isSearchOrURLField: Bool = false, blocksCapture: Bool = true, fieldTraits: String? = nil,
+        textAround: (before: String?, after: String?) = (nil, nil)
+    ) -> Bool {
         if phase == .idle, !arm() { return false }
         guard phase == .arming else { return phase == .starting || phase == .recording }
         self.style = style
         self.isSearchOrURLField = isSearchOrURLField
         self.blocksCapture = blocksCapture
         self.fieldTraits = fieldTraits
+        self.textAround = blocksCapture ? (nil, nil) : textAround
         isCommitted = true
         committedAt = .now
         logStartTimeline()
@@ -284,9 +294,11 @@ final class KeyboardLocalDictation {
         startLivePreviewIfWanted()
         let prefs = preferences()
         if !isSearchOrURLField, style != .verbatim {
-            switch prefs.hostCleanupTier {
+            switch prefs.effectiveHostCleanupTier {
             case .foundationModels: KeyboardFoundationCleanup.prewarm(style: style, preferences: prefs)
-            case .automatic, .anthropicCloud: KeyboardCloudCleanup.openConnection(for: prefs.hostCloudModel)
+            case .automatic where !prefs.hostUsesCloudInAutomatic: break
+            case .automatic, .anthropicCloud:
+                KeyboardCloudCleanup.openConnection(for: prefs.hostCloudModel, isAutomatic: prefs.effectiveHostCleanupTier == .automatic)
             case .rulesOnly, .localTagger, .localLLM: break
             }
         }
@@ -793,6 +805,7 @@ final class KeyboardLocalDictation {
             fieldTraits: fieldTraits,
             isKeyboardShown: isKeyboardShown
         )
+        (context.textBefore, context.textAfter) = textAround
         #if AFTERWORD_OWNER_BUILD
         context.hubEndpoint = calibration == nil ? KeyboardTrainingCapture.shared?.store.hubEndpoint() : nil
         #endif
@@ -914,6 +927,8 @@ final class KeyboardLocalDictation {
                             title: "Used iPhone mic this time",
                             detail: "Headset audio cut out twice. Retrying the headset next time."
                         ))
+                    } else if let notice = finished.cleanupNotice(defaults: KeyboardKitStorage.defaults) {
+                        self.onFallback?(notice)
                     }
                 }
                 #if AFTERWORD_OWNER_BUILD
@@ -936,6 +951,7 @@ final class KeyboardLocalDictation {
             #if AFTERWORD_OWNER_BUILD
             var keptForTraining: TrainingDictationRecord?
             #endif
+            if !keepsNothing, calibration == nil, case .text(let text, _) = outcome { Self.remember(text) }
             settlement = KeyboardPendingRecordingStore.settle(
                 record,
                 delivery: delivery,
@@ -1023,6 +1039,18 @@ final class KeyboardLocalDictation {
         }
     }
 
+    /// Keeps a finished dictation a few minutes as background for the next ones' cleanup, here, in the warm session and,
+    /// through the hub, on the owner's Macs. Never one from a field `KeyboardCapturePolicy` refuses.
+    static func remember(_ text: String) {
+        let bridge = KeyboardKitStorage.bridge
+        Task.detached(priority: .utility) {
+            if let bridge { RecentDictationContextStore(bridge: bridge).record(text, isSecureTarget: false) }
+        }
+        #if AFTERWORD_OWNER_BUILD
+        HubContextClient.shared.post(text, endpoint: KeyboardTrainingCapture.shared?.store.hubEndpoint())
+        #endif
+    }
+
     /// Its audio went without its text: it couldn't be saved to try again.
     private static let notKept = Outcome.failed("Couldn't keep the dictation. Dictate it again")
 
@@ -1086,6 +1114,14 @@ final class KeyboardLocalDictation {
         if route?.echoCancellation != nil || route?.noiseSuppression != nil {
             kept.voiceProcessingApplied = route?.echoCancellation == true || route?.noiseSuppression == true
         }
+        kept.appBuild = TrainingDictationRecord.currentAppBuild
+        if let confidence = finished.localConfidence {
+            kept.localMinLogProb = (confidence.minLogProb * 10_000).rounded() / 10_000
+            kept.localMeanLogProb = (confidence.meanLogProb * 10_000).rounded() / 10_000
+            kept.localTokenCount = confidence.tokenCount
+        }
+        kept.localReadyMs = finished.localReadyMs
+        kept.hubReadyMs = finished.hubReadyMs
         return kept
     }
     #endif
@@ -1119,7 +1155,21 @@ final class KeyboardLocalDictation {
         var cleanupReason: String?
         var cleanupHTTPStatus: Int?
         var cleanupProvider: String?
+        /// Every cloud provider with a key is backed off after refusing it.
+        var isCloudCleanupPaused = false
         var totalMs: Int?
+        var localConfidence: CohereNanoConfidence?
+        var localReadyMs: Int?
+        var hubReadyMs: Int?
+
+        /// The strip's notice when the cloud cleanup chosen didn't happen and won't by itself.
+        func cleanupNotice(defaults: UserDefaults?) -> KeyboardFallbackNotice? {
+            KeyboardCleanupNotice.notice(
+                engine: cleanupEngine, status: cleanupStatus,
+                provider: cleanupProvider.flatMap(DictationCloudProvider.init(rawValue:)), httpStatus: cleanupHTTPStatus,
+                isPaused: isCloudCleanupPaused, defaults: defaults
+            )
+        }
 
         /// Settings' "Last dictation" for it.
         func telemetry(
@@ -1147,7 +1197,10 @@ final class KeyboardLocalDictation {
                 result: result,
                 retried: retried ? true : nil,
                 droppedChunks: droppedChunks,
-                microphoneName: microphoneName
+                microphoneName: microphoneName,
+                cleanupEngine: cleanupEngine,
+                cleanupStatus: cleanupStatus,
+                cleanupReason: cleanupReason
             )
         }
     }
@@ -1212,6 +1265,9 @@ final class KeyboardLocalDictation {
         /// The cloud provider asked, and the HTTP status it failed with (even when Automatic then used Fast Local).
         var cleanupHTTPStatus: Int?
         var cleanupProvider: String?
+        var isCloudCleanupPaused = false
+        var localConfidence: CohereNanoConfidence?
+        var localReadyMs: Int?
         #if AFTERWORD_OWNER_BUILD
         var hubStatus: String?
         var hubMs: Int?
@@ -1223,6 +1279,7 @@ final class KeyboardLocalDictation {
             engine = local.engine
             fallback = local.fallback
             waited = local.waited
+            localConfidence = local.confidence
         }
     }
 
@@ -1243,6 +1300,11 @@ final class KeyboardLocalDictation {
         // Beside the recognition, which it never holds up.
         let levels = shouldCaptureDiagnostics || context.measuresLevels
             ? Task.detached(priority: .utility) { DictationAudioLevels.measure(audioURL: url) } : nil
+        let background = Task.detached(priority: .userInitiated) {
+            KeyboardCleanupBackground.load(
+                textBefore: context.textBefore, textAfter: context.textAfter, bridge: KeyboardKitStorage.bridge
+            )
+        }
         var rawCaptured = ""
         var formattedCaptured = ""
         var cleanedCaptured = ""
@@ -1268,7 +1330,7 @@ final class KeyboardLocalDictation {
             }.value
             formattedCaptured = formatted
             var finalText = formatted
-            let cleanupTier = preferences.hostCleanupTier
+            let cleanupTier = preferences.effectiveHostCleanupTier
             let wantsInKeyboardCleanup = cleanupTier == .automatic || cleanupTier == .foundationModels
                 || cleanupTier == .anthropicCloud || cleanupTier == .localTagger
             if !formatted.isEmpty, wantsInKeyboardCleanup {
@@ -1281,27 +1343,33 @@ final class KeyboardLocalDictation {
                     trace.cleanup = "skipped"
                     trace.cleanupReason = "hidden"
                 } else {
+                    let background = await background.value
                     let cleanup = DictationCleanup(
-                        DictationCleanupRequest(text: formatted, style: record.style, appBundleID: nil, vocabulary: preferences.vocabulary),
+                        background.request(text: formatted, style: record.style, vocabulary: preferences.vocabulary),
                         options: preferences.formatting,
+                        projectSymbols: background.projectSymbols,
                         isSearchOrURLField: context.isSearchOrURLField,
                         isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
                     )
                     var cloudAttempt: KeyboardCloudCleanup.Attempt?
-                    if cleanupTier == .automatic || cleanupTier == .anthropicCloud {
+                    if (cleanupTier == .automatic && preferences.hostUsesCloudInAutomatic) || cleanupTier == .anthropicCloud {
                         cloudAttempt = await KeyboardCloudCleanup.run(
-                            cleanup, model: preferences.hostCloudModel, isAutomatic: cleanupTier == .automatic
+                            cleanup, model: preferences.hostCloudModel, isAutomatic: cleanupTier == .automatic,
+                            sendsContext: preferences.hostSendsSurroundingContext
                         )
                         trace.cleanupProvider = cloudAttempt?.provider?.rawValue
                         trace.cleanupHTTPStatus = cloudAttempt?.httpStatus
+                        trace.isCloudCleanupPaused = cloudAttempt?.isPaused == true
                     }
                     let cleaned: DictationCleanupResult
                     if cleanupTier == .foundationModels {
-                        cleaned = await KeyboardFoundationCleanup.run(cleanup)
+                        cleaned = await KeyboardFoundationCleanup.run(
+                            cleanup, sendsContext: preferences.hostSendsSurroundingContext
+                        )
                         trace.cleanupEngine = "apple-fm"
                     } else if let cloud = cloudAttempt?.result {
                         cleaned = cloud
-                        trace.cleanupEngine = preferences.hostCloudModel.rawValue
+                        trace.cleanupEngine = cloudAttempt?.model?.rawValue ?? preferences.hostCloudModel.rawValue
                     } else {
                         cleaned = await KeyboardTaggerCleanup.run(cleanup, typingState: context.typingState)
                         trace.cleanupEngine = "fast-local"
@@ -1340,13 +1408,19 @@ final class KeyboardLocalDictation {
         finished.formattedText = formattedCaptured
         finished.cleanedText = cleanedCaptured
         finished.levels = await levels?.value
-        finished.cleanupTier = preferences.hostCleanupTier.rawValue
+        finished.cleanupTier = preferences.effectiveHostCleanupTier.rawValue
         finished.cleanupEngine = trace.cleanupEngine
         finished.cleanupStatus = trace.cleanup
         finished.cleanupMs = trace.cleanupMs
         finished.cleanupReason = trace.cleanupReason
         finished.cleanupHTTPStatus = trace.cleanupHTTPStatus
         finished.cleanupProvider = trace.cleanupProvider
+        finished.isCloudCleanupPaused = trace.isCloudCleanupPaused
+        finished.localConfidence = trace.localConfidence
+        finished.localReadyMs = trace.localReadyMs
+        #if AFTERWORD_OWNER_BUILD
+        finished.hubReadyMs = trace.hubMs
+        #endif
         finished.totalMs = started.duration(to: .now).milliseconds
         var fields: [(String, String?)] = [
             ("engine", trace.engine ?? "none"),
@@ -1370,6 +1444,10 @@ final class KeyboardLocalDictation {
             ("cleanupReason", trace.cleanupReason),
             ("cleanupHTTPStatus", trace.cleanupHTTPStatus.map(String.init)),
             ("cleanupProvider", trace.cleanupProvider),
+            ("nanoMinLP", trace.localConfidence.map { String(format: "%.3f", $0.minLogProb) }),
+            ("nanoMeanLP", trace.localConfidence.map { String(format: "%.3f", $0.meanLogProb) }),
+            ("nanoTokens", trace.localConfidence.map { String($0.tokenCount) }),
+            ("localReadyMs", trace.localReadyMs.map(String.init)),
             ("field", retry ? nil : context.fieldTraits),
         ]
         #if AFTERWORD_OWNER_BUILD
@@ -1409,6 +1487,7 @@ final class KeyboardLocalDictation {
         var engine: String
         var fallback: String?
         var waited: Duration?
+        var confidence: CohereNanoConfidence? = nil
     }
 
     /// Apple Speech took the dictation and failed, or heard nothing: `attempt` (no text) says why
@@ -1428,6 +1507,7 @@ final class KeyboardLocalDictation {
         retry: Bool = false,
         trace: inout Trace
     ) async throws -> String {
+        let recognitionStarted = ContinuousClock.now
         #if AFTERWORD_OWNER_BUILD
         // Never for Verbatim: the hub's model always cleans up as it transcribes.
         if !retry,
@@ -1437,6 +1517,7 @@ final class KeyboardLocalDictation {
            let endpoint = context.hubEndpoint,
            await MainActor.run(body: { context.isKeyboardShown() }) {
             let abortGen = HubTranscriptionClient.shared.currentAbortGeneration()
+            let localObserved = OSAllocatedUnfairLock<(readyMs: Int, confidence: CohereNanoConfidence?)?>(initialState: nil)
             let raced = try await HubTranscriptionRacer.race(
                 // Longer clips take longer to upload over cellular; a hub that isn't answering isn't waited for.
                 hubDeadline: HubTranscriptionClient.isAnswering(endpoint)
@@ -1483,9 +1564,13 @@ final class KeyboardLocalDictation {
                     }
                 },
                 local: {
-                    try await recognizeLocal(url, audioSeconds: audioSeconds, style: style, preferences: preferences)
+                    let result = try await recognizeLocal(url, audioSeconds: audioSeconds, style: style, preferences: preferences)
+                    let readyMs = recognitionStarted.duration(to: .now).milliseconds
+                    localObserved.withLock { $0 = (readyMs, result.confidence) }
+                    return result
                 }
             )
+            let observed = localObserved.withLock { $0 }
             switch raced {
             case .hub(let text, _, let asrMs, let totalMs):
                 trace.engine = HubTranscriptionClient.hubCohere2BEngineID
@@ -1493,9 +1578,12 @@ final class KeyboardLocalDictation {
                 trace.hubStatus = "hit"
                 trace.hubMs = totalMs
                 trace.hubAsrMs = asrMs
+                trace.localReadyMs = observed?.readyMs
+                trace.localConfidence = observed?.confidence
                 return text
             case .local(let local, let hubAttempt):
                 trace.taken(by: local)
+                trace.localReadyMs = observed?.readyMs
                 trace.hubStatus = hubAttempt.statusLabel
                 trace.hubMs = hubAttempt.totalMs
                 trace.hubReason = hubAttempt.missReason?.rawValue
@@ -1505,6 +1593,7 @@ final class KeyboardLocalDictation {
         #endif
         let local = try await recognizeLocal(url, audioSeconds: audioSeconds, style: style, preferences: preferences)
         trace.taken(by: local)
+        trace.localReadyMs = recognitionStarted.duration(to: .now).milliseconds
         return local.text
     }
 
@@ -1552,7 +1641,13 @@ final class KeyboardLocalDictation {
             }
             switch result {
             case .success(let transcript):
-                return LocalRecognitionResult(text: transcript.text, engine: KeyboardCohereNano.engineID, fallback: nil, waited: waited)
+                return LocalRecognitionResult(
+                    text: transcript.text,
+                    engine: KeyboardCohereNano.engineID,
+                    fallback: nil,
+                    waited: waited,
+                    confidence: transcript.confidence
+                )
             case .failure(let unavailable):
                 fallback = unavailable.reason
             }
@@ -1675,6 +1770,9 @@ struct KeyboardTranscriptionContext: Sendable {
     let fieldTraits: String?
     /// Checked right before LLM cleanup so a disappearing keyboard skips XPC and persists text fast.
     let isKeyboardShown: @MainActor @Sendable () -> Bool
+    /// The field's text on each side of the cursor as the dictation started, for its cleanup. Nil when `blocksCapture`.
+    var textBefore: String?
+    var textAfter: String?
     #if AFTERWORD_OWNER_BUILD
     /// Owner's paired M5 Hub endpoint (`Training/hub.json`) for live Cohere 2B race, nil during calibration.
     var hubEndpoint: TrainingHubEndpoint?
@@ -1813,10 +1911,13 @@ enum KeyboardFoundationCleanup {
         )
     }
 
-    static func run(_ cleanup: DictationCleanup) async -> DictationCleanupResult {
+    static func run(_ cleanup: DictationCleanup, sendsContext: Bool) async -> DictationCleanupResult {
         if let skipped = cleanup.skipped { return skipped }
         guard KeyboardLocalDictation.hasHeadroom(headroom) else { return cleanup.keepingText(.skipped, "low_memory") }
-        let stage = FoundationModelsCleanupStage(locale: cleanup.options.language.map(Locale.init(identifier:)))
+        let stage = FoundationModelsCleanupStage(
+            includeSurroundingContext: sendsContext,
+            locale: cleanup.options.language.map(Locale.init(identifier:))
+        )
         var result = await cleanup.run(stage, deadline: deadline)
         if let why = result.error as? AppleFoundationModels.Unavailable {
             return cleanup.keepingText(why == .unsupportedLocale ? .skipped : .unavailable, why.rawValue)
@@ -1834,43 +1935,92 @@ enum KeyboardFoundationCleanup {
 enum KeyboardCloudCleanup {
     private static let deadlineMs = 2_000
 
-    /// Opens the provider's connection as a dictation starts, sending nothing of it, so its text
-    /// doesn't wait for the TLS handshake (about 150 ms on the iPhone Duo).
-    static func openConnection(for model: CloudTextModel) {
+    /// Opens the active provider's connection as a dictation starts, sending nothing of it, so its text
+    /// doesn't wait for the TLS handshake (about 150 ms on the iPhone Duo). During a 7-day backoff in
+    /// Automatic mode, warms the next provider instead of the paused one.
+    static func openConnection(for model: CloudTextModel, isAutomatic: Bool) {
         Task.detached(priority: .utility) {
-            if ProviderKeyStore.loadAPIKey(for: model.provider) != nil { CloudTextClient.openConnection(for: model) }
+            let failures = CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults)
+            guard let target = CloudCleanupFailover.prewarmModel(
+                primary: model,
+                isAutomatic: isAutomatic,
+                failures: failures,
+                hasAPIKey: { ProviderKeyStore.loadAPIKey(for: $0) != nil }
+            ) else { return }
+            CloudTextClient.openConnection(for: target)
         }
     }
 
-    /// One cloud cleanup: its result (nil: Automatic runs Fast Local instead), the provider asked (nil when none
-    /// was: no key, or nothing to clean up) and the HTTP status it failed with.
+    /// One cloud cleanup: its result (nil: Automatic runs Fast Local instead), the cloud model that ran (which
+    /// may be another provider's while the selected one is backed off), the provider asked, any HTTP error status
+    /// observed, and whether every provider with a key is backed off.
     struct Attempt {
         var result: DictationCleanupResult?
+        var model: CloudTextModel?
         var provider: DictationCloudProvider?
         var httpStatus: Int?
+        var isPaused = false
     }
 
-    static func run(_ cleanup: DictationCleanup, model: CloudTextModel, isAutomatic: Bool) async -> Attempt {
-        if let skipped = cleanup.skipped { return Attempt(result: skipped) }
-        guard let apiKey = ProviderKeyStore.loadAPIKey(for: model.provider) else {
-            return Attempt(result: isAutomatic ? nil : cleanup.keepingText(.skipped, "missing_key_\(model.provider.rawValue)"))
+    static func run(_ cleanup: DictationCleanup, model: CloudTextModel, isAutomatic: Bool, sendsContext: Bool) async -> Attempt {
+        if let skipped = cleanup.skipped { return Attempt(result: skipped, model: model) }
+        let failures = CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults)
+        if !isAutomatic {
+            guard ProviderKeyStore.loadAPIKey(for: model.provider) != nil else {
+                return Attempt(result: cleanup.keepingText(.skipped, "missing_key_\(model.provider.rawValue)"), model: model)
+            }
+            if failures.isBackedOff(provider: model.provider) {
+                return Attempt(
+                    result: cleanup.keepingText(.skipped, "backed_off_\(model.provider.rawValue)"),
+                    model: model,
+                    provider: model.provider,
+                    isPaused: true
+                )
+            }
         }
-        let stage = CloudCleanupStage(
-            config: DictationCloudCleanupConfig(model: model, timeoutMs: deadlineMs),
+        let outcome = OSAllocatedUnfairLock<(model: CloudTextModel?, provider: DictationCloudProvider?, httpStatus: Int?)>(
+            initialState: (nil, nil, nil)
+        )
+        let stage = CloudFailoverCleanupStage(
+            config: DictationCloudCleanupConfig(model: model, timeoutMs: deadlineMs, sendSurroundingContext: sendsContext),
+            isAutomatic: isAutomatic,
             extraDeniedBundleIDs: nil,
-            apiKeyProvider: { _ in apiKey },
-            // Settings warns of a rejected key or an empty account until a cleanup works again.
-            onOutcome: { CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults).note(provider: $0, outcome: $1) }
+            apiKeyProvider: { ProviderKeyStore.loadAPIKey(for: $0) },
+            failures: failures,
+            onModelOutcome: { attempted, result in
+                outcome.withLock { state in
+                    switch result {
+                    case .success:
+                        state.model = attempted
+                        if state.httpStatus == nil { state.provider = attempted.provider }
+                    case .failure(let error):
+                        if state.model == nil { state.model = attempted }
+                        if let status = CloudTextError.httpStatus(of: error) {
+                            state.provider = attempted.provider
+                            state.httpStatus = status
+                        } else if state.provider == nil {
+                            state.provider = attempted.provider
+                        }
+                    }
+                }
+            }
         )
         let result = await cleanup.run(stage, deadline: .milliseconds(deadlineMs))
-        var attempt = Attempt(result: result, provider: model.provider, httpStatus: result.error.flatMap(CloudTextError.httpStatus(of:)))
-        // Fast Local takes 10-20 ms, so a slow network still gets a cleanup.
+        let heard = outcome.withLock { $0 }
+        var attempt = Attempt(
+            result: result,
+            model: heard.model ?? model,
+            provider: heard.provider,
+            httpStatus: heard.httpStatus ?? result.error.flatMap(CloudTextError.httpStatus(of:))
+        )
+        if case .backedOff? = result.error as? CloudTextError { attempt.isPaused = true }
+        // Fast Local takes 10-20 ms, so a slow network, dead key or exhausted backoff still gets a cleanup.
         let isUnusable = result.outcome == .timedOut || result.error.map(AutomaticCleanupStage.isUnavailable) == true
         guard isAutomatic, isUnusable, !Task.isCancelled else { return attempt }
-        // The dictation's own line reports Fast Local, so only this one shows a dead key or a slow network.
+        // The dictation's own line reports Fast Local, so only this one shows a dead key, backoff or slow network.
         KeyboardDiagnostics.log.info(KeyboardDiagnosticsLine.render("cloud cleanup:", [
             ("result", "unavailable"),
-            ("engine", model.rawValue),
+            ("engine", (heard.model ?? model).rawValue),
             ("reason", result.reason),
             ("ms", String(result.milliseconds)),
         ]))

@@ -589,13 +589,13 @@ struct MacDictationSettingsView: View {
             if preferences.cleanupTier.usesFoundationModels {
                 LabeledContent("Apple Intelligence", value: controller.foundationModelsStatus)
                 if preferences.cleanupTier == .automatic {
-                    Toggle("Use Cloud AI (BYOK) in Chat & Mail", isOn: $controller.preferences.cloudCleanup.useCloudInAutomatic)
+                    Toggle("Use Cloud AI (BYOK)", isOn: $controller.preferences.cloudCleanup.useCloudInAutomatic)
                 }
                 Text(
                     preferences.cleanupTier == .automatic
                         ? (preferences.cloudCleanup.useCloudInAutomatic
-                            ? "With a saved key, Automatic sends dictation text to the selected model in chat, mail and notes apps. It uses on-device cleanup offline or without a key. Coding apps, terminals, browsers and remote viewers use Rules Only."
-                            : "Runs on-device Apple Foundation Models only in allowlisted chat, mail, and notes apps (Messages, WhatsApp, Slack, Discord, Telegram, Mail, Notes, Pages, Obsidian); coding tools, terminals, remote viewers, and all other apps stay on instant Rules Only.")
+                            ? "Cleans up dictation in every app with the selected model, or the next provider you saved a key for when that one refuses. Offline or without a key it uses Apple Foundation Models on this Mac. Text for a terminal always goes in on one line. Password managers and secure fields are left alone."
+                            : "Cleans up dictation in every app with Apple Foundation Models on this Mac. Text for a terminal always goes in on one line. Password managers and secure fields are left alone.")
                         : "Runs on-device Apple Foundation Models in every non-secure app to strip fillers, resolve self-corrections, and fix context-obvious mishearings. Audio and text stay on your Mac."
                 ).caption()
             }
@@ -633,13 +633,19 @@ struct MacDictationSettingsView: View {
                 }
                 if let failureWarning = controller.cloudCleanupFailureWarning {
                     warning(failureWarning)
-                    if let configuredFallback = DictationCloudProvider.preferredReconciliationOrder.first(where: {
-                        $0 != selectedProvider && controller.configuredCloudProviders.contains($0)
-                    }) {
-                        Button("Switch to \(configuredFallback.defaultModel.displayName)") {
-                            controller.preferences.cloudCleanup.model = configuredFallback.defaultModel
+                    HStack(spacing: 8) {
+                        Button("Retry \(selectedProvider.shortName) Now") {
+                            controller.retryCloudCleanupNow()
                         }
                         .controlSize(.small)
+                        if let configuredFallback = DictationCloudProvider.preferredReconciliationOrder.first(where: {
+                            $0 != selectedProvider && controller.configuredCloudProviders.contains($0)
+                        }) {
+                            Button("Switch to \(configuredFallback.defaultModel.displayName)") {
+                                controller.preferences.cloudCleanup.model = configuredFallback.defaultModel
+                            }
+                            .controlSize(.small)
+                        }
                     }
                 }
                 HStack(spacing: 8) {
@@ -669,13 +675,13 @@ struct MacDictationSettingsView: View {
                     )
                 )
                 Toggle(
-                    "Send surrounding text around cursor",
+                    "Send context (text around the cursor, recent dictations)",
                     isOn: $controller.preferences.cloudCleanup.sendSurroundingContext
                 )
                 if preferences.cleanupTier == .anthropicCloud {
-                    Text("Cloud cleanup uses your selected provider in eligible apps. Choose Automatic to keep coding apps and remote viewers on Rules Only.").caption()
+                    Text("Always uses the selected model, never another provider. Choose Automatic to go on to the next one, or on-device, when it can't be used.").caption()
                 }
-                Text("The provider gets the dictation's text and up to 80 words from your personal dictionary, plus the active custom mode's instructions, the text around the cursor when that is on, and the selected text in Edit Mode. Never audio. Keys stay in Keychain. Password managers, secure fields and terminals are blocked.").caption()
+                Text("The provider gets the dictation's text and up to 80 words from your personal dictionary, plus the active custom mode's instructions and the selected text in Edit Mode. With context on, it also gets the app and window names, up to 1,000 characters on each side of the cursor, your dictations of the last 5 minutes and names from pinned projects. Never audio. Keys stay in Keychain. Password managers and secure fields are blocked.").caption()
             }
 
             Toggle("Select-to-Rewrite Edit Mode", isOn: $controller.preferences.editModeEnabled)
@@ -744,7 +750,7 @@ struct MacDictationSettingsView: View {
         } header: {
             Text("Cleanup & Rewrite")
         } footer: {
-            Text("Rules Only is fastest (<10 ms). Apple Intelligence runs on-device; Cloud AI is opt-in and never gets audio.").caption()
+            Text("Rules Only is fastest (<10 ms). Apple Intelligence runs on-device; Cloud AI needs your own key and never gets audio.").caption()
         }
     }
 

@@ -8,7 +8,8 @@ import zlib
 /// - `Library` zone: `Recording` (`rec-<uuid>`), per-engine `Transcript` (`tx-<uuid>-<engineKey>`), per-preset AI
 ///   `Summary` (`sum-<uuid>-<preset>`, text only),
 ///   and small per-entry dictation dictionary/profile records (`DictationTerm`, `DictationReplacement`,
-///   `DictationProfile` — never carrying audio assets, preserving Invariant #3).
+///   `DictationProfile` — never carrying audio assets, preserving Invariant #3). `CloudSyncEngine.swift` holds the
+///   zone's two others, `DictationProjectSymbols` and `DictationCloudSettings`.
 /// - `Audio` zone: immutable `AudioFile` (`audio-<uuid>`) carrying the audio `CKAsset`
 extension CloudFieldUpdate {
     /// nil: leave the field alone; `.some(nil)`: clear it; `.some(value)`: write it.

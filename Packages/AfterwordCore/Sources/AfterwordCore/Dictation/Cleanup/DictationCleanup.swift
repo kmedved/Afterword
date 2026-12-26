@@ -12,6 +12,19 @@ public struct DictationCleanupRequest: Sendable, Equatable {
     public var textAfter: String?
     public var customMode: DictationCustomMode?
     public var isSecureTarget: Bool
+    // Read-only background, so a model can tell what a misheard name or term was meant to be. A model gets it only
+    // when `sendSurroundingContext` is on, and never for a secure field.
+    /// The app being dictated into, and its window ("T3 Code", "Shot Clock Research").
+    public var appName: String?
+    public var windowTitle: String?
+    /// The last few minutes' finished dictations, newest last (`RecentDictationContextStore`).
+    public var recentDictations: [String]
+    /// Identifiers scanned from the Macs' pinned project folders.
+    public var projectSymbols: [String]
+    /// Recurring phrases of the speaker's field ("shot clock"), from the hub.
+    public var domainPhrases: [String]
+    /// What the speaker is working on, from the hub ("Active T3 threads: nba_darko — Shot Clock Research").
+    public var activeWorkContext: String?
 
     public init(
         text: String,
@@ -22,7 +35,13 @@ public struct DictationCleanupRequest: Sendable, Equatable {
         textBefore: String? = nil,
         textAfter: String? = nil,
         customMode: DictationCustomMode? = nil,
-        isSecureTarget: Bool = false
+        isSecureTarget: Bool = false,
+        appName: String? = nil,
+        windowTitle: String? = nil,
+        recentDictations: [String] = [],
+        projectSymbols: [String] = [],
+        domainPhrases: [String] = [],
+        activeWorkContext: String? = nil
     ) {
         self.text = text
         self.style = style
@@ -33,6 +52,12 @@ public struct DictationCleanupRequest: Sendable, Equatable {
         self.textAfter = textAfter
         self.customMode = customMode
         self.isSecureTarget = isSecureTarget
+        self.appName = appName
+        self.windowTitle = windowTitle
+        self.recentDictations = recentDictations
+        self.projectSymbols = projectSymbols
+        self.domainPhrases = domainPhrases
+        self.activeWorkContext = activeWorkContext
     }
 }
 
@@ -76,7 +101,7 @@ public struct DictationCleanup: Sendable {
     public var options: DictationFormatter.Options
     public var projectSymbols: [String]
     public var isSearchOrURLField: Bool
-    /// Off (tests), a clean one- or two-word reply isn't skipped and `DictationCleanupGuard` isn't asked.
+    /// Off (tests), a short acknowledgement isn't skipped and `DictationCleanupGuard` isn't asked.
     public var appliesGuards: Bool
     public var isCommonWord: (@Sendable (String) -> Bool)?
 
@@ -156,6 +181,7 @@ public struct DictationCleanup: Sendable {
                 candidate: reply,
                 style: request.style,
                 glossaryTerms: request.vocabulary.cleanedTerms,
+                topicPhrases: request.domainPhrases + request.projectSymbols,
                 isCommonWord: isCommonWord
             )
             guard verdict.accepted else {
