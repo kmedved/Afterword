@@ -379,30 +379,28 @@ public enum DictationCleanupGuard {
         "dont", "doesnt", "didnt", "wont", "cant", "isnt", "arent", "wasnt", "werent",
         "shouldnt", "wouldnt", "couldnt", "havent", "hasnt", "hadnt", "aint", "mustnt",
     ]
-    private static let softNegations: Set<String> = ["no", "none", "non", "unable", "impossible"]
+    private static let softNegations: Set<String> = ["none", "unable", "impossible"]
+    private static let hesitations: Set<String> = ["um", "umm", "uh", "uhh", "er", "erm", "ah", "ahh"]
 
     private static func isStrongNegation(_ token: String) -> Bool {
         strongNegations.contains(token) || (token.count >= 4 && token.hasSuffix("n't"))
     }
 
-    private static func isAnyNegation(_ token: String) -> Bool {
-        isStrongNegation(token) || softNegations.contains(token)
-    }
-
-    /// Counts distinct (non-stuttered) strong negations: a repeated negation within a short
-    /// hesitation/restart window ("I can't, I can't come", "I don't, um, I don't think so") counts once.
-    private static func distinctStrongNegationCount(_ tokens: [String]) -> Int {
+    /// An adjacent repeated phrase counts once ("I don't, um, I don't think so").
+    /// Separate clauses keep both negations ("Don't merge and don't deploy").
+    private static func distinctStrongNegationCount(_ words: [String]) -> Int {
+        let tokens = words.filter { !hesitations.contains($0) }
         var count = 0
-        var lastIndex: Int?
-        var lastToken: String?
-        for (idx, tok) in tokens.enumerated() where isStrongNegation(tok) {
-            if let prev = lastIndex, let prevTok = lastToken, tok == prevTok, idx - prev <= 4 {
-                lastIndex = idx
-                continue
+        for (index, token) in tokens.enumerated() where isStrongNegation(token) {
+            let repeats = (1...4).contains { length in
+                (0..<length).contains { offset in
+                    let second = index - offset
+                    let first = second - length
+                    guard first >= 0, second + length <= tokens.count else { return false }
+                    return tokens[first..<second].elementsEqual(tokens[second..<(second + length)])
+                }
             }
-            count += 1
-            lastIndex = idx
-            lastToken = tok
+            if !repeats { count += 1 }
         }
         return count
     }
@@ -496,17 +494,12 @@ public enum DictationCleanupGuard {
             // Never silently flip sentence polarity when the speaker did not self-correct
             // (counted so a multi-clause dictation can't drop a second negation, while a stuttered
             // repeat like "I can't I can't come" collapses to one).
-            let origStrongNegCount = distinctStrongNegationCount(origWords)
-            let origAnyNegCount = origWords.filter(isAnyNegation).count
-            let candStrongNegCount = distinctStrongNegationCount(candWords)
-            let candAnyNegCount = candWords.filter(isAnyNegation).count
-            if origStrongNegCount > candAnyNegCount {
+            let originalNegations = distinctStrongNegationCount(origWords) + softNegationCount(original, words: origWords)
+            let candidateNegations = distinctStrongNegationCount(candWords) + softNegationCount(trimmed, words: candWords)
+            if originalNegations > candidateNegations {
                 return .reject("negation_dropped")
             }
-            if candAnyNegCount == 0, hasSubstantiveSoftNegation(original: original, origWords: origWords) {
-                return .reject("negation_dropped")
-            }
-            if candStrongNegCount > origAnyNegCount {
+            if candidateNegations > originalNegations {
                 return .reject("negation_added")
             }
 
@@ -540,11 +533,8 @@ public enum DictationCleanupGuard {
                 }
             }
             let origPaths = literalPaths(original)
-            if !origPaths.isEmpty {
-                let candLower = trimmed.lowercased()
-                for path in origPaths where !candLower.contains(path) {
-                    return .reject("path_changed")
-                }
+            if !origPaths.isEmpty, !origPaths.isSubset(of: literalPaths(trimmed)) {
+                return .reject("path_changed")
             }
 
             // Guard against clause dropping / accidental summarization on non-trivial utterances.
@@ -594,28 +584,26 @@ public enum DictationCleanupGuard {
         }
     }
 
-    /// Catches dropped soft negations ("No rush." -> "Rush.", "There is no bug." -> "There is a bug.",
-    /// "None of them worked." -> "All of them worked.") without tripping on mid-sentence comma restarts
+    /// Counts "no rush", "no bug" and similar negations while allowing a comma-delimited restart
     /// like "Tuesday, no, Wednesday."
-    private static func hasSubstantiveSoftNegation(original: String, origWords: [String]) -> Bool {
-        if origWords.contains(where: { $0 == "none" || $0 == "unable" || $0 == "impossible" }) {
-            return true
-        }
-        guard origWords.contains("no") else { return false }
-        let rawTokens = original.split(whereSeparator: \.isWhitespace).map(String.init)
-        for (idx, raw) in rawTokens.enumerated() {
-            let lower = raw.lowercased()
-            let core = lower.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-            guard core == "no" else { continue }
+    private static func softNegationCount(_ text: String, words: [String]) -> Int {
+        var count = words.filter { softNegations.contains($0) }.count
+        guard words.contains("no") else { return count }
+        let rawTokens = text.lowercased().split(whereSeparator: \.isWhitespace)
+        let punctuation = CharacterSet.alphanumerics.inverted
+        // An opening "no" keeps its polarity when punctuated or when repeated for emphasis.
+        let leadingNos = rawTokens.prefix { $0.trimmingCharacters(in: punctuation) == "no" }.count
+        if leadingNos > 0 { count += 1 }
+        for idx in rawTokens.indices.dropFirst(leadingNos) {
+            guard rawTokens[idx].trimmingCharacters(in: punctuation) == "no" else { continue }
             let precededByComma = idx > 0 && rawTokens[idx - 1].hasSuffix(",")
-            let followedByComma = lower.hasSuffix(",")
-            if idx == 0, !followedByComma || rawTokens.count == 1 { return true }
+            let followedByComma = rawTokens[idx].hasSuffix(",")
             if !precededByComma, !followedByComma, idx + 1 < rawTokens.count {
-                let nextCore = rawTokens[idx + 1].lowercased().trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-                if !nextCore.isEmpty, !fillerWords.contains(nextCore) { return true }
+                let next = rawTokens[idx + 1].trimmingCharacters(in: punctuation)
+                if !next.isEmpty, !fillerWords.contains(next) { count += 1 }
             }
         }
-        return false
+        return count
     }
 
     private static func cliFlags(_ text: String) -> Set<String> {
@@ -628,23 +616,22 @@ public enum DictationCleanupGuard {
                 tok.removeFirst()
             }
             guard tok.hasPrefix("-") else { continue }
-            let lower = tok.lowercased()
-            if lower.hasPrefix("--") {
-                let rest = lower.dropFirst(2)
+            if tok.hasPrefix("--") {
+                let rest = tok.dropFirst(2)
                 if let first = rest.first, first.isLetter,
                    rest.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "=" || $0 == "." || $0 == "/" }) {
-                    flags.insert(lower)
+                    flags.insert(tok)
                 }
-            } else if (2...4).contains(lower.count), lower.dropFirst().allSatisfy(\.isLetter) {
-                flags.insert(lower)
+            } else if (2...4).contains(tok.count), tok.dropFirst().allSatisfy(\.isLetter) {
+                flags.insert(tok)
             }
         }
         return flags
     }
 
     private static func literalPaths(_ text: String) -> Set<String> {
-        let trailingPunct = CharacterSet(charactersIn: ".,;:?!)]}\"'`")
-        let leadingWrap = CharacterSet(charactersIn: "([{\"'`")
+        let trailingPunct = CharacterSet(charactersIn: ".,;:?!)]}\"'`”’")
+        let leadingWrap = CharacterSet(charactersIn: "([{\"'`“‘")
         var paths = Set<String>()
         for raw in text.split(whereSeparator: \.isWhitespace) {
             var tok = String(raw)
@@ -655,11 +642,10 @@ public enum DictationCleanupGuard {
                 tok.removeFirst()
             }
             guard tok.count >= 3, tok.contains("/"), !tok.contains("://") else { continue }
-            let lower = tok.lowercased()
-            let slashCount = lower.filter { $0 == "/" }.count
-            let hasPathPrefix = lower.hasPrefix("/") || lower.hasPrefix("./") || lower.hasPrefix("../") || lower.hasPrefix("~/")
+            let slashCount = tok.filter { $0 == "/" }.count
+            let hasPathPrefix = tok.hasPrefix("/") || tok.hasPrefix("./") || tok.hasPrefix("../") || tok.hasPrefix("~/")
             if hasPathPrefix || slashCount >= 2 {
-                paths.insert(lower)
+                paths.insert(tok)
             }
         }
         return paths

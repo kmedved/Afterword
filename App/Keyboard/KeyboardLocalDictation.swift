@@ -83,7 +83,7 @@ final class KeyboardLocalDictation {
     var onCaptureUnavailable: (() -> Void)?
     /// The page's probe changed the kept Lockdown Mode verdict (`captureAvailability`).
     var onCaptureAvailabilityChange: (() -> Void)?
-    /// The style and vocabulary a finished dictation is formatted with, read as it finishes.
+    /// The effective engine and formatting preferences, captured when the dictation stops.
     var preferences: () -> KeyboardPreferences = { .default }
     /// The typing model's state as the diagnostics log names it ("loaded", "off", ...).
     var typingModelState: () -> String = { "off" }
@@ -135,8 +135,9 @@ final class KeyboardLocalDictation {
     private var isFinishing = false
     /// The loudest sample this dictation captured (0...1), for the diagnostics log.
     private var capturePeak: Float = 0
+    private var stopped: KeyboardDictationStop?
     /// When Stop was tapped for the latest dictation (its Stop-to-field time in the log).
-    private(set) var lastStoppedAt: ContinuousClock.Instant?
+    var lastStoppedAt: ContinuousClock.Instant? { stopped?.at }
     /// This capture's numbered chunks: whether every one the page made reached the WAV.
     private var chunks = KeyboardCaptureChunkLedger()
     /// The capture itself ended the dictation mid-recording (it failed, or its process ended):
@@ -236,6 +237,7 @@ final class KeyboardLocalDictation {
         guard captureMemory.isAllowed, let hostView else { return false }
         isCommitted = false
         isFinishing = false
+        stopped = nil
         capturePeak = 0
         captureEndedEarly = false
         checkpointRecord = nil
@@ -352,8 +354,8 @@ final class KeyboardLocalDictation {
         guard isCommitted, phase == .starting || phase == .recording else { return }
         durationLimit?.cancel()
         durationLimit = nil
+        stopped = KeyboardDictationStop(preferences: preferences)
         phase = .transcribing
-        lastStoppedAt = .now
         // Never waited for: its recognizer goes now, so the dictation's engine has the room.
         freezeLivePreview()
         capture?.stop()
@@ -607,8 +609,8 @@ final class KeyboardLocalDictation {
         capture?.stop()
         durationLimit?.cancel()
         durationLimit = nil
+        stopped = KeyboardDictationStop(preferences: preferences)
         phase = .transcribing
-        lastStoppedAt = .now
         captureEndedEarly = true
         freezeLivePreview()
         finishCapture(stop: stop)
@@ -775,7 +777,7 @@ final class KeyboardLocalDictation {
         stopFallback = nil
         // The page's "stopped", the fallback, and a process exit can each get here: only
         // the first finishes the dictation.
-        guard phase == .transcribing, !isFinishing else { return }
+        guard phase == .transcribing, !isFinishing, let stopped else { return }
         isFinishing = true
         // The transcription task (or the outcome below) owns the dictation from here.
         defer { retainedThroughFlush = nil }
@@ -806,16 +808,16 @@ final class KeyboardLocalDictation {
             deliver(.blocked(.captureUnavailable("Dictating in the keyboard needs iOS 26")))
             return
         }
-        let preferences = preferences()
+        let preferences = stopped.preferences
         let document = jobDocument
-        let stoppedAt = lastStoppedAt
+        let stoppedAt = stopped.at
         let sampleRate = captureSampleRate
         let calibration = self.calibration
         let startDelayMs = armedAt.flatMap { armed in
             firstAudioAt.map { armed.duration(to: $0).milliseconds }
         }
         // Stop to the page's last buffer (the fallback when the page never answers).
-        let flush = stoppedAt.map { $0.duration(to: .now).seconds }
+        let flush = stoppedAt.duration(to: .now).seconds
         // Audio an interruption took (`KeyboardCaptureLossMeter`), a write that failed, or a
         // capture that ended the dictation itself: the capture is incomplete, and the strip says so.
         let capture = KeyboardTranscriptionContext.Capture(
@@ -1065,7 +1067,7 @@ final class KeyboardLocalDictation {
             Self.recordTelemetry(
                 finished.telemetry(
                     settlement: settlement,
-                    stopToField: typed ? stoppedAt.map { $0.duration(to: .now) } : nil,
+                    stopToField: typed ? stoppedAt.duration(to: .now) : nil,
                     audioSeconds: record.seconds,
                     droppedChunks: ledger.droppedChunks,
                     retried: false,
@@ -1197,7 +1199,9 @@ final class KeyboardLocalDictation {
         var totalMs: Int?
         var localConfidence: CohereNanoConfidence?
         var localReadyMs: Int?
+        #if AFTERWORD_OWNER_BUILD
         var hubReadyMs: Int?
+        #endif
 
         /// The strip's notice when the cloud cleanup chosen didn't happen and won't by itself.
         func cleanupNotice(defaults: UserDefaults?) -> KeyboardFallbackNotice? {
@@ -1574,8 +1578,8 @@ final class KeyboardLocalDictation {
         let recognitionStarted = ContinuousClock.now
         #if AFTERWORD_OWNER_BUILD
         if let stream = context.hubStream {
-            // Hidden, or switched to Verbatim while it was spoken: only this keyboard's engine.
-            if style != .verbatim, await MainActor.run(body: { context.isKeyboardShown() }) {
+            // A hidden keyboard, Verbatim, or an explicitly chosen engine keeps recognition local.
+            if preferences.automaticEngine, style != .verbatim, await MainActor.run(body: { context.isKeyboardShown() }) {
                 let localObserved = OSAllocatedUnfairLock<(readyMs: Int, confidence: CohereNanoConfidence?)?>(initialState: nil)
                 let deadline = KeyboardCleanupBackground.hubDeadline(audioSeconds: audioSeconds, preferences: preferences)
                 let raced = try await HubTranscriptionRacer.race(
@@ -1590,6 +1594,7 @@ final class KeyboardLocalDictation {
                         let result = try await recognizeLocal(url, audioSeconds: audioSeconds, style: style, preferences: preferences)
                         let readyMs = recognitionStarted.duration(to: .now).milliseconds
                         localObserved.withLock { $0 = (readyMs, result.confidence) }
+                        try HubTranscriptionRacer.requireSpeech(in: result.text, orThrow: KeyboardSpeechEngine.Failure.empty)
                         return result
                     }
                 )

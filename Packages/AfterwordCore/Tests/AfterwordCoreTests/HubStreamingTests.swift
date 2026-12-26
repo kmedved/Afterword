@@ -1,5 +1,8 @@
 #if !AFTERWORD_DISTRIBUTION
 import AVFoundation
+#if os(macOS)
+import Darwin
+#endif
 import Foundation
 import Synchronization
 import Testing
@@ -517,6 +520,40 @@ struct HubStreamingTests {
         #expect(try await ask("7")["text"] as? String == "fix the shock walk")
     }
 
+    @Test("A disconnected relay cancels an in-flight hub cleanup")
+    func disconnectCancelsCleanup() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hub-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let socket = dir.appendingPathComponent("hub.sock")
+        let started = DispatchSemaphore(value: 0)
+        let cancelled = Mutex(false)
+        let server = HubTranscribeSocketServer(
+            socketURL: socket,
+            onTranscribe: { _, _ in .ok(text: "check the shot clock", engine: "cohere-2.0", asrMs: 12, audioMs: 100) },
+            onCleanup: { _, _ in
+                started.signal()
+                do {
+                    try await Task.sleep(for: .seconds(30))
+                } catch {
+                    cancelled.withLock { $0 = Task.isCancelled }
+                }
+                return nil
+            }
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let header = #"{"v":1,"sampleRate":16000,"bytes":3200,"cleanup":{"wantsCleanup":true}}"#
+        _ = try await Task.detached {
+            try TrainingHubUploadTests.sendUnixRequest(to: socket, header: header, payload: Data(count: 3_200)) { fd in
+                #expect(started.wait(timeout: .now() + 2) == .success)
+                shutdown(fd, SHUT_RDWR)
+            }
+        }.value
+        for _ in 0..<100 where !cancelled.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(cancelled.withLock { $0 })
+    }
+
     @Test("A provider that stalls is given up in time, and the reply has the raw and formatted text")
     func stalledProvider() async throws {
         let hub = pipeline { _ in
@@ -533,6 +570,28 @@ struct HubStreamingTests {
     #endif
 
     // MARK: Racing
+
+    @Test("An empty local transcript keeps waiting for the hub past the local deadline")
+    func emptyLocalLetsHubRescue() async throws {
+        struct NoSpeech: Error {}
+        let result = try await HubTranscriptionRacer.race(
+            hubDeadline: .milliseconds(10),
+            hub: {
+                try? await Task.sleep(for: .milliseconds(40))
+                return .hit(text: "Recover this speech.", engine: "cohere-2.0", asrMs: 20, totalMs: 40)
+            },
+            local: {
+                let text = " \n"
+                try HubTranscriptionRacer.requireSpeech(in: text, orThrow: NoSpeech())
+                return text
+            }
+        )
+        guard case .hub(let text, _, _, _, _) = result else {
+            Issue.record("The empty local result won instead of the hub")
+            return
+        }
+        #expect(text == "Recover this speech.")
+    }
 
     @Test("Deadlines leave room for the hub's cleanup, and the hub's cleanup room for its raw text")
     func pipelinedDeadlines() {

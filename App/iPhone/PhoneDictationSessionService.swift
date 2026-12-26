@@ -1157,9 +1157,7 @@ final class PhoneDictationSessionService {
                 local: {
                     switch await local() {
                     case .success(let text):
-                        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                            throw EmptyLocalTranscript()
-                        }
+                        try HubTranscriptionRacer.requireSpeech(in: text, orThrow: EmptyLocalTranscript())
                         return text
                     case .failure(let message): throw LocalFailure(message: message)
                     }

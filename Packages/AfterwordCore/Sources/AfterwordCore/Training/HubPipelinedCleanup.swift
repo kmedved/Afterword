@@ -351,6 +351,7 @@ public struct HubCleanupPipeline: Sendable {
             }
         )
         let result = await cleanup.run(stage, deadline: deadline - started.duration(to: .now))
+        guard !Task.isCancelled else { return nil }
         recentDictations.record(result.text, isSecureTarget: false, appBundleID: request.appBundleID)
 
         // A line break typed into a terminal would run a command.
