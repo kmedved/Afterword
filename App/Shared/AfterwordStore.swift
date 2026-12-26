@@ -8,6 +8,8 @@ import Observation
 import UIKit
 #elseif os(macOS)
 import AppKit
+#elseif os(watchOS)
+import WidgetKit
 #endif
 
 /// Central `@MainActor` application coordinator shared across Mac, iPhone, and Apple Watch targets.
@@ -69,6 +71,18 @@ final class AfterwordStore {
 
     #if os(iOS) || os(watchOS)
     private(set) var watchTransfer: WatchTransferService?
+    #endif
+
+    #if os(watchOS)
+    /// Active top-level page in `WatchRootView`; intents and complication deep links jump here.
+    var watchSelectedPage: WatchQuickCapturePage = .record
+    @ObservationIgnored private let watchQuickCapture = WatchQuickCaptureDispatcher()
+    @ObservationIgnored private var watchRecordingBegan: ContinuousClock.Instant?
+    /// A tap or toggle this soon after a start was meant to start that same recording, not to stop it.
+    var watchRecordingJustStarted: Bool {
+        watchRecordingBegan.map { .now - $0 < WatchQuickCapturePlanner.sameStartWindow } ?? false
+    }
+    @ObservationIgnored private let watchComplicationStore = WatchComplicationSnapshotStore.mainBundleAppGroup()
     #endif
 
     #if os(iOS)
@@ -192,6 +206,12 @@ final class AfterwordStore {
         #if os(iOS)
         // Backstop for any capture path that doesn't go through `startRecording`.
         capture.onRecordingStarted = { [weak self] in self?.dictationSession?.yieldToRecording() }
+        #elseif os(watchOS)
+        capture.onRecordingStarted = { [weak self] in
+            self?.watchRecordingBegan = .now
+            self?.syncWatchComplicationSnapshot()
+        }
+        capture.onRecordingEnded = { [weak self] in self?.syncWatchComplicationSnapshot() }
         #endif
         #if !os(watchOS)
         // Never release the shared audio session out from under an active recording.
@@ -226,6 +246,7 @@ final class AfterwordStore {
         #if os(watchOS)
         do {
             let service = try WatchTransferService(rootURL: rootURL, log: log)
+            service.onOutboxChanged = { [weak self] in self?.syncWatchComplicationSnapshot() }
             watchTransfer = service
             // Demo runs never talk to a real paired iPhone.
             if !Self.isDemoMode {
@@ -234,6 +255,8 @@ final class AfterwordStore {
         } catch {
             log.error("Failed initializing WatchTransferService: \(error)")
         }
+        // Clear any stale `isRecording = true` left in the shared snapshot by a prior crash/kill.
+        syncWatchComplicationSnapshot()
         #elseif os(iOS)
         do {
             let service = try WatchTransferService(
@@ -799,6 +822,42 @@ final class AfterwordStore {
     var watchOutboxItems: [WatchOutboxItem] {
         watchTransfer?.outboxItems ?? []
     }
+
+    func handleWatchIncomingURL(_ url: URL) async {
+        guard let action = WatchQuickCaptureURL.parse(url) else {
+            log.info("Ignoring unsupported Watch URL \(url.absoluteString)")
+            return
+        }
+        _ = await handleWatchQuickCapture(action)
+    }
+
+    @discardableResult
+    func handleWatchQuickCapture(_ action: WatchQuickCaptureAction) async -> WatchQuickCaptureOutcome {
+        startServices()
+        let outcome = await watchQuickCapture.handle(
+            action,
+            isRecording: { self.capture.isRecording },
+            isTransitioning: { self.capture.isTransitioning },
+            justStarted: { self.watchRecordingJustStarted },
+            selectPage: { self.watchSelectedPage = $0 },
+            startRecording: { await self.startRecording() },
+            stopRecording: { await self.stopRecording() }
+        )
+        log.info("Watch quick-capture \(action.rawValue) -> \(outcome.rawValue)")
+        return outcome
+    }
+
+    private func syncWatchComplicationSnapshot() {
+        let waitingCount = watchOutboxItems.count { !$0.isConfirmed }
+        let snapshot = WatchComplicationSnapshot(
+            isRecording: capture.isRecording,
+            recordingStartedAt: capture.isRecording ? capture.startedAt : nil,
+            waitingOutboxCount: waitingCount
+        )
+        if watchComplicationStore.saveIfChanged(snapshot) {
+            WidgetCenter.shared.reloadTimelines(ofKind: WatchComplicationConstants.kind)
+        }
+    }
     #endif
 
     // MARK: - Capture Actions
@@ -817,7 +876,8 @@ final class AfterwordStore {
     }
     #endif
 
-    func startRecording(continuationOf: UUID? = nil) async {
+    @discardableResult
+    func startRecording(continuationOf: UUID? = nil) async -> Bool {
         #if !os(watchOS)
         // Stop playback before switching iOS audio session to `.record` so playback never disrupts capture,
         // and invalidate any playback request still waiting on a download.
@@ -848,6 +908,7 @@ final class AfterwordStore {
             liveRecordingTranscriber?.cancel()
         }
         #endif
+        return started
     }
 
     func stopRecording() async {

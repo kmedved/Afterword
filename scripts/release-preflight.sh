@@ -34,10 +34,10 @@ plutil -lint -s "$PBXPROJ" || fail "project.pbxproj does not parse"
 PRIVACY="$REPO_ROOT/App/Config/PrivacyInfo.xcprivacy"
 if plutil -lint -s "$PRIVACY"; then
   REFS="$(grep -c 'PrivacyInfo.xcprivacy in Resources \*/,' "$PBXPROJ" || true)"
-  if [[ "$REFS" -ge 5 ]]; then
-    ok "PrivacyInfo.xcprivacy lints and is in all 5 targets ($REFS refs)"
+  if [[ "$REFS" -ge 6 ]]; then
+    ok "PrivacyInfo.xcprivacy lints and is in all 6 targets ($REFS refs)"
   else
-    fail "PrivacyInfo.xcprivacy only referenced in $REFS/5 targets"
+    fail "PrivacyInfo.xcprivacy only referenced in $REFS/6 targets"
   fi
   for key in NSPrivacyTracking NSPrivacyTrackingDomains NSPrivacyCollectedDataTypes NSPrivacyAccessedAPITypes; do
     plutil -extract "$key" xml1 -o /dev/null "$PRIVACY" 2>/dev/null || fail "PrivacyInfo.xcprivacy is missing $key"
