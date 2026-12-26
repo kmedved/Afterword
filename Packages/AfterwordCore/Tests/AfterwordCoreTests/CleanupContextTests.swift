@@ -471,24 +471,32 @@ struct CleanupContextTests {
         #expect(kept.domainPhrases == ["shot clock"] && kept.autoDomainTerms == ["Collatz"])
     }
 
+    /// `start` and `count` x's, put together as the test runs: nothing in this public repository may look like a key.
+    private func fakeKey(_ start: String, _ count: Int, _ end: String = "") -> String {
+        start + String(repeating: "x", count: count) + end
+    }
+
     @Test("A copied password, key or code never becomes context; names, files, links and errors do")
     func clipboardFilter() {
-        for secret in [
-            "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456",
-            "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
-            "ghp_1234567890abcdefghijklmnopqrstuvwx",
-            "AKIAIOSFODNN7EXAMPLE",
-            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
-            "-----BEGIN OPENSSH PRIVATE KEY-----\nabcdef",
-            "Bearer eyJhbGciOiJIUzI1NiJ9abcdefghijklmno",
-            "postgres://admin:supersecret@db.internal:5432/prod",
-            "OPENAI_API_KEY=sk-proj-1234567890abcdef123456",
-            "https://example.com/callback?token=abcdef1234567890",
-            "Tr0ub4dor&3!", "K9#mP2$vL8@qR4!x", "Summer2026!", "xK7bQ2mWz9Lp4RtY",
-            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        let secrets: [String] = [
+            fakeKey("sk-ant-", 38),
+            fakeKey("AIza", 35),
+            fakeKey("ghp_", 34),
+            fakeKey("AKIA", 16).uppercased(),
+            [fakeKey("eyJ", 20), fakeKey("eyJ", 40), fakeKey("", 40)].joined(separator: "."),
+            ["-----BEGIN OPENSSH", "PRIVATE KEY-----\nabcdef"].joined(separator: " "),
+            fakeKey("Bearer ", 35),
+            fakeKey("postgres://admin:", 11, "@db.internal:5432/prod"),
+            fakeKey("OPENAI_API_KEY=sk-", 27),
+            fakeKey("https://example.com/callback?token=", 16),
+            "Tr0ub4dor&3!", ["K9#m", "P2$v", "L8@q", "R4!x"].joined(), "Summer2026!",
+            // Varied, because this rule looks for randomness.
+            ["xK7p", "Q2mN", "9vR4", "tL8w"].joined(),
+            String(repeating: "0a", count: 32),
             "482910", "482-910",
             String(repeating: "a", count: ClipboardSecretFilter.maxCharacters + 1), "   \n  ",
-        ] {
+        ]
+        for secret in secrets {
             #expect(ClipboardSecretFilter.sanitizeForContext(secret) == nil, "\(secret.prefix(40))")
         }
         for useful in [
@@ -564,7 +572,7 @@ struct CleanupContextTests {
         window.add("scrolled", "AXStaticText", in: "chat", text: "Scrolled away", isOnScreen: false)
         window.add("message", "AXGroup", in: "chat")
         window.add("words", "AXStaticText", in: "message", text: "Checking pbpstats\n for PR #1470")
-        window.add("key", "AXStaticText", in: "message", text: "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456")
+        window.add("key", "AXStaticText", in: "message", text: fakeKey("sk-ant-", 38))
         window.add("composer", "AXTextArea", in: "chat", text: "")
         var asked: [String] = []
         #expect(window.textAround("composer", asked: { asked.append($0) }) == "Sidebar item | Checking pbpstats for PR #1470")
