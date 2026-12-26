@@ -214,8 +214,10 @@ struct CleanupContextTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let failures = CloudCleanupFailureStore(defaults: defaults)
-        #expect(CloudCleanupFailover.orderedModels(primary: .gemini35FlashLite) == [.gemini35FlashLite, .gpt61Terra, .sonnet55])
-        #expect(CloudCleanupFailover.orderedModels(primary: .opus55) == [.opus55, .gemini35FlashLite, .gpt61Terra])
+        #expect(CloudCleanupFailover.orderedModels(primary: .gemini35FlashLite) == [.gemini35FlashLite, .gpt62Sol, .sonnet55])
+        #expect(CloudCleanupFailover.orderedModels(primary: .opus55) == [.opus55, .gemini35FlashLite, .gpt62Sol])
+        // Terra chosen by name stays Terra.
+        #expect(CloudCleanupFailover.orderedModels(primary: .gpt61Terra) == [.gpt61Terra, .gemini35FlashLite, .sonnet55])
 
         let asked = Mutex<[String]>([])
         let client = CloudTextClient { request in

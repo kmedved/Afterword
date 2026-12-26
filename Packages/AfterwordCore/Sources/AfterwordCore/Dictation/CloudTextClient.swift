@@ -317,7 +317,7 @@ public enum CloudTextModel: String, Codable, Sendable, Identifiable {
     }
 
     /// How much each model thinks, in its provider's own fields: the least it accepts (Sol rejects "none"), or for
-    /// Claude the setting measured fastest and most accurate.
+    /// Claude the setting measured fastest and most accurate. Sol also names the service tier it was measured on.
     var thinking: [String: Any] {
         switch self {
         case .gemini35FlashLite: ["thinkingConfig": ["thinkingLevel": "MINIMAL"]]
@@ -326,7 +326,7 @@ public enum CloudTextModel: String, Codable, Sendable, Identifiable {
         case .haiku55: ["thinking": ["type": "disabled"]]
         case .opus55: ["output_config": ["effort": "low"]]
         case .gpt61Terra: ["reasoning": ["effort": "none"]]
-        case .gpt62Sol: ["reasoning": ["effort": "low"]]
+        case .gpt62Sol: ["reasoning": ["effort": "low"], "service_tier": "default"]
         }
     }
 }

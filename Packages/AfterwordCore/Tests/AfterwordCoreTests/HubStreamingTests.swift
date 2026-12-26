@@ -398,7 +398,7 @@ struct HubStreamingTests {
         let first = pipeline(failures: failures, asked: automatic) { $0 == "google" ? (401, "{}") : (200, good) }
         let cleaned = try #require(await first.run("fix the shock walk", for: request()))
         #expect(automatic.providers == ["google", "openai"])
-        #expect(cleaned.finalText == "Fix the shot clock." && cleaned.engine == "gpt-6.1-terra")
+        #expect(cleaned.finalText == "Fix the shot clock." && cleaned.engine == "gpt-6.2-sol")
         #expect(cleaned.provider == .google && cleaned.httpStatus == 401 && !cleaned.isPaused)
         #expect(failures.isBackedOff(CloudAPIKey("key", for: .google)))
 

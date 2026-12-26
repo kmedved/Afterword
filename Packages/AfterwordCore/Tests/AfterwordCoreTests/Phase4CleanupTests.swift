@@ -716,7 +716,7 @@ struct Phase4CleanupTests {
         #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer secret-key")
         #expect(json["model"] as? String == "gpt-6.1-terra")
         #expect(json["store"] as? Bool == false)
-        #expect((json["reasoning"] as? [String: Any])?["effort"] as? String == "none")
+        #expect((json["reasoning"] as? [String: Any])?["effort"] as? String == "none" && json["service_tier"] == nil)
 
         #expect(try cleanupText(#"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Ship the release tomorrow."}]}]}"#, from: .openai) == "Ship the release tomorrow.")
         #expect(throws: CloudTextError.refused("refusal")) {

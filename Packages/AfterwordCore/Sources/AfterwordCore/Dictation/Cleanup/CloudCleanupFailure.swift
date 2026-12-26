@@ -203,7 +203,7 @@ public struct CloudCleanupFailureStore: @unchecked Sendable {
 public enum CloudCleanupFailover {
     /// Automatic's models: `primary`, then the other providers' in this order.
     public static func orderedModels(primary: CloudTextModel) -> [CloudTextModel] {
-        [primary] + [.gemini35FlashLite, .gpt61Terra, .sonnet55].filter { $0.provider != primary.provider }
+        [primary] + [.gemini35FlashLite, .gpt62Sol, .sonnet55].filter { $0.provider != primary.provider }
     }
 
     static func models(primary: CloudTextModel, isAutomatic: Bool) -> [CloudTextModel] {
