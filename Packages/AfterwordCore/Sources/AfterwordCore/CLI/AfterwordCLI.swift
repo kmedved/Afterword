@@ -40,7 +40,7 @@ public enum AfterwordCLI {
     }
 
     public static let usageText = """
-    afterword — read and search local synced Afterword recordings and transcripts
+    afterword — read and search local synced Afterword recordings, transcripts, and summaries
 
     USAGE:
       afterword status [--root PATH] [--json]
@@ -357,9 +357,13 @@ public enum AfterwordCLI {
             let manifest = hit.recording.manifest
             let heading = "\(shortID(manifest.id))  \(formatDate(manifest.createdAt))  \(deviceName(of: hit.recording))  "
                 + "(\(formatDuration(milliseconds: manifest.durationMs)))  \(displayTitle(for: hit.recording))"
-            return ([heading] + hit.match.snippets.map { snippet in
+            let transcriptLines = hit.match.snippets.map { snippet in
                 "  [\(snippet.timestamp)] " + (snippet.speaker.map { "\($0): " } ?? "") + snippet.text
-            }).joined(separator: "\n")
+            }
+            let summaryLines = hit.match.summarySnippets.map { snippet in
+                "  [summary:\(snippet.preset)] \(snippet.text)"
+            }
+            return ([heading] + transcriptLines + summaryLines).joined(separator: "\n")
         }
         return Output(exitCode: 0, stdout: blocks.joined(separator: "\n\n") + "\n")
     }
@@ -439,6 +443,7 @@ public enum AfterwordCLI {
         struct Match: Encodable {
             let matchedTitle: Bool
             let snippets: [Snippet]
+            let summarySnippets: [SummarySnippet]
         }
 
         struct Snippet: Encodable {
@@ -449,13 +454,19 @@ public enum AfterwordCLI {
             let text: String
         }
 
+        struct SummarySnippet: Encodable {
+            let preset: String
+            let text: String
+        }
+
         let recording: StoredRecording
         let match: Match
     }
 
-    /// Case-insensitive phrase match over each recording's title and device name, then its transcripts'
-    /// segment text and speaker names (raw and renamed). Snippets come from the first transcript that
-    /// matches, the preferred one first. Keeps the input order; the caller filters which recordings to search.
+    /// Case-insensitive phrase match over each recording's title and device name, its transcripts'
+    /// segment text and speaker names (raw and renamed), and its cached/synced summaries. Snippets come
+    /// from the first transcript that matches (preferred first) plus matching lines from saved summaries.
+    /// Keeps the input order; the caller filters which recordings to search.
     private static func searchHits(query: String, in recordings: [StoredRecording]) -> [SearchHit] {
         recordings.concurrentMap { rec -> SearchHit? in
             let matchedTitle = displayTitle(for: rec).localizedCaseInsensitiveContains(query)
@@ -490,8 +501,33 @@ public enum AfterwordCLI {
                 if !snippets.isEmpty { break }
             }
 
-            return matchedTitle || !snippets.isEmpty
-                ? SearchHit(recording: rec, match: .init(matchedTitle: matchedTitle, snippets: snippets)) : nil
+            var summarySnippets: [SearchHit.SummarySnippet] = []
+            for preset in SummaryPreset.allCases {
+                guard let summary = rec.summaries[preset],
+                      summary.text.localizedCaseInsensitiveContains(query) else { continue }
+                var addedForPreset = false
+                for rawLine in summary.text.components(separatedBy: .newlines) {
+                    let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !line.isEmpty, line.localizedCaseInsensitiveContains(query) else { continue }
+                    summarySnippets.append(SearchHit.SummarySnippet(preset: preset.rawValue, text: line))
+                    addedForPreset = true
+                    if summarySnippets.count >= 3 { break }
+                }
+                if !addedForPreset, summarySnippets.count < 3 {
+                    let flattened = summary.text
+                        .components(separatedBy: .newlines)
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " ")
+                    if !flattened.isEmpty {
+                        summarySnippets.append(SearchHit.SummarySnippet(preset: preset.rawValue, text: String(flattened.prefix(200))))
+                    }
+                }
+                if summarySnippets.count >= 3 { break }
+            }
+
+            return matchedTitle || !snippets.isEmpty || !summarySnippets.isEmpty
+                ? SearchHit(recording: rec, match: .init(matchedTitle: matchedTitle, snippets: snippets, summarySnippets: summarySnippets)) : nil
         }.compactMap { $0 }
     }
 

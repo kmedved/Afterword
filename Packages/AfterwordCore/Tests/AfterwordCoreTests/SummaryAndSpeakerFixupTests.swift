@@ -261,4 +261,362 @@ struct SummaryMapReduceTests {
             try await LocalLLMText.reply(system: "s", user: "u", maxTokens: 10, config: config, timeout: 5, loader: reply("length"))
         }
     }
+
+    @Test("Custom prompt executes directly on short transcripts and map-reduces long transcripts")
+    func customPromptMapReduce() async throws {
+        let calls = Calls()
+        let generator = SummaryGenerator(chunkTokenBudget: 2_500) { system, user, _ in
+            await calls.add(system, user)
+            return "- Q3 budget is $42k (Alex)"
+        }
+
+        let short = transcript(turns: 3, wordsPerTurn: 10)
+        let answer = try await generator.ask(short, prompt: "  What budget numbers were mentioned?  ")
+        #expect(answer == "- Q3 budget is $42k (Alex)")
+        var all = await calls.all
+        #expect(all.count == 1)
+        #expect(all[0].user.contains("User request:\nWhat budget numbers were mentioned?"))
+        #expect(all[0].user.contains("Transcript:\n[00:00] Speaker 1:"))
+
+        let long = transcript(turns: 40, wordsPerTurn: 100)
+        let parts = SummaryChunker.chunks(SummaryInput.lines(of: long), tokenBudget: 2_500).count
+        let longAnswer = try await generator.ask(long, prompt: "List every commitment.")
+        #expect(longAnswer == "- Q3 budget is $42k (Alex)")
+        all = await calls.all
+        #expect(all.count == 1 + parts + 1)
+        #expect(all[1].system.contains("part 1 of \(parts)"))
+        #expect(all[1].user.contains("User request:\nList every commitment."))
+        #expect(all.last?.user.contains("Notes:\n- Q3 budget is $42k (Alex)") == true)
+
+        await #expect(throws: SummaryError.emptyPrompt) {
+            _ = try await generator.ask(short, prompt: "   \n ")
+        }
+        let empty = Transcript(recordingId: UUID(), engine: "parakeet", localeIdentifier: "en_US", completedAt: Date(), segments: [])
+        await #expect(throws: SummaryError.emptyTranscript) {
+            _ = try await generator.ask(empty, prompt: "What happened?")
+        }
+    }
+
+    @Test("Title generation uses one opening pass and sanitizes quotes, Markdown, and prefixes")
+    func titleGenerationAndSanitization() async throws {
+        #expect(SummaryTitle.sanitize("  Title: \"Q3 Hiring Roadmap Review.\" \nSecond line ignored ") == "Q3 Hiring Roadmap Review")
+        #expect(SummaryTitle.sanitize("### **Quarterly Budget Sync:**") == "Quarterly Budget Sync")
+        #expect(SummaryTitle.sanitize("“Launch Checklist for iOS”") == "Launch Checklist for iOS")
+        #expect(SummaryTitle.sanitize("- `Audio Sync Architecture`") == "Audio Sync Architecture")
+        #expect(SummaryTitle.sanitize("   ...  ") == nil)
+
+        let calls = Calls()
+        let generator = SummaryGenerator(chunkTokenBudget: 2_500) { system, user, _ in
+            await calls.add(system, user)
+            return "Title: \"Weekly Engineering Standup Notes.\""
+        }
+        let long = transcript(turns: 40, wordsPerTurn: 100)
+        let generated = try await generator.generateTitle(long)
+        #expect(generated == "Weekly Engineering Standup Notes")
+        let all = await calls.all
+        #expect(all.count == 1)
+        #expect(all[0].user.hasPrefix("Transcript (opening):\n"))
+
+        let blankGenerator = SummaryGenerator(chunkTokenBudget: 2_500) { _, _, _ in "   " }
+        await #expect(throws: SummaryError.emptyTitle) {
+            _ = try await blankGenerator.generateTitle(transcript(turns: 2, wordsPerTurn: 5))
+        }
+        let empty = Transcript(recordingId: UUID(), engine: "parakeet", localeIdentifier: "en_US", completedAt: Date(), segments: [])
+        await #expect(throws: SummaryError.emptyTranscript) {
+            _ = try await generator.generateTitle(empty)
+        }
+    }
+}
+
+@Suite("Auto-title gating, Markdown export, summary search, and speaker name memory")
+struct LibraryPolishTests {
+    private let folder = TemporaryFolder()
+    private let baseTime = Date(timeIntervalSince1970: 1_796_200_000)
+
+    private func sampleTranscript(recordingID: UUID = UUID(), text: String = "We agreed to ship the release Friday.") -> Transcript {
+        Transcript(
+            recordingId: recordingID,
+            engine: "parakeet",
+            model: "v3",
+            localeIdentifier: "en_US",
+            completedAt: baseTime,
+            segments: [
+                TranscriptSegment(startMs: 0, endMs: 2_000, text: text, speaker: "Speaker 1"),
+                TranscriptSegment(startMs: 2_000, endMs: 4_000, text: "Sounds good to me.", speaker: "Speaker 2"),
+            ]
+        )
+    }
+
+    @Test("AutoTitlePolicy gates newly finished recordings, blocks historical/imported clips, and preserves manual titles")
+    func autoTitlePolicyGating() {
+        let enabledSince = baseTime
+        let now = baseTime.addingTimeInterval(300)
+        let freshID = UUID()
+        let tx = sampleTranscript(recordingID: freshID)
+
+        let fresh = RecordingManifest.sample(of: Data([1, 2, 3]), id: freshID, at: baseTime.addingTimeInterval(60))
+        #expect(AutoTitlePolicy.shouldAutoTitle(manifest: fresh, transcript: tx, enabled: true, enabledSince: enabledSince))
+
+        // Disabled toggle blocks auto-titling.
+        #expect(!AutoTitlePolicy.shouldAutoTitle(manifest: fresh, transcript: tx, enabled: false, enabledSince: enabledSince))
+
+        // Historical recording created before auto-title was enabled is NEVER bulk-titled.
+        let historical = RecordingManifest.sample(of: Data([1, 2, 3]), id: freshID, at: enabledSince.addingTimeInterval(-1))
+        #expect(!AutoTitlePolicy.shouldAutoTitle(manifest: historical, transcript: tx, enabled: true, enabledSince: enabledSince))
+
+        // Bulk imports and single-file imports are NEVER auto-titled.
+        let bulkImport = RecordingManifest(
+            id: freshID, createdAt: baseTime.addingTimeInterval(60), sourceDevice: .mac,
+            audioFilename: "audio.aac", durationMs: 4_000, audioByteCount: 3, audioSHA256: String(repeating: "a", count: 64),
+            origin: RecordingOrigin(app: .voiceMemos, importBatchID: "batch-1", captureDevice: .iPhone)
+        )
+        let singleImport = RecordingManifest(
+            id: freshID, createdAt: baseTime.addingTimeInterval(60), sourceDevice: .mac,
+            audioFilename: "audio.aac", durationMs: 4_000, audioByteCount: 3, audioSHA256: String(repeating: "a", count: 64),
+            origin: RecordingOrigin(app: .file, importedAt: now, captureDevice: .unknown)
+        )
+        #expect(!AutoTitlePolicy.shouldAutoTitle(manifest: bulkImport, transcript: tx, enabled: true, enabledSince: enabledSince))
+        #expect(!AutoTitlePolicy.shouldAutoTitle(manifest: singleImport, transcript: tx, enabled: true, enabledSince: enabledSince))
+
+        // Manual user titles AND explicitly cleared titles (titleModifiedAt != nil) are preserved.
+        let manualTitled = fresh.withTitle("My Manual Title", modifiedAt: now)
+        let manuallyCleared = manualTitled.withTitle(nil, modifiedAt: now.addingTimeInterval(5))
+        #expect(!AutoTitlePolicy.shouldAutoTitle(manifest: manualTitled, transcript: tx, enabled: true, enabledSince: enabledSince))
+        #expect(!AutoTitlePolicy.shouldAutoTitle(manifest: manuallyCleared, transcript: tx, enabled: true, enabledSince: enabledSince))
+
+        // Trashed and tombstoned recordings are blocked (Invariant 4).
+        let trashed = fresh.withTrashedAt(now, modifiedAt: now)
+        let tombstoned = fresh.strippedTombstone(deletedAt: now)
+        #expect(!AutoTitlePolicy.shouldAutoTitle(manifest: trashed, transcript: tx, enabled: true, enabledSince: enabledSince))
+        #expect(!AutoTitlePolicy.shouldAutoTitle(manifest: tombstoned, transcript: tx, enabled: true, enabledSince: enabledSince))
+
+        // Empty transcript is blocked.
+        let emptyTx = Transcript(recordingId: freshID, engine: "parakeet", localeIdentifier: "en_US", completedAt: now, segments: [])
+        #expect(!AutoTitlePolicy.shouldAutoTitle(manifest: fresh, transcript: emptyTx, enabled: true, enabledSince: enabledSince))
+    }
+
+    @Test("Repository setAutoTitleIfUnset preserves manual titles and enforces Invariant 4 on trash/purge")
+    func repositoryAutoTitleSafety() async throws {
+        let repo = FileRecordingRepository(rootURL: folder.url)
+        let audio = Data(repeating: 0x33, count: 128)
+        let source = folder.url.appendingPathComponent("clip.aac")
+        try audio.write(to: source)
+
+        // Untitled live recording accepts auto-title once.
+        let id1 = UUID()
+        let original = RecordingManifest.sample(of: audio, id: id1, at: baseTime)
+        _ = try await repo.saveRecording(manifest: original, audioSourceURL: source)
+        let transcript = sampleTranscript(recordingID: id1)
+        #expect(try await repo.saveTranscript(transcript))
+        #expect(try await !repo.saveTranscript(transcript))
+        let applied = try #require(try await repo.setAutoTitleIfUnset(id: id1, title: "Sprint Planning Notes"))
+        #expect(applied.title == "Sprint Planning Notes")
+        #expect(try await repo.loadRecording(id: id1)?.manifest.title == "Sprint Planning Notes")
+
+        // A concurrent rename or clear on another device wins in both directions of the sync merge.
+        for userTitle in ["My Title", nil] {
+            let manual = original.withTitle(userTitle, modifiedAt: baseTime.addingTimeInterval(5))
+            #expect(RecordingManifest.merge(local: applied, server: manual).title == userTitle)
+            #expect(RecordingManifest.merge(local: manual, server: applied).title == userTitle)
+        }
+
+        // Second auto-title attempt does not overwrite existing title.
+        let skipped = try await repo.setAutoTitleIfUnset(id: id1, title: "Different Title")
+        #expect(skipped == nil)
+        #expect(try await repo.loadRecording(id: id1)?.manifest.title == "Sprint Planning Notes")
+
+        // User-cleared title (title == nil, titleModifiedAt != nil) is also never overwritten.
+        try await repo.updateTitle(id: id1, title: nil, modifiedAt: baseTime.addingTimeInterval(30))
+        #expect(try await repo.setAutoTitleIfUnset(id: id1, title: "Should Not Apply") == nil)
+        #expect(try await repo.loadRecording(id: id1)?.manifest.title == nil)
+
+        // Trashed and tombstoned recordings refuse auto-titling.
+        let id2 = UUID()
+        _ = try await repo.saveRecording(manifest: .sample(of: audio, id: id2, at: baseTime), audioSourceURL: source)
+        try await repo.trashRecording(id: id2, at: baseTime.addingTimeInterval(10))
+        await #expect(throws: RecordingRepositoryError.recordingNotLive(id2)) {
+            _ = try await repo.setAutoTitleIfUnset(id: id2, title: "Trashed Clip")
+        }
+        try await repo.purgeToTombstone(id: id2, at: baseTime.addingTimeInterval(20))
+        await #expect(throws: RecordingRepositoryError.recordingNotLive(id2)) {
+            _ = try await repo.setAutoTitleIfUnset(id: id2, title: "Deleted Clip")
+        }
+        await #expect(throws: RecordingRepositoryError.recordingNotLive(id2)) {
+            _ = try await repo.updateTitle(id: id2, title: "Stale Generated Title", requireLive: true)
+        }
+    }
+
+    @Test("SummaryMarkdown formats title, date, summary, and optional speaker-fixed transcript")
+    func summaryMarkdownExport() {
+        let tx = sampleTranscript()
+            .renamingSpeaker("Speaker 1", to: "Alex", updatedAt: baseTime.addingTimeInterval(1))
+            .reassigningSegment(1, to: Transcript.meSpeakerLabel, updatedAt: baseTime.addingTimeInterval(2))
+
+        let full = SummaryMarkdown.format(
+            title: "Release Sync",
+            createdAt: baseTime,
+            deviceName: "Mac",
+            summaryTitle: "Concise Summary",
+            summaryText: "- Ship the release Friday.",
+            summaryMeta: "Apple Intelligence · Parakeet",
+            transcript: tx,
+            engineDisplayName: "Parakeet",
+            includeTranscript: true
+        )
+        #expect(full.contains("# Release Sync"))
+        #expect(full.contains("- **Recorded:**"))
+        #expect(full.contains("· Mac"))
+        #expect(full.contains("- **Speakers:** Alex, Me"))
+        #expect(full.contains("## Concise Summary"))
+        #expect(full.contains("- Ship the release Friday."))
+        #expect(full.contains("## Transcript"))
+        #expect(full.contains("**Alex:** We agreed to ship the release Friday."))
+        #expect(full.contains("**Me:** Sounds good to me."))
+
+        let summaryOnly = SummaryMarkdown.format(
+            title: "Release Sync",
+            createdAt: baseTime,
+            summaryTitle: "Action Items",
+            summaryText: "- [ ] Alex: Cut the release tag",
+            transcript: tx,
+            includeTranscript: false
+        )
+        #expect(summaryOnly.contains("## Action Items"))
+        #expect(!summaryOnly.contains("## Transcript"))
+        #expect(!summaryOnly.contains("Sounds good to me."))
+    }
+
+    @Test("Library search indexes cached/synced summaries, matches summary-only terms in CLI, and purges cleanly")
+    func summarySearchAcrossStoreAndCLI() async throws {
+        let repo = FileRecordingRepository(rootURL: folder.url)
+        let audio = Data(repeating: 0x44, count: 128)
+        let source = folder.url.appendingPathComponent("sync.aac")
+        try audio.write(to: source)
+
+        let id = UUID(uuidString: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")!
+        _ = try await repo.saveRecording(
+            manifest: .sample(of: audio, id: id, at: baseTime, title: "Product Review"),
+            audioSourceURL: source
+        )
+        let tx = sampleTranscript(recordingID: id, text: "Let's revisit the timeline next week.")
+        try await repo.saveTranscript(tx)
+
+        // Before summary exists, summary-only keyword does not match.
+        let before = try #require(try await repo.loadRecording(id: id))
+        #expect(!before.contentContains(SearchText("zephyr-roadmap")))
+
+        // Save summary containing wording not present in the transcript.
+        let summary = RecordingSummary(
+            recordingId: id,
+            preset: .concise,
+            text: "Key theme: **zephyr-roadmap** milestone deferred to Q2.\n- Follow up next week.",
+            generatedAt: baseTime.addingTimeInterval(60),
+            provider: "apple-intelligence",
+            providerName: "Apple Intelligence",
+            sourceEngine: tx.engine,
+            sourceHash: SummaryInput.hash(of: tx)
+        )
+        try await repo.saveSummary(summary)
+
+        let after = try #require(try await repo.loadRecording(id: id))
+        #expect(after.contentContains(SearchText("ZEPHYR-ROADMAP")))
+        #expect(after.summariesContain(SearchText("milestone deferred")))
+        #expect(!after.transcriptsContain(SearchText("zephyr-roadmap")))
+
+        // CLI `search` finds the recording by summary text in plain and JSON output.
+        let cliText = await AfterwordCLI.run(arguments: ["search", "zephyr-roadmap", "--root", folder.url.path], now: baseTime.addingTimeInterval(120))
+        #expect(cliText.exitCode == 0)
+        #expect(cliText.stdout.contains("Product Review"))
+        #expect(cliText.stdout.contains("[summary:concise]"))
+        #expect(cliText.stdout.contains("zephyr-roadmap"))
+
+        let cliJSON = await AfterwordCLI.run(arguments: ["search", "zephyr-roadmap", "--json", "--root", folder.url.path], now: baseTime.addingTimeInterval(120))
+        #expect(cliJSON.exitCode == 0)
+        #expect(cliJSON.stdout.contains("\"summarySnippets\""))
+        #expect(cliJSON.stdout.contains("zephyr-roadmap"))
+
+        // Invariant 4: purging to tombstone deletes summaries and removes recording from search results.
+        let summaryURL = repo.layout.summaryURL(for: id, preset: .concise)
+        let cachedBytes = try Data(contentsOf: summaryURL)
+        try await repo.purgeToTombstone(id: id, at: baseTime.addingTimeInterval(180))
+        #expect(!FileManager.default.fileExists(atPath: summaryURL.path))
+        await #expect(throws: RecordingRepositoryError.recordingNotLive(id)) {
+            _ = try await repo.mergeRemoteSummary(summary)
+        }
+        // A tombstone must hide leftover child files even if cleanup was interrupted.
+        try FileManager.default.createDirectory(at: summaryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try cachedBytes.write(to: summaryURL)
+        let purged = try #require(try await repo.loadRecording(id: id))
+        #expect(purged.summaries.isEmpty)
+        #expect(!purged.contentContains(SearchText("zephyr-roadmap")))
+        let afterPurgeCLI = await AfterwordCLI.run(arguments: ["search", "zephyr-roadmap", "--include-trash", "--root", folder.url.path], now: baseTime.addingTimeInterval(200))
+        #expect(afterPurgeCLI.exitCode == 0)
+        #expect(!afterPurgeCLI.stdout.contains("Product Review"))
+    }
+
+    @Test("SpeakerNameHistory remembers speakerFixups & names in recency order, excludes generic labels, persists, and ignores trashed/purged clips")
+    func speakerNameHistoryPersistenceAndFiltering() async throws {
+        // Generic filtering
+        for generic in ["", "   ", "Speaker 1", "speaker 2", "SPEAKER_00", "Speaker-12", "Speaker3", "Speaker", "Unknown", "Unassigned"] {
+            #expect(SpeakerNameMemory.isGenericSpeakerLabel(generic), "Expected generic: \(generic)")
+        }
+        for real in ["Me", "me", "Alex", "Dr. Maya Chen", "Speaker of the House"] {
+            #expect(!SpeakerNameMemory.isGenericSpeakerLabel(real), "Expected real name: \(real)")
+        }
+
+        // Extracts from speakerNames AND speakerFixups (reassignments & merges), preserving recency order.
+        let t1 = sampleTranscript()
+            .renamingSpeaker("Speaker 1", to: "Alex", updatedAt: baseTime.addingTimeInterval(10))
+            .reassigningSegment(1, to: "me", updatedAt: baseTime.addingTimeInterval(20))
+        let t2 = sampleTranscript()
+            .reassigningSegment(0, to: "Jordan", updatedAt: baseTime.addingTimeInterval(30))
+            .reassigningSegment(1, to: "Speaker 2", updatedAt: baseTime.addingTimeInterval(40))
+        let t3 = sampleTranscript()
+            .renamingSpeaker("Speaker 1", to: "alex", updatedAt: baseTime.addingTimeInterval(5)) // older casing shouldn't beat newer
+
+        var history = SpeakerNameHistory()
+        history.record(from: t1)
+        history.record(from: t2)
+        history.record(from: t3)
+        #expect(history.entries.map(\.name) == ["Jordan", "Me", "Alex"])
+
+        // Prefix matches sort before substring matches, preserving recency.
+        history.record("Priya", at: baseTime.addingTimeInterval(50))
+        history.record("Andrea", at: baseTime.addingTimeInterval(60))
+        #expect(history.suggestions(matching: "a") == ["Andrea", "Alex", "Priya", "Jordan"])
+        #expect(history.suggestions(excluding: ["Andrea"]).first == "Priya")
+
+        // Round-trip persistence to disk.
+        let storeURL = folder.url.appendingPathComponent("SpeakerNameHistory.json")
+        try history.save(to: storeURL)
+        let reloaded = SpeakerNameHistory.load(from: storeURL)
+        #expect(reloaded == history)
+
+        // Corrupt file falls back cleanly to empty history.
+        try Data("{corrupt".utf8).write(to: storeURL)
+        #expect(SpeakerNameHistory.load(from: storeURL).entries.isEmpty)
+
+        // Recording-level absorption only reads LIVE recordings (never trashed or tombstoned — Invariant 4).
+        let repo = FileRecordingRepository(rootURL: folder.url)
+        let audio = Data(repeating: 0x55, count: 64)
+        let source = folder.url.appendingPathComponent("spk.aac")
+        try audio.write(to: source)
+        let liveID = UUID()
+        let trashedID = UUID()
+        let purgedID = UUID()
+        _ = try await repo.saveRecording(manifest: .sample(of: audio, id: liveID, at: baseTime), audioSourceURL: source)
+        _ = try await repo.saveRecording(manifest: .sample(of: audio, id: trashedID, at: baseTime), audioSourceURL: source)
+        _ = try await repo.saveRecording(manifest: .sample(of: audio, id: purgedID, at: baseTime), audioSourceURL: source)
+        try await repo.saveTranscript(sampleTranscript(recordingID: liveID).reassigningSegment(0, to: "Taylor", updatedAt: baseTime.addingTimeInterval(100)))
+        try await repo.saveTranscript(sampleTranscript(recordingID: trashedID).reassigningSegment(0, to: "TrashedPerson", updatedAt: baseTime.addingTimeInterval(110)))
+        try await repo.saveTranscript(sampleTranscript(recordingID: purgedID).reassigningSegment(0, to: "PurgedPerson", updatedAt: baseTime.addingTimeInterval(120)))
+        try await repo.trashRecording(id: trashedID, at: baseTime.addingTimeInterval(130))
+        try await repo.purgeToTombstone(id: purgedID, at: baseTime.addingTimeInterval(140))
+
+        let all = try await repo.listRecordings(includeTrashed: true, includeTombstones: true)
+        var liveOnlyHistory = SpeakerNameHistory()
+        liveOnlyHistory.record(from: all)
+        #expect(liveOnlyHistory.entries.map(\.name) == ["Taylor"])
+        #expect(liveOnlyHistory.suggestions() == ["Taylor", "Me"])
+    }
 }

@@ -147,7 +147,7 @@ struct iPhoneRootView: View {
             .searchable(
                 text: $store.searchQuery,
                 placement: .navigationBarDrawer(displayMode: .always),
-                prompt: "Search recordings & transcripts"
+                prompt: "Search recordings, summaries & transcripts"
             )
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -653,11 +653,16 @@ private struct PhoneRecordingDetail: View {
     @State private var pendingDeletion: StoredRecording?
     @State private var copyFeedbackID: UUID?
     @State private var transcriptExportError: String?
-    @State private var speakerToRename: PhoneSpeakerRenameTarget?
-    @State private var speakerNameDraft = ""
+    @State private var speakerSheetTarget: PhoneSpeakerSheetTarget?
 
     private var recording: StoredRecording? {
         store.liveRecordings.first { $0.id == id } ?? store.trashedRecordings.first { $0.id == id }
+    }
+
+    private func activeTranscript(for recording: StoredRecording) -> Transcript? {
+        let engineID = selectedEngine.flatMap { recording.transcriptsByEngine[$0] == nil ? nil : $0 }
+            ?? recording.preferredTranscript(preferredEngineID: store.resolvedDefaultEngineID)?.engine
+        return engineID.flatMap { recording.transcriptsByEngine[$0] }
     }
 
     var body: some View {
@@ -688,12 +693,18 @@ private struct PhoneRecordingDetail: View {
                 Task { await store.renameRecording(id: id, title: titleDraft) }
             }
         }
-        .alert("Rename Speaker", isPresented: Binding(isPresent: $speakerToRename), presenting: speakerToRename) { target in
-            TextField("Speaker Name", text: $speakerNameDraft)
-            Button("Save") { renameSpeaker(target, to: speakerNameDraft) }
-                .disabled(speakerNameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            Button("Reset to Default") { renameSpeaker(target, to: nil) }
-            Button("Cancel", role: .cancel) {}
+        .sheet(item: $speakerSheetTarget) { target in
+            PhoneSpeakerSheet(store: store, target: target) { chosen in
+                switch target {
+                case .renameSpeaker(let engineID, let rawSpeaker, _):
+                    renameSpeaker(engineID: engineID, rawSpeaker: rawSpeaker, to: chosen)
+                case .assignSegment(let engineID, let segmentIndex, _, _):
+                    Task {
+                        await store.reassignSegment(recordingID: id, engineID: engineID, segmentIndex: segmentIndex, to: chosen)
+                    }
+                }
+            }
+            .presentationDetents([.medium])
         }
         .exportErrorAlert($transcriptExportError)
         .permanentDeletionAlert(recording: $pendingDeletion, store: store)
@@ -763,18 +774,47 @@ private struct PhoneRecordingDetail: View {
 
     private func header(_ recording: StoredRecording) -> some View {
         let manifest = recording.manifest
+        let transcript = activeTranscript(for: recording)
+        let titleJob = store.titleJob(for: recording.id)
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top) {
+            HStack(alignment: .top, spacing: 8) {
                 Text(AfterwordFormatters.displayTitle(for: manifest))
                     .font(.largeTitle.weight(.bold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 8)
                 if !manifest.isTrashed {
-                    Button("Rename", systemImage: "pencil") { beginRename(recording) }
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.circle)
-                        .controlSize(.large)
+                    HStack(spacing: 8) {
+                        if let titleJob, titleJob.isRunning {
+                            Button {
+                                store.cancelTitleGeneration(recordingID: recording.id)
+                            } label: {
+                                ProgressView()
+                            }
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.circle)
+                            .controlSize(.large)
+                            .accessibilityLabel("Cancel generating title")
+                        } else if let transcript, !transcript.segments.isEmpty {
+                            Button("Generate Title", systemImage: "sparkles") {
+                                store.generateTitle(recordingID: recording.id, engineID: transcript.engine)
+                            }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.circle)
+                            .controlSize(.large)
+                        }
+
+                        Button("Rename", systemImage: "pencil") { beginRename(recording) }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.circle)
+                            .controlSize(.large)
+                    }
+                }
+            }
+            if let error = titleJob?.error {
+                PhoneNotice(error, symbol: "exclamationmark.triangle.fill", tint: .orange) {
+                    store.dismissTitleError(recordingID: recording.id)
                 }
             }
             FitStack(spacing: 6) {
@@ -903,10 +943,28 @@ private struct PhoneRecordingDetail: View {
                     Text("No speech was detected.")
                         .foregroundStyle(.secondary)
                 } else {
-                    PhoneTranscriptText(store: store, recording: recording, transcript: transcript) { speaker, name in
-                        speakerNameDraft = name
-                        speakerToRename = PhoneSpeakerRenameTarget(engineID: transcript.engine, rawSpeaker: speaker)
-                    }
+                    PhoneTranscriptText(
+                        store: store,
+                        recording: recording,
+                        transcript: transcript,
+                        renameSpeaker: { speaker, name in
+                            speakerSheetTarget = .renameSpeaker(
+                                engineID: transcript.engine,
+                                rawSpeaker: speaker,
+                                currentName: name
+                            )
+                        },
+                        assignSegmentSpeaker: { segment in
+                            let currentLabel = transcript.speaker(of: segment)
+                            let currentName = currentLabel.map { transcript.displaySpeakerName(for: $0) } ?? ""
+                            speakerSheetTarget = .assignSegment(
+                                engineID: transcript.engine,
+                                segmentIndex: segment.index,
+                                currentName: currentName,
+                                isReassigned: transcript.isReassigned(segment)
+                            )
+                        }
+                    )
                 }
             } else if work.attempt == nil {
                 VStack(alignment: .leading, spacing: 12) {
@@ -938,9 +996,7 @@ private struct PhoneRecordingDetail: View {
     /// Shown once there is a transcript to summarize (or a summary from another device).
     @ViewBuilder
     private func summarySection(_ recording: StoredRecording) -> some View {
-        let engineID = selectedEngine.flatMap { recording.transcriptsByEngine[$0] == nil ? nil : $0 }
-            ?? recording.preferredTranscript(preferredEngineID: store.resolvedDefaultEngineID)?.engine
-        let transcript = engineID.flatMap { recording.transcriptsByEngine[$0] }
+        let transcript = activeTranscript(for: recording)
         if !(transcript?.segments.isEmpty ?? true) || !recording.summaries.isEmpty {
             RecordingSummaryCard(store: store, recording: recording, transcript: transcript)
         }
@@ -1061,9 +1117,9 @@ private struct PhoneRecordingDetail: View {
         }
     }
 
-    private func renameSpeaker(_ target: PhoneSpeakerRenameTarget, to name: String?) {
+    private func renameSpeaker(engineID: String, rawSpeaker: String, to name: String?) {
         Task {
-            await store.renameSpeaker(recordingID: id, engineID: target.engineID, rawSpeaker: target.rawSpeaker, newName: name)
+            await store.renameSpeaker(recordingID: id, engineID: engineID, rawSpeaker: rawSpeaker, newName: name)
         }
     }
 
@@ -1071,6 +1127,12 @@ private struct PhoneRecordingDetail: View {
     private func recordingActions(_ recording: StoredRecording) -> some View {
         if !recording.manifest.isTrashed {
             Button("Rename", systemImage: "pencil") { beginRename(recording) }
+            if let transcript = activeTranscript(for: recording), !transcript.segments.isEmpty {
+                Button("Generate Title", systemImage: "sparkles") {
+                    store.generateTitle(recordingID: recording.id, engineID: transcript.engine)
+                }
+                .disabled(store.titleJob(for: recording.id)?.isRunning == true)
+            }
         }
         if let audio = ExportedAudioFile(recording) {
             ShareLink(item: audio, subject: Text(audio.title), preview: SharePreview(audio.filename)) {
@@ -1123,6 +1185,7 @@ private struct PhoneTranscriptText: View {
     let recording: StoredRecording
     let transcript: Transcript
     let renameSpeaker: (_ speaker: String, _ name: String) -> Void
+    let assignSegmentSpeaker: (_ segment: TranscriptSegment) -> Void
 
     /// The segment being played.
     @State private var activeIndex: Int?
@@ -1145,7 +1208,13 @@ private struct PhoneTranscriptText: View {
                     let speaker = transcript.speaker(of: segment).flatMap { label in ordinals[label].map { speakerPill(label, ordinal: $0) } }
                     segmentRow(segment, isActive: activeIndex == segment.index, speaker: speaker)
                         .contextMenu {
-                            SegmentSpeakerMenu(store: store, recordingID: recording.id, transcript: transcript, segment: segment)
+                            SegmentSpeakerMenu(
+                                store: store,
+                                recordingID: recording.id,
+                                transcript: transcript,
+                                segment: segment,
+                                onChooseOther: { assignSegmentSpeaker(segment) }
+                            )
                         }
                 }
             }
@@ -1236,9 +1305,112 @@ private struct PhoneTranscriptText: View {
     }
 }
 
-private struct PhoneSpeakerRenameTarget {
-    let engineID: String
-    let rawSpeaker: String
+private enum PhoneSpeakerSheetTarget: Identifiable {
+    case renameSpeaker(engineID: String, rawSpeaker: String, currentName: String)
+    case assignSegment(engineID: String, segmentIndex: Int, currentName: String, isReassigned: Bool)
+
+    var id: String {
+        switch self {
+        case .renameSpeaker(let engineID, let rawSpeaker, _): "rename|\(engineID)|\(rawSpeaker)"
+        case .assignSegment(let engineID, let index, _, _): "assign|\(engineID)|\(index)"
+        }
+    }
+
+    var heading: String {
+        switch self {
+        case .renameSpeaker: "Rename Speaker"
+        case .assignSegment: "Assign Speaker"
+        }
+    }
+
+    var initialName: String {
+        switch self {
+        case .renameSpeaker(_, _, let name), .assignSegment(_, _, let name, _): name
+        }
+    }
+
+    var resetTitle: String? {
+        switch self {
+        case .renameSpeaker: "Reset to Default"
+        case .assignSegment(_, _, _, let isReassigned): isReassigned ? "Original Speaker" : nil
+        }
+    }
+}
+
+private struct PhoneSpeakerSheet: View {
+    let store: AfterwordStore
+    let target: PhoneSpeakerSheetTarget
+    let onCommit: (String?) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var isFocused: Bool
+    @State private var name: String
+
+    init(store: AfterwordStore, target: PhoneSpeakerSheetTarget, onCommit: @escaping (String?) -> Void) {
+        self.store = store
+        self.target = target
+        self.onCommit = onCommit
+        _name = State(initialValue: target.initialName)
+    }
+
+    private var trimmed: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    TextField("Speaker Name", text: $name)
+                        .textFieldStyle(.plain)
+                        .submitLabel(.done)
+                        .focused($isFocused)
+                        .onSubmit {
+                            if !trimmed.isEmpty { finish(trimmed) }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+
+                    SpeakerAutocompleteChips(
+                        suggestions: store.speakerNameSuggestions(
+                            matching: name == target.initialName ? "" : name, excluding: [target.initialName]
+                        )
+                    ) { picked in
+                        finish(picked)
+                    }
+
+                    if let resetTitle = target.resetTitle {
+                        Button(resetTitle, role: .destructive) {
+                            finish(nil)
+                        }
+                        .font(.subheadline)
+                        .padding(.top, 4)
+                    }
+                }
+                .padding(20)
+            }
+            .background(Color(uiColor: .systemGroupedBackground))
+            .navigationTitle(target.heading)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { finish(trimmed) }
+                        .disabled(trimmed.isEmpty)
+                }
+            }
+            .onAppear { isFocused = true }
+        }
+        .tint(libraryTint)
+    }
+
+    private func finish(_ value: String?) {
+        onCommit(value)
+        dismiss()
+    }
 }
 
 private struct PhoneSpeakerPill: View {
@@ -1625,10 +1797,18 @@ private struct PhoneSettingsView: View {
                     } label: {
                         LabeledContent("Models", value: store.recordingModelInUse.shortName)
                     }
+
+                    Toggle(
+                        "Auto-title new recordings",
+                        isOn: Binding(
+                            get: { store.settings.autoTitleNewRecordings },
+                            set: { store.settings.setAutoTitleNewRecordings($0) }
+                        )
+                    )
                 } header: {
                     Text("Recording Transcription")
                 } footer: {
-                    Text("Automatic picks the highest-accuracy model downloaded on this iPhone (Parakeet → Whisper → Apple Speech).")
+                    Text("Automatic picks the highest-accuracy model downloaded on this iPhone (Parakeet → Whisper → Apple Speech). Auto-title names newly finished recordings once transcribed without changing existing or imported recordings.")
                 }
 
                 AudioEnhancementSection(transcription: store.transcription, settings: store.settings)

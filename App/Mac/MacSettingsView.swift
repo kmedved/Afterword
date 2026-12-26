@@ -158,6 +158,16 @@ private struct MacTranscriptionSettings: View {
                 Toggle("Live transcription while recording", isOn: $settings.liveTranscriptionWhileRecording)
                 Text("Shows live text on screen while recording on this Mac using Cohere 2.0, Cohere Nano, or Parakeet.")
                     .caption()
+
+                Toggle(
+                    "Auto-title new recordings",
+                    isOn: Binding(
+                        get: { settings.autoTitleNewRecordings },
+                        set: { settings.setAutoTitleNewRecordings($0) }
+                    )
+                )
+                Text("Generates a short topic title for newly finished recordings once transcribed, using your selected summary model. Existing and imported recordings aren’t changed.")
+                    .caption()
             }
 
             Section {

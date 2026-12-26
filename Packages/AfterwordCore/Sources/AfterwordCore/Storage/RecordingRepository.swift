@@ -6,7 +6,7 @@ public struct StoredRecording: Sendable, Equatable, Identifiable {
     public fileprivate(set) var transcriptsByEngine: [String: Transcript] = [:]
     /// AI summaries made on demand, one per preset.
     public fileprivate(set) var summaries: [SummaryPreset: RecordingSummary] = [:]
-    /// The transcripts, ready to search (`FileRecordingRepository` builds it as it reads them).
+    /// The transcripts and summaries, ready to search (`FileRecordingRepository` builds it as it reads them).
     fileprivate(set) var searchText: SearchText?
 
     public var id: UUID { manifest.id }
@@ -17,9 +17,23 @@ public struct StoredRecording: Sendable, Equatable, Identifiable {
             ?? transcriptsByEngine.values.min { ($1.completedAt, $0.engine) < ($0.completedAt, $1.engine) }
     }
 
+    /// Whether a transcript's text, a speaker's name (as diarized or as renamed), or any cached/synced summary
+    /// contains `needle`.
+    public func contentContains(_ needle: SearchText) -> Bool {
+        (searchText ?? SearchText(
+            transcriptsByEngine.values,
+            summaries: SummaryPreset.allCases.compactMap { summaries[$0] }
+        )).contains(needle)
+    }
+
     /// Whether a transcript's text or a speaker's name (as diarized or as renamed) contains `needle`.
     public func transcriptsContain(_ needle: SearchText) -> Bool {
-        (searchText ?? SearchText(transcriptsByEngine.values)).contains(needle)
+        SearchText(transcriptsByEngine.values).contains(needle)
+    }
+
+    /// Whether any cached/synced summary contains `needle`.
+    public func summariesContain(_ needle: SearchText) -> Bool {
+        SearchText(SummaryPreset.allCases.compactMap { summaries[$0]?.text }.joined(separator: "\n")).contains(needle)
     }
 
     /// Live, has local audio, and either has no transcript from `engineID` yet or (when `preferredModel` is
@@ -213,11 +227,13 @@ public actor FileRecordingRepository {
     ///
     /// `rejectLowerQualityModel` (for automatic work) refuses to replace a transcript made by a higher-quality
     /// model of the same engine, checked in the same actor turn as the write.
+    /// Returns true on the first saved transcript for this recording.
+    @discardableResult
     public func saveTranscript(
         _ transcript: Transcript,
         allowTrashed: Bool = false,
         rejectLowerQualityModel: Bool = false
-    ) throws {
+    ) throws -> Bool {
         guard let stored = try loadRecording(id: transcript.recordingId) else {
             throw RecordingRepositoryError.recordingNotFound(transcript.recordingId)
         }
@@ -230,6 +246,7 @@ public actor FileRecordingRepository {
             throw RecordingRepositoryError.lowerQualityTranscript(existingModel: existing.model, newModel: transcript.model)
         }
         try writeTranscript(transcript)
+        return stored.transcriptsByEngine.isEmpty
     }
 
     /// Applies a transcript fetched from another device in one actor turn: the stronger model (then the newer
@@ -315,8 +332,40 @@ public actor FileRecordingRepository {
     }
 
     @discardableResult
-    public func updateTitle(id: UUID, title: String?, modifiedAt: Date = Date()) throws -> RecordingManifest {
-        try updateManifest(id: id) { $0.withTitle(title, modifiedAt: modifiedAt) }
+    public func updateTitle(
+        id: UUID, title: String?, modifiedAt: Date = Date(), requireLive: Bool = false
+    ) throws -> RecordingManifest {
+        try updateManifest(id: id) {
+            if requireLive {
+                try Task.checkCancellation()
+                guard $0.isLive else { throw RecordingRepositoryError.recordingNotLive(id) }
+            }
+            return $0.withTitle(title, modifiedAt: modifiedAt)
+        }
+    }
+
+    /// Sets an auto-generated title atomically only if the recording is still live AND still has no title and no prior
+    /// title edit (`titleModifiedAt == nil`). Refuses trashed/tombstoned recordings (`recordingNotLive`), and returns
+    /// `nil` without writing if the user manually renamed or cleared the title in the meantime.
+    @discardableResult
+    public func setAutoTitleIfUnset(id: UUID, title: String) throws -> RecordingManifest? {
+        try Task.checkCancellation()
+        let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        guard let manifest = try manifestState(id: id) else {
+            throw RecordingRepositoryError.recordingNotFound(id)
+        }
+        guard manifest.isLive else {
+            throw RecordingRepositoryError.recordingNotLive(id)
+        }
+        guard manifest.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true,
+              manifest.titleModifiedAt == nil else {
+            return nil
+        }
+        // Use an untimestamped title so the existing CloudKit merge prefers any user rename or clear.
+        let updated = manifest.withTitle(cleaned)
+        try writeManifest(updated)
+        return updated
     }
 
     /// Replaces the recording's tags (one last-writer-wins set). Trashed recordings may be tagged; tombstones not.
@@ -373,9 +422,9 @@ public actor FileRecordingRepository {
         return tombstone
     }
 
-    private func updateManifest(id: UUID, _ transform: (RecordingManifest) -> RecordingManifest) throws -> RecordingManifest {
+    private func updateManifest(id: UUID, _ transform: (RecordingManifest) throws -> RecordingManifest) throws -> RecordingManifest {
         let manifest = try undeletedManifest(id)
-        let updated = transform(manifest)
+        let updated = try transform(manifest)
         if updated != manifest { try writeManifest(updated) }
         return updated
     }
@@ -406,6 +455,8 @@ public actor FileRecordingRepository {
             throw RecordingRepositoryError.recordingIDMismatch(expected: id, actual: manifest.id)
         }
         var recording = StoredRecording(manifest: manifest)
+        // A crash between writing the tombstone and removing its children can leave files behind.
+        guard !manifest.isTombstoned else { return recording }
         // An unreadable or foreign transcript file never hides the recording.
         for file in (try? fm.contentsOfDirectory(at: layout.transcriptsDirectoryURL(for: id), includingPropertiesForKeys: nil)) ?? []
         where file.pathExtension.lowercased() == "json" && !file.lastPathComponent.hasPrefix(".") {
@@ -420,9 +471,12 @@ public actor FileRecordingRepository {
             }
         }
         // In one order, so a recording read again without a change is equal to the last read.
-        recording.searchText = SearchText(recording.transcriptsByEngine.sorted { $0.key < $1.key }.map(\.value))
+        recording.searchText = SearchText(
+            recording.transcriptsByEngine.sorted { $0.key < $1.key }.map(\.value),
+            summaries: SummaryPreset.allCases.compactMap { recording.summaries[$0] }
+        )
         let audio = layout.audioURL(for: id, filename: manifest.audioFilename)
-        if !manifest.isTombstoned, manifest.hasSafeAudioFilename, manifest.audioByteCount > 0,
+        if manifest.hasSafeAudioFilename, manifest.audioByteCount > 0,
            (try? fileByteCount(at: audio)) == manifest.audioByteCount {
             recording.audioURL = audio
         }
