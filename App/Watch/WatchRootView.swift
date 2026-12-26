@@ -7,11 +7,8 @@ private let waitingTint = Color(red: 1, green: 0.74, blue: 0.28)
 struct WatchRootView: View {
     let store: AfterwordStore
 
-    private enum Page { case record, outbox }
-
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .title2) private var buttonDiameter = 70.0
-    @State private var page = Page.record
     @State private var captureActionInProgress = false
 
     private let recordTint = Color(red: 1, green: 0.30, blue: 0.34)
@@ -20,9 +17,13 @@ struct WatchRootView: View {
     private var waitingCount: Int { store.watchOutboxItems.count { !$0.isConfirmed } }
 
     var body: some View {
-        TabView(selection: $page) {
-            recordPage.tag(Page.record)
-            outboxPage.tag(Page.outbox)
+        let selectedPage = Binding<WatchQuickCapturePage>(
+            get: { store.watchSelectedPage },
+            set: { store.watchSelectedPage = $0 }
+        )
+        TabView(selection: selectedPage) {
+            recordPage.tag(WatchQuickCapturePage.record)
+            outboxPage.tag(WatchQuickCapturePage.outbox)
         }
         .tabViewStyle(.verticalPage)
         .sensoryFeedback(trigger: isRecording) { _, recording in
@@ -124,6 +125,8 @@ struct WatchRootView: View {
         let diameter = min(buttonDiameter, 76)
         return Button {
             if isRecording {
+                // Pressed to record, but the Action Button or complication got there first.
+                guard !store.watchRecordingJustStarted else { return }
                 performCaptureAction { await store.stopRecording() }
             } else {
                 performCaptureAction { await store.startRecording() }
@@ -161,7 +164,7 @@ struct WatchRootView: View {
         let tint: Color = waitingCount > 0 ? waitingTint : (allSent ? .green : .secondary)
         let label = waitingCount > 0 ? "\(waitingCount) waiting" : (allSent ? "All sent" : "Outbox")
         return Button {
-            page = .outbox
+            store.watchSelectedPage = .outbox
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: symbol)
@@ -188,7 +191,7 @@ struct WatchRootView: View {
             if isRecording {
                 // An accidental swipe must never hide that a recording is running.
                 Button {
-                    page = .record
+                    store.watchSelectedPage = .record
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "circle.fill")

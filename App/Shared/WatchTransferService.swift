@@ -24,6 +24,7 @@ final class WatchTransferService: NSObject, WCSessionDelegate {
 
     #if os(watchOS)
     private(set) var outboxItems: [WatchOutboxItem] = []
+    var onOutboxChanged: (() -> Void)?
     private let outbox: WatchOutbox
     private var flushing = false
     private var needsFlush = false
@@ -40,6 +41,7 @@ final class WatchTransferService: NSObject, WCSessionDelegate {
 
     func loadOutboxSnapshot() async {
         outboxItems = await outbox.allItems()
+        onOutboxChanged?()
     }
 
     func enqueue(manifest: RecordingManifest, audioURL: URL) async throws {

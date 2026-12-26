@@ -92,6 +92,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
 
     var onClipFinalized: ((CapturedClip) async throws -> Void)?
     var onRecordingStarted: () -> Void = {}
+    var onRecordingEnded: () -> Void = {}
     #if os(iOS)
     /// Opt-in iOS 26+ high-quality Bluetooth recording (AirPods / compatible headsets) with HFP fallback.
     /// Strictly OFF by default so normal native recording behavior is unchanged.
@@ -789,6 +790,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
     }
 
     private func clearActiveCapture() {
+        let wasRecording = isRecording
         isRecording = false
         activeRecordingID = nil
         activeBackend = nil
@@ -796,6 +798,9 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         activeDraftMetadata = nil
         triedBackends = []
         startedAt = nil
+        if wasRecording {
+            onRecordingEnded()
+        }
     }
 
     private func cleanupFailedStart(directory: URL) async {
