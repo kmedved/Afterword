@@ -91,10 +91,10 @@ final class MacDictationHUD {
             show(reposition: false)
         case .inserted:
             show()
-            scheduleHide(after: Self.insertedLinger)
+            scheduleHide(after: controller?.cleanupNotice == nil ? Self.insertedLinger : Self.problemLinger)
         case .edited:
             show()
-            scheduleHide(after: Self.editedLinger)
+            scheduleHide(after: controller?.cleanupNotice == nil ? Self.editedLinger : Self.problemLinger)
         case .notInserted, .failed:
             show()
             scheduleHide(after: Self.problemLinger)
@@ -453,6 +453,8 @@ struct MacDictationHUDView: View {
             }
         case .failed(let message):
             caption(message.isEmpty ? "Something went wrong" : message, lines: 2)
+        case .inserted where controller.cleanupNotice != nil, .edited where controller.cleanupNotice != nil:
+            caption(controller.cleanupNotice ?? "", lines: 2)
         case .inserted(let outcome):
             caption(contextLine(prefix: outcome == .accessibility ? "Typed" : "Pasted", includesApp: false))
         case .edited(let outcome):

@@ -17,6 +17,8 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
     public var httpStatus: Int?
     /// Every key on the hub that could have been asked is in its 7-day backoff.
     public var isPaused: Bool
+    /// Why no cloud model cleaned it up, with the hub's own keys.
+    public var failure: CloudFailure?
     /// The hub's cloud provider was unavailable (timeout, network error, 401/402/403/429/5xx, backoff),
     /// so Automatic may fall back to on-device cleanup; a guard rejection or refusal keeps the formatter's text.
     public var fallbackToLocal: Bool
@@ -32,6 +34,7 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
         provider: DictationCloudProvider? = nil,
         httpStatus: Int? = nil,
         isPaused: Bool = false,
+        failure: CloudFailure? = nil,
         fallbackToLocal: Bool? = nil,
         context: RecentDictationDiagnostic.Context? = nil
     ) {
@@ -44,6 +47,7 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
         self.provider = provider
         self.httpStatus = httpStatus
         self.isPaused = isPaused
+        self.failure = failure
         self.fallbackToLocal = fallbackToLocal ?? (status == .timedOut || isPaused)
         self.context = context
     }
@@ -87,6 +91,7 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
         case provider = "cleanupProvider"
         case httpStatus = "cleanupHTTPStatus"
         case isPaused = "cleanupPaused"
+        case failure = "cleanupFailure"
         case fallbackToLocal = "cleanupFallbackToLocal"
         case context = "cleanupContext"
     }
@@ -104,11 +109,16 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
         reply.read(.provider, into: &provider)
         reply.read(.httpStatus, into: &httpStatus)
         reply.read(.isPaused, into: &isPaused)
+        reply.read(.failure, into: &failure)
         reply.read(.context, into: &context)
         if reply.contains(.fallbackToLocal) {
             reply.read(.fallbackToLocal, into: &fallbackToLocal)
         } else {
             fallbackToLocal = status == .timedOut || isPaused
+        }
+        // A hub that doesn't send it yet.
+        if failure == nil, finalText == nil {
+            failure = CloudFailure(label: reason, provider: provider ?? engine.flatMap(CloudTextModel.init(rawValue:))?.provider)
         }
     }
 }
@@ -378,9 +388,11 @@ public struct HubCleanupPipeline: Sendable {
         ))
         let isFinal = result.outcome == .applied || result.outcome == .skipped
         let heard = asked.withLock { $0 }
-        let isPaused = result.outcome != .skipped && CloudCleanupFailover.isPaused(
-            primary: model, isAutomatic: isAutomatic, failures: failures, apiKeys: apiKeys
+        var failure = isFinal ? nil : CloudCleanupFailover.failure(
+            label: result.reason, primary: model, isAutomatic: isAutomatic, failures: failures, apiKeys: apiKeys
         )
+        failure?.retryPlace = "on the hub"
+        let isPaused = failure?.isAccountProblem == true
         let fallbackToLocal = result.outcome == .timedOut
             || isPaused
             || result.error.map(AutomaticCleanupStage.isUnavailable) == true
@@ -394,6 +406,7 @@ public struct HubCleanupPipeline: Sendable {
             provider: heard.provider,
             httpStatus: heard.httpStatus,
             isPaused: isPaused,
+            failure: failure,
             fallbackToLocal: fallbackToLocal,
             context: result.outcome == .skipped ? .init() : .init(
                 cleanup.request, includesSurroundingContext: request.sendSurroundingContext

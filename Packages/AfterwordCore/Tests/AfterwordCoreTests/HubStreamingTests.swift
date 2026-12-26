@@ -419,6 +419,9 @@ struct HubStreamingTests {
         let paused = try #require(await pipeline(failures: failures, asked: named) { _ in (200, good) }
             .run("fix the shock walk", for: request(tier: .anthropicCloud)))
         #expect(named.providers.isEmpty && paused.status == .failed && paused.isPaused && paused.finalText == nil)
+        // Why it's paused goes back to the device.
+        #expect(paused.failure?.message == "Google rejected the API key" && cleaned.failure == nil)
+        #expect(try JSONDecoder().decode(HubPipelinedCleanup.self, from: JSONEncoder().encode(paused)) == paused)
         #expect(paused.formattedText == "Fix the shock walk." && paused.engine == "gemini-3.5-flash-lite")
         // Refused just now: the same.
         let refused = try #require(await pipeline(asked: named) { _ in (403, "{}") }
@@ -443,6 +446,8 @@ struct HubStreamingTests {
 
         let refused = try #require(await hub.run("fix the shock walk", for: request()))
         #expect(refused.finalText == nil && refused.httpStatus == 402 && refused.isPaused)
+        // The hub keeps its own record of refused keys, so that's where Retry Now has to be tapped.
+        #expect(refused.failure?.cleanupFix == "Add credit, then Retry Now on the hub")
         refuses.withLock { $0 = false }
         #expect(await hub.run("fix the shock walk", for: request())?.isPaused == true)
         #expect(asked.providers == ["google"])

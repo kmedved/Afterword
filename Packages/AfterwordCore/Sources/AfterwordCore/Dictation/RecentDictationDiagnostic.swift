@@ -56,15 +56,19 @@ public struct RecentDictationDiagnostic: Codable, Equatable, Identifiable, Senda
         public var model: String?
         public var status: Status
         public var milliseconds: Int
+        /// Why no cloud model cleaned it up, when one was asked for.
+        public var cloudFailure: CloudFailure?
 
         public init(
             provider: String? = nil, model: String? = nil, outcome: DictationCleanupOutcome? = nil,
-            reason: String? = nil, httpStatus: Int? = nil, milliseconds: Int = 0, localFallback: Bool = false
+            reason: String? = nil, httpStatus: Int? = nil, milliseconds: Int = 0, localFallback: Bool = false,
+            cloudFailure: CloudFailure? = nil
         ) {
             self.provider = provider
             self.model = model
             self.status = Status(outcome: outcome, reason: reason, httpStatus: httpStatus, localFallback: localFallback)
             self.milliseconds = milliseconds
+            self.cloudFailure = cloudFailure
         }
     }
 

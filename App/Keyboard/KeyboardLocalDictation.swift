@@ -976,6 +976,9 @@ final class KeyboardLocalDictation {
                 #endif
                 finishedAllowsCapture = self.finishedFieldAllowsCapture
                 self.finishedFieldAllowsCapture = false
+                if case .edit = outcome, typed, let notice = finished.cleanupNotice(defaults: KeyboardKitStorage.defaults) {
+                    self.onFallback?(notice)
+                }
                 if case .text = outcome {
                     if let notice = Self.fallbackNotice(finished) {
                         self.onFallback?(capture.interrupted
@@ -1248,8 +1251,8 @@ final class KeyboardLocalDictation {
         var cleanupReason: String?
         var cleanupHTTPStatus: Int?
         var cleanupProvider: String?
-        /// Every cloud key that could have been asked is backed off after its provider refused it.
-        var isCloudCleanupPaused = false
+        /// Why no cloud model cleaned it up, when one was asked for.
+        var cloudFailure: CloudFailure?
         var totalMs: Int?
         var localConfidence: CohereNanoConfidence?
         var localReadyMs: Int?
@@ -1262,9 +1265,8 @@ final class KeyboardLocalDictation {
         /// The strip's notice when the cloud cleanup chosen didn't happen and won't by itself.
         func cleanupNotice(defaults: UserDefaults?) -> KeyboardFallbackNotice? {
             KeyboardCleanupNotice.notice(
-                engine: cleanupEngine, status: cleanupStatus,
-                provider: cleanupProvider.flatMap(DictationCloudProvider.init(rawValue:)), httpStatus: cleanupHTTPStatus,
-                isPaused: isCloudCleanupPaused, defaults: defaults
+                engine: cleanupEngine, status: cleanupStatus, failure: cloudFailure, httpStatus: cleanupHTTPStatus,
+                defaults: defaults
             )
         }
 
@@ -1298,7 +1300,8 @@ final class KeyboardLocalDictation {
                 microphoneName: microphoneName,
                 cleanupEngine: cleanupEngine,
                 cleanupStatus: cleanupStatus,
-                cleanupReason: cleanupReason
+                cleanupReason: cleanupReason,
+                cloudFailure: cloudFailure
             )
         }
     }
@@ -1307,6 +1310,8 @@ final class KeyboardLocalDictation {
     static func recordTelemetry(_ entry: KeyboardLastDictation, bridge: KeyboardBridge?) {
         KeyboardLastDictationTelemetry.record(entry, bridge: bridge)
     }
+
+    private static let editFailedMessage = "Rewrite failed, selection unchanged"
 
     /// The strip's notice for a dictation another engine took: nil when the chosen one did.
     static func fallbackNotice(_ finished: Finished) -> KeyboardFallbackNotice? {
@@ -1363,7 +1368,7 @@ final class KeyboardLocalDictation {
         /// The cloud provider asked, and the HTTP status it failed with (even when Automatic then used Fast Local).
         var cleanupHTTPStatus: Int?
         var cleanupProvider: String?
-        var isCloudCleanupPaused = false
+        var cloudFailure: CloudFailure?
         var localConfidence: CohereNanoConfidence?
         var localReadyMs: Int?
         #if AFTERWORD_OWNER_BUILD
@@ -1439,7 +1444,7 @@ final class KeyboardLocalDictation {
                 trace.cleanupEngine = hub.engine
                 trace.cleanupProvider = hub.provider?.rawValue
                 trace.cleanupHTTPStatus = hub.httpStatus
-                trace.isCloudCleanupPaused = hub.isPaused
+                trace.cloudFailure = hubTriedCloud ? hub.failure : nil
             }
             #else
             let hubTriedCloud = false
@@ -1497,7 +1502,7 @@ final class KeyboardLocalDictation {
                         )
                         trace.cleanupProvider = cloudAttempt?.provider?.rawValue
                         trace.cleanupHTTPStatus = cloudAttempt?.httpStatus
-                        trace.isCloudCleanupPaused = cloudAttempt?.isPaused == true
+                        trace.cloudFailure = cloudAttempt?.failure
                         #if AFTERWORD_OWNER_BUILD
                         trace.cloudFallbackMs = cloudAttempt?.priorCleanupMs ?? 0
                         #endif
@@ -1559,14 +1564,16 @@ final class KeyboardLocalDictation {
                         finished = Finished(outcome: .edit(replacement, replacing: originalSelection, style: record.style), keep: false)
                     } else {
                         trace.result = "edit_failed"
-                        finished = Finished(outcome: .failed("Rewrite failed, selection unchanged"), keep: false)
+                        finished = Finished(outcome: .failed(Self.editFailedMessage), keep: false)
                     }
                 } else if formatted.isEmpty {
                     trace.result = "empty"
                     finished = Finished(outcome: .nothingHeard, keep: false)
                 } else {
                     trace.result = "edit_failed"
-                    finished = Finished(outcome: .failed("Rewrite failed, selection unchanged"), keep: false)
+                    finished = Finished(
+                        outcome: .failed(KeyboardCleanupNotice.editFailed(trace.cloudFailure) ?? Self.editFailedMessage), keep: false
+                    )
                 }
             } else {
                 trace.result = finalText.isEmpty ? "empty" : "text"
@@ -1603,7 +1610,7 @@ final class KeyboardLocalDictation {
         finished.cleanupReason = trace.cleanupReason
         finished.cleanupHTTPStatus = trace.cleanupHTTPStatus
         finished.cleanupProvider = trace.cleanupProvider
-        finished.isCloudCleanupPaused = trace.isCloudCleanupPaused
+        finished.cloudFailure = trace.cloudFailure
         finished.localConfidence = trace.localConfidence
         finished.localReadyMs = trace.localReadyMs
         #if AFTERWORD_OWNER_BUILD
@@ -1632,7 +1639,8 @@ final class KeyboardLocalDictation {
                     httpStatus: trace.cleanupHTTPStatus,
                     milliseconds: (trace.cleanupMs ?? 0) + trace.cloudFallbackMs
                         + (trace.didFallBackToLocal ? trace.hubCleanup?.ms ?? 0 : 0),
-                    localFallback: trace.didFallBackToLocal
+                    localFallback: trace.didFallBackToLocal,
+                    cloudFailure: trace.cloudFailure
                 ),
                 context: hubContext ?? trace.diagnosticContext
             )
@@ -2146,13 +2154,13 @@ enum KeyboardCloudCleanup {
 
     /// One cloud cleanup: its result (nil: Automatic runs Fast Local instead), the cloud model that ran (which
     /// may be another provider's while the selected one is backed off), the provider asked, any HTTP error status
-    /// observed, and whether every key that could be asked is backed off.
+    /// observed, and why no cloud model cleaned it up.
     struct Attempt {
         var result: DictationCleanupResult?
         var model: CloudTextModel?
         var provider: DictationCloudProvider?
         var httpStatus: Int?
-        var isPaused = false
+        var failure: CloudFailure?
         #if AFTERWORD_OWNER_BUILD
         var priorCleanupMs = 0
         #endif
@@ -2162,19 +2170,20 @@ enum KeyboardCloudCleanup {
         if let skipped = cleanup.skipped { return Attempt(result: skipped, model: model) }
         let failures = CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults)
         let keys = ProviderKeyStore.allKeys()
-        func isPaused() -> Bool {
-            CloudCleanupFailover.isPaused(primary: model, isAutomatic: isAutomatic, failures: failures, apiKeys: { keys[$0] ?? [] })
+        func failure(_ label: String?) -> CloudFailure? {
+            CloudCleanupFailover.failure(
+                label: label, primary: model, isAutomatic: isAutomatic, failures: failures, apiKeys: { keys[$0] ?? [] }
+            )
         }
         if !isAutomatic {
             guard keys[model.provider] != nil else {
-                return Attempt(result: cleanup.keepingText(.skipped, "missing_key_\(model.provider.rawValue)"), model: model)
+                let label = "missing_key_\(model.provider.rawValue)"
+                return Attempt(result: cleanup.keepingText(.skipped, label), model: model, failure: failure(label))
             }
-            if isPaused() {
+            let label = "backed_off_\(model.provider.rawValue)"
+            if let paused = failure(label), !paused.refusals.isEmpty {
                 return Attempt(
-                    result: cleanup.keepingText(.skipped, "backed_off_\(model.provider.rawValue)"),
-                    model: model,
-                    provider: model.provider,
-                    isPaused: true
+                    result: cleanup.keepingText(.skipped, label), model: model, provider: model.provider, failure: paused
                 )
             }
         }
@@ -2214,7 +2223,7 @@ enum KeyboardCloudCleanup {
             provider: heard.provider,
             httpStatus: heard.httpStatus ?? result.error.flatMap(CloudTextError.httpStatus(of:))
         )
-        attempt.isPaused = result.outcome != .applied && isPaused()
+        attempt.failure = result.outcome == .applied ? nil : failure(result.reason)
         // Fast Local takes 10-20 ms, so a slow network, dead key or exhausted backoff still gets a cleanup.
         let isUnusable = result.outcome == .timedOut || result.error.map(AutomaticCleanupStage.isUnavailable) == true
         guard isAutomatic, isUnusable, !Task.isCancelled else { return attempt }

@@ -583,6 +583,9 @@ struct iPhoneKeyboardSettingsView: View {
             Text("Cloud AI (Text-Only BYOK)").tag(DictationCleanupTier.anthropicCloud)
         }
         if tier == .automatic {
+            let refused = CloudFailure(label: nil, refusals: CloudCleanupFailover.refusals(
+                primary: cloudModel, isAutomatic: true, failures: PhoneCloudKeys.failures, apiKeys: { cloudKeys[$0] ?? [] }
+            ))
             let active = CloudCleanupFailover.candidateModels(
                 primary: cloudModel, isAutomatic: true,
                 failures: PhoneCloudKeys.failures, apiKeys: { cloudKeys[$0] ?? [] }
@@ -591,6 +594,7 @@ struct iPhoneKeyboardSettingsView: View {
             Toggle("Use Cloud AI", isOn: model.binding(\.hostUsesCloudInAutomatic))
             if usesCloud {
                 Text(active.map { "Uses \($0.shortName) for dictation text. Offline, it uses Fast Local." }
+                    ?? refused.map { "Using Fast Local: \($0.message)." }
                     ?? "Using Fast Local. Save a \(cloudModel.provider.displayName) key to use \(cloudModel.shortName) when online.")
                     .caption()
             }
@@ -643,7 +647,7 @@ struct iPhoneKeyboardSettingsView: View {
                 }
             )
             .id(provider)
-            if let failure = CloudCleanupFailure.pausing(keys, in: cloudKeyFailures) {
+            if let failure = CloudFailure(label: nil, refusals: CloudCleanupFailure.refusals(of: keys, in: cloudKeyFailures)) {
                 let activeFallback = CloudCleanupFailover.activeFallbackLabel(
                     primary: cloudModel,
                     isAutomatic: tier == .automatic,
@@ -651,7 +655,7 @@ struct iPhoneKeyboardSettingsView: View {
                     apiKeys: { cloudKeys[$0] ?? [] },
                     localFallback: "Fast Local"
                 )
-                Label(failure.backoffBannerMessage(fallback: activeFallback),
+                Label(failure.settingsWarning(fallback: activeFallback, isAutomatic: tier == .automatic),
                       systemImage: "exclamationmark.triangle")
                     .font(.caption)
                     .foregroundStyle(.orange)
@@ -664,7 +668,7 @@ struct iPhoneKeyboardSettingsView: View {
             }
             if !configuredCloudProviders.contains(provider) {
                 if tier == .anthropicCloud {
-                    Label("Without a \(provider.displayName) key, dictation uses Rules Only.",
+                    Label("No \(provider.displayName) key saved. Dictation uses Rules Only until you save a key.",
                           systemImage: "exclamationmark.triangle")
                         .font(.caption)
                         .foregroundStyle(.orange)
@@ -1172,6 +1176,19 @@ private struct KeyboardTranslationSettingsView: View {
                 return true
             })
             .id(provider)
+            let refused = CloudFailure(label: nil, refusals: CloudCleanupFailure.refusals(
+                of: cloudKeys[provider] ?? [], in: PhoneCloudKeys.failures.active()
+            ))
+            if let refused {
+                Label(
+                    "\(refused.message). " + (settings.onDeviceFallback && onDevice.available
+                        ? "Translations run on this iPhone until that's fixed. " : "中 can't translate until that's fixed. ")
+                        + (refused.fix.map { "\($0)." } ?? ""),
+                    systemImage: "exclamationmark.triangle"
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
+            }
             if cloudKeys[provider] == nil {
                 Label(
                     settings.onDeviceFallback && onDevice.available

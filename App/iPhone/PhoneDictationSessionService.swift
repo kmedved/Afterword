@@ -914,7 +914,7 @@ final class PhoneDictationSessionService {
                         ran.engine = ran.engine ?? cleanup.engine
                         ran.provider = cleanup.provider
                         ran.httpStatus = cleanup.httpStatus
-                        ran.isCloudCleanupPaused = cleanup.isPaused
+                        ran.failure = cleanup.failure
                     }
                     #endif
                     cleanedUp = ran
@@ -959,7 +959,9 @@ final class PhoneDictationSessionService {
             case .success:
                 if editRewriteFailed {
                     ending = .delivered
-                    self.fail("Rewrite failed, selection unchanged", jobID: job.id)
+                    self.fail(
+                        KeyboardCleanupNotice.editFailed(cleanedUp?.failure) ?? "Rewrite failed, selection unchanged", jobID: job.id
+                    )
                     break
                 }
                 guard let text = formatted, !text.isEmpty else {
@@ -983,9 +985,8 @@ final class PhoneDictationSessionService {
                     KeyboardCleanupNotice.notice(
                         engine: ran.engine,
                         status: ran.result.outcome.rawValue,
-                        provider: ran.provider,
+                        failure: ran.failure,
                         httpStatus: ran.httpStatus,
-                        isPaused: ran.isCloudCleanupPaused,
                         defaults: KeyboardKitStorage.defaults
                     )
                 }
@@ -1028,7 +1029,8 @@ final class PhoneDictationSessionService {
                             reason: cleanup?.reason,
                             httpStatus: cleanedUp?.httpStatus,
                             milliseconds: (cleanup?.milliseconds ?? 0) + (fellBack ? hub.cleanup?.ms ?? 0 : 0),
-                            localFallback: fellBack
+                            localFallback: fellBack,
+                            cloudFailure: cleanedUp?.failure
                         ),
                         context: hubContext ?? diagnosticContext
                     )
@@ -1192,7 +1194,8 @@ final class PhoneDictationSessionService {
             microphoneName: microphoneName,
             cleanupEngine: cleanedUp?.engine,
             cleanupStatus: cleanedUp?.result.outcome.rawValue,
-            cleanupReason: cleanedUp?.result.reason
+            cleanupReason: cleanedUp?.result.reason,
+            cloudFailure: cleanedUp?.failure
         )
         // A write that failed (numbers only, never text): Settings says "audio incomplete".
         if captureIncomplete { entry.captureIncomplete = true }
@@ -1675,13 +1678,13 @@ enum PhoneDictationCleanup {
     }
 
     /// A cleanup's result, the engine that ran it, and the cloud provider asked with the HTTP status it failed
-    /// with (even when Automatic then used Fast Local).
+    /// with, and why no cloud model cleaned it up (even when Automatic then used Fast Local).
     struct Cleaned {
         var result: DictationCleanupResult
         var engine: String?
         var provider: DictationCloudProvider?
         var httpStatus: Int?
-        var isCloudCleanupPaused = false
+        var failure: CloudFailure?
         var usedLocalFallback = false
     }
 
@@ -1706,9 +1709,9 @@ enum PhoneDictationCleanup {
         let timeout = Duration.milliseconds(config.effectiveTimeoutMs)
         // What the provider answered, for the training record; Settings warns of a rejected key or an empty
         // account (backed off for 7 days) until a cleanup works again or the key changes.
-        let asked = OSAllocatedUnfairLock<(model: CloudTextModel?, provider: DictationCloudProvider?, httpStatus: Int?)>(
-            initialState: (nil, nil, nil)
-        )
+        let asked = OSAllocatedUnfairLock<(
+            model: CloudTextModel?, provider: DictationCloudProvider?, httpStatus: Int?, failure: String?
+        )>(initialState: (nil, nil, nil, nil))
         let failures = CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults)
         let tier = preferences.effectiveHostCleanupTier
         let isAutomatic = tier == .automatic
@@ -1724,6 +1727,7 @@ enum PhoneDictationCleanup {
                         state.model = attempted
                         if state.httpStatus == nil { state.provider = attempted.provider }
                     case .failure(let error):
+                        state.failure = CloudTextError.label(for: error)
                         if state.model == nil { state.model = attempted }
                         if let status = CloudTextError.httpStatus(of: error) {
                             state.provider = attempted.provider
@@ -1739,7 +1743,9 @@ enum PhoneDictationCleanup {
             let heard = asked.withLock { $0 }
             let engine = fallbackEngine ?? heard.model?.rawValue ?? config.model.rawValue
             let keys = ProviderKeyStore.allKeys()
-            let isPaused = CloudCleanupFailover.isPaused(
+            let isCloudText = result.outcome == .applied && (fallbackEngine == nil || !isAutomatic)
+            let failure = isCloudText ? nil : CloudCleanupFailover.failure(
+                label: result.outcome == .timedOut ? result.reason : heard.failure ?? result.reason,
                 primary: config.model, isAutomatic: isAutomatic, failures: failures, apiKeys: { keys[$0] ?? [] }
             )
             return Cleaned(
@@ -1747,7 +1753,7 @@ enum PhoneDictationCleanup {
                 engine: engine,
                 provider: heard.provider,
                 httpStatus: heard.httpStatus,
-                isCloudCleanupPaused: isPaused,
+                failure: failure,
                 usedLocalFallback: fallbackEngine == "fast-local" || fallbackEngine == "apple-fm"
             )
         }

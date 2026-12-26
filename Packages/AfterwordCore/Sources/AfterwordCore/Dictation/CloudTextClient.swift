@@ -15,8 +15,8 @@ public enum CloudTextError: Error, LocalizedError, Equatable, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .missingAPIKey: "No API key configured in Keychain for the selected cloud model."
-        case .backedOff(let provider): "\(provider.displayName) cleanup is paused after an account/quota failure."
+        case .missingAPIKey: "No API key is saved for the selected cloud model."
+        case .backedOff(let provider): "\(provider.companyName) refused every API key saved for it."
         case .deniedApp: "Cloud cleanup is disabled for this app."
         case .secureTarget: "Cloud cleanup is disabled in secure fields."
         case .httpError(let code, let body): "The cloud model returned HTTP \(code): \(body.prefix(160))"

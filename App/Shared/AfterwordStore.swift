@@ -1994,7 +1994,8 @@ final class AfterwordStore {
                 return
             }
             let label = CloudTextError.label(for: error)
-            if automaticSince != nil {
+            // A new recording's own title fails quietly, unless its provider takes no key: that lasts until it's fixed.
+            if automaticSince != nil, cloudFailure(error, provider: provider)?.isAccountProblem != true {
                 titleJobs[recordingID] = nil
                 log.info("Skipped auto-title for \(recordingID) (\(provider.id)): \(label)")
             } else {
@@ -2069,12 +2070,8 @@ final class AfterwordStore {
         case .cloud(let model):
             #if os(macOS)
             MacKeychainKeyCache.shared.refresh(model.provider)
-            let keys = MacKeychainKeyCache.shared.keys(for: model.provider)
-            let failures = CloudCleanupFailureStore(defaults: defaults)
-            #else
-            let keys = ProviderKeyStore.keys(for: model.provider)
-            let failures = CloudCleanupFailureStore(defaults: KeyboardBridge.appGroupIdentifier().flatMap { UserDefaults(suiteName: $0) })
             #endif
+            let (keys, failures) = cloudKeys(for: model.provider)
             guard !keys.isEmpty else { throw CloudTextError.missingAPIKey }
             let client = CloudTextClient()
             return { system, user, maxTokens in
@@ -2096,6 +2093,25 @@ final class AfterwordStore {
         }
     }
 
+    /// What a cloud summary model's provider answered, with every key it refused.
+    private func cloudFailure(_ error: any Error, provider: SummaryProvider) -> CloudFailure? {
+        guard case .cloud(let model) = provider else { return nil }
+        let (keys, failures) = cloudKeys(for: model.provider)
+        return CloudFailure(
+            error, provider: model.provider, refusals: CloudCleanupFailure.refusals(of: keys, in: failures.active())
+        )
+    }
+
+    /// `provider`'s keys and where their refusals are kept.
+    private func cloudKeys(for provider: DictationCloudProvider) -> ([CloudAPIKey], CloudCleanupFailureStore) {
+        #if os(macOS)
+        (MacKeychainKeyCache.shared.keys(for: provider), CloudCleanupFailureStore(defaults: defaults))
+        #else
+        (ProviderKeyStore.keys(for: provider),
+         CloudCleanupFailureStore(defaults: KeyboardBridge.appGroupIdentifier().flatMap { UserDefaults(suiteName: $0) }))
+        #endif
+    }
+
     private func summaryErrorMessage(_ error: Error, provider: SummaryProvider, verb: String = "summarize") -> String {
         #if os(macOS)
         let keyPlace = "Settings → Dictation (Cloud Model)"
@@ -2107,17 +2123,6 @@ final class AfterwordStore {
         let name = provider.displayName
         let detail: String
         switch error {
-        case CloudTextError.missingAPIKey:
-            let company = if case .cloud(let model) = provider { model.provider.displayName } else { name }
-            detail = "There's no \(company) API key on this \(device). Add one in \(keyPlace), or choose another model."
-        case CloudTextError.httpError(let code, _) where code == 401 || code == 403:
-            detail = "The provider rejected the API key (HTTP \(code)). Check the key in \(keyPlace)."
-        case CloudTextError.httpError(402, _):
-            detail = "The provider account is out of credit or over its spending limit (HTTP 402)."
-        case CloudTextError.httpError(429, _):
-            detail = "The provider is rate-limiting this key (HTTP 429). Try again in a minute."
-        case CloudTextError.httpError(let code, _) where code >= 500:
-            detail = "The provider is having problems (HTTP \(code)). Try again later."
         case CloudTextError.truncated:
             detail = "The reply hit the model's length limit. Try the Concise preset or another model."
         case CloudTextError.refused(let reason):
@@ -2144,7 +2149,7 @@ final class AfterwordStore {
         case RecordingRepositoryError.recordingNotFound, RecordingRepositoryError.recordingNotLive:
             detail = "This recording or transcript is no longer available (moved to Trash or deleted)."
         default:
-            detail = error.localizedDescription
+            detail = cloudFailure(error, provider: provider)?.summaryMessage(keyPlace: keyPlace) ?? error.localizedDescription
         }
         return "\(name) couldn't \(verb): \(detail)"
     }

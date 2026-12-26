@@ -204,13 +204,8 @@ struct Phase4CleanupTests {
                      forKey: CloudCleanupFailureStore.defaultKey)
         #expect(store.active(now: at).isEmpty)
 
-        let billing = CloudCleanupFailure(provider: .anthropic, statusCode: 402, recordedAt: at)
-        #expect(billing.bannerMessage(fallback: "Fast Local") == "Anthropic Claude cleanup failed (HTTP 402 — billing/credits). "
-            + "Falling back to Fast Local until you switch providers or update your API key.")
-        #expect(CloudCleanupFailure(provider: .google, statusCode: 401).bannerMessage().contains("HTTP 401 — invalid API key"))
-        #expect(CloudCleanupFailure(provider: .openai, statusCode: 403).bannerMessage().contains("HTTP 403 — access denied"))
-        #expect(billing.bannerMessage().contains("Falling back to local cleanup"))
-        #expect(billing.badge == "Paused (quota)")
+        #expect(CloudCleanupFailure(provider: .anthropic, statusCode: 402).badge == "Paused: out of credit")
+        #expect(CloudCleanupFailure(provider: .google, statusCode: 401).badge == "Paused: rejected")
     }
 
     @Test("Each request's outcome is reported, and a 402 is kept while Automatic still cleans up locally")

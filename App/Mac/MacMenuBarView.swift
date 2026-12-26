@@ -338,6 +338,13 @@ private struct MacMenuBarDictationSection: View {
                     .truncationMode(.tail)
             }
 
+            if controller.preferences.isEnabled, let warning = controller.cloudCleanupFailureWarning ?? controller.cleanupProblem {
+                Label(warning, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             if !controller.permissions.accessibility, controller.preferences.isEnabled {
                 Button {
                     controller.requestAccessibility()

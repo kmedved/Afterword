@@ -37,51 +37,26 @@ public struct CloudCleanupFailure: Codable, Equatable, Sendable {
         Self.isAuthOrBillingStatus(statusCode) && now < backoffUntil
     }
 
-    /// What the status means, in a few words.
-    public var detail: String { Self.detail(ofStatus: statusCode) }
-
-    public static func detail(ofStatus statusCode: Int) -> String {
+    /// What was wrong with the key, in a few words. `CloudFailure` has the whole sentence.
+    public var detail: String {
         switch statusCode {
-        case 401: "invalid API key"
-        case 402: "billing/credits"
-        case 403: "access denied"
-        default: "error"
+        case 401: "rejected"
+        case 402: "out of credit"
+        case 403: "refused access"
+        default: "refused"
         }
     }
 
     /// A paused key's badge in Settings.
-    public var badge: String { statusCode == 402 ? "Paused (quota)" : "Paused (\(detail))" }
+    public var badge: String { "Paused: \(detail)" }
 
-    /// What pauses the provider of `keys`: nil while one of them can be asked, or without any, else the failure in
-    /// `failures` whose backoff ends first.
-    public static func pausing(
-        _ keys: [CloudAPIKey], in failures: [CloudAPIKey.ID: CloudCleanupFailure]
-    ) -> CloudCleanupFailure? {
+    /// Why each of `keys` was refused, in order. Empty while one of them can be asked, or without any.
+    public static func refusals(
+        of keys: [CloudAPIKey], in failures: [CloudAPIKey.ID: CloudCleanupFailure]
+    ) -> [CloudCleanupFailure] {
         let refused = keys.compactMap { failures[$0.id] }
-        guard refused.count == keys.count else { return nil }
-        return refused.min { $0.recordedAt < $1.recordedAt }
+        return refused.count == keys.count ? refused : []
     }
-
-    /// Settings' warning: `fallback` names the cleanup dictations use meanwhile.
-    public func bannerMessage(fallback: String = "local cleanup") -> String {
-        "\(provider.displayName) cleanup failed (HTTP \(statusCode) — \(detail)). "
-            + "Falling back to \(fallback) until you switch providers or update your API key."
-    }
-
-    /// Settings' warning while a 7-day backoff is active.
-    public func backoffBannerMessage(fallback: String, now: Date = Date()) -> String {
-        guard isBackedOff(at: now) else { return bannerMessage(fallback: fallback) }
-        let until = Self.untilFormatter.string(from: backoffUntil)
-        return "\(provider.displayName) cleanup paused until \(until) (HTTP \(statusCode) — \(detail)). "
-            + "Using \(fallback) in the meantime."
-    }
-
-    private static let untilFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .none
-        return formatter
-    }()
 }
 
 extension CloudTextError {
@@ -127,6 +102,19 @@ public struct CloudCleanupFailureStore: @unchecked Sendable {
     public func active(now: Date = Date()) -> [CloudAPIKey.ID: CloudCleanupFailure] {
         load().filter { $0.value.isBackedOff(at: now) }
     }
+
+    /// Whether to say again that no key is left to ask: always when one was refused just now (`isFresh`), else every ten
+    /// minutes at most, as a pause lasts a week. `key`: which notice.
+    public func isNoticeDue(_ key: String = "dictation.cloudCleanupPausedNotice.v1", isFresh: Bool, now: Date = Date()) -> Bool {
+        guard !isFresh else { return true }
+        let shown = Date(timeIntervalSince1970: defaults?.double(forKey: key) ?? 0)
+        // A clock set back doesn't silence it.
+        guard !(0..<Self.noticeInterval).contains(now.timeIntervalSince(shown)) else { return false }
+        defaults?.set(now.timeIntervalSince1970, forKey: key)
+        return true
+    }
+
+    static let noticeInterval: TimeInterval = 10 * 60
 
     /// True while `key` is backed off at `now`.
     public func isBackedOff(_ key: CloudAPIKey, now: Date = Date()) -> Bool {
@@ -224,16 +212,34 @@ public enum CloudCleanupFailover {
         }
     }
 
-    /// Every key of every model that may be asked is backed off. False without a key.
-    public static func isPaused(
+    /// Why each key of every model that may be asked was refused. Empty while one can be asked, or without any.
+    public static func refusals(
         primary: CloudTextModel,
         isAutomatic: Bool,
         failures: CloudCleanupFailureStore,
         apiKeys: (DictationCloudProvider) -> [CloudAPIKey],
         now: Date = Date()
-    ) -> Bool {
+    ) -> [CloudCleanupFailure] {
         let keys = models(primary: primary, isAutomatic: isAutomatic).flatMap { apiKeys($0.provider) }
-        return CloudCleanupFailure.pausing(keys, in: failures.active(now: now)) != nil
+        return CloudCleanupFailure.refusals(of: keys, in: failures.active(now: now))
+    }
+
+    /// Why a cleanup got nothing from the cloud: every key's refusal, or what `label` says of the one model it could
+    /// still ask. Nil when that isn't the cloud's doing, and in Automatic without any key, which cleans up on the device.
+    public static func failure(
+        label: String?,
+        primary: CloudTextModel,
+        isAutomatic: Bool,
+        failures: CloudCleanupFailureStore,
+        apiKeys: (DictationCloudProvider) -> [CloudAPIKey],
+        now: Date = Date()
+    ) -> CloudFailure? {
+        let refusals = refusals(primary: primary, isAutomatic: isAutomatic, failures: failures, apiKeys: apiKeys, now: now)
+        guard refusals.isEmpty else { return CloudFailure(label: label, refusals: refusals) }
+        // Refused keys are backed off by now, so the first one left is the one that failed.
+        let asked = candidateModels(primary: primary, isAutomatic: isAutomatic, failures: failures, apiKeys: apiKeys, now: now).first
+        guard asked != nil || !isAutomatic else { return nil }
+        return CloudFailure(label: label, provider: (asked ?? primary).provider)
     }
 
     /// The cloud model whose TLS connection should be prewarmed, or nil when no cloud model will be called.

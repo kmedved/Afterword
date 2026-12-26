@@ -29,6 +29,7 @@ struct RecentDictationsView: View {
                         Text("\(entry.winner.rawValue) · \(entry.audioSeconds.formatted(.number.precision(.fractionLength(1)))) s audio")
                         Text(timing(entry))
                         Text(cleanup(entry))
+                        if let failure = entry.cleanup.cloudFailure { Text(failure.diagnostic) }
                         Text(context(entry.context))
                     }
                     .font(.caption.monospacedDigit())
@@ -85,7 +86,7 @@ struct RecentDictationsView: View {
             """
             \(entry.timestamp.ISO8601Format()) · \(entry.appName ?? fallbackApp) · \(entry.winner.rawValue) · \(entry.audioSeconds) s audio
             \(timing(entry))
-            \(cleanup(entry))
+            \([cleanup(entry), entry.cleanup.cloudFailure?.diagnostic].compactMap(\.self).joined(separator: "\n"))
             \(context(entry.context))
             """
         }.joined(separator: "\n\n")

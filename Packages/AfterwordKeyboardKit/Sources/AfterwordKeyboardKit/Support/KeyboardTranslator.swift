@@ -11,6 +11,12 @@ public protocol KeyboardTranslating: AnyObject {
     func translate(_ text: String, settings: KeyboardTranslationSettings) async -> TranslationOutcome
     /// The Chinese that went in, back in English (Settings' optional read-back), or nil.
     func readBack(_ chinese: String, settings: KeyboardTranslationSettings) async -> String?
+    /// Why the chosen cloud model's provider takes none of its keys. Nil while it takes one, or without any.
+    func accountProblem(settings: KeyboardTranslationSettings) -> CloudFailure?
+}
+
+extension KeyboardTranslating {
+    public func accountProblem(settings: KeyboardTranslationSettings) -> CloudFailure? { nil }
 }
 
 /// The 中 key's translator (DEC-19): the BYOK cloud model from Afterword's shared Keychain (the
@@ -70,6 +76,10 @@ public final class KeyboardTranslator: KeyboardTranslating {
             }
         }
         return nil
+    }
+
+    public func accountProblem(settings: KeyboardTranslationSettings) -> CloudFailure? {
+        CloudFailure(label: nil, refusals: CloudCleanupFailure.refusals(of: loadKeys(settings.model.provider), in: failures.active()))
     }
 
     private func cloudAttempt(_ settings: KeyboardTranslationSettings) -> TranslationAttempt {

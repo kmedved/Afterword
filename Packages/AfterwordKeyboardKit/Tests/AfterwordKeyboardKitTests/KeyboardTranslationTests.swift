@@ -299,9 +299,15 @@ struct TranslateKeyTests {
 
     @Test("Without a key or Apple Intelligence, the notice points to Afterword")
     func failureNoKey() {
-        let (detail, action) = FullKeyboardView.failureDetail(cloud: "missing_key_anthropic", onDevice: "apple_intelligence_off")
-        #expect(action == .openApp)
-        #expect(detail.contains("API key"))
+        func detail(_ cloud: String, _ problem: CloudFailure? = nil) -> (String, KeyboardTranslationState.NoticeAction) {
+            FullKeyboardView.failureDetail(cloud: cloud, onDevice: "apple_intelligence_off", provider: .anthropic, accountProblem: problem)
+        }
+        #expect(detail("missing_key_anthropic") == ("No Anthropic API key saved", .openApp))
+        #expect(detail("http_402") == ("Anthropic key is out of credit", .openApp))
+        let both = [402, 402].map { CloudCleanupFailure(provider: .anthropic, statusCode: $0) }
+        #expect(detail("http_402", CloudFailure(label: nil, refusals: both)) == ("Both Anthropic keys are out of credit", .openApp))
+        #expect(detail("timeout") == ("Anthropic was too slow", .retry))
+        #expect(detail("rejected_untranslated") == ("Anthropic's reply wasn't a translation", .retry))
     }
 
     @Test("Literal fields never show 中, and a tap there does nothing")

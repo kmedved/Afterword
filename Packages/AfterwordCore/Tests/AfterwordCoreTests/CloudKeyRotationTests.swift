@@ -73,7 +73,7 @@ struct CloudKeyRotationTests {
             #expect(providers.asked == [first.value, backup.value])
             #expect(failures.isBackedOff(first, now: day0) && !failures.isBackedOff(backup, now: day0))
             // One key still works, so nothing warns.
-            #expect(CloudCleanupFailure.pausing([first, backup], in: failures.active(now: day0)) == nil)
+            #expect(CloudCleanupFailure.refusals(of: [first, backup], in: failures.active(now: day0)).isEmpty)
 
             // Next time only the backup is asked; a week on, the first is again.
             #expect(try await claude.cleanup(request) == "Ship it.")
@@ -116,14 +116,72 @@ struct CloudKeyRotationTests {
             #expect(providers.asked == [first.value, backup.value])
 
             let keys = [first, backup, gemini, openAI]
-            func isPaused(_ isAutomatic: Bool) -> Bool {
-                CloudCleanupFailover.isPaused(primary: .opus55, isAutomatic: isAutomatic, failures: failures, apiKeys: { provider in
+            func failure(_ label: String, isAutomatic: Bool) -> CloudFailure? {
+                CloudCleanupFailover.failure(label: label, primary: .opus55, isAutomatic: isAutomatic, failures: failures, apiKeys: { provider in
                     keys.filter { $0.provider == provider }
                 }, now: day0)
             }
-            #expect(isPaused(false) && !isPaused(true))
-            #expect(CloudCleanupFailure.pausing([first, backup], in: failures.active(now: day0))?.provider == .anthropic)
+            // Paused, each key's own reason is still there.
+            let paused = try #require(failure("backed_off_anthropic", isAutomatic: false))
+            #expect(paused.isAccountProblem && paused.message == "Both Anthropic keys failed: 1 out of credit, 1 rejected")
+            // Automatic still has Google to ask, so a slow answer was Google's.
+            let slow = try #require(failure("deadline", isAutomatic: true))
+            #expect(!slow.isAccountProblem && slow.message == "Google was too slow")
         }
+    }
+
+    // MARK: Words
+
+    @Test("Refused keys: which provider, why, how many, and what to do", arguments: [
+        ([(.anthropic, 402)], "Anthropic key is out of credit", "Add credit, then Retry Now in Afterword"),
+        ([(.google, 401)], "Google rejected the API key", "Replace the key in Afterword"),
+        ([(.openai, 403)], "OpenAI refused access for the API key", "Replace the key in Afterword"),
+        ([(.anthropic, 402), (.anthropic, 402)], "Both Anthropic keys are out of credit", "Add credit, then Retry Now in Afterword"),
+        ([(.google, 401), (.google, 401), (.google, 401)], "Google rejected all 3 API keys", "Replace the keys in Afterword"),
+        ([(.google, 402), (.openai, 402), (.anthropic, 402)], "Google, OpenAI, and Anthropic keys are out of credit",
+         "Add credit, then Retry Now in Afterword"),
+        ([(.google, 401), (.openai, 401)], "Google and OpenAI rejected their API keys", "Replace the keys in Afterword"),
+        ([(.google, 402), (.openai, 401)], "All cloud keys failed: Google out of credit, OpenAI rejected",
+         "Add credit, then Retry Now in Afterword"),
+    ] as [([(DictationCloudProvider, Int)], String, String)])
+    func refusedKeys(refused: [(DictationCloudProvider, Int)], message: String, fix: String) throws {
+        let refusals = refused.map { CloudCleanupFailure(provider: $0.0, statusCode: $0.1, recordedAt: day0) }
+        for label in ["backed_off_\(refused[0].0.rawValue)", "http_\(refused[0].1)"] {
+            let failure = try #require(CloudFailure(label: label, refusals: refusals))
+            #expect(failure.isAccountProblem && failure.message == message && failure.cleanupFix == fix)
+            #expect(try JSONDecoder().decode(CloudFailure.self, from: JSONEncoder().encode(failure)) == failure)
+        }
+    }
+
+    @Test("Trouble that passes is named too, with its HTTP status in diagnostics alone", arguments: [
+        ("offline", "No internet connection"), ("deadline", "Anthropic was too slow"), ("timeout", "Anthropic was too slow"),
+        ("http_429", "Anthropic is rate limiting this key"), ("http_400", "Anthropic refused this request"),
+        ("http_529", "Anthropic is having problems"), ("missing_key_anthropic", "No Anthropic API key saved"),
+        ("network_-1004", "Couldn't reach Anthropic"), ("truncated", "Anthropic's reply was cut off"), ("empty", "Anthropic sent no usable reply"),
+        ("clause_dropped", nil), ("short_clean", nil), ("loading", nil), (nil, nil),
+    ] as [(String?, String?)])
+    func passingTrouble(label: String?, message: String?) {
+        let failure = CloudFailure(label: label, provider: .anthropic)
+        #expect(failure?.message == message && failure?.isAccountProblem != true)
+        if let label, let message, let status = label.split(separator: "_").last.flatMap({ Int($0) }), label.hasPrefix("http_") {
+            #expect(failure?.diagnostic == "\(message) (HTTP \(status))")
+        }
+    }
+
+    @Test("Settings and a summary say why and what to do")
+    func longWords() throws {
+        let spent = try #require(CloudFailure(label: nil, refusals: [.init(provider: .anthropic, statusCode: 402, recordedAt: day0)]))
+        let warning = spent.settingsWarning(fallback: "Rules Only", isAutomatic: false)
+        #expect(warning.hasPrefix("Anthropic key is out of credit. Dictation uses Rules Only and tries again on "))
+        #expect(warning.hasSuffix(". Add credit and choose Retry Now, add a backup key, or switch to Automatic."))
+        #expect(spent.summaryMessage(keyPlace: "Settings → Keyboard")
+            == "Anthropic key is out of credit. Add credit, add a backup key in Settings → Keyboard, or choose another model.")
+        #expect(CloudFailure(CloudTextError.httpError(401, ""), provider: .google)?.summaryMessage(keyPlace: "Settings → Keyboard")
+            == "Google rejected the API key. Replace the key in Settings → Keyboard or choose another model.")
+        #expect(CloudFailure(CloudTextError.httpError(429, ""), provider: .google)?.summaryMessage(keyPlace: "")
+            == "Google is rate limiting this key. Try again in a minute or choose another model.")
+        #expect(CloudFailure(CloudTextError.httpError(400, ""), provider: .google)?.summaryMessage(keyPlace: "")
+            == "Google refused this request. Choose another model.")
     }
 
     @Test("Automatic goes on to the next provider only once all of a provider's keys are refused")

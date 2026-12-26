@@ -80,6 +80,11 @@ final class MacDictationController: ObservableObject {
     @Published private(set) var lastTimingSummary = ""
     /// The newest dictation (saved or not): what Paste Last pastes. Kept even with history off.
     @Published private(set) var lastDictation: DictationHistoryEntry?
+    /// Why the last dictation has no cloud cleanup, what it got instead and what to do, while its provider takes no key
+    /// (this Mac's, or the hub's).
+    @Published private(set) var cleanupProblem: String?
+    /// `cleanupProblem`, when the overlay is due to say it.
+    @Published private(set) var cleanupNotice: String?
     /// Whether the event tap is live.
     @Published private(set) var isHotkeyActive = false
     @Published private(set) var isPasteLastShortcutRegistered = false
@@ -343,10 +348,13 @@ final class MacDictationController: ObservableObject {
     var cloudCleanupFailureWarning: String? {
         let tier = preferences.effectiveCleanupTier
         let wantsCloud = tier.usesCloud || (tier == .automatic && preferences.cloudCleanup.useCloudInAutomatic)
-        guard wantsCloud, let failure = CloudCleanupFailure.pausing(
-            cloudKeys[preferences.cloudCleanup.model.provider] ?? [], in: cloudKeyFailures
-        ) else { return nil }
-        return failure.backoffBannerMessage(fallback: tier == .automatic ? automaticFallbackLabel : "Rules Only")
+        let refusals = CloudCleanupFailure.refusals(
+            of: cloudKeys[preferences.cloudCleanup.model.provider] ?? [], in: cloudKeyFailures
+        )
+        guard wantsCloud, let failure = CloudFailure(label: nil, refusals: refusals) else { return nil }
+        return failure.settingsWarning(
+            fallback: tier == .automatic ? automaticFallbackLabel : "Rules Only", isAutomatic: tier == .automatic
+        )
     }
 
     /// What Automatic cleans up with while the selected model can't be used.
@@ -1566,16 +1574,16 @@ final class MacDictationController: ObservableObject {
         }
         // What the provider answered, for the training record, even when Automatic then cleans up on-device; Settings
         // warns of a rejected key or an empty account until a cleanup works again.
-        let cloudAsked = OSAllocatedUnfairLock<(provider: DictationCloudProvider, httpStatus: Int?)?>(initialState: nil)
+        let cloudAsked = OSAllocatedUnfairLock<(provider: DictationCloudProvider, httpStatus: Int?, failure: String?)?>(initialState: nil)
+        let usedLocalFallback = OSAllocatedUnfairLock(initialState: false)
         let failures = cloudCleanupFailures
         let requestedTier = prefs.requestedCleanupTier(forBundleID: targetBundleID)
         #if AFTERWORD_OWNER_BUILD
         let cleanupModel = OSAllocatedUnfairLock<CloudTextModel?>(initialState: nil)
-        let usedLocalFallback = OSAllocatedUnfairLock(initialState: false)
         let hubTriedCloud = hubCleanup?.triedCloud == true
         let prepared = hubCleanup?.prepared(for: requestedTier)
         if let hubCleanup, let provider = hubCleanup.provider {
-            cloudAsked.withLock { $0 = (provider, hubCleanup.httpStatus) }
+            cloudAsked.withLock { $0 = (provider, hubCleanup.httpStatus, nil) }
         }
         #else
         let hubTriedCloud = false
@@ -1592,18 +1600,16 @@ final class MacDictationController: ObservableObject {
             failures: failures,
             log: log,
             onCloudOutcome: { [weak self] model, outcome in
-                let status: Int? = if case .failure(let error) = outcome { CloudTextError.httpStatus(of: error) } else { nil }
-                cloudAsked.withLock { $0 = (model.provider, status) }
+                let error: (any Error)? = if case .failure(let error) = outcome { error } else { nil }
+                cloudAsked.withLock {
+                    $0 = (model.provider, error.flatMap(CloudTextError.httpStatus(of:)), error.map(CloudTextError.label(for:)))
+                }
                 #if AFTERWORD_OWNER_BUILD
                 cleanupModel.withLock { $0 = model }
                 #endif
                 Task { @MainActor in self?.refreshCloudKeyFailures() }
             },
-            onLocalFallback: {
-                #if AFTERWORD_OWNER_BUILD
-                usedLocalFallback.withLock { $0 = true }
-                #endif
-            }
+            onLocalFallback: { usedLocalFallback.withLock { $0 = true } }
         )
         if cleanupResolution.usesCloud, !hasCloudKey, prepared == nil {
             log.warning("Cloud cleanup skipped: no \(prefs.cloudCleanup.model.provider.displayName) API key saved in Keychain")
@@ -1646,8 +1652,29 @@ final class MacDictationController: ObservableObject {
         dictation.timings.formatEnd = ProcessInfo.processInfo.systemUptime
         activeStyle = output.style
 
+        var cloudFailure: CloudFailure?
+        if output.cleanup != .applied || usedLocalFallback.withLock({ $0 }), output.cleanup != .skipped,
+           cleanupResolution.usesCloud, prepared == nil {
+            let asked = cloudAsked.withLock { $0 }
+            cloudFailure = CloudCleanupFailover.failure(
+                label: !hasCloudKey ? "missing_key" : output.cleanup == .timedOut ? "deadline" : asked?.failure ?? output.cleanupReason,
+                primary: prefs.cloudCleanup.model, isAutomatic: requestedTier == .automatic, failures: failures,
+                apiKeys: { cloudKeys[$0] ?? [] }
+            )
+        }
+        #if AFTERWORD_OWNER_BUILD
+        if hubTriedCloud { cloudFailure = hubCleanup?.failure }
+        #endif
+        // Said on the overlay as the keyboard says it: at once when a key was refused just now, else every ten minutes.
+        let isFresh = cloudAsked.withLock { $0?.httpStatus }.map(CloudCleanupFailure.isAuthOrBillingStatus) == true
+        let result = output.cleanup == .applied ? "Used on-device cleanup" : "Text not cleaned up"
+        cleanupProblem = cloudFailure.flatMap { failure in
+            failure.isAccountProblem ? [failure.message, result, failure.cleanupFix].compactMap(\.self).joined(separator: " · ") : nil
+        }
+        cleanupNotice = cleanupProblem != nil && failures.isNoticeDue(isFresh: isFresh) ? cleanupProblem : nil
+
         if output.selectionRewriteFailed {
-            showResult(.failed("Rewrite failed, selection unchanged"), for: dictation)
+            showResult(.failed(cloudFailure.map { "\($0.message). Selection unchanged" } ?? "Rewrite failed, selection unchanged"), for: dictation)
             return
         }
         let text = output.insertionText
@@ -1810,7 +1837,8 @@ final class MacDictationController: ObservableObject {
                     reason: output.skippedShortClean ? "short_clean" : output.cleanupReason,
                     httpStatus: finished.cleanupHTTPStatus,
                     milliseconds: output.cleanupMs + (prepared == nil && hubTriedCloud ? hubCleanup?.ms ?? 0 : 0),
-                    localFallback: fellBack
+                    localFallback: fellBack,
+                    cloudFailure: cloudFailure
                 ),
                 stopToInsertMs: timings.releaseToInsertMs,
                 context: hubContext ?? (output.cleanup == .skipped ? .init() : localContext)
