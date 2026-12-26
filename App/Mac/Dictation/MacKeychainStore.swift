@@ -84,26 +84,32 @@ final class MacKeychainKeyCache: Sendable {
     }
 
     /// Adds, replaces or removes a key on the Keychain queue. One taken away stops being offered at once.
-    func edit(_ edit: ProviderKeyEdit, for provider: DictationCloudProvider, synchronizable: Bool) {
-        if let dropped = edit.dropped { publish { $0.dropped.insert(dropped.id) } }
-        queue.async { [self] in
-            save(edit, for: provider, synchronizable: synchronizable)
-            if let dropped = edit.dropped { publish { $0.dropped.remove(dropped.id) } }
+    func edit(_ edit: ProviderKeyEdit, for provider: DictationCloudProvider, synchronizable: Bool) async -> Bool {
+        await withCheckedContinuation { continuation in
+            if let dropped = edit.dropped { publish { $0.dropped.insert(dropped.id) } }
+            queue.async { [self] in
+                let saved = ProviderKeyStore.save(edit, for: provider, synchronizable: synchronizable)
+                publish {
+                    if let saved { $0.slots[provider] = saved }
+                    if let dropped = edit.dropped { $0.dropped.remove(dropped.id) }
+                }
+                // After any read of syncedQueue's that began before this write.
+                refreshSynced()
+                continuation.resume(returning: saved != nil)
+            }
         }
     }
 
     /// Re-saves every key with iCloud Keychain sync on or off, on the Keychain queue.
     func updateSynchronizable(_ synchronizable: Bool) {
         queue.async { [self] in
-            for provider in DictationCloudProvider.allCases { save(nil, for: provider, synchronizable: synchronizable) }
+            for provider in DictationCloudProvider.allCases {
+                if let saved = ProviderKeyStore.updateSynchronizable(synchronizable, for: provider) {
+                    publish { $0.slots[provider] = saved }
+                }
+            }
+            refreshSynced()
         }
-    }
-
-    private func save(_ edit: ProviderKeyEdit?, for provider: DictationCloudProvider, synchronizable: Bool) {
-        let saved = ProviderKeyStore.save(edit, for: provider, known: slots(for: provider), synchronizable: synchronizable)
-        publish { $0.slots[provider] = saved }
-        // After any read of `syncedQueue`'s that began before this write.
-        refreshSynced()
     }
 
     private func slots(for provider: DictationCloudProvider) -> ProviderKeyStore.Slots {
@@ -115,6 +121,7 @@ final class MacKeychainKeyCache: Sendable {
         publish { state in
             for provider in DictationCloudProvider.allCases {
                 state.slots[provider, default: .init()].synced = all[provider]?.synced ?? [:]
+                state.slots[provider, default: .init()].protectedLocal = all[provider]?.protectedLocal ?? [:]
             }
         }
     }

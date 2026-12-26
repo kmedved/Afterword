@@ -44,18 +44,4 @@ public enum ProviderKeyEdit: Sendable {
         }
         return [dropped, entered.map { CloudAPIKey($0, for: provider) }].compactMap { $0 }
     }
-
-    /// `keys` after it, in order, each once.
-    func applied(to keys: [String]) -> [String] {
-        var keys = keys
-        switch self {
-        case .add(let key): keys.append(key)
-        case .replace(let old, let key):
-            // One replaced on another device meanwhile isn't there to take its place.
-            if let index = keys.firstIndex(of: old.value) { keys[index] = key } else { keys.append(key) }
-        case .remove(let old): keys.removeAll { $0 == old.value }
-        }
-        var seen = Set<String>()
-        return keys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty && seen.insert($0).inserted }
-    }
 }

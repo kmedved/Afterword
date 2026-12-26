@@ -107,7 +107,7 @@ struct CloudKeyList: View {
     var failures: [CloudAPIKey.ID: CloudCleanupFailure] = [:]
     /// Saved keys can be replaced and removed here, and backups added.
     var allowsChanges = true
-    let edit: (ProviderKeyEdit) -> Void
+    let edit: @MainActor (ProviderKeyEdit) async -> Bool
     var retry: (CloudAPIKey) -> Void = { _ in }
 
     private enum Entry: Equatable {
@@ -117,6 +117,8 @@ struct CloudKeyList: View {
 
     @State private var entry: Entry?
     @State private var draft = ""
+    @State private var isSaving = false
+    @State private var saveFailed = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -126,7 +128,13 @@ struct CloudKeyList: View {
             } else if allowsChanges, keys.count < ProviderKeyStore.maxKeys {
                 Button("Add Backup Key") { entry = .backup }
             }
+            if saveFailed {
+                Label("Couldn’t update API keys in Keychain. Try again.", systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
         }
+        .disabled(isSaving)
         #if os(macOS)
         .controlSize(.small)
         #else
@@ -148,10 +156,7 @@ struct CloudKeyList: View {
                 Spacer(minLength: 0)
                 if allowsChanges {
                     Button("Replace") { entry = .replacement(key) }
-                    Button("Remove", role: .destructive) {
-                        end()
-                        edit(.remove(key))
-                    }
+                    Button("Remove", role: .destructive) { submit(.remove(key)) }
                 }
             }
             if let failure = failures[key.id] {
@@ -173,8 +178,7 @@ struct CloudKeyList: View {
                 .textInputAutocapitalization(.never)
                 #endif
             Button("Save") {
-                if case .replacement(let key)? = entry { edit(.replace(key, with: draft)) } else { edit(.add(draft)) }
-                end()
+                if case .replacement(let key)? = entry { submit(.replace(key, with: draft)) } else { submit(.add(draft)) }
             }
             .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             if entry != nil { Button("Cancel", action: end) }
@@ -192,6 +196,18 @@ struct CloudKeyList: View {
     private func end() {
         entry = nil
         draft = ""
+        saveFailed = false
+    }
+
+    private func submit(_ change: ProviderKeyEdit) {
+        isSaving = true
+        saveFailed = false
+        Task {
+            let saved = await edit(change)
+            if saved { end() }
+            saveFailed = !saved
+            isSaving = false
+        }
     }
 }
 
