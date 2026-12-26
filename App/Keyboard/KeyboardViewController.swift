@@ -12,12 +12,30 @@ import UIKit
 /// 3. Otherwise Afterword opens (`afterword://keyboard/record`) and records the dictation in its
 ///    warm session; the result goes in when you come back.
 final class KeyboardViewController: UIInputViewController {
+    private struct WeakController {
+        weak var value: KeyboardViewController?
+    }
+
+    private struct DeinitCleanupBox: @unchecked Sendable {
+        let host: AfterwordKeyboardHost?
+        let pollTimer: Timer?
+    }
+
+    /// Live controllers in this extension process, so an appearing controller can evict heavy
+    /// subviews and idle web captures left behind in hidden controllers iOS still caches.
+    private static var controllers: [WeakController] = []
+    private weak static var activeController: KeyboardViewController?
+
+    private static var firstLiveController: KeyboardViewController? {
+        controllers.first(where: { $0.value != nil })?.value
+    }
+
     private let model = KeyboardDictationModel()
-    private var host: AfterwordKeyboardHost?
+    nonisolated(unsafe) private var host: AfterwordKeyboardHost?
     private var localDictation: KeyboardLocalDictation?
     private var heightConstraint: NSLayoutConstraint?
     private var observers: [KeyboardBridgeSignalObserver] = []
-    private var pollTimer: Timer?
+    nonisolated(unsafe) private var pollTimer: Timer?
     private var pollInterval: TimeInterval = 0
     private var isShown = false
     /// When the neural typing model's load was last offered (`syncTypingModel`), throttled to about 1 s.
@@ -96,6 +114,21 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: - Lifecycle
 
+    deinit {
+        // iOS 27 retains `UIInputView` after its controller deallocates; detaching the keyboard
+        // host here ensures its subviews and backing stores are released instead of trapped.
+        let box = DeinitCleanupBox(host: host, pollTimer: pollTimer)
+        let cleanup: @MainActor () -> Void = {
+            box.pollTimer?.invalidate()
+            box.host?.view.removeFromSuperview()
+        }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { cleanup() }
+        } else {
+            Task { @MainActor in cleanup() }
+        }
+    }
+
     override func loadView() {
         super.loadView()
         let system = inputView
@@ -121,6 +154,30 @@ final class KeyboardViewController: UIInputViewController {
         }
         view.backgroundColor = .clear
         reloadPreferences()
+        registerController()
+        attachHost()
+        configureModel()
+        observeBridge()
+    }
+
+    private func registerController() {
+        Self.controllers.removeAll { $0.value == nil }
+        if !Self.controllers.contains(where: { $0.value === self }) {
+            Self.controllers.append(WeakController(value: self))
+        }
+    }
+
+    private func evictOtherControllers() {
+        Self.controllers.removeAll { $0.value == nil }
+        for entry in Self.controllers {
+            if let other = entry.value, other !== self, !other.isShown {
+                other.evictOffscreenResources()
+            }
+        }
+    }
+
+    private func attachHost() {
+        guard host == nil else { return }
         let host = AfterwordKeyboardHost(inputViewController: self, model: model)
         host.allowsHaptics = { [weak self] in
             guard let self else { return false }
@@ -144,7 +201,7 @@ final class KeyboardViewController: UIInputViewController {
         self.host = host
         let keys = host.view
         keys.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(keys)
+        view.insertSubview(keys, at: 0)
         NSLayoutConstraint.activate([
             keys.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             keys.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -152,18 +209,44 @@ final class KeyboardViewController: UIInputViewController {
             keys.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
         applyHeight(host.preferredHeight)
-        configureModel()
-        observeBridge()
+    }
+
+    /// Drops heavy view hierarchy, bridge observers, and idle web capture from a hidden
+    /// controller so iOS's cached controllers don't accumulate ~2 MB each across app switches.
+    /// Everything dropped here is rebuilt transparently in `viewWillAppear` if iOS re-shows it.
+    private func evictOffscreenResources() {
+        guard !isShown else { return }
+        engineWarmUpRetry?.cancel()
+        engineWarmUpRetry = nil
+        failureClear?.cancel()
+        failureClear = nil
+        fallbackClear?.cancel()
+        fallbackClear = nil
+        pollTimer?.invalidate()
+        pollTimer = nil
+        if let host {
+            host.view.removeFromSuperview()
+            self.host = nil
+        }
+        observers.removeAll()
+        if localDictation?.isActive != true {
+            localDictation = nil
+        }
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         isShown = true
+        registerController()
+        Self.activeController = self
+        evictOtherControllers()
         inKeyboardUnavailable = false
         KeyboardCohereNano.shared.keyboardWillShow()
         if MicCalibrationSession.current() != nil { MicCalibrationMarks.keyboard(shown: true) }
         bridge?.recordFullAccess(hasFullAccess)
         reloadPreferences()
+        if host == nil { attachHost() }
+        if observers.isEmpty { observeBridge() }
         // Opt-in diagnostics past their 7 days are deleted, whether or not they're still on.
         if hasFullAccess { KeyboardDiagnosticCapture.shared.enforceExpiry() }
         #if AFTERWORD_OWNER_BUILD
@@ -303,17 +386,36 @@ final class KeyboardViewController: UIInputViewController {
         super.viewDidDisappear(animated)
         guard !isShown else { return }
         host?.keyboardDidDisappear()
+        if Self.activeController !== self {
+            evictOffscreenResources()
+        }
     }
 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
-        // Each model lets go, and waits five minutes before it loads again.
-        host?.handleMemoryWarning()
+        // Drop any idle web capture or live preview on every controller first.
         localDictation?.handleMemoryWarning()
-        KeyboardParakeet.shared.handleMemoryWarning()
-        KeyboardCohereNano.shared.handleMemoryWarning()
-        KeyboardTaggerCleanup.handleMemoryWarning()
-        KeyboardDiagnostics.log.warning("memory warning \(ProcessMemory.current())")
+        // UIKit sends memory warnings to every live controller in the extension. Only the active
+        // controller (or the first remaining live controller when none is active) releases the
+        // process-wide singletons and logs the warning, avoiding duplicate bursts; hidden
+        // controllers drop their view hierarchy and idle capture so iOS reclaims the footprint.
+        let handlesShared = isShown
+            || Self.activeController === self
+            || (Self.activeController == nil && (Self.firstLiveController === self || Self.firstLiveController == nil))
+        if handlesShared {
+            if let host {
+                host.handleMemoryWarning()
+            } else {
+                AfterwordKeyboardHost.handleSharedMemoryWarning()
+            }
+            KeyboardParakeet.shared.handleMemoryWarning()
+            KeyboardCohereNano.shared.handleMemoryWarning()
+            KeyboardTaggerCleanup.handleMemoryWarning()
+            KeyboardDiagnostics.log.warning("memory warning \(ProcessMemory.current())")
+        }
+        if !isShown {
+            evictOffscreenResources()
+        }
     }
 
     /// Loads the chosen in-keyboard engine, and lets go of the one not chosen (loading one also
@@ -537,9 +639,18 @@ final class KeyboardViewController: UIInputViewController {
         dictation.preferences = { [weak self] in self?.preferences ?? .default }
         dictation.typingModelState = { [weak self] in self?.typingModelState ?? "off" }
         dictation.isKeyboardShown = { [weak self] in self?.isShown ?? false }
-        dictation.onPhaseChange = { [weak self] _ in
-            self?.syncDictation()
-            self?.schedulePoll()
+        dictation.onPhaseChange = { [weak self] phase in
+            guard let self else { return }
+            self.syncDictation()
+            self.schedulePoll()
+            if phase == .idle, !self.isShown, Self.activeController !== self {
+                // Defer past the caller's synchronous `onOutcome` delivery before dropping the capture.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.isShown, Self.activeController !== self,
+                          self.localDictation?.isActive != true else { return }
+                    self.localDictation = nil
+                }
+            }
         }
         dictation.onLoudness = { [weak self] db in self?.model.liveLoudnessDB = db }
         dictation.onOutcome = { [weak self] outcome in
