@@ -124,6 +124,10 @@ public struct HubCleanupRequest: Codable, Equatable, Sendable {
     public var windowTitle: String?
     public var textBefore: String?
     public var textAfter: String?
+    public var windowContext: String?
+    public var clipboardContext: String?
+    /// Terms of the hub's the owner ignores on the device (`AutoDomainTermBlocklist`).
+    public var ignoredTerms: [String] = []
     public var vocabulary = DictationVocabulary()
     public var projectSymbols: [String] = []
     /// The device's recent dictations, newest last.
@@ -195,6 +199,9 @@ extension HubCleanupRequest {
         saved.read(.windowTitle, into: &windowTitle)
         saved.read(.textBefore, into: &textBefore)
         saved.read(.textAfter, into: &textAfter)
+        saved.read(.windowContext, into: &windowContext)
+        saved.read(.clipboardContext, into: &clipboardContext)
+        saved.read(.ignoredTerms, into: &ignoredTerms)
         saved.read(.vocabulary, into: &vocabulary)
         saved.read(.projectSymbols, into: &projectSymbols)
         saved.read(.recentDictations, into: &recentDictations)
@@ -305,24 +312,30 @@ public struct HubCleanupPipeline: Sendable {
             text, style: request.style, vocabulary: request.vocabulary, options: request.options,
             projectSymbols: symbols, isCommonWord: isCommonWord
         )
-        let elsewhere = recentDictations.recent(with: request.hubContext?.recentDictations ?? [])
+        let hub = request.hubContext?.ignoring(request.ignoredTerms)
+        let elsewhere = recentDictations.recent(with: hub?.recentDictations ?? [])
         let recents = elsewhere.filter { !request.recentDictations.contains($0) } + request.recentDictations
+        var asking = DictationCleanupRequest(
+            text: formatted,
+            style: request.style,
+            appBundleID: request.appBundleID,
+            vocabulary: request.vocabulary,
+            textBefore: request.textBefore,
+            textAfter: request.textAfter,
+            customMode: request.customMode,
+            appName: request.appName,
+            windowTitle: request.windowTitle,
+            recentDictations: Array(recents.suffix(RecentDictationContextStore.maxEntries)),
+            projectSymbols: symbols,
+            domainPhrases: hub?.domainPhrases ?? [],
+            activeWorkContext: hub?.activeWorkContext
+        )
+        asking.activeThreadSnippet = hub?.activeT3Snippet
+        asking.windowContext = request.windowContext
+        asking.clipboardContext = request.clipboardContext
+        asking.autoDomainTerms = hub?.autoDomainTerms ?? []
         let cleanup = DictationCleanup(
-            DictationCleanupRequest(
-                text: formatted,
-                style: request.style,
-                appBundleID: request.appBundleID,
-                vocabulary: request.vocabulary,
-                textBefore: request.textBefore,
-                textAfter: request.textAfter,
-                customMode: request.customMode,
-                appName: request.appName,
-                windowTitle: request.windowTitle,
-                recentDictations: Array(recents.suffix(RecentDictationContextStore.maxEntries)),
-                projectSymbols: symbols,
-                domainPhrases: request.hubContext?.domainPhrases ?? [],
-                activeWorkContext: request.hubContext?.activeWorkContext
-            ),
+            asking,
             options: request.options,
             projectSymbols: symbols,
             isSearchOrURLField: request.isSearchOrURLField,

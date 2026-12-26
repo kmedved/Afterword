@@ -710,6 +710,11 @@ struct iPhoneKeyboardSettingsView: View {
                 Button("Add", action: addTerm)
                     .disabled(newTerm.trimmingCharacters(in: .whitespaces).isEmpty)
             }
+            #if AFTERWORD_OWNER_BUILD
+            NavigationLink("Learned from Your Dictations") {
+                iPhoneAutoDomainTermsView(manualTerms: model.preferences.vocabulary.cleanedTerms)
+            }
+            #endif
         } header: {
             Text("Personal Dictionary")
         } footer: {
@@ -1532,4 +1537,53 @@ private struct MicCalibrationField: UIViewRepresentable {
         @objc func changed(_ field: UITextField) { text.wrappedValue = field.text ?? "" }
     }
 }
+
+#if AFTERWORD_OWNER_BUILD
+/// The terms the hub learned from the owner's dictations. Swipe one to ignore it on this iPhone.
+private struct iPhoneAutoDomainTermsView: View {
+    let manualTerms: [String]
+
+    @State private var learned: [String] = []
+    @State private var ignored = AutoDomainTermBlocklist.shared.terms
+
+    private var terms: [String] {
+        let known = Set((ignored + manualTerms).map { $0.lowercased() })
+        return learned.filter { !known.contains($0.lowercased()) }
+    }
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(terms, id: \.self) { term in
+                    Text(term).swipeActions {
+                        Button("Ignore") {
+                            AutoDomainTermBlocklist.shared.ignore(term)
+                            ignored = AutoDomainTermBlocklist.shared.terms
+                        }
+                    }
+                }
+            } footer: {
+                Text("Names and terms you use in several dictations. Cleanup uses them to fix what was misheard. Swipe one to ignore it.")
+            }
+            if !ignored.isEmpty {
+                Section("Ignored") {
+                    ForEach(ignored, id: \.self) { term in
+                        LabeledContent(term) {
+                            Button("Use Again") {
+                                AutoDomainTermBlocklist.shared.restore(term)
+                                ignored = AutoDomainTermBlocklist.shared.terms
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Learned Terms")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            learned = await HubContextClient.shared.fetch(endpoint: PhoneTrainingCapture.store?.hubEndpoint())?.autoDomainTerms ?? []
+        }
+    }
+}
+#endif
 #endif

@@ -664,6 +664,18 @@ Until now a device uploaded the whole clip at Stop, waited for the hub's text, a
 
 ---
 
+## 36. T3 Messages, the Screen, the Clipboard and Learned Terms as Cleanup Context (CBT-128 / DEC-101, 2026-12-26)
+
+A first dictation into an empty composer gave cleanup nothing to go on: thread titles, but not the names in the thread. All of this is personal builds only, more read-only background in section 31's one call, and none of it is waited for at Stop.
+
+- **The T3 thread is the one the owner last wrote in**, not the most recently active one: agents had written two in three of that week's messages with the role `user`, and the threads at the top were mostly ones the owner hadn't written in for an hour, or ever. The hub finds it in about 3 ms (5.5 GB database) by going through threads newest first and stopping at the first one older than the owner's newest message.
+- **The screen is read up from the field.** With fewer than 200 characters around the cursor, the Mac reads the window's Accessibility tree backwards from the field, so an empty composer gets the newest messages above it. It has 25 ms in all, while the owner speaks, and every call to the app may take only what is left. Reading from the top of the pane instead took 7 times as long in a test window with a 200-message chat and returned the messages furthest from the composer.
+- **The clipboard counts for five minutes after a copy.** The pasteboard doesn't say when that was, so the Mac looks at its change count every 5 seconds and leaves out its own pastes. A copy from another device is left out: it would have to come over the network first.
+- **Learned terms come from what was really said**, mostly blind listens, not from what the speech model wrote. An ordinary phrase counts only when it was misheard at least twice ("shot clock"); counting every frequent phrase filled the list with "totally understand" and "quiet room".
+- **Ignoring a term** removes it from the hub's phrases too, on that device. The personal dictionary is never changed.
+
+---
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |

@@ -183,14 +183,20 @@ struct MacCleanupBackground: Sendable {
     var recentDictations: [String]
     var domainPhrases: [String] = []
     var activeWorkContext: String?
+    #if AFTERWORD_OWNER_BUILD
+    var activeThreadSnippet: String?
+    var autoDomainTerms: [String] = []
+    #endif
 
     static func now(_ recents: RecentDictationContextStore) -> MacCleanupBackground {
         #if AFTERWORD_OWNER_BUILD
-        let hub = HubContextClient.shared.snapshot()
+        let hub = HubContextClient.shared.snapshot()?.ignoring(AutoDomainTermBlocklist.shared.terms)
         return MacCleanupBackground(
             recentDictations: recents.recent(with: hub?.recentDictations ?? []),
             domainPhrases: hub?.domainPhrases ?? [],
-            activeWorkContext: hub?.activeWorkContext
+            activeWorkContext: hub?.activeWorkContext,
+            activeThreadSnippet: hub?.activeT3Snippet,
+            autoDomainTerms: hub?.autoDomainTerms ?? []
         )
         #else
         return MacCleanupBackground(recentDictations: recents.recent())

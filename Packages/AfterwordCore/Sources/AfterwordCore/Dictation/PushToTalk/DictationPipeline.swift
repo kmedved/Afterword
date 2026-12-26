@@ -198,6 +198,12 @@ public enum DictationPipeline {
         public var recentDictations: [String]
         public var domainPhrases: [String]
         public var activeWorkContext: String?
+        #if !AFTERWORD_DISTRIBUTION
+        public var activeThreadSnippet: String?
+        public var windowContext: String?
+        public var clipboardContext: String?
+        public var autoDomainTerms: [String] = []
+        #endif
         /// Text just before / after the cursor in the target, when readable (never from secure fields).
         public var textBefore: String?
         public var textAfter: String?
@@ -367,24 +373,31 @@ public enum DictationPipeline {
             && isSelectionToRewrite(input.selectedText, length: input.selectionLength)
         let isTooLong = rewrites && isTooLong(input.selectedText, length: input.selectionLength)
         let effectiveSelectedText = rewrites ? (input.selectedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        var request = DictationCleanupRequest(
+            text: formatted,
+            style: style,
+            appBundleID: input.appBundleID,
+            vocabulary: preferences.vocabulary,
+            selectedText: effectiveSelectedText,
+            textBefore: input.isSecureTarget ? nil : input.textBefore,
+            textAfter: input.isSecureTarget ? nil : input.textAfter,
+            customMode: preferences.activeCustomMode,
+            isSecureTarget: input.isSecureTarget,
+            appName: input.appName,
+            windowTitle: input.windowTitle,
+            recentDictations: input.recentDictations,
+            projectSymbols: input.projectSymbols,
+            domainPhrases: input.domainPhrases,
+            activeWorkContext: input.activeWorkContext
+        )
+        #if !AFTERWORD_DISTRIBUTION
+        request.activeThreadSnippet = input.activeThreadSnippet
+        request.windowContext = input.isSecureTarget ? nil : input.windowContext
+        request.clipboardContext = input.isSecureTarget ? nil : input.clipboardContext
+        request.autoDomainTerms = input.autoDomainTerms
+        #endif
         let slot = DictationCleanup(
-            DictationCleanupRequest(
-                text: formatted,
-                style: style,
-                appBundleID: input.appBundleID,
-                vocabulary: preferences.vocabulary,
-                selectedText: effectiveSelectedText,
-                textBefore: input.isSecureTarget ? nil : input.textBefore,
-                textAfter: input.isSecureTarget ? nil : input.textAfter,
-                customMode: preferences.activeCustomMode,
-                isSecureTarget: input.isSecureTarget,
-                appName: input.appName,
-                windowTitle: input.windowTitle,
-                recentDictations: input.recentDictations,
-                projectSymbols: input.projectSymbols,
-                domainPhrases: input.domainPhrases,
-                activeWorkContext: input.activeWorkContext
-            ),
+            request,
             options: resolved.options,
             projectSymbols: input.projectSymbols,
             appliesGuards: input.applyCleanupGuards,

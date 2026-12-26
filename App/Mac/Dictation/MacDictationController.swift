@@ -449,6 +449,9 @@ final class MacDictationController: ObservableObject {
             }
         })
         startSharedSpeechIPC()
+        #if AFTERWORD_OWNER_BUILD
+        MacClipboardContext.shared.start()
+        #endif
         applyEnabledState()
         MacCleanupTaggerService.shared.sync(with: preferences)
         // Even when push-to-talk is disabled on this Mac (e.g. an always-on transcription hub),
@@ -1276,9 +1279,13 @@ final class MacDictationController: ObservableObject {
         // A key added or replaced on another device since the last dictation is the one this asks with.
         MacKeychainKeyCache.shared.refreshSynced()
         let selectionPolicy = Self.selectionReadPolicy(for: dictation.preferences)
+        let readsSurroundings = dictation.preferences.cloudCleanup.sendSurroundingContext
+            && !DictationPrivacyDenyList.isDenied(bundleID: frontBundle, extraDenied: dictation.preferences.deniedCloudBundleIDs)
         dictation.keyDownTarget = Task { @MainActor [weak self] in
             guard let self else { return .unknown }
-            let target = await self.inserter.currentTarget(readsSelection: selectionPolicy)
+            let target = await self.inserter.currentTarget(
+                readsSelection: selectionPolicy, readsSurroundings: readsSurroundings
+            )
             if self.capturing === dictation {
                 self.targetAppName = target.appName
                 let resolvedProfile = dictation.preferences.resolvedProfile(forBundleID: target.appBundleID)
@@ -1582,25 +1589,32 @@ final class MacDictationController: ObservableObject {
         cleansUpInCloud = cleanupResolution.usesCloud && hasCloudKey && prepared == nil
         isEditModeActive = hasSelection && cleanupResolution.stage != nil
         let background = MacCleanupBackground.now(recentDictations)
+        var input = DictationPipeline.Input(
+            rawText: raw,
+            appBundleID: targetBundleID,
+            textBefore: destination.textBefore,
+            textAfter: destination.textAfter,
+            selectedText: selection.0,
+            selectionLength: selection.1,
+            isSecureTarget: secureTarget,
+            preferences: prefs,
+            projectSymbols: projectSymbols,
+            isWord: Self.continuationWordChecker(for: prefs),
+            applyCleanupGuards: true,
+            appName: destination.appName,
+            windowTitle: targetWindowTitle,
+            recentDictations: background.recentDictations,
+            domainPhrases: background.domainPhrases,
+            activeWorkContext: background.activeWorkContext
+        )
+        #if AFTERWORD_OWNER_BUILD
+        input.activeThreadSnippet = background.activeThreadSnippet
+        input.windowContext = destination.windowText
+        input.clipboardContext = destination.copiedText
+        input.autoDomainTerms = background.autoDomainTerms
+        #endif
         let output = await DictationPipeline.process(
-            DictationPipeline.Input(
-                rawText: raw,
-                appBundleID: targetBundleID,
-                textBefore: destination.textBefore,
-                textAfter: destination.textAfter,
-                selectedText: selection.0,
-                selectionLength: selection.1,
-                isSecureTarget: secureTarget,
-                preferences: prefs,
-                projectSymbols: projectSymbols,
-                isWord: Self.continuationWordChecker(for: prefs),
-                applyCleanupGuards: true,
-                appName: destination.appName,
-                windowTitle: targetWindowTitle,
-                recentDictations: background.recentDictations,
-                domainPhrases: background.domainPhrases,
-                activeWorkContext: background.activeWorkContext
-            ),
+            input,
             cleanup: cleanupResolution.stage,
             cleanupDeadline: cleanupResolution.deadline,
             prepared: prepared
@@ -1816,6 +1830,9 @@ final class MacDictationController: ObservableObject {
         request.windowTitle = destination.windowTitle
         request.textBefore = destination.textBefore
         request.textAfter = destination.textAfter
+        request.windowContext = destination.windowText
+        request.clipboardContext = destination.copiedText
+        request.ignoredTerms = AutoDomainTermBlocklist.shared.terms
         request.projectSymbols = projectSymbols
         request.recentDictations = MacCleanupBackground.now(recentDictations).recentDictations
         request.cleanupTier = prefs.requestedCleanupTier(forBundleID: destination.bundleID)
@@ -2528,6 +2545,10 @@ private struct Destination {
     let blocksCleanup: Bool
     let textBefore: String?
     let textAfter: String?
+    #if AFTERWORD_OWNER_BUILD
+    let windowText: String?
+    let copiedText: String?
+    #endif
     /// Select-to-Rewrite only when opted in, never into a secure target, and never in a terminal-style profile (a
     /// highlighted selection there is scrollback; the dictation is inserted literally instead of rewriting it).
     let selection: (text: String?, length: Int)
@@ -2542,6 +2563,10 @@ private struct Destination {
             || (!sameTarget && DictationPrivacyDenyList.isDenied(bundleID: keyDown.appBundleID))
         textBefore = sameTarget && !blocksCleanup ? keyDown.textBefore : nil
         textAfter = sameTarget && !blocksCleanup ? keyDown.textAfter : nil
+        #if AFTERWORD_OWNER_BUILD
+        windowText = sameTarget && !blocksCleanup ? keyDown.windowText : nil
+        copiedText = blocksCleanup ? nil : keyDown.copiedText
+        #endif
         let editModeAllowed = MacDictationController.allowsEditMode(preferences, bundleID: bundleID, isSecure: blocksCleanup)
         selection = sameTarget && editModeAllowed ? (keyDown.selectedText, keyDown.selectionLength) : (nil, 0)
     }
