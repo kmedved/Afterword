@@ -100,6 +100,13 @@ struct VoiceEditModeUndoTests {
         field.cursor = field.text.count
         #expect(host.insertEditRewrite("team", replacing: "world") == nil)
         #expect(field.text == "Hello world today")
+        #expect(field.selection == nil)
+        #expect(host.keyboard.lastDictation == nil)
+
+        // User selected something else.
+        field.selection = 0..<5 // "Hello"
+        #expect(host.insertEditRewrite("team", replacing: "world") == nil)
+        #expect(field.text == "Hello world today")
         #expect(field.selection == 0..<5)
     }
 
@@ -120,11 +127,6 @@ struct VoiceEditModeUndoTests {
         host.keyboard.undoDictation()
         #expect(field.text == "Hello team")
         #expect(host.keyboard.lastDictation == nil)
-
-        // User selected something else.
-        field.selection = 0..<5 // "Hello"
-        #expect(host.insertEditRewrite("team", replacing: "world") == nil)
-        #expect(field.text == "Hello world today")
     }
 
     @Test("KeyboardDictationDelivery routes warm-session edit results via insertEdit and flags changed selections")
