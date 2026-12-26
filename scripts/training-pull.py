@@ -98,6 +98,7 @@ RESERVED_HTTPS_PORTS = (443, 8443)  # served on the hub by other things
 TAILSCALE_APP = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 ROUTES = {"/v1/handoff": ("POST",), "/v1/diagnostics": ("POST",), "/v1/ping": ("GET",), "/v1/transcribe": ("POST",),
+          "/v1/transcribe/chunk": ("POST",), "/v1/transcribe/finish": ("POST",), "/v1/transcribe/abort": ("POST",),
           "/v1/context": ("GET", "POST")}
 # Afterword's iPhone app over the air on the same listener (DEC-89 Option 1b): iOS's installer (`appstored`) fetches
 # the manifest and the .ipa out of process, with no cookie or Authorization header, so these few URLs carry their own
@@ -114,6 +115,15 @@ TRANSCRIBE_MAX_BYTES = 10 << 20  # 10 MiB ≈ 327 s of 16 kHz mono Int16 PCM
 TRANSCRIBE_SAMPLE_RATE = 16000
 TRANSCRIBE_TIMEOUT = 5.0
 TRANSCRIBE_LOCALE_RE = re.compile(r"\A[A-Za-z0-9_-]{1,32}\Z")
+# A dictation streamed while the owner speaks (CBT-119, `HubStreamStore`): chunks, then one finish with the last of the
+# audio and what cleanup needs.
+STREAM_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{8,64}\Z")
+STREAM_SEQ_RE = re.compile(r"\A[0-9]{1,9}\Z")
+STREAM_MAX_COUNT, STREAM_MAX_TOTAL_BYTES = 8, 24 << 20
+STREAM_IDLE, STREAM_LIFETIME, STREAM_REAP_EVERY = 30.0, 330.0, 15.0
+STREAM_META_MAX = 64 << 10
+STREAM_FINISH_TIMEOUT = 8.0  # Cohere 2B, then cleanup (at most 2 s)
+SOCKET_HEADER_MAX = 64 << 10  # `HubTranscribeSocketServer.maxHeaderBytes`
 HUB_TRANSCRIBE_SOCKET = os.path.expanduser("~/Library/Application Support/Afterword/shared-speech/hub-transcribe.sock")
 # What the owner is doing now, for cleanup's prompt on every device (DEC-101, `HubContext`): active T3 Code threads, the
 # last few minutes' dictations (memory only) and recurring phrases from the vault.
@@ -229,6 +239,14 @@ class TimedOut(PullError):
 
 class NoLength(PullError):
     status = 411
+
+
+class OutOfOrder(PullError):
+    status = 409
+
+
+class Busy(PullError):
+    status = 503
 
 
 # ---------------------------------------------------------------------------------------------- helpers
@@ -2837,6 +2855,99 @@ def warm_hub_socket(sock_path):
         hub_socket_request(sock_path, {"v": 1, "op": "warm"}, timeout=1.0)
 
 
+def stream_socket_header(header, cleanup, hub_context):
+    """`header` with the caller's `cleanup` and this hub's `hubContext` in it, as far as the app's header limit allows:
+    the hub's context goes first, then cleanup (the device cleans up the raw text itself)."""
+    for candidate in ({"cleanup": dict(cleanup, hubContext=hub_context)}, {"cleanup": cleanup}) if cleanup else ():
+        full = dict(header, **candidate)
+        if len(dump_line(full)) <= SOCKET_HEADER_MAX:
+            return full
+    return header
+
+
+def split_finish(body):
+    """(metadata, last PCM) of a finish body: `[uint32 big-endian length][that much UTF-8 JSON][16 kHz Int16 PCM]`."""
+    if len(body) < 4:
+        raise PullError("the finish body was cut short")
+    size = struct.unpack(">I", body[:4])[0]
+    if size > STREAM_META_MAX:
+        raise TooLarge("the metadata is too large")
+    if len(body) < 4 + size:
+        raise PullError("the finish body was cut short")
+    try:
+        meta = json.loads(body[4:4 + size].decode("utf-8"))
+    except ValueError:
+        meta = None
+    if not isinstance(meta, dict) or not isinstance(meta.get("cleanup", {}), dict):
+        raise PullError("the metadata must be a JSON object")
+    locale = meta.get("locale")
+    if locale is not None and not (isinstance(locale, str) and TRANSCRIBE_LOCALE_RE.match(locale)):
+        raise PullError("invalid locale")
+    if (len(body) - 4 - size) % 2:
+        raise PullError("invalid PCM byte length")
+    return meta, body[4 + size:]
+
+
+class HubStreamStore:
+    """The audio devices send while their owner is still speaking (memory only), one growing buffer for each
+    (device, stream) until its finish takes it. A stream is dropped when a chunk is missing, when it is aborted, 30 s
+    after its last chunk, or 330 s after its first."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock, self.lock, self.streams = clock, threading.Lock(), {}
+
+    def reap(self):
+        with self.lock:
+            self._reap()
+
+    def _reap(self):
+        now = self.clock()
+        for key, s in list(self.streams.items()):
+            if now - s["updated_at"] > STREAM_IDLE or now - s["created_at"] > STREAM_LIFETIME:
+                del self.streams[key]
+
+    def _expect(self, key, seq):
+        """The stream `seq` continues (None for a new one); one that doesn't is dropped."""
+        stream = self.streams.get(key)
+        if seq != (stream["next_seq"] if stream else 0):
+            self.streams.pop(key, None)
+            raise OutOfOrder("a chunk is missing or came twice")
+        return stream
+
+    def append(self, device, stream_id, seq, pcm):
+        """Adds chunk `seq`; returns the next one's number."""
+        key = (device, stream_id)
+        with self.lock:
+            self._reap()
+            stream, now = self._expect(key, seq), self.clock()
+            if len(stream["pcm"] if stream else b"") + len(pcm) > TRANSCRIBE_MAX_BYTES:
+                self.streams.pop(key, None)
+                raise TooLarge("the stream is too long")
+            total = sum(len(s["pcm"]) for s in self.streams.values())
+            if (stream is None and len(self.streams) >= STREAM_MAX_COUNT) or total + len(pcm) > STREAM_MAX_TOTAL_BYTES:
+                self.streams.pop(key, None)
+                raise Busy("too many streams")
+            if stream is None:
+                stream = self.streams[key] = {"pcm": bytearray(), "next_seq": 0, "created_at": now}
+            stream["pcm"].extend(pcm)
+            stream["next_seq"], stream["updated_at"] = seq + 1, now
+            return stream["next_seq"]
+
+    def take(self, device, stream_id, seq):
+        """Removes the stream and returns its audio: empty for one that never sent a chunk (`seq` 0)."""
+        key = (device, stream_id)
+        with self.lock:
+            self._reap()
+            stream = self._expect(key, seq)
+            self.streams.pop(key, None)
+            return stream["pcm"] if stream else bytearray()
+
+    def abort(self, device, stream_id):
+        with self.lock:
+            self._reap()
+            self.streams.pop((device, stream_id), None)
+
+
 def inflate(src, out, max_bytes, step=1 << 20):
     """Raw DEFLATE (RFC 1951: no zlib or gzip header) from the open file `src` into `out`, at most `max_bytes`: the
     whole stream and nothing after it."""
@@ -3134,18 +3245,29 @@ class HubServer(http.server.ThreadingHTTPServer):
         self.vault, self.now = vault, now
         self.context = context if context is not None else HubContext(vault, now)
         self.hub_socket = hub_socket
+        self.streams, self.closing = HubStreamStore(), threading.Event()
         self.limits = dict(HANDOFF_LIMITS, **(limits or {}))
         self.log, self.log_lock = log if log is not None else sys.stderr, threading.Lock()
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
         super().__init__(address, HubRequestHandler)
+        self.reaper = threading.Thread(target=self.reap_streams, daemon=True)
+        self.reaper.start()
+
+    def reap_streams(self):
+        while not self.closing.wait(STREAM_REAP_EVERY):
+            self.streams.reap()
+
+    def server_close(self):
+        self.closing.set()
+        super().server_close()
 
 
 class HubRequestHandler(http.server.BaseHTTPRequestHandler):
     """`GET /v1/ping`, `POST /v1/handoff` (a phone's store, as a tar), `POST /v1/diagnostics` (its logs), `POST
-    /v1/transcribe` and `GET`/`POST /v1/context` (what the owner is doing now; a finished dictation), each with
-    `Authorization: Bearer <token>`; the body may be raw DEFLATE (`X-Afterword-Encoding: deflate`). Every reply is one
-    JSON object. One request per connection (HTTP/1.0)."""
+    /v1/transcribe` (and `/chunk`, `/finish` and `/abort` under it) and `GET`/`POST /v1/context` (what the owner is
+    doing now; a finished dictation), each with `Authorization: Bearer <token>`; the body may be raw DEFLATE
+    (`X-Afterword-Encoding: deflate`). Every reply is one JSON object. One request per connection (HTTP/1.0)."""
     server_version = "AfterwordHub/1"
     sys_version = ""
 
@@ -3259,14 +3381,19 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
             return 401, {"ok": False, "error": "not authorized"}
         self.device_id = dev
         if path == "/v1/ping":
-            if self.server.hub_socket:
-                threading.Thread(target=warm_hub_socket, args=(self.server.hub_socket,), daemon=True).start()
+            self.warm()
             return 200, {"ok": True, "hub": hub_name(), "deviceID": dev}
         if path == "/v1/transcribe":
             return self.transcribe(dev)
+        if path.startswith("/v1/transcribe/"):
+            return self.stream(dev, path.rpartition("/")[2])
         if path == "/v1/context":
             return self.context(dev)
         return self.upload(path, dev)
+
+    def warm(self):
+        if self.server.hub_socket:
+            threading.Thread(target=warm_hub_socket, args=(self.server.hub_socket,), daemon=True).start()
 
     def context(self, dev):
         """What the owner is doing now, or a dictation a device just finished: {"text": "..."}."""
@@ -3286,9 +3413,7 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
     def transcribe(self, dev):
         """The body (16 kHz mono Int16 PCM) through the Mac app's warm Cohere 2B, answered with the app's own reply."""
         try:
-            rate = (self.headers.get("X-Afterword-Sample-Rate") or str(TRANSCRIBE_SAMPLE_RATE)).strip()
-            if rate != str(TRANSCRIBE_SAMPLE_RATE):
-                raise PullError("sample rate must be 16000")
+            self.check_sample_rate()
             locale = (self.headers.get("X-Afterword-Locale") or "").strip()
             if locale and not TRANSCRIBE_LOCALE_RE.match(locale):
                 raise PullError("invalid locale")
@@ -3301,10 +3426,65 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         header = {"v": 1, "sampleRate": TRANSCRIBE_SAMPLE_RATE, "bytes": len(pcm)}
         if locale:
             header["locale"] = locale
+        return self.relay(dev, header, pcm, TRANSCRIBE_TIMEOUT)
+
+    def check_sample_rate(self):
+        rate = (self.headers.get("X-Afterword-Sample-Rate") or str(TRANSCRIBE_SAMPLE_RATE)).strip()
+        if rate != str(TRANSCRIBE_SAMPLE_RATE):
+            raise PullError("sample rate must be 16000")
+
+    def stream(self, dev, step):
+        """A dictation sent while its owner speaks: `chunk` by `chunk` (16 kHz mono Int16 PCM), then `finish` with the
+        rest of it and what cleanup needs (`split_finish`), or `abort`."""
+        streams, stream_id = self.server.streams, (self.headers.get("X-Afterword-Stream-ID") or "").strip()
+        try:
+            if step == "abort" and not stream_id:
+                with contextlib.suppress(ValueError, AttributeError):
+                    body = json.loads(self.read_body(4096, TRANSCRIBE_TIMEOUT).getvalue().decode("utf-8"))
+                    stream_id = body.get("streamId")
+            if not isinstance(stream_id, str) or not STREAM_ID_RE.match(stream_id):
+                raise PullError("a stream id is required")
+            if step == "abort":
+                streams.abort(dev, stream_id)
+                return 200, {"ok": True}
+            seq = (self.headers.get("X-Afterword-Seq") or "").strip()
+            if not STREAM_SEQ_RE.match(seq):
+                raise PullError("a chunk number is required")
+            self.check_sample_rate()
+            if step == "chunk":
+                pcm = self.read_body(TRANSCRIBE_MAX_BYTES, TRANSCRIBE_TIMEOUT).getvalue()
+                if not pcm or len(pcm) % 2:
+                    raise PullError("invalid PCM byte length")
+                next_seq = streams.append(dev, stream_id, int(seq), pcm)
+                if next_seq == 1:
+                    self.warm()
+                return 200, {"ok": True, "nextSeq": next_seq}
+            meta, tail = split_finish(self.read_body(4 + STREAM_META_MAX + TRANSCRIBE_MAX_BYTES,
+                                                     TRANSCRIBE_TIMEOUT).getvalue())
+            pcm = streams.take(dev, stream_id, int(seq))
+            pcm.extend(tail)
+            if not pcm:
+                raise PullError("invalid PCM byte length")
+            if len(pcm) > TRANSCRIBE_MAX_BYTES:
+                raise TooLarge("the stream is too long")
+        except PullError as e:
+            if isinstance(stream_id, str):
+                streams.abort(dev, stream_id)
+            code = {409: "out-of-order", 413: "too-long", 503: "busy"}.get(e.status, "invalid")
+            return e.status, {"ok": False, "code": code, "error": str(e)}
+        header, cleanup = {"v": 1, "sampleRate": TRANSCRIBE_SAMPLE_RATE, "bytes": len(pcm)}, meta.get("cleanup")
+        if meta.get("locale"):
+            header["locale"] = meta["locale"]
+        if cleanup:
+            header = stream_socket_header(header, cleanup, self.server.context.answer())
+        return self.relay(dev, header, pcm, STREAM_FINISH_TIMEOUT)
+
+    def relay(self, dev, header, pcm, timeout):
+        """One request to the Mac app (Cohere 2B, then cleanup when `header` asks for it) and its own reply."""
         try:
             if not self.server.hub_socket:
                 raise ConnectionRefusedError
-            reply = hub_socket_request(self.server.hub_socket, header, pcm, timeout=TRANSCRIBE_TIMEOUT)
+            reply = hub_socket_request(self.server.hub_socket, header, pcm, timeout=timeout)
         except socket.timeout:
             return 504, {"ok": False, "code": "timeout", "error": "hub engine timed out"}
         except OSError:
@@ -3314,7 +3494,8 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         if not isinstance(reply, dict):
             return 502, {"ok": False, "code": "failed", "error": "invalid hub engine reply"}
         if reply.get("ok") is True:
-            self.server.context.record(dev, reply.get("text"), "transcribe")
+            if not header.get("cleanup", {}).get("blocksCleanup"):  # a secure field's text
+                self.server.context.record(dev, reply.get("cleanedText") or reply.get("text"), "transcribe")
             return 200, reply
         return {"busy": 503, "unavailable": 503, "invalid": 400}.get(str(reply.get("code")), 502), reply
 
@@ -5142,20 +5323,8 @@ class TrainingPullTests(unittest.TestCase):
         self.assertNotIn("words", log)
         self.assertNotIn(token, log)
 
-    def test_tailnet_transcribe_over_http(self):
-        token = mint_token(self.vault, DEV, NOW)
-        pcm = b"\x00\x01" * 1600  # 0.1 s at 16 kHz mono Int16
-
-        # Without a running hub socket, /v1/transcribe fails fast with 503 unavailable.
-        port_down = self.hub_server(hub_socket=os.path.join(self.tmp.name, "missing.sock"))
-        self.assertEqual(self.call(port_down, "POST", "/v1/transcribe", pcm, token=token),
-                         (503, {"ok": False, "code": "unavailable", "error": "hub engine unavailable"}))
-        self.assertEqual(self.call(port_down, "POST", "/v1/transcribe", pcm)[0], 401)
-        self.assertEqual(self.call(port_down, "POST", "/v1/transcribe", b"\x00", token=token)[0], 400)
-        self.assertEqual(self.call(port_down, "POST", "/v1/transcribe", pcm, token=token,
-                                   headers={"X-Afterword-Sample-Rate": "48000"})[0], 400)
-
-        # Fake local hub-transcribe.sock verifying header, PCM bytes, warm nudge, 200 hit and 503 busy.
+    def fake_hub_socket(self):
+        """A stand-in for the Mac app's `hub-transcribe.sock`: (its path, the (header, PCM) of each request, {"reply"})."""
         sock_path = os.path.join(self.tmp.name, "hub.sock")
         seen = []
         mode = {"reply": {"ok": True, "text": "hello from 2b", "engine": "cohere-2.0", "asrMs": 31, "audioMs": 100}}
@@ -5198,7 +5367,22 @@ class TrainingPullTests(unittest.TestCase):
         t = threading.Thread(target=serve_sock, daemon=True)
         t.start()
         self.addCleanup(lambda: (stop_ev.set(), srv_sock.close(), t.join(2)))
+        return sock_path, seen, mode
 
+    def test_tailnet_transcribe_over_http(self):
+        token = mint_token(self.vault, DEV, NOW)
+        pcm = b"\x00\x01" * 1600  # 0.1 s at 16 kHz mono Int16
+
+        # Without a running hub socket, /v1/transcribe fails fast with 503 unavailable.
+        port_down = self.hub_server(hub_socket=os.path.join(self.tmp.name, "missing.sock"))
+        self.assertEqual(self.call(port_down, "POST", "/v1/transcribe", pcm, token=token),
+                         (503, {"ok": False, "code": "unavailable", "error": "hub engine unavailable"}))
+        self.assertEqual(self.call(port_down, "POST", "/v1/transcribe", pcm)[0], 401)
+        self.assertEqual(self.call(port_down, "POST", "/v1/transcribe", b"\x00", token=token)[0], 400)
+        self.assertEqual(self.call(port_down, "POST", "/v1/transcribe", pcm, token=token,
+                                   headers={"X-Afterword-Sample-Rate": "48000"})[0], 400)
+
+        sock_path, seen, mode = self.fake_hub_socket()
         context = HubContext(self.vault, NOW, t3_database=None, vocabulary=None, words="")
         port = self.hub_server(hub_socket=sock_path, context=context)
         self.assertEqual(self.call(port, "POST", "/v1/transcribe", pcm, token=token,
@@ -5220,6 +5404,154 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(rc, 0, ep)
         self.assertEqual(ep["endpoint"]["deviceID"], DEV)
         self.assertEqual(token_device(self.vault, f"Bearer {ep['endpoint']['token']}"), DEV)
+
+    def stream_headers(self, stream_id, seq, **more):
+        return {"X-Afterword-Stream-ID": stream_id, "X-Afterword-Seq": str(seq), "X-Afterword-Sample-Rate": "16000", **more}
+
+    def finish_body(self, meta, tail=b""):
+        data = json.dumps(meta).encode()
+        return struct.pack(">I", len(data)) + data + tail
+
+    def test_stream_store(self):
+        clock = [1000.0]
+        store = HubStreamStore(clock=lambda: clock[0])
+        self.assertEqual([store.append(DEV, "stream-1", i, bytes([i, 0])) for i in range(3)], [1, 2, 3])
+        store.append(uid(9), "stream-1", 0, b"\x09\x00")  # another device's stream of the same name
+        self.assertEqual(store.take(DEV, "stream-1", 3), b"\x00\x00\x01\x00\x02\x00")
+        self.assertEqual(store.take(uid(9), "stream-1", 1), b"\x09\x00")
+        self.assertEqual((store.streams, store.take(DEV, "short-one", 0)), ({}, b""))
+
+        # A missing, repeated or unknown chunk drops the stream.
+        for seq in (0, 2):
+            store.append(DEV, "stream-2", 0, b"ab")
+            with self.assertRaises(OutOfOrder):
+                store.append(DEV, "stream-2", seq, b"ab")
+            self.assertEqual(store.streams, {})
+        store.append(DEV, "stream-2", 0, b"ab")
+        with self.assertRaises(OutOfOrder):
+            store.take(DEV, "stream-2", 2)
+        self.assertEqual(store.streams, {})
+
+        # 30 s without a chunk, or 330 s in all.
+        store.append(DEV, "idle-one", 0, b"ab")
+        clock[0] += 30
+        store.reap()
+        self.assertEqual(len(store.streams), 1)
+        clock[0] += 1
+        store.reap()
+        self.assertEqual(store.streams, {})
+        for i in range(17):
+            store.append(DEV, "long-one", i, b"ab")
+            clock[0] += 20
+        with self.assertRaises(OutOfOrder):
+            store.append(DEV, "long-one", 17, b"ab")
+
+        # Eight at once, 10 MiB each, 24 MiB in all.
+        for i in range(STREAM_MAX_COUNT):
+            store.append(DEV, f"stream-{i}", 0, b"ab")
+        with self.assertRaises(Busy):
+            store.append(DEV, "one-more", 0, b"ab")
+        self.assertEqual(len(store.streams), STREAM_MAX_COUNT)
+        for i in range(2):
+            store.append(DEV, f"stream-{i}", 1, bytes(TRANSCRIBE_MAX_BYTES - 2))
+        with self.assertRaises(TooLarge):
+            store.append(DEV, "stream-0", 2, b"ab")
+        self.assertNotIn((DEV, "stream-0"), store.streams)
+        store.append(DEV, "stream-2", 1, bytes(TRANSCRIBE_MAX_BYTES - 2))
+        with self.assertRaises(Busy):
+            store.append(DEV, "stream-3", 1, bytes(5 << 20))
+        self.assertNotIn((DEV, "stream-3"), store.streams)
+
+    def test_stream_over_http(self):
+        phone, mac = mint_token(self.vault, DEV, NOW), mint_token(self.vault, uid(9), NOW)
+        sock_path, seen, mode = self.fake_hub_socket()
+        context = HubContext(self.vault, NOW, t3_database=None, vocabulary=None, words="")
+        context.record(uid(9), "Look at the shot clock.", "dictation")
+        port = self.hub_server(hub_socket=sock_path, context=context)
+
+        def post(step, body, stream_id="stream-0001", seq=0, token=phone, **kw):
+            return self.call(port, "POST", f"/v1/transcribe/{step}", body, token=token,
+                             headers=self.stream_headers(stream_id, seq), **kw)
+
+        # Chunks (one of them deflated), then the finish: one request to the app, with the hub's context.
+        first, second, tail = b"\x01\x02" * 2400, b"\x03\x04" * 2400, b"\x05\x06" * 100
+        self.assertEqual(post("chunk", first), (200, {"ok": True, "nextSeq": 1}))
+        self.assertEqual(post("chunk", self.deflate(second), seq=1, deflated=True), (200, {"ok": True, "nextSeq": 2}))
+        mode["reply"] = {"ok": True, "text": "the shock walk", "engine": "cohere-2.0", "asrMs": 31, "audioMs": 300,
+                         "cleanedText": "The shot clock.", "cleanupStatus": "applied"}
+        cleanup = {"style": "clean", "wantsCleanup": True, "textBefore": "é"}
+        self.assertEqual(post("finish", self.finish_body({"locale": "en-US", "cleanup": cleanup}, tail), seq=2),
+                         (200, mode["reply"]))
+        header, pcm = seen[-1]
+        self.assertEqual(pcm, first + second + tail)
+        hub_context = header["cleanup"].pop("hubContext")
+        self.assertEqual(header, {"v": 1, "sampleRate": 16000, "bytes": len(pcm), "locale": "en-US", "cleanup": cleanup})
+        self.assertEqual([r["text"] for r in hub_context["recentDictations"]], ["Look at the shot clock."])
+        self.assertEqual((hub_context["activeT3"], hub_context["domainPhrases"]), ([], []))
+        self.assertEqual([r["text"] for r in context.answer()["recentDictations"]],
+                         ["Look at the shot clock.", "The shot clock."])
+        self.assertEqual([h for h, _ in seen if h.get("op")], [{"v": 1, "op": "warm"}])  # the first chunk woke it
+        self.assertEqual(post("finish", self.finish_body({}, tail), seq=2)[0], 409)  # taken: nothing left to finish
+
+        # A short dictation is one finish. Without `cleanup`, the app gets the plain request it always did.
+        self.assertEqual(post("finish", self.finish_body({}, tail), "short-0001")[0], 200)
+        self.assertEqual(seen[-1], ({"v": 1, "sampleRate": 16000, "bytes": len(tail)}, tail))
+        self.assertEqual(post("finish", self.finish_body({}), "short-0002")[0], 400)
+
+        # Out of order: 409, and the stream is gone. Another device can't reach a stream.
+        post("chunk", first, "stream-0002")
+        self.assertEqual(post("chunk", second, "stream-0002", seq=2),
+                         (409, {"ok": False, "code": "out-of-order", "error": "a chunk is missing or came twice"}))
+        self.assertEqual(post("chunk", second, "stream-0002", seq=1)[0], 409)
+        post("chunk", first, "stream-0003")
+        self.assertEqual(post("finish", self.finish_body({}, tail), "stream-0003", seq=1, token=mac)[0], 409)
+        self.assertEqual(post("abort", None, "stream-0003", token=mac), (200, {"ok": True}))
+        self.assertEqual(post("chunk", second, "stream-0003", seq=1)[0], 200)
+
+        # Abort, by header or in the body.
+        self.assertEqual(post("abort", None, "stream-0003"), (200, {"ok": True}))
+        self.assertEqual(post("chunk", second, "stream-0003", seq=2)[0], 409)
+        post("chunk", first, "stream-0004")
+        self.assertEqual(self.call(port, "POST", "/v1/transcribe/abort", b'{"streamId": "stream-0004"}', token=phone),
+                         (200, {"ok": True}))
+        self.assertEqual(post("chunk", second, "stream-0004", seq=1)[0], 409)
+
+        # Refused: no token, a bad id or number, half a sample, another rate, a broken finish body.
+        self.assertEqual(self.call(port, "POST", "/v1/transcribe/chunk", first)[0], 401)
+        self.assertEqual(self.call(port, "GET", "/v1/transcribe/finish", token=phone)[0], 405)
+        self.assertEqual(post("chunk", first, "short")[0], 400)
+        self.assertEqual(post("chunk", first, seq="-1")[0], 400)
+        self.assertEqual(post("chunk", b"")[0], 400)
+        self.assertEqual(post("chunk", b"\x00")[0], 400)
+        self.assertEqual(self.call(port, "POST", "/v1/transcribe/chunk", first, token=phone,
+                                   headers=dict(self.stream_headers("stream-0005", 0), **{"X-Afterword-Sample-Rate": "48000"}))[0], 400)
+        for body in (b"\x00\x00", struct.pack(">I", 9) + b"{}", self.finish_body([]), self.finish_body({"cleanup": 1}),
+                     self.finish_body({"locale": "../x"}, tail), self.finish_body({}, b"\x00")):
+            self.assertEqual(post("finish", body, "stream-0006")[0], 400, body)
+        self.assertEqual(post("finish", struct.pack(">I", STREAM_META_MAX + 1) + bytes(STREAM_META_MAX + 1), "stream-0006")[0], 413)
+
+        # A failure of the app comes back as it does for /v1/transcribe.
+        mode["reply"] = {"ok": False, "code": "busy", "error": "hub engine busy"}
+        self.assertEqual(post("finish", self.finish_body({}, tail), "short-0003"), (503, mode["reply"]))
+        log = self.http_log.getvalue()
+        for text in ("shot clock", "shock walk", "stream-0001", phone):
+            self.assertNotIn(text, log)
+
+    def test_stream_header_fits_the_app(self):
+        header, context = {"v": 1, "bytes": 2}, {"domainPhrases": ["shot clock"]}
+        self.assertEqual(stream_socket_header(header, {"style": "clean"}, context),
+                         dict(header, cleanup={"style": "clean", "hubContext": context}))
+        near = {"textBefore": "x" * (SOCKET_HEADER_MAX - 60)}
+        self.assertEqual(stream_socket_header(header, near, context), dict(header, cleanup=near))
+        self.assertEqual(stream_socket_header(header, {"textBefore": "x" * SOCKET_HEADER_MAX}, context), header)
+
+    def test_stream_reaper_stops_with_the_server(self):
+        server = HubServer(self.vault, ("127.0.0.1", 0), log=io.StringIO(), hub_socket=None,
+                           context=HubContext(self.vault, NOW, t3_database=None, vocabulary=None, words=""))
+        self.assertTrue(server.reaper.is_alive())
+        server.server_close()
+        server.reaper.join(5)
+        self.assertFalse(server.reaper.is_alive())
 
     def t3_database(self, *tables):
         """A stand-in for T3 Code's database: `tables` of (name, extra column, rows)."""

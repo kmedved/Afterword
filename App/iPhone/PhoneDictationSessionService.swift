@@ -65,6 +65,10 @@ final class PhoneDictationSessionService {
         engine: WarmSessionEngine, parakeetVariant: String, record: KeyboardPendingRecording,
         textBefore: String?, textAfter: String?
     )?
+    #if AFTERWORD_OWNER_BUILD
+    /// The dictation under way, on its way to the hub while it's spoken. Nil when the hub may not hear it.
+    private var hubStream: HubStreamingSession?
+    #endif
     private var recordingStartedAt: Date?
     /// Mic Calibration (CBT-75): the round's sentence for the dictation under way, the keyboard's
     /// tap (its start command's `sentAt`) to recording, and the AirPods link quality last seen.
@@ -681,6 +685,13 @@ final class PhoneDictationSessionService {
         let session = AVAudioSession.sharedInstance()
         let input = session.currentRoute.inputs.first
         let onHeadset = input?.portType == .bluetoothHFP || input?.portType == .bluetoothLE
+        #if AFTERWORD_OWNER_BUILD
+        let hub = PhoneTrainingCapture.store?.hubEndpoint()
+        // Never for Verbatim: the hub's model always cleans up as it transcribes. Set before the first sample.
+        let mayStream = preferences.automaticEngine && style != .verbatim && !blocksCleanup && MicCalibrationSession.current() == nil
+        hubStream = mayStream ? hub.map { HubStreamingSession(endpoint: $0) } : nil
+        writer.hubStream = hubStream
+        #endif
         guard writer.begin(url: url, format: engine.inputNode.outputFormat(forBus: 0), onHeadset: onHeadset) else {
             fail("Couldn't record the dictation", jobID: jobID)
             return
@@ -707,7 +718,8 @@ final class PhoneDictationSessionService {
         // Fast Local loads while the user speaks (a no-op once loaded, or on another tier).
         if !blocksCleanup { PhoneDictationCleanup.prepareLocalTaggerIfSelected() }
         #if AFTERWORD_OWNER_BUILD
-        HubContextClient.shared.refresh(endpoint: PhoneTrainingCapture.store?.hubEndpoint())
+        if hubStream != nil { HubTranscriptionClient.shared.warmUp(endpoint: hub) }
+        HubContextClient.shared.refresh(endpoint: hub)
         #endif
         lastMessage = nil
         extendExpiry()
@@ -739,6 +751,8 @@ final class PhoneDictationSessionService {
         let stoppedAt = ContinuousClock.now
         #if AFTERWORD_OWNER_BUILD
         let startedAt = recordingStartedAt ?? Date()
+        let hubStream = hubStream
+        self.hubStream = nil
         #endif
         let captured = writer.end()
         state = .transcribing
@@ -763,6 +777,9 @@ final class PhoneDictationSessionService {
         }
         guard let captured, captured.duration >= WarmDictationPolicy.minimumDuration,
               !WarmDictationPolicy.isSilent(loudestPeak: captured.loudestPeak) else {
+            #if AFTERWORD_OWNER_BUILD
+            hubStream?.abort()
+            #endif
             calibrationResult?.save()
             recovery.finish(job.record, as: .cancelled)
             activeJob = nil
@@ -794,10 +811,24 @@ final class PhoneDictationSessionService {
                 backgroundTask.end()
             }
             guard let self else { return }
-            let outcome = await self.transcribe(
-                captured.url, engine: job.engine, parakeetVariant: job.parakeetVariant,
-                verbatim: job.style == .verbatim, hints: preferences.vocabulary.recognitionHints
+            let bridge = self.bridge
+            let background = Task.detached(priority: .userInitiated) {
+                KeyboardCleanupBackground.load(textBefore: job.textBefore, textAfter: job.textAfter, bridge: bridge)
+            }
+            let transcribeHere = { @MainActor @Sendable in
+                await self.transcribe(
+                    captured.url, engine: job.engine, parakeetVariant: job.parakeetVariant,
+                    verbatim: job.style == .verbatim, hints: preferences.vocabulary.recognitionHints
+                )
+            }
+            #if AFTERWORD_OWNER_BUILD
+            let (outcome, hub) = await self.race(
+                hubStream, audioSeconds: captured.duration, style: job.style, background: background, preferences: preferences,
+                local: transcribeHere
             )
+            #else
+            let outcome = await transcribeHere()
+            #endif
             // Still this session's job (not cancelled, nor replaced) at every step until it's
             // published; until then it stays the active job, so nothing starts beside it.
             guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
@@ -807,12 +838,24 @@ final class PhoneDictationSessionService {
             var training: TrainingDictationRecord?
             #endif
             if case .success(let raw) = outcome {
-                formatted = await Self.format(raw, style: job.style, preferences: preferences)
+                #if AFTERWORD_OWNER_BUILD
+                let hubTriedCloud = hub.cleanup?.triedCloud == true
+                let prepared = hub.cleanup?.prepared(for: preferences.effectiveHostCleanupTier)
+                #else
+                let hubTriedCloud = false
+                let prepared: DictationPipeline.Prepared? = nil
+                #endif
+                if let prepared {
+                    formatted = prepared.formattedText
+                } else {
+                    formatted = await Self.format(raw, style: job.style, preferences: preferences)
+                }
                 guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
                 #if AFTERWORD_OWNER_BUILD
                 var record = TrainingDictationRecord(capturedAt: startedAt.timeIntervalSince1970, source: .iosWarmSession, rawText: raw)
                 record.selectedEngine = job.engine.rawValue
-                record.actualEngine = job.engine.rawValue
+                record.actualEngine = hub.won ? HubTranscriptionClient.hubCohere2BEngineID : job.engine.rawValue
+                record.hubReadyMs = hub.ms
                 // A write that failed left a gap in the clip: it's still transcribed, marked incomplete.
                 if captured.hadWriteErrors { record.captureComplete = false }
                 record.style = job.style.rawValue
@@ -826,13 +869,24 @@ final class PhoneDictationSessionService {
                 // formatter's text.
                 // Never in a field that keeps dictation as heard (logins, URLs, search, terminals).
                 if let text = formatted, !text.isEmpty, preferences.effectiveHostCleanupTier != .rulesOnly, !job.blocksCleanup {
-                    let bridge = self.bridge
-                    let background = await Task.detached(priority: .userInitiated) {
-                        KeyboardCleanupBackground.load(textBefore: job.textBefore, textAfter: job.textAfter, bridge: bridge)
-                    }.value
-                    let ran = await PhoneDictationCleanup.clean(
-                        text, style: job.style, background: background, preferences: preferences, log: self.log
-                    )
+                    var ran: PhoneDictationCleanup.Cleaned
+                    if let prepared {
+                        ran = PhoneDictationCleanup.Cleaned(result: prepared.cleaned)
+                    } else {
+                        ran = await PhoneDictationCleanup.clean(
+                            text, style: job.style, background: await background.value, preferences: preferences,
+                            skipsCloud: hubTriedCloud, log: self.log
+                        )
+                    }
+                    #if AFTERWORD_OWNER_BUILD
+                    // The provider that refused the hub, even when Fast Local then cleaned up here: the strip says so.
+                    if let cleanup = hub.cleanup, prepared != nil || hubTriedCloud {
+                        ran.engine = ran.engine ?? cleanup.engine
+                        ran.provider = cleanup.provider
+                        ran.httpStatus = cleanup.httpStatus
+                        ran.isCloudCleanupPaused = cleanup.isPaused
+                    }
+                    #endif
                     cleanedUp = ran
                     let cleaned = ran.result
                     guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
@@ -924,9 +978,15 @@ final class PhoneDictationSessionService {
                     PhoneTrainingCapture.send()
                 }
                 #endif
+                #if AFTERWORD_OWNER_BUILD
+                let heardByHub = hub.won
+                #else
+                let heardByHub = false
+                #endif
                 self.recordWarmTelemetry(
                     engine: job.engine,
                     parakeetVariant: job.parakeetVariant,
+                    heardByHub: heardByHub,
                     microphoneName: job.microphoneName,
                     audioSeconds: captured.duration,
                     stopToFieldMs: stopToFieldMs,
@@ -1005,6 +1065,7 @@ final class PhoneDictationSessionService {
     private func recordWarmTelemetry(
         engine: WarmSessionEngine,
         parakeetVariant: String,
+        heardByHub: Bool = false,
         microphoneName: String?,
         audioSeconds: Double,
         stopToFieldMs: Int?,
@@ -1012,8 +1073,8 @@ final class PhoneDictationSessionService {
         captureIncomplete: Bool = false,
         cleanedUp: PhoneDictationCleanup.Cleaned? = nil
     ) {
-        let engineID: String
-        let engineLabel: String
+        var engineID: String
+        var engineLabel: String
         switch engine {
         case .cohereNano:
             engineID = "cohere-nano"
@@ -1025,6 +1086,9 @@ final class PhoneDictationSessionService {
             engineID = "apple-speech"
             engineLabel = WarmSessionEngine.appleSpeech.displayName
         }
+        #if AFTERWORD_OWNER_BUILD
+        if heardByHub { (engineID, engineLabel) = (HubTranscriptionClient.hubCohere2BEngineID, "Cohere 2B (Hub)") }
+        #endif
         var entry = KeyboardLastDictation(
             engineID: engineID,
             engineLabel: engineLabel,
@@ -1045,10 +1109,67 @@ final class PhoneDictationSessionService {
         transcription?.cancel()
         transcription = nil
         _ = writer.end()
+        #if AFTERWORD_OWNER_BUILD
+        hubStream?.abort()
+        hubStream = nil
+        #endif
         if let activeJob { recovery.finish(activeJob.record, as: .cancelled) }
         activeJob = nil
         recordingStartedAt = nil
     }
+
+    #if AFTERWORD_OWNER_BUILD
+    /// The hub's part in one dictation.
+    private struct HubAnswer {
+        /// The text is the hub's.
+        var won = false
+        var ms: Int?
+        /// What the hub made of its text, when that text won.
+        var cleanup: HubPipelinedCleanup?
+    }
+
+    private struct LocalFailure: Error {
+        let message: String
+    }
+
+    /// The dictation's text from this iPhone's model (`local`), raced by the hub's better one. The hub already has the
+    /// audio, and cleans its text up too when it can.
+    private func race(
+        _ stream: HubStreamingSession?, audioSeconds: Double, style: DictationStyle,
+        background: Task<KeyboardCleanupBackground, Never>, preferences: KeyboardPreferences,
+        local: @escaping @MainActor @Sendable () async -> WarmDictationRecovery.Transcription
+    ) async -> (WarmDictationRecovery.Transcription, HubAnswer) {
+        guard let stream else { return (await local(), HubAnswer()) }
+        let deadline = KeyboardCleanupBackground.hubDeadline(audioSeconds: audioSeconds, preferences: preferences)
+        do {
+            let raced = try await HubTranscriptionRacer.race(
+                // A hub that isn't answering isn't waited for.
+                hubDeadline: HubTranscriptionClient.isAnswering(stream.endpoint) ? deadline : .zero,
+                hub: {
+                    await stream.finish(metadata: background.value.hubMetadata(
+                        style: style, preferences: preferences, deadline: deadline
+                    ))
+                },
+                local: {
+                    switch await local() {
+                    case .success(let text): return text
+                    case .failure(let message): throw LocalFailure(message: message)
+                    }
+                }
+            )
+            switch raced {
+            case .hub(let text, _, let asrMs, let totalMs, let cleanup):
+                log.info("Keyboard dictation heard by the hub: asr=\(asrMs)ms total=\(totalMs)ms")
+                return (.success(text), HubAnswer(won: true, ms: totalMs, cleanup: cleanup))
+            case .local(let text, let hub):
+                log.info("Keyboard dictation not heard by the hub: \(hub.missReason?.rawValue ?? "miss") \(hub.totalMs)ms")
+                return (.success(text), HubAnswer(ms: hub.totalMs))
+            }
+        } catch {
+            return (.failure((error as? LocalFailure)?.message ?? "Couldn't transcribe"), HubAnswer())
+        }
+    }
+    #endif
 
     private func transcribe(
         _ url: URL, engine: WarmSessionEngine, parakeetVariant: String, verbatim: Bool, hints: [String]
@@ -1178,6 +1299,14 @@ final class DictationTapWriter: @unchecked Sendable {
     private var loudest: Float = 0
     private var onHeadset = false
     private var dropout = KeyboardHeadsetDropout()
+    #if AFTERWORD_OWNER_BUILD
+    /// Gets a copy of every sample from the next `begin` until `end`.
+    var hubStream: HubStreamingSession? {
+        get { lock.withLock { stream } }
+        set { lock.withLock { stream = newValue } }
+    }
+    private var stream: HubStreamingSession?
+    #endif
 
     /// Installs the input tap from a nonisolated context, so Swift 6 never inherits
     /// `@MainActor` isolation into the real-time callback (which traps with
@@ -1244,6 +1373,13 @@ final class DictationTapWriter: @unchecked Sendable {
             }
             peak = max(peak, bufferPeak)
             loudest = max(loudest, bufferPeak)
+            #if AFTERWORD_OWNER_BUILD
+            if let stream {
+                let samples = channelCount == 1 ? Array(UnsafeBufferPointer(start: channels[0], count: frameCount))
+                    : (0..<frameCount).map { index in (0..<channelCount).reduce(0) { $0 + channels[$1][index] } / Float(channelCount) }
+                stream.appendFloat(samples, sampleRate: sampleRate)
+            }
+            #endif
         }
     }
 
@@ -1277,6 +1413,9 @@ final class DictationTapWriter: @unchecked Sendable {
         frames = 0
         writeErrors = 0
         loudest = 0
+        #if AFTERWORD_OWNER_BUILD
+        stream = nil
+        #endif
         return captured
     }
 }
@@ -1421,10 +1560,11 @@ enum PhoneDictationCleanup {
         var isCloudCleanupPaused = false
     }
 
-    /// The formatter's text cleaned up by the chosen tier, or as it is when there's no cleanup to run.
+    /// The formatter's text cleaned up by the chosen tier, or as it is when there's no cleanup to run. `skipsCloud`:
+    /// Automatic goes straight to Fast Local.
     static func clean(
         _ formatted: String, style: DictationStyle, background: KeyboardCleanupBackground,
-        preferences: KeyboardPreferences, log: AppLog
+        preferences: KeyboardPreferences, skipsCloud: Bool = false, log: AppLog
     ) async -> Cleaned {
         let cleanup = DictationCleanup(
             background.request(text: formatted, style: style, vocabulary: preferences.vocabulary),
@@ -1484,7 +1624,7 @@ enum PhoneDictationCleanup {
         case .rulesOnly, .localLLM:
             break
         case .localTagger,
-             .automatic where !config.useCloudInAutomatic:
+             .automatic where skipsCloud || !config.useCloudInAutomatic:
             if let tagger = fastLocal() {
                 return Cleaned(result: await cleanup.run(tagger, deadline: CleanupTaggerStage.deadline), engine: "fast-local")
             }

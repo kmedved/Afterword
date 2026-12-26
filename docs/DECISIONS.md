@@ -625,6 +625,20 @@ The owner approved DEC-47 Option 2 once the vault held enough typing: fix a real
 
 ---
 
+## 33. Dictations Stream to the Hub, Which Also Cleans Them Up (CBT-119 / DEC-101 Option 1, Phase 2, 2026-12-26)
+
+Until now a device uploaded the whole clip at Stop, waited for the hub's text, and then asked the cloud model itself. Now the hub has the audio by the time the owner stops, and one answer brings the finished text.
+
+- **Audio goes while it's spoken:** 16 kHz PCM in pieces of about 150 ms, in order, one request at a time (`HubStreamingSession`, `/v1/transcribe/chunk`), then one `/finish` with the tail. The keyboard no longer holds the clip's PCM (up to 9.2 MiB) beside the local model.
+- **Cleanup runs on the hub**, right after Cohere 2B and outside its decode gate, so another device's dictation never waits for a provider. It is the device's own request: its formatter settings, dictionary, context, tier and model, through the same `DictationCleanup` guards. Automatic keeps its provider failover; a model chosen by name is asked alone, and never again by the device.
+- **The local model still runs every time** on the device's own recording, so a hub that is slow, busy or away costs nothing but the race.
+- **No retry of a broken stream.** A lost chunk ends the upload and the local model has the dictation: resending would take longer than it.
+- **The one-shot `/v1/transcribe` stays** for apps not updated yet.
+
+[TRAINING_CAPTURE.md](TRAINING_CAPTURE.md) has the endpoints, deadlines and limits.
+
+---
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |

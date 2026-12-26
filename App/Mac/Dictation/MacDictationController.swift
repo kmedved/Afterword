@@ -504,12 +504,26 @@ final class MacDictationController: ObservableObject {
                 .appendingPathComponent(HubTranscribeSocketServer.defaultSocketFileName)
             let transcriber = self.transcriber
             let log = self.log
+            let cleanup = HubCleanupPipeline(
+                projectSymbols: { [weak self] in await self?.projectSymbols ?? [] },
+                recentDictations: recentDictations,
+                failures: cloudCleanupFailures,
+                // From memory, so a Keychain prompt can never hold up another device's dictation.
+                apiKeyProvider: { MacKeychainKeyCache.shared.key(for: $0) },
+                isCommonEnglishWord: { MacEnglishWordChecker.shared.isWord($0) },
+                warn: { log.warning("Hub: \($0)") }
+            )
             let server = HubTranscribeSocketServer(
                 socketURL: hubSocketURL,
-                onWarm: { await transcriber.warmCohere2BForHub() },
+                onWarm: { [weak self] in
+                    MacKeychainKeyCache.shared.refreshSynced()
+                    if let model = await self?.preferences.cloudCleanup.model { cleanup.prewarm(primary: model, isAutomatic: true) }
+                    await transcriber.warmCohere2BForHub()
+                },
                 onTranscribe: { samples, locale in
                     await transcriber.transcribeForHub(samples: samples, locale: locale)
                 },
+                onCleanup: { text, request in await cleanup.run(text, for: request) },
                 log: { message in log.info(message) }
             )
             do {
@@ -1310,6 +1324,9 @@ final class MacDictationController: ObservableObject {
             }
             return target
         }
+        #if AFTERWORD_OWNER_BUILD
+        if mayRaceHub { dictation.hubStream = Task { @MainActor [weak self] in await self?.streamToHub(dictation) } }
+        #endif
 
         // 3. The maximum length counts wall time (muted time included), so a lost release or a
         //    long mute can never keep the microphone open indefinitely.
@@ -1375,6 +1392,9 @@ final class MacDictationController: ObservableObject {
         dictation.isDiscarded = true
         dictation.lengthLimit?.cancel()
         dictation.sink.close()
+        #if AFTERWORD_OWNER_BUILD
+        Task { await dictation.hubStream?.value?.abort() }
+        #endif
         if let token = dictation.sessionLockToken {
             dictation.sessionLockToken = nil
             sharedSessionLock.release(token)
@@ -1456,12 +1476,16 @@ final class MacDictationController: ObservableObject {
         let prefs = dictation.preferences
         // The insertion target is wherever focus is at release (toggle users may click into the
         // target after starting); read it while the tail and the engine run.
-        async let releaseTargetRead = inserter.currentTarget(contextLength: 0)
+        let releaseTargetRead = Task { await inserter.currentTarget(contextLength: 0) }
 
         // The session attaches to the sink before its task returns, so samples buffered while a
         // model was still loading are delivered before the sink closes.
         let sessionResult = await dictation.session?.value
         let summary = await captureDone.value
+        #if AFTERWORD_OWNER_BUILD
+        // Attached by then, so that even a single word reaches the hub.
+        _ = await dictation.hubStream?.value
+        #endif
         dictation.sink.close()
         let samples = dictation.sink.takeSamples()
         guard !dictation.isDiscarded else { return }
@@ -1475,10 +1499,22 @@ final class MacDictationController: ObservableObject {
         let keyDownTarget = await dictation.keyDownTarget?.value ?? .unknown
         dictation.timings.asrStart = ProcessInfo.processInfo.systemUptime
         let transcription: MacDictationTranscription
+        #if AFTERWORD_OWNER_BUILD
         /// Which way the hub race went, for the log.
         let raceNote: String
+        /// What the hub made of its text, when that text won.
+        let hubCleanup: HubPipelinedCleanup?
+        #else
+        let raceNote = ""
+        #endif
         do {
-            (transcription, raceNote) = try await transcribe(dictation, session: session, samples: samples, target: keyDownTarget)
+            #if AFTERWORD_OWNER_BUILD
+            (transcription, raceNote, hubCleanup) = try await transcribe(
+                dictation, session: session, samples: samples, keyDownTarget: keyDownTarget, releaseTarget: releaseTargetRead
+            )
+            #else
+            transcription = try await session.finish()
+            #endif
         } catch {
             log.warning("Dictation transcription failed: \(error.localizedDescription)")
             showResult(.failed(error.localizedDescription), for: dictation)
@@ -1487,39 +1523,40 @@ final class MacDictationController: ObservableObject {
         dictation.timings.asrEnd = ProcessInfo.processInfo.systemUptime
 
         let raw = transcription.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let releaseTarget = await releaseTargetRead
+        let releaseTarget = await releaseTargetRead.value
         guard !raw.isEmpty else {
             log.info("Dictation produced no text (\(summary.durationMs) ms of audio)")
             showResult(.failed(summary.sentNoAudio ? "The microphone sent no audio" : "No speech detected"), for: dictation)
             return
         }
 
-        // Context (text around the cursor + optional selected text for Select-to-Rewrite) comes
-        // from the key-down read, done while the user spoke; it only applies when the insertion
-        // target is the same element.
-        let sameTarget = inserter.isSameTarget(keyDownTarget, releaseTarget)
-        let targetBundleID = releaseTarget.appBundleID ?? keyDownTarget.appBundleID
-        let targetWindowTitle = releaseTarget.windowTitle ?? keyDownTarget.windowTitle
-        let secureTarget = keyDownTarget.isSecure || releaseTarget.isSecure
-        let blocksCleanup = secureTarget || keyDownTarget.isSearchOrURLField || releaseTarget.isSearchOrURLField
-            || (!sameTarget && DictationPrivacyDenyList.isDenied(
-                bundleID: keyDownTarget.appBundleID, extraDenied: prefs.deniedCloudBundleIDs
-            ))
-        // Select-to-Rewrite only when opted in, never into a secure target, and never in a
-        // terminal-style profile (a highlighted selection there is scrollback; the dictation is
-        // inserted literally instead of rewriting it).
-        let editModeAllowed = Self.allowsEditMode(
-            prefs,
-            bundleID: targetBundleID,
-            isSecure: blocksCleanup
+        let destination = Destination(
+            keyDown: keyDownTarget, release: releaseTarget,
+            sameTarget: inserter.isSameTarget(keyDownTarget, releaseTarget), preferences: prefs
         )
-        let selection = sameTarget && editModeAllowed ? (keyDownTarget.selectedText, keyDownTarget.selectionLength) : (nil, 0)
-        let hasSelection = DictationPipeline.isSelectionToRewrite(selection.0, length: selection.1)
+        let sameTarget = destination.sameTarget
+        let targetBundleID = destination.bundleID
+        let targetWindowTitle = destination.windowTitle
+        let secureTarget = destination.isSecure
+        let blocksCleanup = destination.blocksCleanup
+        let selection = destination.selection
+        let hasSelection = destination.hasSelection
         // What the provider answered, for the training record, even when Automatic then cleans up on-device; Settings
         // warns of a rejected key or an empty account until a cleanup works again.
         let cloudAsked = OSAllocatedUnfairLock<(provider: DictationCloudProvider, httpStatus: Int?)?>(initialState: nil)
         let failures = cloudCleanupFailures
-        let hasCloudKey = hasCloudKey(for: prefs.requestedCleanupTier(forBundleID: targetBundleID))
+        let requestedTier = prefs.requestedCleanupTier(forBundleID: targetBundleID)
+        #if AFTERWORD_OWNER_BUILD
+        let hubTriedCloud = hubCleanup?.triedCloud == true
+        let prepared = hubCleanup?.prepared(for: requestedTier)
+        if let hubCleanup, let provider = hubCleanup.provider {
+            cloudAsked.withLock { $0 = (provider, hubCleanup.httpStatus) }
+        }
+        #else
+        let hubTriedCloud = false
+        let prepared: DictationPipeline.Prepared? = nil
+        #endif
+        let hasCloudKey = !hubTriedCloud && hasCloudKey(for: requestedTier)
         if !hasCloudKey {
             MacKeychainKeyCache.shared.refreshSynced()
         }
@@ -1538,18 +1575,18 @@ final class MacDictationController: ObservableObject {
                 Task { @MainActor in self?.refreshCloudCleanupFailure() }
             }
         )
-        if cleanupResolution.usesCloud && !hasCloudKey {
+        if cleanupResolution.usesCloud, !hasCloudKey, prepared == nil {
             log.warning("Cloud cleanup skipped: no \(prefs.cloudCleanup.model.provider.displayName) API key saved in Keychain")
         }
-        cleansUpInCloud = cleanupResolution.usesCloud && hasCloudKey
+        cleansUpInCloud = cleanupResolution.usesCloud && hasCloudKey && prepared == nil
         isEditModeActive = hasSelection && cleanupResolution.stage != nil
         let background = MacCleanupBackground.now(recentDictations)
         let output = await DictationPipeline.process(
             DictationPipeline.Input(
                 rawText: raw,
                 appBundleID: targetBundleID,
-                textBefore: sameTarget && !blocksCleanup ? keyDownTarget.textBefore : nil,
-                textAfter: sameTarget && !blocksCleanup ? keyDownTarget.textAfter : nil,
+                textBefore: destination.textBefore,
+                textAfter: destination.textAfter,
                 selectedText: selection.0,
                 selectionLength: selection.1,
                 isSecureTarget: secureTarget,
@@ -1557,14 +1594,15 @@ final class MacDictationController: ObservableObject {
                 projectSymbols: projectSymbols,
                 isWord: Self.continuationWordChecker(for: prefs),
                 applyCleanupGuards: true,
-                appName: releaseTarget.appName ?? keyDownTarget.appName,
+                appName: destination.appName,
                 windowTitle: targetWindowTitle,
                 recentDictations: background.recentDictations,
                 domainPhrases: background.domainPhrases,
                 activeWorkContext: background.activeWorkContext
             ),
             cleanup: cleanupResolution.stage,
-            cleanupDeadline: cleanupResolution.deadline
+            cleanupDeadline: cleanupResolution.deadline,
+            prepared: prepared
         )
         isEditModeActive = false
         cleansUpInCloud = nil
@@ -1684,53 +1722,114 @@ final class MacDictationController: ObservableObject {
         showResult(resultPhase, for: dictation)
     }
 
-    /// The dictation's text from this Mac's model, raced by the hub's better one where the hub is
-    /// paired and what is being dictated into allows it.
-    private func transcribe(
-        _ dictation: Dictation, session: any MacDictationRecognitionSession, samples: [Float], target: MacDictationTarget
-    ) async throws -> (MacDictationTranscription, raceNote: String) {
-        #if AFTERWORD_OWNER_BUILD
+    #if AFTERWORD_OWNER_BUILD
+    /// Whether the hub may hear a dictation into `target`: never a password field or a denied app, and not Verbatim,
+    /// whose fillers the hub leaves out.
+    private func hubMayHear(_ dictation: Dictation, into target: MacDictationTarget) -> Bool {
         let denied = dictation.preferences.deniedCloudBundleIDs
         let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        if dictation.mayRaceHub, let endpoint = await dictation.hubEndpoint?.value, !samples.isEmpty,
-           dictation.preferences.resolvedProfile(forBundleID: frontBundle).style != .verbatim, // the hub leaves out fillers
-           !target.isSecure, !MacDictationPermissions.isSecureInputActive,
-           !DictationPrivacyDenyList.isDenied(bundleID: target.appBundleID, extraDenied: denied),
-           !DictationPrivacyDenyList.isDenied(bundleID: frontBundle, extraDenied: denied) {
-            let localeID = dictation.preferences.locale?.identifier
-            let raced = try await HubTranscriptionRacer.race(
-                // A hub that didn't answer the press's ping isn't waited for.
-                hubDeadline: HubTranscriptionClient.isAnswering(endpoint) ? HubTranscriptionClient.defaultMacDeadline : .zero,
-                hub: {
-                    await HubTranscriptionClient.shared.transcribe(
-                        pcm16kInt16: HubTranscriptionClient.encodePCM16kInt16(fromFloatSamples: samples),
-                        locale: localeID,
-                        endpoint: endpoint
-                    )
-                },
-                local: { try await session.finish() }
-            )
-            switch raced {
-            case .hub(let text, let engine, let asrMs, let totalMs):
-                session.cancel()
-                let transcription = MacDictationTranscription(
-                    rawText: text,
-                    engineID: HubTranscriptionClient.hubCohere2BEngineID,
-                    model: engine,
-                    audioDurationMs: samples.count / 16,
-                    finishMs: totalMs
-                )
-                return (transcription, ", hub=hit asr=\(asrMs)ms total=\(totalMs)ms")
-            case .local(let transcription, let hub):
-                if hub.missReason == .unauthorized {
-                    _ = MacTrainingCapture.shared.vault.localStore().removeHubEndpoint()
-                }
-                return (transcription, ", hub=miss(\(hub.missReason?.rawValue ?? "miss")) \(hub.totalMs)ms")
-            }
-        }
-        #endif
-        return (try await session.finish(), "")
+        return dictation.mayRaceHub && dictation.preferences.resolvedProfile(forBundleID: frontBundle).style != .verbatim
+            && !target.isSecure && !MacDictationPermissions.isSecureInputActive
+            && !DictationPrivacyDenyList.isDenied(bundleID: target.appBundleID, extraDenied: denied)
+            && !DictationPrivacyDenyList.isDenied(bundleID: frontBundle, extraDenied: denied)
     }
+
+    /// Starts sending a dictation to the hub while it's spoken, from its first sample: the sink kept what was said
+    /// while the hub's address and the target were read.
+    private func streamToHub(_ dictation: Dictation) async -> HubStreamingSession? {
+        guard let endpoint = await dictation.hubEndpoint?.value, let target = await dictation.keyDownTarget?.value,
+              !dictation.isDiscarded, hubMayHear(dictation, into: target) else { return nil }
+        let stream = HubStreamingSession(endpoint: endpoint)
+        return dictation.sink.attach(stream) ? stream : nil
+    }
+
+    /// What the hub needs to clean up a dictation into `destination` as this Mac would, or nil when that isn't a cloud
+    /// model's work (Edit Mode, a password or search field, another cleanup chosen).
+    private func hubCleanupRequest(for dictation: Dictation, into destination: Destination) -> HubCleanupRequest? {
+        let prefs = dictation.preferences
+        let profile = prefs.resolvedProfile(forBundleID: destination.bundleID)
+        guard !destination.hasSelection, !destination.blocksCleanup, profile.style != .verbatim,
+              // The hub has the keys.
+              prefs.resolvedCleanupTier(
+                  forBundleID: destination.bundleID, windowTitle: destination.windowTitle, hasConfiguredCloudKey: true
+              ).usesCloud,
+              !DictationPrivacyDenyList.isDenied(bundleID: destination.bundleID, extraDenied: prefs.deniedCloudBundleIDs) else { return nil }
+        var request = HubCleanupRequest()
+        request.wantsCleanup = true
+        request.style = profile.style
+        request.options = profile.options
+        request.flattensNewlines = profile.flattensNewlines
+        request.vocabulary = prefs.vocabulary
+        request.customMode = prefs.activeCustomMode
+        request.appBundleID = destination.bundleID
+        request.appName = destination.appName
+        request.windowTitle = destination.windowTitle
+        request.textBefore = destination.textBefore
+        request.textAfter = destination.textAfter
+        request.projectSymbols = projectSymbols
+        request.recentDictations = MacCleanupBackground.now(recentDictations).recentDictations
+        request.cleanupTier = prefs.requestedCleanupTier(forBundleID: destination.bundleID)
+        request.cloudModel = prefs.cloudCleanup.model
+        request.useCloudInAutomatic = prefs.cloudCleanup.useCloudInAutomatic
+        request.sendSurroundingContext = prefs.cloudCleanup.sendSurroundingContext
+        request.cleanupTimeoutMs = HubTranscriptionClient.pipelinedCleanupTimeoutMs(within: HubTranscriptionClient.macPipelinedDeadline)
+        return request
+    }
+
+    /// The dictation's text from this Mac's model, raced by the hub's better one where the hub is paired and what is
+    /// being dictated into allows it. The hub already has the audio, and cleans its text up too when it can.
+    private func transcribe(
+        _ dictation: Dictation, session: any MacDictationRecognitionSession, samples: [Float],
+        keyDownTarget: MacDictationTarget, releaseTarget: Task<MacDictationTarget, Never>
+    ) async throws -> (MacDictationTranscription, raceNote: String, HubPipelinedCleanup?) {
+        guard let endpoint = await dictation.hubEndpoint?.value, let stream = await dictation.hubStream?.value else {
+            return (try await session.finish(), "", nil)
+        }
+        guard hubMayHear(dictation, into: keyDownTarget), !samples.isEmpty else {
+            stream.abort()
+            return (try await session.finish(), "", nil)
+        }
+        let localeID = dictation.preferences.locale?.identifier
+        // Known before the release target is: whether these preferences have a cloud model clean up here at all.
+        let keyDown = Destination(keyDown: keyDownTarget, release: keyDownTarget, sameTarget: true, preferences: dictation.preferences)
+        let deadline = hubCleanupRequest(for: dictation, into: keyDown) != nil
+            ? HubTranscriptionClient.macPipelinedDeadline : HubTranscriptionClient.defaultMacDeadline
+        let inserter = inserter
+        let raced = try await HubTranscriptionRacer.race(
+            // A hub that didn't answer when last asked (the press's ping, a chunk) isn't waited for.
+            hubDeadline: HubTranscriptionClient.isAnswering(endpoint) ? deadline : .zero,
+            hub: { [weak self] in
+                let release = await releaseTarget.value
+                let destination = Destination(
+                    keyDown: keyDownTarget, release: release,
+                    sameTarget: inserter.isSameTarget(keyDownTarget, release), preferences: dictation.preferences
+                )
+                return await stream.finish(metadata: HubFinishMetadata(
+                    locale: localeID, cleanup: await self?.hubCleanupRequest(for: dictation, into: destination)
+                ))
+            },
+            local: { try await session.finish() }
+        )
+        switch raced {
+        case .hub(let text, let engine, let asrMs, let totalMs, let cleanup):
+            session.cancel()
+            let transcription = MacDictationTranscription(
+                rawText: text,
+                engineID: HubTranscriptionClient.hubCohere2BEngineID,
+                model: engine,
+                audioDurationMs: samples.count / 16,
+                finishMs: totalMs
+            )
+            let cleaned = cleanup.map { " cleanup=\($0.status.rawValue) \($0.ms)ms" } ?? ""
+            return (transcription, ", hub=hit asr=\(asrMs)ms total=\(totalMs)ms\(cleaned)", cleanup)
+        case .local(let transcription, let hub):
+            if hub.missReason == .unauthorized {
+                _ = MacTrainingCapture.shared.vault.localStore().removeHubEndpoint()
+            }
+            return (transcription, ", hub=miss(\(hub.missReason?.rawValue ?? "miss")) \(hub.totalMs)ms", nil)
+        }
+    }
+    #endif
 
     /// Keeps a finished dictation a few minutes as background for the next ones' cleanup, here and, through the hub, on
     /// the owner's other devices. Callers pass none from a secure field or a denied app.
@@ -2371,6 +2470,41 @@ struct MacFinishedDictation: Sendable {
     #endif
 }
 
+/// Where a dictation goes, and what its cleanup may read there. Context (the text around the cursor and a selection for
+/// Select-to-Rewrite) comes from the key-down read, done while the user spoke; it only applies when the insertion target
+/// is the same element.
+private struct Destination {
+    let sameTarget: Bool
+    let bundleID: String?
+    let appName: String?
+    let windowTitle: String?
+    let isSecure: Bool
+    let blocksCleanup: Bool
+    let textBefore: String?
+    let textAfter: String?
+    /// Select-to-Rewrite only when opted in, never into a secure target, and never in a terminal-style profile (a
+    /// highlighted selection there is scrollback; the dictation is inserted literally instead of rewriting it).
+    let selection: (text: String?, length: Int)
+
+    init(keyDown: MacDictationTarget, release: MacDictationTarget, sameTarget: Bool, preferences: MacDictationPreferences) {
+        self.sameTarget = sameTarget
+        bundleID = release.appBundleID ?? keyDown.appBundleID
+        appName = release.appName ?? keyDown.appName
+        windowTitle = release.windowTitle ?? keyDown.windowTitle
+        isSecure = keyDown.isSecure || release.isSecure
+        blocksCleanup = isSecure || keyDown.isSearchOrURLField || release.isSearchOrURLField
+            || (!sameTarget && DictationPrivacyDenyList.isDenied(
+                bundleID: keyDown.appBundleID, extraDenied: preferences.deniedCloudBundleIDs
+            ))
+        textBefore = sameTarget && !blocksCleanup ? keyDown.textBefore : nil
+        textAfter = sameTarget && !blocksCleanup ? keyDown.textAfter : nil
+        let editModeAllowed = MacDictationController.allowsEditMode(preferences, bundleID: bundleID, isSecure: blocksCleanup)
+        selection = sameTarget && editModeAllowed ? (keyDown.selectedText, keyDown.selectionLength) : (nil, 0)
+    }
+
+    var hasSelection: Bool { DictationPipeline.isSelectionToRewrite(selection.text, length: selection.length) }
+}
+
 @MainActor
 private final class Dictation {
     enum SessionFailure: Error {
@@ -2399,6 +2533,8 @@ private final class Dictation {
     var hubEndpoint: Task<TrainingHubEndpoint?, Never>?
     /// The hub's model is better than the one this Mac dictates with, so they race.
     var mayRaceHub = false
+    /// The audio on its way to the hub, once its address and the target are known; nil when the hub may not hear it.
+    var hubStream: Task<HubStreamingSession?, Never>?
     #endif
 
     init(
@@ -2425,6 +2561,9 @@ final class DictationForwardingSink: MacDictationSampleSink {
         var pending: [Float] = []
         var kept: [Float] = []
         var target: (any MacDictationRecognitionSession)?
+        #if AFTERWORD_OWNER_BUILD
+        var hub: HubStreamingSession?
+        #endif
         var isClosed = false
     }
 
@@ -2443,6 +2582,9 @@ final class DictationForwardingSink: MacDictationSampleSink {
         let target = state.withLockUnchecked { state -> (any MacDictationRecognitionSession)? in
             guard !state.isClosed else { return nil }
             if keepsSamples, state.kept.count + samples.count <= Self.maxSamples { state.kept += samples }
+            #if AFTERWORD_OWNER_BUILD
+            state.hub?.appendFloat(samples) // only hands them to its own queue
+            #endif
             if state.target == nil, state.pending.count + samples.count <= Self.maxSamples { state.pending += samples }
             return state.target
         }
@@ -2467,12 +2609,27 @@ final class DictationForwardingSink: MacDictationSampleSink {
         }
     }
 
+    #if AFTERWORD_OWNER_BUILD
+    /// Hands `hub` what was said so far (`keepsSamples`), and the rest as it comes. False once closed.
+    func attach(_ hub: HubStreamingSession) -> Bool {
+        state.withLockUnchecked { state in
+            guard !state.isClosed else { return false }
+            if !state.kept.isEmpty { hub.appendFloat(state.kept) }
+            state.hub = hub
+            return true
+        }
+    }
+    #endif
+
     /// Drops everything from now on.
     func close() {
         state.withLockUnchecked { state in
             state.isClosed = true
             state.pending = []
             state.target = nil
+            #if AFTERWORD_OWNER_BUILD
+            state.hub = nil
+            #endif
         }
     }
 }

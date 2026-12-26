@@ -117,6 +117,10 @@ final class KeyboardLocalDictation {
     var trainingInsertion: String?
     /// A dictation was kept for training: the controller follows what becomes of it.
     var onTrainingKept: ((TrainingDictationRecord) -> Void)?
+    /// This dictation on its way to the hub while it's spoken, from its tap until the transcription task takes it.
+    private var hubStream: HubStreamingSession?
+    /// What was heard between the touch-down and the tap: nothing goes to the hub before the tap.
+    private var armedAudio = Data()
     #endif
     private var stopFallback: DispatchWorkItem?
     /// Holds this dictation alive from Stop until `finishCapture` hands its WAV to the
@@ -253,6 +257,9 @@ final class KeyboardLocalDictation {
         pageWasReady = capture.isLoaded
         capture.attach(to: hostView)
         phase = .arming
+        #if AFTERWORD_OWNER_BUILD
+        armedAudio = Data()
+        #endif
         microphone = KeyboardMicrophoneSetting.choose(
             headset: KeyboardMicrophoneSetting.connectedHeadset, calibration: calibration?.mode
         )
@@ -293,6 +300,9 @@ final class KeyboardLocalDictation {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.maxDuration, execute: limit)
         startLivePreviewIfWanted()
         let prefs = preferences()
+        #if AFTERWORD_OWNER_BUILD
+        startHubStream(prefs)
+        #endif
         if !isSearchOrURLField, style != .verbatim {
             switch prefs.effectiveHostCleanupTier {
             case .foundationModels: KeyboardFoundationCleanup.prewarm(style: style, preferences: prefs)
@@ -308,6 +318,25 @@ final class KeyboardLocalDictation {
     func updateStyle(_ style: DictationStyle) {
         self.style = style
     }
+
+    #if AFTERWORD_OWNER_BUILD
+    /// Starts sending the dictation to the hub, what was heard before the tap first. Never for Verbatim: the hub's
+    /// model always cleans up as it transcribes.
+    private func startHubStream(_ preferences: KeyboardPreferences) {
+        defer { armedAudio = Data() }
+        guard preferences.automaticEngine, style != .verbatim, !blocksCapture, calibration == nil, isKeyboardShown(),
+              let endpoint = KeyboardTrainingCapture.shared?.store.hubEndpoint() else { return }
+        let stream = HubStreamingSession(endpoint: endpoint)
+        if let pcm, !armedAudio.isEmpty { stream.appendInt16(armedAudio, sampleRate: pcm.sampleRate) }
+        hubStream = stream
+    }
+
+    private func abortHubStream() {
+        hubStream?.abort()
+        hubStream = nil
+        armedAudio = Data()
+    }
+    #endif
 
     // MARK: - Ending
 
@@ -363,6 +392,9 @@ final class KeyboardLocalDictation {
     /// length at once, and its WAV is closed within `hideFlushDeadline`: iOS may end the keyboard
     /// any moment now (a screen lock, an app switch).
     func keyboardWillHide() {
+        #if AFTERWORD_OWNER_BUILD
+        abortHubStream()
+        #endif
         if !isCommitted {
             discard()
         } else if phase == .starting || phase == .recording {
@@ -517,6 +549,10 @@ final class KeyboardLocalDictation {
             chunks.written(peak: peak, seconds: Double(data.count / 2) / max(1, pcm.sampleRate))
             if firstPacketAt == nil { firstPacketAt = lastChunkAt }
             pcm.append(data, checkHeadset: microphone.headset != nil)
+            #if AFTERWORD_OWNER_BUILD
+            if !isCommitted { armedAudio.append(data) }
+            hubStream?.appendInt16(data, sampleRate: pcm.sampleRate)
+            #endif
             if firstAudioAt == nil, let first = pcm.dropout.firstSignalFrame, let arrived = lastChunkAt {
                 let sinceSignal = Double(pcm.frames - Int64(first)) / pcm.sampleRate
                 let heard = arrived - .seconds(sinceSignal)
@@ -806,9 +842,6 @@ final class KeyboardLocalDictation {
             isKeyboardShown: isKeyboardShown
         )
         (context.textBefore, context.textAfter) = textAround
-        #if AFTERWORD_OWNER_BUILD
-        context.hubEndpoint = calibration == nil ? KeyboardTrainingCapture.shared?.store.hubEndpoint() : nil
-        #endif
         // The checkpoint's record with its final length, saved before anything else: if no engine
         // can transcribe it now, or iOS ends the keyboard mid-way, the next keyboard does.
         let record = KeyboardPendingRecording(
@@ -860,6 +893,10 @@ final class KeyboardLocalDictation {
         let phoneSelected = startRoute?.matched == true && mic.preferIPhone
         let trackName = captureDeviceName
         let route = startRoute
+        #if AFTERWORD_OWNER_BUILD
+        context.hubStream = hubStream
+        hubStream = nil
+        #endif
         transcription = Task { [weak self] in
             let finished = await Self.transcribe(url, record: record, preferences: preferences, context: context)
             let sound = await profile?.value
@@ -1273,6 +1310,8 @@ final class KeyboardLocalDictation {
         var hubMs: Int?
         var hubAsrMs: Int?
         var hubReason: String?
+        /// What the hub made of its text, when that text won.
+        var hubCleanup: HubPipelinedCleanup?
         #endif
 
         fileprivate mutating func taken(by local: LocalRecognitionResult) {
@@ -1312,28 +1351,52 @@ final class KeyboardLocalDictation {
         do {
             let raw: String
             do {
-                raw = try await recognize(url, audioSeconds: record.seconds, style: record.style, preferences: preferences, context: context, retry: retry, trace: &trace)
+                raw = try await recognize(url, audioSeconds: record.seconds, style: record.style, preferences: preferences, context: context, background: background, trace: &trace)
             } catch let failure as LocalRecognitionFailure {
                 trace.taken(by: failure.attempt)
                 throw failure.error
             }
             rawCaptured = raw
-            // Formatting is pure string work: off the main actor, so typing never stalls.
-            let formatted = await Task.detached(priority: .userInitiated) {
-                DictationFormatter.format(
-                    raw,
-                    style: record.style,
-                    vocabulary: preferences.vocabulary,
-                    options: preferences.formatting,
-                    isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
-                )
-            }.value
+            let cleanupTier = preferences.effectiveHostCleanupTier
+            #if AFTERWORD_OWNER_BUILD
+            let hubTriedCloud = trace.hubCleanup?.triedCloud == true
+            let prepared = trace.hubCleanup?.prepared(for: cleanupTier)
+            // The provider that refused the hub, even when Fast Local then cleans up here: the strip says so.
+            if let hub = trace.hubCleanup {
+                trace.cleanupEngine = hub.engine
+                trace.cleanupProvider = hub.provider?.rawValue
+                trace.cleanupHTTPStatus = hub.httpStatus
+                trace.isCloudCleanupPaused = hub.isPaused
+            }
+            #else
+            let hubTriedCloud = false
+            let prepared: DictationPipeline.Prepared? = nil
+            #endif
+            let formatted: String
+            if let prepared {
+                formatted = prepared.formattedText
+            } else {
+                // Formatting is pure string work: off the main actor, so typing never stalls.
+                formatted = await Task.detached(priority: .userInitiated) {
+                    DictationFormatter.format(
+                        raw,
+                        style: record.style,
+                        vocabulary: preferences.vocabulary,
+                        options: preferences.formatting,
+                        isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
+                    )
+                }.value
+            }
             formattedCaptured = formatted
             var finalText = formatted
-            let cleanupTier = preferences.effectiveHostCleanupTier
             let wantsInKeyboardCleanup = cleanupTier == .automatic || cleanupTier == .foundationModels
                 || cleanupTier == .anthropicCloud || cleanupTier == .localTagger
-            if !formatted.isEmpty, wantsInKeyboardCleanup {
+            if let cleaned = prepared?.cleaned {
+                finalText = cleaned.text
+                trace.cleanup = cleaned.outcome.rawValue
+                trace.cleanupMs = cleaned.milliseconds
+                trace.cleanupReason = cleaned.reason
+            } else if !formatted.isEmpty, wantsInKeyboardCleanup {
                 let shownNow = await MainActor.run { context.isKeyboardShown() }
                 if retry {
                     trace.cleanup = "skipped"
@@ -1352,7 +1415,8 @@ final class KeyboardLocalDictation {
                         isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
                     )
                     var cloudAttempt: KeyboardCloudCleanup.Attempt?
-                    if (cleanupTier == .automatic && preferences.hostUsesCloudInAutomatic) || cleanupTier == .anthropicCloud {
+                    if !hubTriedCloud,
+                       (cleanupTier == .automatic && preferences.hostUsesCloudInAutomatic) || cleanupTier == .anthropicCloud {
                         cloudAttempt = await KeyboardCloudCleanup.run(
                             cleanup, model: preferences.hostCloudModel, isAutomatic: cleanupTier == .automatic,
                             sendsContext: preferences.hostSendsSurroundingContext
@@ -1504,91 +1568,53 @@ final class KeyboardLocalDictation {
         style: DictationStyle = .polished,
         preferences: KeyboardPreferences,
         context: KeyboardTranscriptionContext,
-        retry: Bool = false,
+        background: Task<KeyboardCleanupBackground, Never>,
         trace: inout Trace
     ) async throws -> String {
         let recognitionStarted = ContinuousClock.now
         #if AFTERWORD_OWNER_BUILD
-        // Never for Verbatim: the hub's model always cleans up as it transcribes.
-        if !retry,
-           preferences.automaticEngine,
-           style != .verbatim,
-           !context.blocksCapture,
-           let endpoint = context.hubEndpoint,
-           await MainActor.run(body: { context.isKeyboardShown() }) {
-            let abortGen = HubTranscriptionClient.shared.currentAbortGeneration()
-            let localObserved = OSAllocatedUnfairLock<(readyMs: Int, confidence: CohereNanoConfidence?)?>(initialState: nil)
-            let raced = try await HubTranscriptionRacer.race(
-                // Longer clips take longer to upload over cellular; a hub that isn't answering isn't waited for.
-                hubDeadline: HubTranscriptionClient.isAnswering(endpoint)
-                    ? HubTranscriptionClient.phoneDeadline(audioSeconds: audioSeconds) : .zero,
-                hub: {
-                    if Task.isCancelled || HubTranscriptionClient.shared.currentAbortGeneration() != abortGen {
-                        return .miss(reason: .cancelled, totalMs: 0)
+        if let stream = context.hubStream {
+            // Hidden, or switched to Verbatim while it was spoken: only this keyboard's engine.
+            if style != .verbatim, await MainActor.run(body: { context.isKeyboardShown() }) {
+                let localObserved = OSAllocatedUnfairLock<(readyMs: Int, confidence: CohereNanoConfidence?)?>(initialState: nil)
+                let deadline = KeyboardCleanupBackground.hubDeadline(audioSeconds: audioSeconds, preferences: preferences)
+                let raced = try await HubTranscriptionRacer.race(
+                    // A hub that isn't answering isn't waited for.
+                    hubDeadline: HubTranscriptionClient.isAnswering(stream.endpoint) ? deadline : .zero,
+                    hub: {
+                        await stream.finish(metadata: background.value.hubMetadata(
+                            style: style, preferences: preferences, isSearchOrURLField: context.isSearchOrURLField, deadline: deadline
+                        ))
+                    },
+                    local: {
+                        let result = try await recognizeLocal(url, audioSeconds: audioSeconds, style: style, preferences: preferences)
+                        let readyMs = recognitionStarted.duration(to: .now).milliseconds
+                        localObserved.withLock { $0 = (readyMs, result.confidence) }
+                        return result
                     }
-                    guard audioSeconds <= Double(HubTranscriptionClient.keyboardMaxSeconds) else {
-                        return .miss(reason: .tooLong, totalMs: 0)
-                    }
-                    // The clip's PCM (up to 300 s, ~9.2 MiB) only with room for it beside the local
-                    // recognizer racing it; else straight to local.
-                    let localHeadroom = preferences.warmEngine == .parakeet
-                        ? KeyboardParakeetBudget.transcribeHeadroom(audioSeconds: min(audioSeconds, KeyboardParakeetBudget.longestAudio))
-                        : CohereNanoKeyboardPolicy.transcribeHeadroom(audioSeconds: audioSeconds)
-                    guard HubTranscriptionClient.keyboardHasRoomToUpload(
-                        audioSeconds: audioSeconds, available: Int(os_proc_available_memory()), localHeadroom: localHeadroom
-                    ) else {
-                        return .miss(reason: .lowMemory, totalMs: 0)
-                    }
-                    let encoded: HubTranscriptionClient.AudioEncodeResult
-                    do {
-                        encoded = try HubTranscriptionClient.encodePCM16kInt16(
-                            fromAudioFileURL: url,
-                            maxBytes: HubTranscriptionClient.keyboardMaxPCMBytes
-                        )
-                    } catch {
-                        return .miss(reason: .empty, totalMs: 0)
-                    }
-                    switch encoded {
-                    case .pcm(let pcm):
-                        return await HubTranscriptionClient.shared.transcribe(
-                            pcm16kInt16: pcm,
-                            endpoint: endpoint,
-                            abortGeneration: abortGen
-                        )
-                    case .tooLong:
-                        return .miss(reason: .tooLong, totalMs: 0)
-                    case .empty:
-                        return .miss(reason: .empty, totalMs: 0)
-                    case .cancelled:
-                        return .miss(reason: .cancelled, totalMs: 0)
-                    }
-                },
-                local: {
-                    let result = try await recognizeLocal(url, audioSeconds: audioSeconds, style: style, preferences: preferences)
-                    let readyMs = recognitionStarted.duration(to: .now).milliseconds
-                    localObserved.withLock { $0 = (readyMs, result.confidence) }
-                    return result
+                )
+                let observed = localObserved.withLock { $0 }
+                switch raced {
+                case .hub(let text, _, let asrMs, let totalMs, let cleanup):
+                    trace.engine = HubTranscriptionClient.hubCohere2BEngineID
+                    trace.fallback = nil
+                    trace.hubStatus = "hit"
+                    trace.hubMs = totalMs
+                    trace.hubAsrMs = asrMs
+                    trace.hubCleanup = cleanup
+                    trace.localReadyMs = observed?.readyMs
+                    trace.localConfidence = observed?.confidence
+                    return text
+                case .local(let local, let hubAttempt):
+                    trace.taken(by: local)
+                    trace.localReadyMs = observed?.readyMs
+                    trace.hubStatus = hubAttempt.statusLabel
+                    trace.hubMs = hubAttempt.totalMs
+                    trace.hubReason = hubAttempt.missReason?.rawValue
+                    return local.text
                 }
-            )
-            let observed = localObserved.withLock { $0 }
-            switch raced {
-            case .hub(let text, _, let asrMs, let totalMs):
-                trace.engine = HubTranscriptionClient.hubCohere2BEngineID
-                trace.fallback = nil
-                trace.hubStatus = "hit"
-                trace.hubMs = totalMs
-                trace.hubAsrMs = asrMs
-                trace.localReadyMs = observed?.readyMs
-                trace.localConfidence = observed?.confidence
-                return text
-            case .local(let local, let hubAttempt):
-                trace.taken(by: local)
-                trace.localReadyMs = observed?.readyMs
-                trace.hubStatus = hubAttempt.statusLabel
-                trace.hubMs = hubAttempt.totalMs
-                trace.hubReason = hubAttempt.missReason?.rawValue
-                return local.text
             }
+            stream.abort()
         }
         #endif
         let local = try await recognizeLocal(url, audioSeconds: audioSeconds, style: style, preferences: preferences)
@@ -1664,6 +1690,9 @@ final class KeyboardLocalDictation {
     }
 
     private func finishIdle() {
+        #if AFTERWORD_OWNER_BUILD
+        abortHubStream()
+        #endif
         retainedBridge = nil
         isCommitted = false
         isFinishing = false
@@ -1674,6 +1703,9 @@ final class KeyboardLocalDictation {
     // MARK: - Cleanup
 
     private func abandonCapture() {
+        #if AFTERWORD_OWNER_BUILD
+        abortHubStream()
+        #endif
         stopFallback?.cancel()
         stopFallback = nil
         retainedThroughFlush = nil
@@ -1774,8 +1806,8 @@ struct KeyboardTranscriptionContext: Sendable {
     var textBefore: String?
     var textAfter: String?
     #if AFTERWORD_OWNER_BUILD
-    /// Owner's paired M5 Hub endpoint (`Training/hub.json`) for live Cohere 2B race, nil during calibration.
-    var hubEndpoint: TrainingHubEndpoint?
+    /// The hub's copy of the audio, for its Cohere 2B to race this keyboard's engine. Nil: only this keyboard has it.
+    var hubStream: HubStreamingSession?
     #endif
 
     init(

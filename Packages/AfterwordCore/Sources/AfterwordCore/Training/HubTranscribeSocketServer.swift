@@ -8,12 +8,15 @@ import Synchronization
 /// Cohere 2.0 (2B) recognizer without weakening `engine.sock`'s Apple-signed peer authorizer.
 ///
 /// Protocol (one request per connection):
-/// - Request line (UTF-8 JSON + `\n`, ≤ 4 KiB):
+/// - Request line (UTF-8 JSON + `\n`, ≤ 64 KiB):
 ///   - `{"v":1,"op":"warm"}\n` → calls `onWarm()` and replies `{"ok":true}\n`.
 ///   - `{"v":1,"sampleRate":16000,"bytes":<N>,"locale":"en-US"}\n` followed by `<N>` raw bytes of
 ///     little-endian `Int16` mono 16 kHz PCM → calls `onTranscribe(samples, locale)` and replies
 ///     with one JSON line (`{"ok":true,"text":...,"engine":...,"asrMs":...,"audioMs":...}\n` or
 ///     `{"ok":false,"code":...,"error":...}\n`).
+///   - The same with a `"cleanup":{...}` object (`HubCleanupRequest`) → once `onTranscribe` has returned, and so let go
+///     of the recognizer, calls `onCleanup(text, cleanup)` and adds its `HubPipelinedCleanup` to the reply. The raw
+///     text comes back whether or not cleanup works out.
 public final class HubTranscribeSocketServer: Sendable {
     public enum Response: Sendable, Equatable {
         case ok(text: String, engine: String, asrMs: Int, audioMs: Int)
@@ -21,10 +24,12 @@ public final class HubTranscribeSocketServer: Sendable {
     }
 
     public typealias TranscribeHandler = @Sendable (_ samples: [Float], _ locale: Locale?) async -> Response
+    public typealias CleanupHandler = @Sendable (_ text: String, _ request: HubCleanupRequest) async -> HubPipelinedCleanup?
     public typealias WarmHandler = @Sendable () async -> Void
 
     public static let defaultSocketFileName = "hub-transcribe.sock"
-    public static let maxHeaderBytes = 4_096
+    public static let maxHeaderBytes = 64 * 1024
+    static let timeoutSeconds: Int32 = 8
     public static let maxPCMBytes = HubTranscriptionClient.maxPCMBytes
 
     private struct RequestHeader: Decodable {
@@ -33,11 +38,26 @@ public final class HubTranscribeSocketServer: Sendable {
         var sampleRate: Int?
         var bytes: Int?
         var locale: String?
+        var cleanup: HubCleanupRequest?
+
+        private enum CodingKeys: String, CodingKey { case v, op, sampleRate, bytes, locale, cleanup }
+
+        /// A `cleanup` it can't read never costs the transcription.
+        init(from decoder: Decoder) throws {
+            let header = try decoder.container(keyedBy: CodingKeys.self)
+            v = try header.decode(Int.self, forKey: .v)
+            op = try header.decodeIfPresent(String.self, forKey: .op)
+            sampleRate = try header.decodeIfPresent(Int.self, forKey: .sampleRate)
+            bytes = try header.decodeIfPresent(Int.self, forKey: .bytes)
+            locale = try header.decodeIfPresent(String.self, forKey: .locale)
+            header.read(.cleanup, into: &cleanup)
+        }
     }
 
     private let socketURL: URL
     private let onWarm: WarmHandler
     private let onTranscribe: TranscribeHandler
+    private let onCleanup: CleanupHandler?
     private let log: @Sendable (String) -> Void
     private let socket = Mutex<PrivateUnixSocket?>(nil)
 
@@ -45,11 +65,13 @@ public final class HubTranscribeSocketServer: Sendable {
         socketURL: URL,
         onWarm: @escaping WarmHandler = {},
         onTranscribe: @escaping TranscribeHandler,
+        onCleanup: CleanupHandler? = nil,
         log: @escaping @Sendable (String) -> Void = { _ in }
     ) {
         self.socketURL = socketURL
         self.onWarm = onWarm
         self.onTranscribe = onTranscribe
+        self.onCleanup = onCleanup
         self.log = log
     }
 
@@ -85,7 +107,7 @@ public final class HubTranscribeSocketServer: Sendable {
     private func handleClient(fd: Int32) async {
         defer { Darwin.close(fd) }
         _ = fcntl(fd, F_SETFL, 0) // one blocking request per connection, with timeouts
-        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        var timeout = timeval(tv_sec: Int(Self.timeoutSeconds), tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
@@ -127,7 +149,13 @@ public final class HubTranscribeSocketServer: Sendable {
         let locale = header.locale?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         switch await onTranscribe(Self.decodeInt16LEToFloat(pcm), locale.isEmpty ? nil : Locale(identifier: locale)) {
         case .ok(let text, let engine, let asrMs, let audioMs):
-            return ["ok": true, "text": text, "engine": engine, "asrMs": asrMs, "audioMs": audioMs]
+            var reply: [String: Any] = ["ok": true, "text": text, "engine": engine, "asrMs": asrMs, "audioMs": audioMs]
+            if let cleanup = header.cleanup, let onCleanup, let cleaned = await onCleanup(text, cleanup),
+               let data = try? JSONEncoder().encode(cleaned),
+               let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                reply.merge(fields) { mine, _ in mine }
+            }
+            return reply
         case .error(let code, let message):
             return failure(code, message)
         }
@@ -151,7 +179,7 @@ public final class HubTranscribeSocketServer: Sendable {
 
     private static func reply(_ answer: [String: Any], to fd: Int32) {
         guard let line = try? JSONSerialization.data(withJSONObject: answer, options: [.sortedKeys, .withoutEscapingSlashes]) else { return }
-        _ = PrivateUnixSocket.write(line + [0x0A], to: fd, timeoutMs: 5_000)
+        _ = PrivateUnixSocket.write(line + [0x0A], to: fd, timeoutMs: timeoutSeconds * 1_000)
     }
 }
 #endif

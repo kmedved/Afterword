@@ -272,7 +272,7 @@ struct TrainingHubUploadTests {
                 return "from nano"
             }
         )
-        if case .hub(let text, let engine, _, _) = win {
+        if case .hub(let text, let engine, _, _, _) = win {
             #expect(text == "from hub 2b" && engine == "cohere-2.0")
         } else {
             Issue.record("Expected hub win")
@@ -323,7 +323,7 @@ struct TrainingHubUploadTests {
                 throw LocalBoom()
             }
         )
-        if case .hub(let text, _, _, _) = rescue {
+        if case .hub(let text, _, _, _, _) = rescue {
             #expect(text == "rescued by hub")
         } else {
             Issue.record("Expected hub rescue")
@@ -356,7 +356,7 @@ struct TrainingHubUploadTests {
             },
             local: { "local" }
         )
-        guard case .hub(let text, _, _, _) = cellular else { Issue.record("Expected the hub's text"); return }
+        guard case .hub(let text, _, _, _, _) = cellular else { Issue.record("Expected the hub's text"); return }
         #expect(text == "from the hub")
 
         // 503 busy, 503 unavailable, 401 and offline never wait out even the longest deadline.
@@ -392,7 +392,7 @@ struct TrainingHubUploadTests {
             },
             local: { () async throws -> String in throw LocalBoom() }
         )
-        guard case .hub(let rescuedText, _, _, _) = rescued else { Issue.record("Expected the hub to rescue"); return }
+        guard case .hub(let rescuedText, _, _, _, _) = rescued else { Issue.record("Expected the hub to rescue"); return }
         #expect(rescuedText == "rescued")
     }
 
@@ -431,11 +431,11 @@ struct TrainingHubUploadTests {
         defer { server.stop() }
 
         let pcm = HubTranscriptionClient.encodePCM16kInt16(fromFloatSamples: [Float](repeating: 0.25, count: 1600))
-        let warmReply = try sendUnixRequest(to: sockURL, header: #"{"v":1,"op":"warm"}"#, payload: Data())
+        let warmReply = try Self.sendUnixRequest(to: sockURL, header: #"{"v":1,"op":"warm"}"#, payload: Data())
         #expect(warmReply.contains(#""ok":true"#))
         #expect(warmed.withLock { $0 })
 
-        let trReply = try sendUnixRequest(
+        let trReply = try Self.sendUnixRequest(
             to: sockURL,
             header: #"{"v":1,"sampleRate":16000,"bytes":\#(pcm.count),"locale":"en-US"}"#,
             payload: pcm
@@ -443,7 +443,7 @@ struct TrainingHubUploadTests {
         #expect(trReply.contains(#""text":"socket works""#))
     }
 
-    private func sendUnixRequest(to url: URL, header: String, payload: Data) throws -> String {
+    static func sendUnixRequest(to url: URL, header: String, payload: Data) throws -> String {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         #expect(fd >= 0)
         defer { Darwin.close(fd) }
