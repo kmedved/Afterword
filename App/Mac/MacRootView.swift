@@ -1044,40 +1044,15 @@ private struct MacRecordingDetailView: View {
                         .opacity(isHoveringTitle ? 0.95 : 0.35)
                         .help("Rename")
 
-                        if let titleJob, titleJob.isRunning {
-                            HStack(spacing: 5) {
-                                ProgressView().controlSize(.mini)
-                                Text("Generating title…")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Button("Cancel") {
-                                    store.cancelTitleGeneration(recordingID: recording.id)
-                                }
-                                .buttonStyle(.borderless)
-                                .font(.caption)
+                        if hasCustomTitle, titleJob?.isRunning != true,
+                           let transcript = selectedTranscript, !transcript.segments.isEmpty {
+                            Button("Generate Title", systemImage: "sparkles") {
+                                store.generateTitle(recordingID: recording.id, engineID: transcript.engine)
                             }
-                            .fixedSize()
-                        } else if let transcript = selectedTranscript, !transcript.segments.isEmpty {
-                            if hasCustomTitle {
-                                Button {
-                                    store.generateTitle(recordingID: recording.id, engineID: transcript.engine)
-                                } label: {
-                                    Image(systemName: "sparkles")
-                                        .font(.callout)
-                                }
-                                .buttonStyle(.borderless)
-                                .opacity(isHoveringTitle ? 0.95 : 0.4)
-                                .help("Generate Title from Transcript")
-                                .accessibilityLabel("Generate Title")
-                            } else {
-                                Button("Generate Title", systemImage: "sparkles") {
-                                    store.generateTitle(recordingID: recording.id, engineID: transcript.engine)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .fixedSize()
-                                .help("Generate a short topic title from the transcript")
-                            }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                            .opacity(isHoveringTitle ? 0.95 : 0.4)
+                            .help("Generate Title from Transcript")
                         }
                     }
                 }
@@ -1098,18 +1073,41 @@ private struct MacRecordingDetailView: View {
                 .tintedCard(.orange)
             }
 
-            HStack(spacing: 8) {
-                let origin = AfterwordFormatters.origin(of: manifest)
-                Label(origin.text, systemImage: origin.symbol)
-                Text("·").foregroundStyle(.tertiary)
-                Text(manifest.createdAt.formatted(date: .abbreviated, time: .shortened))
-                Text("·").foregroundStyle(.tertiary)
-                Text(AfterwordFormatters.duration(milliseconds: manifest.durationMs)).monospacedDigit()
-                Text("·").foregroundStyle(.tertiary)
-                Text(AfterwordFormatters.byteSize(manifest.audioByteCount))
+            MacFlowLayout(spacing: 10) {
+                HStack(spacing: 8) {
+                    let origin = AfterwordFormatters.origin(of: manifest)
+                    Label(origin.text, systemImage: origin.symbol)
+                    Text("·").foregroundStyle(.tertiary)
+                    Text(manifest.createdAt.formatted(date: .abbreviated, time: .shortened))
+                    Text("·").foregroundStyle(.tertiary)
+                    Text(AfterwordFormatters.duration(milliseconds: manifest.durationMs)).monospacedDigit()
+                    Text("·").foregroundStyle(.tertiary)
+                    Text(AfterwordFormatters.byteSize(manifest.audioByteCount))
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+                if !isTrash {
+                    if titleJob?.isRunning == true {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.mini)
+                            Text("Generating title…").foregroundStyle(.secondary)
+                            Button("Cancel") { store.cancelTitleGeneration(recordingID: recording.id) }
+                                .buttonStyle(.borderless)
+                        }
+                        .font(.caption)
+                        .fixedSize()
+                    } else if !hasCustomTitle, let transcript = selectedTranscript, !transcript.segments.isEmpty {
+                        Button("Generate Title", systemImage: "sparkles") {
+                            store.generateTitle(recordingID: recording.id, engineID: transcript.engine)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("Generate a short topic title from the transcript")
+                    }
+                }
             }
-            .font(.callout)
-            .foregroundStyle(.secondary)
 
             if manifest.endReason != .userStopped || manifest.continuationOf != nil || !recording.hasLocalAudio
                 || !(manifest.tags ?? []).isEmpty || manifest.isMarkedForTesting || !pairedCaptures.isEmpty {

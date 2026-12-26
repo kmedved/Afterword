@@ -550,21 +550,46 @@ struct RecordingSummaryCard: View {
 
     /// 1-tap copies Title + Date + Summary + Speaker-fixed Transcript as Markdown; menu also offers Summary Only.
     private func copyMarkdownControl(isCopied: Bool, perform: @escaping (_ includeTranscript: Bool) -> Void) -> some View {
+        #if os(macOS)
+        HStack(spacing: 3) {
+            Button {
+                perform(true)
+            } label: {
+                copyMarkdownLabel(isCopied: isCopied)
+            }
+            .buttonStyle(.bordered)
+
+            Menu {
+                copyMarkdownOptions(perform)
+            } label: {
+                Image(systemName: "chevron.down")
+            }
+            .menuStyle(.borderedButton)
+            .menuIndicator(.hidden)
+            .accessibilityLabel("Copy Markdown options")
+        }
+        .fixedSize()
+        #else
         Menu {
-            Button("Summary + Transcript", systemImage: "doc.text") { perform(true) }
-            Button("Summary Only", systemImage: "text.alignleft") { perform(false) }
+            copyMarkdownOptions(perform)
         } label: {
-            Label(isCopied ? "Copied Markdown" : "Copy Markdown", systemImage: isCopied ? "checkmark" : "doc.richtext")
+            copyMarkdownLabel(isCopied: isCopied)
         } primaryAction: {
             perform(true)
         }
-        #if os(macOS)
-        .menuStyle(.borderedButton)
-        #else
         .buttonStyle(.bordered)
-        #endif
         .fixedSize()
-        .help("Copy Title, Date, Summary, and Speaker-Fixed Transcript as Markdown (open menu for Summary Only)")
+        #endif
+    }
+
+    private func copyMarkdownLabel(isCopied: Bool) -> some View {
+        Label(isCopied ? "Copied Markdown" : "Copy Markdown", systemImage: isCopied ? "checkmark" : "doc.richtext")
+    }
+
+    @ViewBuilder
+    private func copyMarkdownOptions(_ perform: @escaping (Bool) -> Void) -> some View {
+        Button("Summary + Transcript", systemImage: "doc.text") { perform(true) }
+        Button("Summary Only", systemImage: "text.alignleft") { perform(false) }
     }
 
     private func copyMarkdown(
