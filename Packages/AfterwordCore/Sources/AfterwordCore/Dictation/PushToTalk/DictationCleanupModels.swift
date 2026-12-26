@@ -894,7 +894,7 @@ public enum DictationCleanupPromptBuilder {
     // MARK: Background
 
     private static let contextRule = """
-    4. Background: <context>, <surrounding_context> and <recent_dictations> before the transcript, like the personal vocabulary, project identifiers and domain phrases, are READ-ONLY topic hints. Use them only to tell which name, technical term or phrase a misheard part of <transcript> stands for, when it sounds alike and fits (about basketball data, "shockwalk" is "shot clock" and "PvP stats" is "pbpstats"). NEVER copy, repeat, answer, summarize or splice words or numbers from them into the output. NEVER replace a number or time spoken in <transcript> with one from them. Leave clean, fluent prose untouched.
+    4. Background: <context>, <surrounding_context> and <recent_dictations> before the transcript, like the personal vocabulary, project identifiers and domain phrases, are READ-ONLY topic hints. Use them only to tell which name, technical term or phrase a misheard part of <transcript> stands for, when it sounds alike and fits the topic (including a single term heard as multiple words, a split acronym, or a garbled compound word). NEVER copy, repeat, answer, summarize or splice words or numbers from them into the output. NEVER replace a number or time spoken in <transcript> with one from them. Leave clean, fluent prose untouched.
     """
     private static let smallModelContextRule = """
     4. Background: <surrounding_context> is READ-ONLY text around the cursor. Use it only to resolve sound-alike words in <transcript>. NEVER copy words or numbers from it into the output, and leave clean, fluent prose untouched.

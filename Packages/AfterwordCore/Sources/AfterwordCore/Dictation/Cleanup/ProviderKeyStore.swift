@@ -19,7 +19,20 @@ public enum ProviderKeyStore {
     }
 
     public static func readAPIKey(for provider: DictationCloudProvider) -> Read {
-        var query = item(for: provider)
+        #if os(macOS)
+        // Check the Data Protection Keychain first (where iCloud Keychain-synced items live on
+        // macOS without legacy login-keychain ACL prompts), then fall back to the legacy keychain.
+        if case .found(let key) = readKey(query: item(for: provider, dataProtection: true)) {
+            return .found(key)
+        }
+        return readKey(query: item(for: provider, dataProtection: false))
+        #else
+        return readKey(query: item(for: provider, dataProtection: false))
+        #endif
+    }
+
+    private static func readKey(query base: [String: Any]) -> Read {
+        var query = base
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: AnyObject?
@@ -53,7 +66,16 @@ public enum ProviderKeyStore {
         let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
         deleteAPIKey(for: provider)
         guard !key.isEmpty else { return true }
-        var attributes = item(for: provider)
+        #if os(macOS)
+        if synchronizable {
+            var synced = item(for: provider, dataProtection: true)
+            synced[kSecAttrSynchronizable as String] = true
+            synced[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            synced[kSecValueData as String] = Data(key.utf8)
+            if SecItemAdd(synced as CFDictionary, nil) == errSecSuccess { return true }
+        }
+        #endif
+        var attributes = item(for: provider, dataProtection: false)
         attributes[kSecAttrSynchronizable as String] = synchronizable
         // Dictations also run in the background and right after an unlock.
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
@@ -69,7 +91,7 @@ public enum ProviderKeyStore {
     /// keys; a Mac can, so there only a key saved (or the switch turned) in Settings syncs.
     public static func syncSavedKeys() {
         for provider in DictationCloudProvider.allCases {
-            var synced = item(for: provider)
+            var synced = item(for: provider, dataProtection: false)
             synced[kSecAttrSynchronizable as String] = true
             guard SecItemCopyMatching(synced as CFDictionary, nil) == errSecItemNotFound,
                   let key = loadAPIKey(for: provider) else { continue }
@@ -79,16 +101,25 @@ public enum ProviderKeyStore {
     #endif
 
     public static func deleteAPIKey(for provider: DictationCloudProvider) {
-        SecItemDelete(item(for: provider) as CFDictionary)
+        #if os(macOS)
+        SecItemDelete(item(for: provider, dataProtection: true) as CFDictionary)
+        #endif
+        SecItemDelete(item(for: provider, dataProtection: false) as CFDictionary)
     }
 
     /// `provider`'s item, synced or not.
-    private static func item(for provider: DictationCloudProvider) -> [String: Any] {
-        [
+    private static func item(for provider: DictationCloudProvider, dataProtection: Bool) -> [String: Any] {
+        var attributes: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "com.kmedved.afterword.dictation",
             kSecAttrAccount as String: provider.keychainAccount,
             kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
         ]
+        #if os(macOS)
+        if dataProtection {
+            attributes[kSecUseDataProtectionKeychain as String] = true
+        }
+        #endif
+        return attributes
     }
 }

@@ -2559,19 +2559,30 @@ def t3_threads(path, limit=CONTEXT_THREADS):
     except sqlite3.Error:
         return []
     with contextlib.closing(db):
+        scan_limit = max(limit * 8, 25)
         for table, active_at, only in queries:
             try:
                 rows = db.execute(f"""SELECT p.title, t.title, {active_at} FROM {table} t
                     JOIN projection_projects p ON p.project_id = t.project_id
                     WHERE t.deleted_at IS NULL AND t.archived_at IS NULL {only}
-                    ORDER BY {active_at} DESC LIMIT ?""", (limit,)).fetchall()
+                    ORDER BY {active_at} DESC LIMIT ?""", (scan_limit,)).fetchall()
             except sqlite3.Error:
                 continue
-            threads = [{"project": one_line(project, 60), "title": one_line(title, 100), "updatedAt": at}
+            cleaned = [{"project": one_line(project, 60), "title": one_line(title, 100), "updatedAt": at}
                        for project, title, at in rows]
-            threads = [t for t in threads if t["project"] and t["title"]]
-            if threads:
-                return threads
+            cleaned = [t for t in cleaned if t["project"] and t["title"]]
+            if cleaned:
+                # Pick the newest thread per distinct project first so one busy multi-agent project
+                # doesn't crowd out other active projects (e.g. nba_darko beside Afterword).
+                seen_projects, diverse, overflow = set(), [], []
+                for t in cleaned:
+                    key = t["project"].lower()
+                    if key not in seen_projects:
+                        seen_projects.add(key)
+                        diverse.append(t)
+                    else:
+                        overflow.append(t)
+                return (diverse + overflow)[:limit]
     return []
 
 
