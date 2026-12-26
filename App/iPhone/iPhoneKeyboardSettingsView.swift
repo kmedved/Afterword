@@ -121,8 +121,9 @@ struct iPhoneKeyboardSettingsView: View {
         fullAccessReport = model.bridge?.fullAccessReport
         diagnostics = KeyboardDiagnosticCapture.shared.summary()
         microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
-        cloudKeys = PhoneCloudKeys.all()
         syncsCloudKeys = PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain
+        if syncsCloudKeys { ProviderKeyStore.syncSavedKeys() }
+        cloudKeys = PhoneCloudKeys.all()
         reloadCloudKeyFailures()
     }
 
