@@ -885,7 +885,7 @@ public enum DictationCleanupGuard {
         return (credited.count, compressionDelta)
     }
 
-    /// A one-word term heard as several words may have lost or gained an ending ("spot tracking" for "Spotrac").
+    /// A one-word term heard as several words may have lost or gained an ending ("air tables" for "Airtable").
     private static func soundsLike(_ heard: [String], _ term: [String]) -> Bool {
         if SoundAlikeSpelling.spokenSpanMatches(heard, phrase: term) { return true }
         guard heard.count > 1, term.count == 1 else { return false }
@@ -905,7 +905,7 @@ public enum DictationCleanupGuard {
         return false
     }
 
-    /// `terms`: dictionary words. One heard as two ("real gm" for "RealGM") takes both, so its first half is no anchor.
+    /// `terms`: dictionary words. One heard as two ("base camp" for "Basecamp") takes both, so its first half is no anchor.
     private static func tokenLCSAnchors(origWords: [String], candWords: [String], terms: Set<String> = []) -> [(Int, Int)] {
         let m = origWords.count
         let n = candWords.count

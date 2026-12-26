@@ -95,20 +95,20 @@ struct CleanupContextTests {
 
     @Test("A dictionary word heard as two earns credit for both halves, whichever ending it was heard with")
     func splitCompounds() {
-        let names = ["RealGM", "Shamsports", "Spotrac"]
-        let heard = "Compare real gm, sham sport and spot tracking."
-        #expect(verdict(heard, "Compare RealGM, Shamsports and Spotrac.").reason == "clause_dropped")
-        #expect(verdict(heard, "Compare RealGM, Shamsports and Spotrac.", terms: names) == .ok)
-        #expect(verdict(heard, "Compare RealGM, Shamsports and Spotrac.", topics: names) == .ok)
+        let names = ["Basecamp", "Airtable", "Mailchimp"]
+        let heard = "Compare base camp, air tables and mail chimping."
+        let meant = "Compare Basecamp, Airtable and Mailchimp."
+        #expect(verdict(heard, meant).reason == "clause_dropped")
+        #expect(verdict(heard, meant, terms: names) == .ok)
+        #expect(verdict(heard, meant, topics: names) == .ok)
         // The credit covers only what the names were heard as.
-        #expect(verdict("Compare real gm, sham sport and spot tracking and cancel the dinner booking tomorrow.",
-                        "Compare RealGM, Shamsports and Spotrac.", terms: names).reason == "clause_dropped")
-        #expect(verdict("Real estate prices keep climbing across several northern suburbs.", "RealGM prices.", terms: names).reason == "clause_dropped")
+        #expect(verdict("Compare base camp, air tables and mail chimping and cancel the dinner booking tomorrow.", meant, terms: names).reason == "clause_dropped")
+        #expect(verdict("Base prices keep climbing across several northern suburbs.", "Basecamp prices.", terms: names).reason == "clause_dropped")
     }
 
     @Test("A longer dictation's cleanup may not add a word nobody said", arguments: [
         ("Can we test the Mac Air build before the release tomorrow", "Can we test the Mac or PC build before the release tomorrow?"),
-        ("Copy the game onto the console without a Mac Air intermediary", "Copy the game onto the console without using a Mac or PC as an intermediary."),
+        ("Back up the photos onto the drive without a Mac Air adapter", "Back up the photos onto the drive without using a Mac or PC as an adapter."),
         ("Send the draft contract over to Jordan before lunch tomorrow", "Please send the draft contract over to Jordan before lunch tomorrow, kindly."),
         ("Move the planning call with Priya to Thursday afternoon", "Move the planning call with Priya to Thursday afternoon at the office."),
     ])
@@ -117,8 +117,8 @@ struct CleanupContextTests {
     }
 
     @Test("One word put right for another, a join, a split or a small word is no addition", arguments: [
-        ("He keeps grinding on side lemons for the main theorem all week", "He keeps grinding on side lemmas for the main theorem all week."),
-        ("Ask GPG 6 Pro to review the main theorem draft tonight", "Ask GPT-6 Pro to review the main theorem draft tonight."),
+        ("She proved both side lemons before the main theorem yesterday", "She proved both side lemmas before the main theorem yesterday."),
+        ("Ask GPG 6 Pro to summarize the meeting notes tonight", "Ask GPT-6 Pro to summarize the meeting notes tonight."),
         ("Clear the cash and restart the staging server before the demo", "Clear the cache and restart the staging server before the demo."),
         ("We gonna need bread milk eggs flower for the party tomorrow", "We're going to need bread, milk, eggs, and flour for the party tomorrow."),
         ("Its alright to merge the parser work stream into staging tomorrow", "It's all right to merge the parser workstream into staging tomorrow."),
@@ -146,7 +146,7 @@ struct CleanupContextTests {
     @Test("A web address's host takes a dictionary term it sounds like; every other literal stays as it was")
     func webAddressRepair() {
         func respelled(_ text: String, _ terms: [String] = ["pbpstats"]) -> String { SoundAlikeSpelling.apply(terms, to: text) }
-        #expect(respelled("I am logged into tracking.pppstats.com.") == "I am logged into tracking.pbpstats.com.")
+        #expect(respelled("The numbers come from tracking.pppstats.com.") == "The numbers come from tracking.pbpstats.com.")
         #expect(respelled("See https://tracking.PPPstats.com/api?q=pppstats, then go") == "See https://tracking.pbpstats.com/api?q=pppstats, then go")
         for literal in [
             "docs.example.com and www.example.org/pppstats", "me@pppstats.com", "~/pppstats.com/data", "/srv/tracking.pppstats.com/x",
