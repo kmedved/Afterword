@@ -68,9 +68,13 @@ public struct CloudTextClient: Sendable {
         prompt: DictationCleanupPromptBuilder.BuiltPrompt, apiKey: String, config: DictationCloudCleanupConfig
     ) async throws -> String {
         // Thinking counts as output on some models: at least 1,024, so it never uses up the limit before the text.
-        try await reply(
+        // Multi-sentence Edit Mode rewrites get extra room so long selections don't truncate mid-rewrite.
+        let maxTokens = prompt.isEditMode
+            ? max(1_536, min(4_096, prompt.userPrompt.count * 2))
+            : max(1_024, min(2_048, prompt.userPrompt.count * 2))
+        return try await reply(
             system: prompt.systemPrompt, user: prompt.userPrompt, model: config.model, apiKey: apiKey,
-            maxTokens: max(1_024, min(2_048, prompt.userPrompt.count * 2)),
+            maxTokens: maxTokens,
             timeout: TimeInterval(config.effectiveTimeoutMs) / 1_000
         )
     }

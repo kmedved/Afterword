@@ -381,6 +381,16 @@ private struct MacMenuBarDictationSection: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+
+                if controller.lastEditUndo != nil {
+                    Button { controller.copyLastEditOriginal() } label: {
+                        Label("Copy Pre-Edit Text", systemImage: "arrow.uturn.backward")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Copy the exact text replaced by your last Edit Mode rewrite (⌘Z also undoes in the target app)")
+                }
             }
         }
         .padding(10)
@@ -419,7 +429,7 @@ private struct MacMenuBarDictationSection: View {
             return true
         case .off, .unavailable, .transcribing:
             return false
-        case .idle, .inserted, .notInserted, .failed:
+        case .idle, .inserted, .edited, .notInserted, .failed:
             let permissions = controller.permissions
             return controller.ownershipProblem == nil
                 && permissions.accessibility

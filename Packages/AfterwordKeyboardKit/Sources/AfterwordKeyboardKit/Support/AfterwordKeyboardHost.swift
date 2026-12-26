@@ -255,6 +255,7 @@ public final class AfterwordKeyboardHost {
         #endif
         let before = keyboard.engine.target.documentContextBeforeInput ?? ""
         let after = keyboard.engine.target.documentContextAfterInput ?? ""
+        let replacedSelection = keyboard.engine.target.selectedText.flatMap { $0.isEmpty ? nil : $0 }
         let isWord: (String) -> Bool
         if let check = dictationWordCheck {
             isWord = check
@@ -274,8 +275,32 @@ public final class AfterwordKeyboardHost {
         lastInsertion = (insertion, before, after, keyboard.engine.target.documentIdentifier, KeyboardFieldTraits(target: keyboard.engine.target))
         #endif
         keyboard.engine.target.insertText(insertion)
-        keyboard.didInsertDictation(insertion, before: before, after: after)
+        keyboard.didInsertDictation(insertion, before: before, after: after, replacedSelection: replacedSelection)
         return insertion
+    }
+
+    /// Replaces `originalSelection` in place with a Voice Edit Mode rewrite (`rewritten`) only while
+    /// the host field still holds that exact selection, and arms the strip's 1-step "Undo edit" chip
+    /// to restore `originalSelection` verbatim. Returns `rewritten` when applied, or nil if the
+    /// selection changed meanwhile (leaving the field untouched).
+    @discardableResult
+    public func insertEditRewrite(_ rewritten: String, replacing originalSelection: String) -> String? {
+        guard !rewritten.isEmpty, !originalSelection.isEmpty else { return nil }
+        if keyboard.routedTarget.isSearching { keyboard.closeEmojiPanel() }
+        keyboard.endTranslationCompose()
+        guard keyboard.engine.target.selectedText == originalSelection else { return nil }
+        #if !AFTERWORD_DISTRIBUTION
+        if outcomeTracker.current != nil, outcomeFieldStillQualifies() {
+            let field = outcomeField()
+            outcomeTracker.observe(before: field.before, after: field.after, selected: field.selected, document: field.document)
+        }
+        outcomeTracker.freeze()
+        #endif
+        let before = keyboard.engine.target.documentContextBeforeInput ?? ""
+        let after = keyboard.engine.target.documentContextAfterInput ?? ""
+        keyboard.engine.target.insertText(rewritten)
+        keyboard.didInsertDictation(rewritten, before: before, after: after, replacedSelection: originalSelection)
+        return rewritten
     }
 
     /// The text that goes in: trimmed, except that Verbatim keeps its leading indentation

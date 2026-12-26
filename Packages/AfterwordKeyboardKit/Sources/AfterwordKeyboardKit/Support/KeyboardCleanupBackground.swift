@@ -8,6 +8,8 @@ public struct KeyboardCleanupBackground: Equatable, Sendable {
     /// The field's text on each side of the cursor as the dictation started.
     public var textBefore: String?
     public var textAfter: String?
+    /// Non-empty when Select-to-Rewrite Edit Mode is active on selected text.
+    public var selectedText: String?
     public var recentDictations: [String] = []
     public var projectSymbols: [String] = []
     public var domainPhrases: [String] = []
@@ -41,7 +43,7 @@ public struct KeyboardCleanupBackground: Equatable, Sendable {
     public func request(text: String, style: DictationStyle, vocabulary: DictationVocabulary) -> DictationCleanupRequest {
         DictationCleanupRequest(
             text: text, style: style, appBundleID: nil, vocabulary: vocabulary,
-            textBefore: textBefore, textAfter: textAfter,
+            selectedText: selectedText, textBefore: textBefore, textAfter: textAfter,
             recentDictations: recentDictations, projectSymbols: projectSymbols,
             domainPhrases: domainPhrases, activeWorkContext: activeWorkContext
         )
@@ -59,7 +61,7 @@ public struct KeyboardCleanupBackground: Equatable, Sendable {
     public func hubMetadata(
         style: DictationStyle, preferences: KeyboardPreferences, isSearchOrURLField: Bool = false, deadline: Duration
     ) -> HubFinishMetadata {
-        guard Self.cleansUpInCloud(preferences) else { return HubFinishMetadata() }
+        guard selectedText == nil, Self.cleansUpInCloud(preferences) else { return HubFinishMetadata() }
         var request = HubCleanupRequest()
         request.wantsCleanup = true
         request.style = style

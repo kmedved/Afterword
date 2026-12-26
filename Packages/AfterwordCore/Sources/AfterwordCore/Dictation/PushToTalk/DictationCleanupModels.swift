@@ -421,7 +421,9 @@ public enum DictationCleanupGuard {
     ) -> Verdict {
         let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .reject("empty") }
-        if isEditMode { return .ok }
+        if isEditMode {
+            return DictationEditMode.validate(selectedText: original, instruction: "", candidate: trimmed)
+        }
 
         let lower = trimmed.lowercased().replacingOccurrences(of: "’", with: "'")
         if trimmed.contains("```") {
@@ -923,15 +925,23 @@ public enum DictationCleanupPromptBuilder {
            !selected.isEmpty,
            !request.isSecureTarget {
             var system = """
-            You are a precise text editor rewriting selected text according to a user's spoken instruction.
-            Apply the instruction faithfully and return ONLY the rewritten replacement text with no preamble, no quotes, no markdown fences, and no commentary.
+            You are a precise text editor rewriting selected text inside <selected_text> according to the user's spoken instruction inside <spoken_instruction>.
+            Handle single-sentence, multi-sentence, and multi-paragraph selections cleanly:
+            1. Tone shifts (e.g. firmer, more casual, friendlier, more direct, more polished): adjust voice and phrasing across the whole selection while keeping every fact, detail, and intent intact.
+            2. Structure commands (e.g. concise bullet points using "- ", numbered lists, tightening or condensing by a requested amount): reorganize or condense cleanly across sentences and paragraphs, honoring any requested count or format.
+            3. Targeted edits (e.g. changing a date, time, or name, or adding a detail): apply only the requested edits and leave every untouched sentence, clause, and paragraph verbatim.
+            4. Exact preservation: preserve formatting, paragraph breaks, inline code spans (`...`), fenced code blocks, file paths, CLI flags, URLs, numbers, dates, and proper names verbatim unless <spoken_instruction> explicitly asks to change or omit them.
+            \(includeSurroundingContext ? (isSmallModel ? editSmallModelContextRule : editContextRule) + "\n" : "")\
+            Return ONLY the final replacement text. Never include any preamble (such as "Sure, here's the rewritten text:"), commentary, explanations, surrounding quotation marks unless present in <selected_text>, or markdown code fences unless <selected_text> already uses them or <spoken_instruction> explicitly asks for one. Never echo <spoken_instruction> or any read-only background.
             """
             if let modePrompt = request.customMode?.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
                !modePrompt.isEmpty {
                 system += "\nAdditional style guidance: \(modePrompt)"
             }
-            system += glossaryBlock
-            let user = """
+            if !terms.isEmpty {
+                system += "\nPersonal vocabulary (preferred spellings for names, products, and technical terms referenced in <spoken_instruction> or <selected_text>; use them to fix misheard spellings in <spoken_instruction>, never invent unmentioned terms, and never alter unrelated identifiers, filenames, or paths): " + terms.prefix(80).joined(separator: ", ") + "."
+            }
+            var user = """
             <selected_text>
             \(selected)
             </selected_text>
@@ -939,6 +949,12 @@ public enum DictationCleanupPromptBuilder {
             \(request.text)
             </spoken_instruction>
             """
+            if includeSurroundingContext, !request.isSecureTarget {
+                let blocks = contextBlocks(for: request, isSmallModel: isSmallModel)
+                if !blocks.isEmpty {
+                    user = "READ-ONLY background (never copy, repeat, echo, or answer any of it):\n" + blocks.joined(separator: "\n") + "\n\n" + user
+                }
+            }
             return BuiltPrompt(systemPrompt: system, userPrompt: user, isEditMode: true)
         }
 
@@ -998,6 +1014,12 @@ public enum DictationCleanupPromptBuilder {
     private static let smallModelContextRule = """
     4. Background: <surrounding_context> is READ-ONLY text around the cursor. Use it only to resolve sound-alike words in <transcript>. NEVER copy words or numbers from it into the output, and leave clean, fluent prose untouched.
     """
+    private static let editContextRule = """
+    5. Background: <context>, <surrounding_context> and <recent_dictations> before <selected_text> are READ-ONLY reference (app/window context, neighboring text, project identifiers, domain phrases). Use them only to match tone/conventions and resolve misheard names or technical terms in <spoken_instruction>. NEVER copy, repeat, echo, or splice words or sentences from them into the replacement text.
+    """
+    private static let editSmallModelContextRule = """
+    5. Background: <surrounding_context> is READ-ONLY text around the selection. Use it only to match surrounding flow and resolve misheard words in <spoken_instruction>. NEVER copy text from it into the replacement.
+    """
 
     private static func contextBlocks(for request: DictationCleanupRequest, isSmallModel: Bool) -> [String] {
         func block(_ tag: String, _ lines: [String]) -> String? {
@@ -1030,7 +1052,7 @@ public enum DictationCleanupPromptBuilder {
     /// `text` trimmed, without this prompt's own tags: a field that shows one must not end a block early.
     private static func background(_ text: String) -> String {
         text.replacingOccurrences(
-            of: "</?(transcript|context|surrounding_context|recent_dictations)>", with: "",
+            of: "</?(transcript|context|surrounding_context|recent_dictations|selected_text|spoken_instruction|rewritten)>", with: "",
             options: [.regularExpression, .caseInsensitive]
         ).trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -1039,7 +1061,7 @@ public enum DictationCleanupPromptBuilder {
     /// dictations first, then the rest in their own order.
     static func relevantSymbols(_ request: DictationCleanupRequest) -> [String] {
         guard request.projectSymbols.count > maxProjectSymbols else { return request.projectSymbols }
-        let topic = [request.text, request.windowTitle ?? "", request.activeWorkContext ?? ""] + request.recentDictations
+        let topic = [request.text, request.selectedText ?? "", request.windowTitle ?? "", request.activeWorkContext ?? ""] + request.recentDictations
         let words = Set(topic.joined(separator: " ").lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count > 3 })
         var related: [String] = [], rest: [String] = []
         for symbol in request.projectSymbols {

@@ -38,6 +38,8 @@ final class KeyboardLocalDictation {
 
     enum Outcome: Equatable {
         case text(String, style: DictationStyle)
+        /// Voice Edit Mode rewrite replacing `replacing` verbatim when that selection still matches.
+        case edit(String, replacing: String, style: DictationStyle)
         case nothingHeard
         case blocked(KeyboardDictationBlock)
         case failed(String)
@@ -111,6 +113,8 @@ final class KeyboardLocalDictation {
     private var fieldTraits: String?
     /// The field's text on each side of the cursor as this dictation started, for its cleanup.
     private var textAround: (before: String?, after: String?)
+    /// Currently selected text when Select-to-Rewrite Edit Mode is active (nil in literal/secure fields).
+    private var selectedText: String?
     #if AFTERWORD_OWNER_BUILD
     /// Set by the controller as it types this dictation, once its field passes the privacy check
     /// again: what went in, for Training Capture. Nil: not kept.
@@ -278,10 +282,12 @@ final class KeyboardLocalDictation {
 
     /// The tap: the armed capture becomes a dictation (arming now if the touch-down didn't).
     /// `textAround`: the field's text on each side of the cursor (nil in a field nothing may be kept of).
+    /// `selectedText`: non-empty selection when Voice Edit Mode is enabled on a non-literal field.
     @discardableResult
     func begin(
         style: DictationStyle, isSearchOrURLField: Bool = false, blocksCapture: Bool = true, fieldTraits: String? = nil,
-        textAround: (before: String?, after: String?) = (nil, nil)
+        textAround: (before: String?, after: String?) = (nil, nil),
+        selectedText: String? = nil
     ) -> Bool {
         if phase == .idle, !arm() { return false }
         guard phase == .arming else { return phase == .starting || phase == .recording }
@@ -290,6 +296,7 @@ final class KeyboardLocalDictation {
         self.blocksCapture = blocksCapture
         self.fieldTraits = fieldTraits
         self.textAround = blocksCapture ? (nil, nil) : textAround
+        self.selectedText = (blocksCapture || isSearchOrURLField) ? nil : selectedText
         isCommitted = true
         committedAt = .now
         logStartTimeline()
@@ -842,6 +849,8 @@ final class KeyboardLocalDictation {
             isKeyboardShown: isKeyboardShown
         )
         (context.textBefore, context.textAfter) = textAround
+        context.selectedText = selectedText
+        selectedText = nil
         // The checkpoint's record with its final length, saved before anything else: if no engine
         // can transcribe it now, or iOS ends the keyboard mid-way, the next keyboard does.
         let record = KeyboardPendingRecording(
@@ -976,9 +985,12 @@ final class KeyboardLocalDictation {
             // The text is made safe (typed, or held and read back) before the WAV goes; the
             // bridge is this task's own, so a controller gone meanwhile loses nothing.
             let delivery: KeyboardPendingRecordingStore.Delivery
-            if case .text(let text, let style) = outcome {
+            switch outcome {
+            case .text(let text, let style):
                 delivery = typed ? .typed : .hold(KeyboardHeldDictation(text: text, document: document, style: style))
-            } else {
+            case .edit:
+                delivery = typed ? .typed : .none(keep: false)
+            default:
                 delivery = .none(keep: finished.keep)
             }
             let settlement: KeyboardPendingRecordingStore.Settlement
@@ -988,7 +1000,13 @@ final class KeyboardLocalDictation {
             #if AFTERWORD_OWNER_BUILD
             var keptForTraining: TrainingDictationRecord?
             #endif
-            if !keepsNothing, calibration == nil, case .text(let text, _) = outcome { Self.remember(text) }
+            if !keepsNothing, calibration == nil {
+                switch outcome {
+                case .text(let text, _): Self.remember(text)
+                case .edit(let replacement, _, _) where typed: Self.remember(replacement)
+                default: break
+                }
+            }
             settlement = KeyboardPendingRecordingStore.settle(
                 record,
                 delivery: delivery,
@@ -1057,9 +1075,15 @@ final class KeyboardLocalDictation {
                     )
                 )
             }
+            let expectedPersistence: Bool
+            if case .text = outcome {
+                expectedPersistence = true
+            } else {
+                expectedPersistence = finished.keep
+            }
             if settlement == .holdFailed {
                 _ = self?.onOutcome?(.failed("Couldn't keep the dictation. Kept to try again"))
-            } else if settlement == .discarded, outcome != .nothingHeard {
+            } else if settlement == .discarded, expectedPersistence {
                 _ = self?.onOutcome?(Self.notKept)
             }
             Self.recordTelemetry(
@@ -1218,9 +1242,10 @@ final class KeyboardLocalDictation {
             microphoneName: String? = nil
         ) -> KeyboardLastDictation {
             let result: KeyboardLastDictation.Result = switch (outcome, settlement) {
-            case (.text, .typed): .typed
+            case (.text, .typed), (.edit, .typed): .typed
             case (.text, .held): .held
             case (.text, _): settlement == .discarded ? .failed : .kept
+            case (.edit, _): .failed
             case (.nothingHeard, _): .nothingHeard
             case (.blocked, _), (.failed, _): keep && settlement == .kept ? .kept : .failed
             }
@@ -1339,10 +1364,18 @@ final class KeyboardLocalDictation {
         // Beside the recognition, which it never holds up.
         let levels = shouldCaptureDiagnostics || context.measuresLevels
             ? Task.detached(priority: .utility) { DictationAudioLevels.measure(audioURL: url) } : nil
+        let originalSelection = context.selectedText
+        let isEditMode = originalSelection?.contains(where: { !$0.isWhitespace }) == true
+            && !context.isSearchOrURLField
+            && !context.blocksCapture
         let background = Task.detached(priority: .userInitiated) {
-            KeyboardCleanupBackground.load(
+            var loaded = KeyboardCleanupBackground.load(
                 textBefore: context.textBefore, textAfter: context.textAfter, bridge: KeyboardKitStorage.bridge
             )
+            if isEditMode, let originalSelection {
+                loaded.selectedText = originalSelection.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return loaded
         }
         var rawCaptured = ""
         var formattedCaptured = ""
@@ -1359,10 +1392,10 @@ final class KeyboardLocalDictation {
             rawCaptured = raw
             let cleanupTier = preferences.effectiveHostCleanupTier
             #if AFTERWORD_OWNER_BUILD
-            let hubTriedCloud = trace.hubCleanup?.triedCloud == true
-            let prepared = trace.hubCleanup?.prepared(for: cleanupTier)
+            let hubTriedCloud = !isEditMode && trace.hubCleanup?.triedCloud == true
+            let prepared = isEditMode ? nil : trace.hubCleanup?.prepared(for: cleanupTier)
             // The provider that refused the hub, even when Fast Local then cleans up here: the strip says so.
-            if let hub = trace.hubCleanup {
+            if !isEditMode, let hub = trace.hubCleanup {
                 trace.cleanupEngine = hub.engine
                 trace.cleanupProvider = hub.provider?.rawValue
                 trace.cleanupHTTPStatus = hub.httpStatus
@@ -1389,7 +1422,8 @@ final class KeyboardLocalDictation {
             }
             formattedCaptured = formatted
             var finalText = formatted
-            let wantsInKeyboardCleanup = cleanupTier == .automatic || cleanupTier == .foundationModels
+            var editRewriteSucceeded = false
+            let wantsInKeyboardCleanup = isEditMode || cleanupTier == .automatic || cleanupTier == .foundationModels
                 || cleanupTier == .anthropicCloud || cleanupTier == .localTagger
             if let cleaned = prepared?.cleaned {
                 finalText = cleaned.text
@@ -1434,11 +1468,18 @@ final class KeyboardLocalDictation {
                     } else if let cloud = cloudAttempt?.result {
                         cleaned = cloud
                         trace.cleanupEngine = cloudAttempt?.model?.rawValue ?? preferences.hostCloudModel.rawValue
+                    } else if isEditMode {
+                        // Fast Local tagger cannot rewrite Edit Mode instructions; fall back to on-device Apple FM.
+                        cleaned = await KeyboardFoundationCleanup.run(
+                            cleanup, sendsContext: preferences.hostSendsSurroundingContext
+                        )
+                        trace.cleanupEngine = "apple-fm"
                     } else {
                         cleaned = await KeyboardTaggerCleanup.run(cleanup, typingState: context.typingState)
                         trace.cleanupEngine = "fast-local"
                     }
                     finalText = cleaned.text
+                    editRewriteSucceeded = isEditMode && cleaned.outcome == .applied
                     trace.cleanup = cleaned.outcome.rawValue
                     trace.cleanupMs = cleaned.milliseconds
                     trace.cleanupCold = cleaned.wasCold
@@ -1446,8 +1487,32 @@ final class KeyboardLocalDictation {
                 }
             }
             cleanedCaptured = finalText
-            trace.result = finalText.isEmpty ? "empty" : "text"
-            finished = Finished(outcome: finalText.isEmpty ? .nothingHeard : .text(finalText, style: record.style), keep: false)
+            if isEditMode, let originalSelection {
+                if editRewriteSucceeded {
+                    let replacement = DictationEditMode.preserveWhitespace(
+                        rewritten: finalText,
+                        matching: originalSelection,
+                        flattenNewlines: false
+                    )
+                    if !replacement.isEmpty {
+                        cleanedCaptured = replacement
+                        trace.result = "edit"
+                        finished = Finished(outcome: .edit(replacement, replacing: originalSelection, style: record.style), keep: false)
+                    } else {
+                        trace.result = "edit_failed"
+                        finished = Finished(outcome: .failed("Rewrite failed, selection unchanged"), keep: false)
+                    }
+                } else if formatted.isEmpty {
+                    trace.result = "empty"
+                    finished = Finished(outcome: .nothingHeard, keep: false)
+                } else {
+                    trace.result = "edit_failed"
+                    finished = Finished(outcome: .failed("Rewrite failed, selection unchanged"), keep: false)
+                }
+            } else {
+                trace.result = finalText.isEmpty ? "empty" : "text"
+                finished = Finished(outcome: finalText.isEmpty ? .nothingHeard : .text(finalText, style: record.style), keep: false)
+            }
         } catch is CancellationError {
             return nil
         } catch KeyboardSpeechEngine.Failure.empty {
@@ -1805,6 +1870,8 @@ struct KeyboardTranscriptionContext: Sendable {
     /// The field's text on each side of the cursor as the dictation started, for its cleanup. Nil when `blocksCapture`.
     var textBefore: String?
     var textAfter: String?
+    /// Non-empty selection when Voice Edit Mode is active on a non-literal field.
+    var selectedText: String?
     #if AFTERWORD_OWNER_BUILD
     /// The hub's copy of the audio, for its Cohere 2B to race this keyboard's engine. Nil: only this keyboard has it.
     var hubStream: HubStreamingSession?
@@ -1950,7 +2017,8 @@ enum KeyboardFoundationCleanup {
             includeSurroundingContext: sendsContext,
             locale: cleanup.options.language.map(Locale.init(identifier:))
         )
-        var result = await cleanup.run(stage, deadline: deadline)
+        let effectiveDeadline = cleanup.request.selectedText != nil ? Duration.milliseconds(4_000) : deadline
+        var result = await cleanup.run(stage, deadline: effectiveDeadline)
         if let why = result.error as? AppleFoundationModels.Unavailable {
             return cleanup.keepingText(why == .unsupportedLocale ? .skipped : .unavailable, why.rawValue)
         }
@@ -2013,8 +2081,9 @@ enum KeyboardCloudCleanup {
         let outcome = OSAllocatedUnfairLock<(model: CloudTextModel?, provider: DictationCloudProvider?, httpStatus: Int?)>(
             initialState: (nil, nil, nil)
         )
+        let effectiveDeadlineMs = cleanup.request.selectedText != nil ? max(deadlineMs, 4_000) : deadlineMs
         let stage = CloudFailoverCleanupStage(
-            config: DictationCloudCleanupConfig(model: model, timeoutMs: deadlineMs, sendSurroundingContext: sendsContext),
+            config: DictationCloudCleanupConfig(model: model, timeoutMs: effectiveDeadlineMs, sendSurroundingContext: sendsContext),
             isAutomatic: isAutomatic,
             extraDeniedBundleIDs: nil,
             apiKeyProvider: { ProviderKeyStore.loadAPIKey(for: $0) },
@@ -2037,7 +2106,7 @@ enum KeyboardCloudCleanup {
                 }
             }
         )
-        let result = await cleanup.run(stage, deadline: .milliseconds(deadlineMs))
+        let result = await cleanup.run(stage, deadline: .milliseconds(effectiveDeadlineMs))
         let heard = outcome.withLock { $0 }
         var attempt = Attempt(
             result: result,

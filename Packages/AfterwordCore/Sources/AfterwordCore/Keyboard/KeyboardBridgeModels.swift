@@ -54,6 +54,8 @@ public struct KeyboardCommand: Codable, Equatable, Sendable {
     /// nothing may be kept of.
     public var textBefore: String?
     public var textAfter: String?
+    /// Currently selected text when Select-to-Rewrite Edit Mode is on (nil in literal/secure fields).
+    public var selectedText: String?
 
     /// Commands older than this are ignored by the app (it was suspended when it was sent).
     public static let staleAfter: TimeInterval = 15
@@ -151,6 +153,8 @@ public struct KeyboardResult: Codable, Equatable, Sendable, Identifiable {
     /// Optional strip notice when warm-session cloud cleanup failed (auth/billing refusal or pause).
     public let cleanupNoticeTitle: String?
     public let cleanupNoticeDetail: String?
+    /// Non-nil when this result is a Select-to-Rewrite Edit Mode replacement for `replacedSelection`.
+    public let replacedSelection: String?
 
     public init(
         id: String = UUID().uuidString,
@@ -160,7 +164,8 @@ public struct KeyboardResult: Codable, Equatable, Sendable, Identifiable {
         finishedAt: TimeInterval = Date().timeIntervalSince1970,
         document: UUID? = nil,
         cleanupNoticeTitle: String? = nil,
-        cleanupNoticeDetail: String? = nil
+        cleanupNoticeDetail: String? = nil,
+        replacedSelection: String? = nil
     ) {
         self.id = id
         self.jobID = jobID
@@ -170,6 +175,7 @@ public struct KeyboardResult: Codable, Equatable, Sendable, Identifiable {
         self.document = document
         self.cleanupNoticeTitle = cleanupNoticeTitle
         self.cleanupNoticeDetail = cleanupNoticeDetail
+        self.replacedSelection = replacedSelection
     }
 
     /// A result the keyboard didn't insert by itself stays on offer (as "Paste dictation") this long.
@@ -262,6 +268,7 @@ public struct KeyboardHandoffIntent: Codable, Equatable, Sendable {
     /// As in `KeyboardCommand`.
     public let textBefore: String?
     public let textAfter: String?
+    public let selectedText: String?
 
     public init(
         id: String,
@@ -269,7 +276,8 @@ public struct KeyboardHandoffIntent: Codable, Equatable, Sendable {
         document: UUID?,
         blocksCleanup: Bool = false,
         textBefore: String? = nil,
-        textAfter: String? = nil
+        textAfter: String? = nil,
+        selectedText: String? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -277,6 +285,7 @@ public struct KeyboardHandoffIntent: Codable, Equatable, Sendable {
         self.blocksCleanup = blocksCleanup
         self.textBefore = textBefore
         self.textAfter = textAfter
+        self.selectedText = selectedText
     }
 
     /// A handoff older than this is refused (the app took too long to open, or it is a replay).
@@ -337,6 +346,9 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
     /// Settings › Keyboard › Translation: the 中 key (off by default) and how it translates.
     /// Missing in older files, it reads as the defaults (off).
     public var translation: KeyboardTranslationSettings = .default
+    /// Select-to-Rewrite Voice Edit Mode: when true and text is selected in a non-literal field,
+    /// speaking an instruction rewrites the selection in place with 1-step Strip Undo. Off by default.
+    public var editModeEnabled = false
 
     public static let `default` = KeyboardPreferences()
 }
@@ -366,6 +378,7 @@ extension KeyboardPreferences {
         saved.read(.hostUsesCloudInAutomatic, into: &hostUsesCloudInAutomatic)
         saved.read(.hostSendsSurroundingContext, into: &hostSendsSurroundingContext)
         saved.read(.translation, into: &translation)
+        saved.read(.editModeEnabled, into: &editModeEnabled)
     }
 
     /// The cleanup tier the iPhone runs: iOS has no local loopback LLM endpoint, so a Mac's

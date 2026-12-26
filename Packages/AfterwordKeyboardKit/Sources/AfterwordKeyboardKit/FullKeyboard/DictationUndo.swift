@@ -10,6 +10,13 @@ struct DictationUndo: Equatable {
     /// The field it went into (`documentIdentifier`). Undo works only there, so it can never
     /// delete text in another app's field that happens to end the same way.
     var document: UUID? = nil
+    /// Exact pre-edit selection replaced by Voice Edit Mode (or dictating over a selection).
+    /// When non-empty, Undo deletes `text` and re-inserts `replacedSelection` verbatim.
+    var replacedSelection: String? = nil
+
+    var isEdit: Bool {
+        replacedSelection?.isEmpty == false
+    }
 
     /// Whether Undo still belongs to the field the keyboard is in now: both fields are named
     /// and the same. A field the host doesn't name is never trusted, so Undo can't delete text
@@ -60,8 +67,9 @@ struct DictationUndo: Equatable {
         let toEnd = end >= cursor
             ? String(window[cursor..<end]).utf16.count
             : -String(window[end..<cursor]).utf16.count
+        let restoredUnits = replacedSelection?.utf16.count ?? 0
         let back = if cursor < start {
-            -String(window[cursor..<start]).utf16.count
+            -(restoredUnits + String(window[cursor..<start]).utf16.count)
         } else if cursor > end {
             String(window[end..<cursor]).utf16.count
         } else {

@@ -101,12 +101,13 @@ public final class KeyboardBridge: @unchecked Sendable {
         document: UUID? = nil,
         blocksCleanup: Bool = false,
         textBefore: String? = nil,
-        textAfter: String? = nil
+        textAfter: String? = nil,
+        selectedText: String? = nil
     ) -> KeyboardCommand {
         let style = style ?? preferences.style
         let command = KeyboardCommand(
             kind: kind, jobID: jobID, style: style, sentAt: sentAt, document: document, blocksCleanup: blocksCleanup,
-            textBefore: textBefore, textAfter: textAfter
+            textBefore: textBefore, textAfter: textAfter, selectedText: selectedText
         )
         withExclusiveAccess(onLockFailure: { () }) {
             let queue: [KeyboardCommand] = (unlockedRead(.command) ?? []) + [command]

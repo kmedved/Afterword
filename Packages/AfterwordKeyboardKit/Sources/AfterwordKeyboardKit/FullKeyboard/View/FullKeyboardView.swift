@@ -488,10 +488,22 @@ final class FullKeyboardView: UIView {
         }
     }
 
-    /// Afterword inserted a dictation between `before` and `after`; offer to take it back until the
-    /// next edit, or until it can't be found from the cursor.
-    func didInsertDictation(_ text: String, before: String = "", after: String = "") {
-        lastDictation = DictationUndo(text: text, before: before, after: after, document: engine.target.documentIdentifier)
+    /// Afterword inserted a dictation (or Voice Edit Mode replacement for `replacedSelection`) between
+    /// `before` and `after`; offer to take it back until the next edit, or until it can't be found from the cursor.
+    func didInsertDictation(
+        _ text: String,
+        before: String = "",
+        after: String = "",
+        replacedSelection: String? = nil
+    ) {
+        let restored = replacedSelection.flatMap { $0.isEmpty ? nil : $0 }
+        lastDictation = DictationUndo(
+            text: text,
+            before: before,
+            after: after,
+            document: engine.target.documentIdentifier,
+            replacedSelection: restored
+        )
         refreshStrip()
         undoHideWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.hideUndo() }
@@ -500,8 +512,10 @@ final class FullKeyboardView: UIView {
         engine.forgetTextAroundKeys()
         engine.textDidChange()
         refreshReturnKey()
-        // A hold on 中 started this dictation: it goes in as Mandarin.
-        translateDictationIfHeld(text, before: before, after: after)
+        // A hold on 中 started this dictation: it goes in as Mandarin (never during an Edit Mode rewrite).
+        if restored == nil {
+            translateDictationIfHeld(text, before: before, after: after)
+        }
     }
 
     // MARK: - Layout
@@ -676,6 +690,7 @@ final class FullKeyboardView: UIView {
         stripView.update(
             suggestions: suggestions,
             showsUndo: lastDictation != nil && translationResult == nil,
+            showsEditUndo: lastDictation?.isEdit == true,
             statusText: status,
             clipboard: clipboardOffer,
             fullAccessHint: fullAccessHint,
@@ -1034,7 +1049,7 @@ final class FullKeyboardView: UIView {
         return undo.plan(before: before, after: after, selected: selected)
     }
 
-    private func undoDictation() {
+    func undoDictation() {
         guard let undo = lastDictation else { return }
         if let plan = undoPlan(undo) {
             // The host may show only the end of it; replay removes what the keys remove.
@@ -1042,6 +1057,9 @@ final class FullKeyboardView: UIView {
             if plan.toEnd != 0 { engine.target.adjustTextPosition(byCharacterOffset: plan.toEnd) }
             for _ in 0..<plan.delete {
                 engine.target.deleteBackward()
+            }
+            if let restored = undo.replacedSelection, !restored.isEmpty {
+                engine.target.insertText(restored)
             }
             if plan.back != 0 { engine.target.adjustTextPosition(byCharacterOffset: plan.back) }
             onUndoDictation?()
