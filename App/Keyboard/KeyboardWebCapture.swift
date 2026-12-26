@@ -156,8 +156,13 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
     static let maxUnackedChunks = KeyboardCaptureChunkQueue.maxUnackedChunks
     static let maxPendingChunks = KeyboardCaptureChunkQueue.maxPendingChunks
 
+    private struct DetachBox: @unchecked Sendable {
+        let webView: WKWebView
+    }
+
     var onEvent: ((Event) -> Void)?
     private let webView: WKWebView
+    nonisolated(unsafe) private var isTornDown = false
     /// The page has loaded: a start goes straight to `getUserMedia` (CBT-78).
     private(set) var isLoaded = false
     private var startWhenLoaded: KeyboardMicrophoneSetting.Choice?
@@ -201,10 +206,27 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKScriptMessageH
         if webView.superview !== host { host.addSubview(webView) }
     }
 
+    deinit {
+        guard !isTornDown else { return }
+        isTornDown = true
+        let box = DetachBox(webView: webView)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { Self.detach(box.webView) }
+        } else {
+            Task { @MainActor in Self.detach(box.webView) }
+        }
+    }
+
     /// Takes the web view out of the keyboard and releases its content process.
     func tearDown() {
+        guard !isTornDown else { return }
+        isTornDown = true
         onEvent = nil
         startWhenLoaded = nil
+        Self.detach(webView)
+    }
+
+    private static func detach(_ webView: WKWebView) {
         webView.stopLoading()
         webView.navigationDelegate = nil
         // Never nil: a request still in flight gets a denial, not WebKit's alert.
