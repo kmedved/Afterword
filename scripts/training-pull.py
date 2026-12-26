@@ -138,6 +138,7 @@ CONTEXT_BODY_MAX = 64 << 10
 CONTEXT_PHRASES, CONTEXT_PHRASES_TTL = 40, 900.0
 CONTEXT_PHRASE_DAYS = 21.0
 CONTEXT_PHRASE_MIN = 3  # in this many dictations: said once or twice, it may be one mishearing
+CONTEXT_PHRASE_ORDINARY = 4  # and in this many when no name is in it ("totally understand")
 CONTEXT_AUTO_TERMS, CONTEXT_AUTO_DAYS, CONTEXT_AUTO_MIN = 60, 30.0, 2
 # What an old dictionary doesn't know, and numbers and dates, are no vocabulary either.
 CONTEXT_AUTO_NOISE = frozenset("""
@@ -2712,97 +2713,125 @@ def english_words(path=ENGLISH_WORDS):
     return {w.decode("ascii", "ignore").lower() for w in (read_bytes(path) or b"").split()}
 
 
-def domain_phrases(texts, terms=(), english=frozenset(), limit=CONTEXT_PHRASES):
-    """What the owner keeps talking about: phrases of two or three words, and names no dictionary has, that come up in
-    at least CONTEXT_PHRASE_MIN of `texts`, each the most frequent first (names, which an old dictionary finds too many
-    of, get at most half the room); then the personal dictionary's `terms`."""
-    counts, spelled = {}, {}
+def term_clauses(text):
+    """The words of each clause of `text`, without web addresses."""
+    return [TERM_WORD_RE.findall(c) for c in re.split(r"[^\w'\s-]+|\n", re.sub(r"\w+://\S+", " ", text))]
+
+
+def capital_counts(parsed):
+    """How often each word came with a capital and without one, past the first word of a clause: any word can start a
+    sentence with a capital."""
+    capitalized, lowercase = {}, {}
+    for clauses in parsed:
+        for word in (w for words in clauses for w in words[1:]):
+            seen = capitalized if word[0].isupper() else lowercase
+            seen[word.lower()] = seen.get(word.lower(), 0) + 1
+    return capitalized, lowercase
+
+
+def dictionary_word(low, english):
+    if "-" in low:
+        return all(dictionary_word(part, english) for part in low.split("-") if part)
+    return low in CONTEXT_STOPWORDS or low in CONTEXT_AUTO_NOISE or any(
+        low[:len(low) - len(end)] + rest in english for end, rest in AUTO_SUFFIXES if low.endswith(end))
+
+
+def same_term(phrase):
+    """`phrase` however it is spaced, hyphenated or capitalized, one or several: "PBP Stats" is "pbpstats"."""
+    flat = re.sub(r"[\s-]", "", phrase.lower())
+    return flat[:-1] if len(flat) > 2 and flat.endswith("s") else flat
+
+
+def domain_phrases(texts, known=(), english=frozenset(), limit=CONTEXT_PHRASES):
+    """What the owner keeps talking about, in at least CONTEXT_PHRASE_MIN of `texts`: phrases of two or three words (in
+    CONTEXT_PHRASE_ORDINARY when no name is in them), then names, each the most frequent first. Names are what no
+    dictionary has or what mostly has a capital inside a sentence ("Opus"); they get at most half the room. Nothing in
+    `known`, whether alone, inside one of its phrases, or spelled apart or as a plural: the prompt has those already."""
+    known = [one_line(t, 60).lower() for t in known]
+    listed = {same_term(t) for t in known if t}
+    parsed = [term_clauses(text) for text in texts]
+    capitalized, lowercase = capital_counts(parsed)
+    ordinary = CONTEXT_STOPWORDS | CONTEXT_AUTO_NOISE
 
     def is_name(word):
-        if re.search(r"[a-z][A-Z]", word) or (word.isupper() and 2 <= len(word) <= 8):
-            return True
         low = word.lower()
-        return bool(english) and len(low) >= 5 and not any(
-            low[:len(low) - len(end)] + rest in english for end, rest in
-            (("", ""), ("s", ""), ("es", ""), ("ies", "y"), ("ed", ""), ("ed", "e"), ("ing", ""), ("ing", "e"), ("ly", ""))
-            if low.endswith(end))
+        return (re.search(r"[a-z][A-Z]", word) is not None or word.isupper() and 2 <= len(word) <= 8
+                or bool(english) and len(low) >= 5 and not dictionary_word(low, english)
+                or word[0].isupper() and len(low) >= 3
+                and capitalized.get(low, 0) >= max(CONTEXT_AUTO_MIN, lowercase.get(low, 0)))
 
-    for text in texts:
+    counts, spelled, named = {}, {}, set()
+    for clauses in parsed:
         seen = {}
-        for clause in re.split(r"[^\w'\s-]+|\n", text):
-            words = re.findall(r"[A-Za-z][A-Za-z0-9]*(?:'[a-z]+)?", clause)
-            useful = [len(w) > 1 and "'" not in w and w.lower() not in CONTEXT_STOPWORDS for w in words]
+        for words in clauses:
+            useful = [len(w) > 1 and "'" not in w and w.lower() not in ordinary for w in words]
             for i in range(len(words)):
                 for n in (1, 2, 3):
-                    if i + n > len(words) or not all(useful[i:i + n]) or (n == 1 and not is_name(words[i])):
-                        continue
-                    phrase = " ".join(words[i:i + n])
-                    seen.setdefault(phrase.lower(), phrase)
-        for key, phrase in seen.items():
+                    part = words[i:i + n]
+                    if len(part) == n and all(useful[i:i + n]) and (n > 1 or is_name(part[0])):
+                        seen.setdefault(" ".join(part).lower(), part)
+        for key, part in seen.items():
             counts[key] = counts.get(key, 0) + 1
-            spelled.setdefault(key, {}).setdefault(phrase, 0)
-            spelled[key][phrase] += 1
-    ranked = sorted((k for k, n in counts.items() if n >= CONTEXT_PHRASE_MIN), key=lambda k: (-counts[k], -len(k), k))
+            if any(map(is_name, part)):
+                named.add(key)
+            forms = spelled.setdefault(key, {})
+            forms[" ".join(part)] = forms.get(" ".join(part), 0) + 1
+    ranked = sorted((k for k, n in counts.items() if n >= (CONTEXT_PHRASE_MIN if k in named else CONTEXT_PHRASE_ORDINARY)),
+                    key=lambda k: (-counts[k], -len(k), k))
     # A phrase that only ever comes up inside a longer one says nothing more.
     kept = [k for k in ranked if not any(k != o and counts[o] == counts[k] and f" {k} " in f" {o} " for o in ranked)]
-    kept = [k for k in kept if " " in k] + [k for k in kept if " " not in k][:limit // 2]
-    out, taken = [], set()
-    for phrase in [max(spelled[k], key=lambda p: (spelled[k][p], p)) for k in kept] + [one_line(t, 60) for t in terms]:
-        if phrase and phrase.lower() not in taken and len(out) < limit:
-            taken.add(phrase.lower())
-            out.append(phrase)
+    kept = [k for k in kept if " " in k] + [k for k in kept if " " not in k]
+    out, names = [], 0
+    for key in kept:
+        if same_term(key) in listed or any(f" {key} " in f" {t} " for t in known):
+            continue
+        names += " " not in key
+        if len(out) < limit and (" " in key or names <= limit // 2):
+            listed.add(same_term(key))
+            out.append(max(spelled[key], key=lambda p: (spelled[key][p], p)))
     return out
 
 
+def what_was_said(vault, dev, o, outcome):
+    """The owner's edit, else the blind listen, else what they kept of what speech recognition heard. A word only cleanup
+    wrote doesn't count: it may have come from the lists made of this. None for one they undid that nobody listened to."""
+    outcome = outcome or {}
+    if outcome.get("outcome") == "edited" and isinstance(outcome.get("finalText"), str) and outcome["finalText"].strip():
+        return outcome["finalText"]
+    listen = read_json(vault.p("devices", dev, utc_day(o["capturedAt"]), "derived", f"{o['id']}.{LISTEN_SUFFIX}")) or {}
+    if listen.get("generation") in (None, o.get("generation")) and isinstance(listen.get("transcript"), str):
+        return LISTEN_NOTE_RE.sub(" ", listen["transcript"])
+    if outcome.get("outcome") in ("undone", "redictated"):
+        return None
+    if not isinstance(o.get("rawText"), str):
+        return produced(o)
+    heard = {w.lower() for w in TERM_WORD_RE.findall(o["rawText"])}
+    return TERM_WORD_RE.sub(lambda m: m.group() if m.group().lower() in heard else "\n", produced(o))
+
+
 def vault_auto_records(vault, now, dictations):
-    """[(what speech recognition heard, what was said)] for the recent `dictations` and the approved fixtures. What was
-    said is the owner's edit, else the blind listen, else the text they kept."""
-    out = []
-    for dev, o, outcome in dictations:
-        if o["capturedAt"] <= now - CONTEXT_AUTO_DAYS * DAY or o.get("calibration"):
-            continue
-        outcome = outcome or {}
-        said = outcome.get("finalText") if outcome.get("outcome") == "edited" else None
-        if not said:
-            listen = read_json(vault.p("devices", dev, utc_day(o["capturedAt"]), "derived", f"{o['id']}.{LISTEN_SUFFIX}")) or {}
-            if listen.get("generation") in (None, o.get("generation")) and isinstance(listen.get("transcript"), str):
-                said = LISTEN_NOTE_RE.sub(" ", listen["transcript"])
-        if not said and outcome.get("outcome") not in ("undone", "redictated"):
-            said = produced(o)
-        out.append((o.get("rawText"), said))
-    return out + [(f.get("observed"), f.get("expected")) for f in load_fixtures(vault)]
+    """[(what speech recognition heard, what was said)] for the recent `dictations` and the approved fixtures."""
+    return [(o.get("rawText"), what_was_said(vault, dev, o, outcome)) for dev, o, outcome in dictations
+            if o["capturedAt"] > now - CONTEXT_AUTO_DAYS * DAY and not o.get("calibration")
+            ] + [(f.get("observed"), f.get("expected")) for f in load_fixtures(vault)]
 
 
 def auto_domain_terms(records, manual=(), english=frozenset(), limit=CONTEXT_AUTO_TERMS):
     """The owner's own vocabulary, from `records` of (heard, said): names, words no dictionary has, phrases of two or
     three words with one of those in them, and ordinary phrases speech recognition keeps getting wrong ("shot clock").
-    Each comes up in at least CONTEXT_AUTO_MIN records; what is misheard most comes first. Never a `manual` term."""
-    ordinary, known = CONTEXT_STOPWORDS | CONTEXT_AUTO_NOISE, {one_line(t, 60).lower() for t in manual}
-    parsed, capitalized, lowercase = [], {}, {}
-    for heard, said in records:
-        if not isinstance(said, str):
-            continue
-        clauses = [TERM_WORD_RE.findall(c) for c in re.split(r"[^\w'\s-]+|\n", re.sub(r"\w+://\S+", " ", said))]
-        parsed.append((clauses, {w.lower() for w in TERM_WORD_RE.findall(heard)} if isinstance(heard, str) else set()))
-        for words in clauses:
-            for word in words[1:]:  # any word can start a sentence with a capital
-                seen = capitalized if word[0].isupper() else lowercase
-                seen[word.lower()] = seen.get(word.lower(), 0) + 1
-
-    @functools.lru_cache(None)
-    def in_dictionary(low):
-        if "-" in low:
-            return all(in_dictionary(part) for part in low.split("-") if part)
-        return low in ordinary or any(
-            low[:len(low) - len(end)] + rest in english for end, rest in AUTO_SUFFIXES if low.endswith(end))
+    Each comes up in at least CONTEXT_AUTO_MIN records; what is misheard most comes first. Never a `manual` term, however it is spelled."""
+    ordinary, known = CONTEXT_STOPWORDS | CONTEXT_AUTO_NOISE, {same_term(one_line(t, 60)) for t in manual}
+    parsed = [(term_clauses(said), {w.lower() for w in TERM_WORD_RE.findall(heard)} if isinstance(heard, str) else set())
+              for heard, said in records if isinstance(said, str)]
+    capitalized, lowercase = capital_counts(clauses for clauses, _ in parsed)
 
     @functools.lru_cache(None)
     def is_term(word):
         low = word.lower()
-        if low in ordinary or low in known or not 3 <= len(low) <= 40 or re.fullmatch(r"[0-9a-f]{8,}", low):
+        if low in ordinary or same_term(low) in known or not 3 <= len(low) <= 40 or re.fullmatch(r"[0-9a-f]{8,}", low):
             return False
         return (re.search(r"[a-z][A-Z]", word) is not None or word.isupper()
-                or bool(english) and len(low) >= 4 and not in_dictionary(low)
+                or bool(english) and len(low) >= 4 and not dictionary_word(low, english)
                 or word[0].isupper() and capitalized.get(low, 0) >= max(CONTEXT_AUTO_MIN, lowercase.get(low, 0)))
 
     counts, misheard, named, spelled = {}, {}, set(), {}
@@ -2822,11 +2851,12 @@ def auto_domain_terms(records, manual=(), english=frozenset(), limit=CONTEXT_AUT
                 named.add(key)
             forms = spelled.setdefault(key, {})
             forms[" ".join(part)] = forms.get(" ".join(part), 0) + 1
-    ranked = sorted((k for k, n in counts.items() if n >= CONTEXT_AUTO_MIN and k not in known
+    ranked = sorted((k for k, n in counts.items() if n >= CONTEXT_AUTO_MIN
                      and (k in named or misheard[k] >= CONTEXT_AUTO_MIN)),
                     key=lambda k: (-misheard[k], -counts[k], -len(k), k))
     # A phrase that only ever comes up inside a longer one says nothing more.
     kept = [k for k in ranked if not any(k != o and counts[o] == counts[k] and f" {k} " in f" {o} " for o in ranked)]
+    kept = [k for k in kept if same_term(k) not in known]
     return [max(spelled[k], key=lambda p: (spelled[k][p], p)) for k in kept[:limit]]
 
 
@@ -2864,13 +2894,13 @@ class HubContext:
         try:
             now = self.now()
             dictations = kept_dictations(self.vault, now, now - max(CONTEXT_PHRASE_DAYS, CONTEXT_AUTO_DAYS) * DAY)
-            texts = [expected_text(o, outcome) or produced(o) for _, o, outcome in dictations
-                     if o["capturedAt"] > now - CONTEXT_PHRASE_DAYS * DAY
+            texts = [what_was_said(self.vault, dev, o, outcome) or "" for dev, o, outcome in dictations
+                     if o["capturedAt"] > now - CONTEXT_PHRASE_DAYS * DAY and not o.get("calibration")
                      and (outcome or {}).get("outcome") not in ("undone", "redictated")]
             terms = (read_json(os.path.expanduser(self.vocabulary)) or {}).get("terms") if self.vocabulary else None
             terms, english = terms if isinstance(terms, list) else (), english_words(self.words)
-            phrases = domain_phrases(texts, terms, english)
             auto_terms = auto_domain_terms(vault_auto_records(self.vault, now, dictations), terms, english)
+            phrases = domain_phrases(texts, [*terms, *auto_terms], english)
             with self.lock:
                 self.phrases, self.auto_terms = phrases, auto_terms
         finally:
@@ -5879,11 +5909,21 @@ class TrainingPullTests(unittest.TestCase):
                  "Look at the shot clock. The DARKO numbers in pbpstats are odd.", "Is pbpstats down?", "DARKO again",
                  "Shot Clock Clock.", "Shut clockwork.", "Did you call mom?"]
         english = {"built", "shot", "clock", "parser", "data", "number", "look", "odd", "call"}
-        self.assertEqual(domain_phrases(texts, ["Siobhan", "darko", "shot clock"], english),
-                         ["shot clock", "pbpstats", "DARKO", "Siobhan"])
+        self.assertEqual(domain_phrases(texts, (), english), ["shot clock", "pbpstats", "DARKO"])
+        # Not what the prompt has already: a term, a word of one, or one spelled apart.
+        self.assertEqual(domain_phrases(texts, ["Siobhan", "darko", "Shot Clock Parser", "PBP stat"], english), [])
         self.assertEqual(domain_phrases(["one shot clock"], (), english), [])  # once may be a mishearing
-        many = [f"alpha{c} beta{c}" for c in "abcdefghijklmnopqrstuvwxyz"] * 3
-        self.assertEqual(len(domain_phrases(many, [f"Term {i}" for i in range(99)], english)), CONTEXT_PHRASES)
+        many = [f"alpha{c}{d} beta{c}{d}" for c in "abcdefghijklmnopqrstuvwxyz" for d in "xyz"] * 3
+        self.assertEqual(len(domain_phrases(many, (), english)), CONTEXT_PHRASES)
+
+        # A word the dictionary has is a name when it mostly has a capital inside a sentence. Fillers, months and an
+        # ordinary phrase that came up three times are nothing.
+        english |= {"opus", "granite", "ask", "review", "merge", "quiet", "room", "march", "nice"}
+        texts = ["Ask Opus to review it in March.", "Then Opus can merge, gonna be nice.", "We gave Opus the quiet room.",
+                 "Merge it on granite in March.", "Granite again, gonna review.", "The granite, gonna merge in March.",
+                 "A quiet room.", "In a quiet room."]
+        self.assertEqual(domain_phrases(texts, (), english), ["Opus"])
+        self.assertEqual(domain_phrases(texts + ["That quiet room."], (), english), ["quiet room", "Opus"])
 
     def test_context_auto_domain_terms(self):
         english = {"built", "check", "update", "data", "shot", "clock", "parser", "totally", "understand", "proof", "ship",
@@ -5898,6 +5938,8 @@ class TrainingPullTests(unittest.TestCase):
                    ("I totally understand in a quiet room.",) * 2, ("I totally understand in a quiet room.",) * 2, (None, None)]
         # Heard right every time, an ordinary phrase says nothing; heard wrong twice, "shot clock parser" does.
         self.assertEqual(auto_domain_terms(records, ["manualterm"], english), ["shot clock parser", "pbpstats", "Collatz", "RealGM"])
+        # A dictionary term isn't learned again, whole, in part or spelled apart.
+        self.assertEqual(auto_domain_terms([("PVP stats", "See the PBP Stats.")] * 3, ["pbpstats"], english), [])
         self.assertNotIn("Check", auto_domain_terms(records * 3, (), english))  # a sentence's first word isn't a name
         many = [(None, f"ZetaTerm{i}") for i in range(90)] * 2
         self.assertEqual(len(auto_domain_terms(many, (), english)), CONTEXT_AUTO_TERMS)
@@ -5915,10 +5957,30 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual([(heard, said and " ".join(said.split())) for heard, said in records], [
             ("check collats", "Check Collatz."), ("typed as heard", "typed as heard"), ("undone text", None)])
 
+    def test_context_counts_no_word_that_only_cleanup_wrote(self):
+        # The lists are in cleanup's prompt. What it wrote from them, for dictations nobody has listened to, must not
+        # keep them there; a blind listen and the owner's own edit do count, over what was typed.
+        now = round(time.time())
+        for n in range(1, 5):
+            self.dictation(n, now - n * DAY, extra={"rawText": "ask about the cold lattice proof",
+                                                    "insertedText": "Ask about the Collatz proof"})
+        for n, final in ((5, None), (6, "Ask the Zorblatt parser"), (7, "Try the Zorblatt parser")):
+            self.dictation(n, now - n * DAY, extra={"rawText": "ask the sore blood parser", "insertedText": "Ask the sore blood parser"})
+            if final:
+                self.put("outcomes.jsonl", {"schema": "afterword.training.outcome", "v": 1, "id": uid(n), "capturedAt": now - n * DAY,
+                                            "observedAt": now - n * DAY + 5, "outcome": "edited", "finalText": final}, now - n * DAY)
+        self.pull(now=now)
+        listen_record(self.vault, uid(5), "codex:gpt-6.3-astra",
+                      json.dumps({"transcript": "Ask the Zorblatt parser.", "defects": []}), now=now)
+        context = HubContext(self.vault, now, t3_database=None, vocabulary=None, words="")
+        context.refresh_phrases()
+        self.assertEqual((context.phrases, context.auto_terms), ([], ["Zorblatt parser"]))
+
     def test_context_over_http(self):
         phone, mac = mint_token(self.vault, DEV, NOW), mint_token(self.vault, uid(9), NOW)
-        for i in range(3):
-            self.dictation(i + 1, NOW - DAY * (i + 1), extra={"insertedText": "The shot clock parser works."})
+        for i in range(4):
+            text = "Look, the Shot Clock parser works. Press the microphone button."
+            self.dictation(i + 1, NOW - DAY * (i + 1), extra={"rawText": text, "insertedText": text})
         self.dictation(7, NOW - DAY, extra={"insertedText": "Wrong clock data. Wrong clock data. Wrong clock data."})
         self.pull()
         vocabulary = os.path.join(self.tmp.name, "vocabulary.json")
@@ -5934,10 +5996,10 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(self.call(port, "POST", "/v1/context", b'{"text":"no"}')[0], 401)
         self.assertEqual(self.call(port, "PUT", "/v1/context", b"{}", token=phone)[0], 405)
         self.assertEqual(self.call(port, "GET", "/v1/context", token=phone), (200, {
-            "ok": True, "recentDictations": [], "domainPhrases": ["shot clock parser", "Siobhan"],
+            "ok": True, "recentDictations": [], "domainPhrases": ["microphone button"],
             "activeT3": [{"project": "nba_darko", "title": "Shot Clock Research", "updatedAt": "2026-12-26T15:00:00Z"}],
             "activeT3Snippet": "nba_darko — Shot Clock Research | User: Check pbpstats shot clock",
-            "autoDomainTerms": ["shot clock parser"]}))
+            "autoDomainTerms": ["Shot Clock parser"]}))
 
         def post(text, token):
             return self.call(port, "POST", "/v1/context", json.dumps({"text": text}).encode(), token=token)
