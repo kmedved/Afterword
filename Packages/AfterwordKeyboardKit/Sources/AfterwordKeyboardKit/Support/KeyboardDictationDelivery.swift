@@ -73,6 +73,8 @@ public final class KeyboardDictationDelivery {
         public var finishedJobInserted = false
         /// Results and held dictations that went in by themselves.
         public var insertedIDs: [String] = []
+        /// Optional strip notice from the warm session when cloud cleanup failed or is paused.
+        public var finishedJobCleanupNotice: KeyboardFallbackNotice?
 
         public init() {}
     }
@@ -116,6 +118,9 @@ public final class KeyboardDictationDelivery {
                 if isHandoff || isWarmJob {
                     report.finishedJobID = result.jobID
                     report.finishedHandoff = isHandoff
+                    if let title = result.cleanupNoticeTitle, let detail = result.cleanupNoticeDetail {
+                        report.finishedJobCleanupNotice = KeyboardFallbackNotice(title: title, detail: detail)
+                    }
                     let started = (isHandoff ? context.handoffDocument : nil)
                         ?? (isWarmJob ? context.warmJobDocument : nil)
                         ?? result.document

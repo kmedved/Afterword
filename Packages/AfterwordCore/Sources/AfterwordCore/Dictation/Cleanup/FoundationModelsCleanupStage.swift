@@ -53,7 +53,8 @@ public enum AppleFoundationModels {
     }
 }
 
-/// Dictation cleanup and Select-to-Rewrite with `AppleFoundationModels`.
+/// Dictation cleanup and Select-to-Rewrite with `AppleFoundationModels`. Its context window holds 4,096 tokens, so it
+/// gets only the few words around the cursor, not the background a cloud model gets.
 public struct FoundationModelsCleanupStage: DictationCleanupStage {
     private let includeSurroundingContext: Bool
     private let locale: Locale
@@ -67,18 +68,23 @@ public struct FoundationModelsCleanupStage: DictationCleanupStage {
         style: DictationStyle,
         vocabulary: DictationVocabulary,
         customMode: DictationCustomMode? = nil,
+        includeSurroundingContext: Bool = false,
         locale: Locale?
     ) {
         guard AppleFoundationModels.unavailable(for: locale ?? .current) == nil else { return }
         let request = DictationCleanupRequest(
             text: "", style: style, appBundleID: nil, vocabulary: vocabulary, customMode: customMode
         )
-        AppleFoundationModels.prewarm(system: DictationCleanupPromptBuilder.build(request: request).systemPrompt)
+        AppleFoundationModels.prewarm(system: DictationCleanupPromptBuilder.build(
+            request: request, includeSurroundingContext: includeSurroundingContext, isSmallModel: true
+        ).systemPrompt)
     }
 
     public func cleanup(_ request: DictationCleanupRequest) async throws -> String {
         if let why = AppleFoundationModels.unavailable(for: locale) { throw why }
-        let prompt = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: includeSurroundingContext)
+        let prompt = DictationCleanupPromptBuilder.build(
+            request: request, includeSurroundingContext: includeSurroundingContext, isSmallModel: true
+        )
         return try await AppleFoundationModels.reply(system: prompt.systemPrompt, user: prompt.userPrompt, temperature: 0.1)
     }
 }

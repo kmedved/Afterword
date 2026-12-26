@@ -99,6 +99,37 @@ struct DictationProjectSymbols: Codable, Equatable, Sendable {
     }
 }
 
+/// The cleanup settings every device shares, as the one `dictation-cloud-settings` record of the `Library` zone. Small
+/// scalars, never a key and never audio.
+extension DictationCloudSettings {
+    static var recordID: CKRecord.ID { CKRecord.ID(recordName: recordName, zoneID: CloudKitSchema.libraryZoneID) }
+
+    func apply(to existing: CKRecord?) -> CKRecord {
+        let record = existing ?? CKRecord(recordType: Self.recordType, recordID: Self.recordID)
+        record["schemaVersion"] = 1 as NSNumber
+        record["cleanupTier"] = cleanupTier.rawValue as NSString
+        record["cloudModel"] = cloudModel.rawValue as NSString
+        record["useCloudInAutomatic"] = (useCloudInAutomatic ? 1 : 0) as NSNumber
+        record["sendSurroundingContext"] = (sendSurroundingContext ? 1 : 0) as NSNumber
+        record["modifiedAt"] = modifiedAt as NSDate
+        return record
+    }
+
+    /// Nil for a record this build can't follow: a tier or model a newer one added is left alone, never swapped.
+    init?(record: CKRecord) {
+        guard record.recordType == Self.recordType, record.recordID == Self.recordID,
+              let tier = (record["cleanupTier"] as? String).flatMap(DictationCleanupTier.init(rawValue:)),
+              let model = CloudTextModel(saved: record["cloudModel"] as? String, among: CloudTextModel.forCleanup),
+              let modifiedAt = record["modifiedAt"] as? Date else { return nil }
+        self.init(
+            cleanupTier: tier, cloudModel: model,
+            useCloudInAutomatic: (record["useCloudInAutomatic"] as? NSNumber)?.boolValue ?? true,
+            sendSurroundingContext: (record["sendSurroundingContext"] as? NSNumber)?.boolValue ?? true,
+            modifiedAt: AfterwordJSONCoding.millisecondRounded(modifiedAt)
+        )
+    }
+}
+
 /// A change to another Mac's synced project symbols, fetched from CloudKit.
 enum DictationProjectSymbolsChange: Sendable {
     case updated(DictationProjectSymbols)
@@ -210,6 +241,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         /// This Mac's pinned-project symbols as last published, and whether CloudKit still needs them.
         var localProjectSymbols: DictationProjectSymbols?
         @OrEmpty var dirtyProjectSymbols: Bool
+        /// The shared cleanup settings as this device knows them, and whether CloudKit still needs them.
+        var cloudSettings: DictationCloudSettingsLedger?
+        @OrEmpty var dirtyCloudSettings: Bool
     }
 
     private let role: Role
@@ -229,6 +263,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private let onDictationLedgerChanged: (@Sendable () -> Void)?
     /// Fired when another Mac's pinned-project symbols arrive or go away.
     private let onProjectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)?
+    /// Fired when another device's edit of the shared cleanup settings arrives.
+    private let onCloudSettingsChanged: (@Sendable () -> Void)?
     /// This install's `DictationProjectSymbols` host ID.
     private let projectSymbolsHostID: String
 
@@ -285,7 +321,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         onStatusChanged: @escaping @Sendable (CloudSyncStatus) -> Void,
         onRecordingsRemoved: (@Sendable (Set<UUID>) -> Void)? = nil,
         onDictationLedgerChanged: (@Sendable () -> Void)? = nil,
-        onProjectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)? = nil
+        onProjectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)? = nil,
+        onCloudSettingsChanged: (@Sendable () -> Void)? = nil
     ) throws {
         self.role = role
         guard let identifier = Bundle.main.object(forInfoDictionaryKey: "AfterwordCloudKitContainer") as? String,
@@ -303,6 +340,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         self.onRecordingsRemoved = onRecordingsRemoved
         self.onDictationLedgerChanged = onDictationLedgerChanged
         self.onProjectSymbolsChanged = onProjectSymbolsChanged
+        self.onCloudSettingsChanged = onCloudSettingsChanged
         self.projectSymbolsHostID = DictationProjectSymbols.localHostID()
         self.dictationLedgerURL = rootURL.appendingPathComponent("DictationSyncLedger.json")
         self.dictationLedger = DictationSyncLedger.load(from: dictationLedgerURL)
@@ -582,17 +620,39 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         persistDictationLedger()
     }
 
+    /// Records an edit of the shared cleanup settings made on this device, for upload by the next `syncNow`, and
+    /// returns what another device chose that `local` doesn't have yet (nil: in step).
+    func exchangeCloudSettings(_ local: DictationCloudSettings) -> (pending: DictationCloudSettings?, hasLocalChanges: Bool) {
+        var ledger = state.cloudSettings ?? DictationCloudSettingsLedger()
+        let isEdited = ledger.reconcileLocal(local)
+        if ledger != state.cloudSettings {
+            state.cloudSettings = ledger
+            if isEdited { state.dirtyCloudSettings = true }
+            persistState()
+        }
+        if isEdited, let engine { enqueuePendingChanges(on: engine) }
+        return (ledger.pending, isEdited)
+    }
+
+    /// The preferences now hold `settings`.
+    func didApplyCloudSettings(_ settings: DictationCloudSettings) {
+        state.cloudSettings?.didApply(settings)
+        persistState()
+    }
+
     /// Mac: publishes the multi-part identifiers this Mac scanned from its pinned project folders
     /// as its own `Library`-zone `DictationProjectSymbols` record (names only, never paths).
     ///
     /// An empty list never creates a record (a Mac without pinned projects publishes nothing);
-    /// it only empties this Mac's earlier record (all projects unpinned). An unchanged list is a
-    /// no-op, so rescans don't re-upload.
+    /// it only empties this Mac's earlier record (all projects unpinned). An unchanged list goes up
+    /// again only after a day, so an iPhone that passed over the record (before CBT-118 it ignored
+    /// these) gets it without waiting for a project to change.
     func publishLocalProjectSymbols(_ symbols: [String], hostLabel: String) async {
         guard role == .mac else { return }
         let sanitized = DictationProjectSymbols.sanitized(symbols)
         if let current = state.localProjectSymbols {
-            guard current.symbols != sanitized || current.hostLabel != String(hostLabel.prefix(64)) else { return }
+            guard current.symbols != sanitized || current.hostLabel != String(hostLabel.prefix(64))
+                    || (!sanitized.isEmpty && Date().timeIntervalSince(current.updatedAt) > 86_400) else { return }
         } else if sanitized.isEmpty {
             return
         }
@@ -860,6 +920,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         if let symbols = state.localProjectSymbols, !state.dirtyProjectSymbols, !hasCachedServerRecord(symbols.recordID) {
             // Never acknowledged by this server (zone reset, purge resume, crash before caching).
             state.dirtyProjectSymbols = true
+            persistState()
+        }
+        if state.cloudSettings?.current != nil, !state.dirtyCloudSettings, !hasCachedServerRecord(DictationCloudSettings.recordID) {
+            state.dirtyCloudSettings = true
             persistState()
         }
         let unsentDictation = dictationLedger.entries.keys.filter {
@@ -1130,6 +1194,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             if state.dirtyProjectSymbols, let symbols = state.localProjectSymbols {
                 desired.append(.saveRecord(symbols.recordID))
             }
+            // 3d. The shared cleanup settings (Library zone only).
+            if state.dirtyCloudSettings, state.cloudSettings?.current != nil {
+                desired.append(.saveRecord(DictationCloudSettings.recordID))
+            }
         }
 
         // 4. Stray deletes (self-cleaning tombstoned audio/transcripts + purge step 2 deletes)
@@ -1256,6 +1324,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             guard hostID == projectSymbolsHostID, let symbols = state.localProjectSymbols,
                   symbols.hostID == hostID else { return .drop }
             return .send(symbols.apply(to: loadCachedServerRecord(recordID)))
+        }
+        if recordID == DictationCloudSettings.recordID {
+            if isQuotaBlocked { return .hold }
+            guard let settings = state.cloudSettings?.current else { return .drop }
+            return .send(settings.apply(to: loadCachedServerRecord(recordID)))
         }
         guard let kind = CloudKitSchema.RecordKind(recordID: recordID) else { return .drop }
         if isQuotaBlocked {
@@ -1488,6 +1561,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                         } else {
                             onProjectSymbolsChanged?(.removed(hostID: hostID))
                         }
+                    } else if deletion.recordID == DictationCloudSettings.recordID, state.cloudSettings?.current != nil {
+                        // Deleted elsewhere (iCloud data management): put it back.
+                        state.dirtyCloudSettings = true
                     }
                 }
             }
@@ -1565,6 +1641,12 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                     state.dirtyProjectSymbols = false
                     log.info("CloudKit saved \(local.symbols.count) pinned-project symbols")
                 }
+                continue
+            }
+            if let settings = DictationCloudSettings(record: saved) {
+                // Edited again while this save was on its way: the newer edit still has to go.
+                if state.cloudSettings?.current?.modifiedAt == settings.modifiedAt { state.dirtyCloudSettings = false }
+                log.info("CloudKit saved the shared cleanup settings")
                 continue
             }
             guard let kind = CloudKitSchema.RecordKind(recordID: saved.recordID) else { continue }
@@ -1684,6 +1766,24 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             case .unknownItem:
                 removeCachedServerRecord(recordID)
                 if state.localProjectSymbols != nil { state.dirtyProjectSymbols = true }
+                return nil
+            default:
+                break
+            }
+        }
+
+        if recordID == DictationCloudSettings.recordID {
+            switch code {
+            case .serverRecordChanged:
+                // Another device got there first: the later edit wins, ours again on the fresh change tag if it's that.
+                if let serverRecord = failure.error.serverRecord {
+                    queueServerRecordCache(serverRecord)
+                    mergeCloudSettings(serverRecord)
+                }
+                return nil
+            case .unknownItem:
+                removeCachedServerRecord(recordID)
+                state.dirtyCloudSettings = true
                 return nil
             default:
                 break
@@ -1842,6 +1942,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             }
             return nil
         }
+        if record.recordID == DictationCloudSettings.recordID {
+            mergeCloudSettings(record)
+            queueServerRecordCache(record)
+            return nil
+        }
         guard fetchZones.contains(record.recordID.zoneID),
               let kind = CloudKitSchema.RecordKind(recordID: record.recordID),
               kind.recordType == record.recordType else {
@@ -1953,6 +2058,16 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         } else {
             state.dirtyDictation.insert(remote.id)
         }
+    }
+
+    /// Merges the shared cleanup settings another device saved; they go up again only if this device's edit is later.
+    private func mergeCloudSettings(_ record: CKRecord) {
+        guard let remote = DictationCloudSettings(record: record) else { return }
+        var ledger = state.cloudSettings ?? DictationCloudSettingsLedger()
+        let before = ledger.current
+        state.dirtyCloudSettings = !ledger.merge(remote)
+        state.cloudSettings = ledger
+        if ledger.current != before { onCloudSettingsChanged?() }
     }
 
     private func applyStagedChildrenIfReady(recordingID: UUID) async {

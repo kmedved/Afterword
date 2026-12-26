@@ -582,8 +582,12 @@ reply.
 | `POST /v1/diagnostics` | `keyboard.log`, `keyboard.prev.log`, `afterword.log`, `afterword.prev.log`, `last-dictation.json` (timings and engines, never text), flat | `{"ok","files"}` |
 | `POST /v1/transcribe` | raw 16 kHz mono little-endian Int16 PCM (`X-Afterword-Sample-Rate: 16000`, optional `X-Afterword-Locale`, optional `X-Afterword-Encoding: deflate`); never written to disk | `{"ok","text","engine","asrMs","audioMs"}` from the hub's Cohere 2.0 (2B) via same-UID `shared-speech/hub-transcribe.sock` (or `503` `busy`/`unavailable`) |
 | `GET /v1/ping` | — | `{"ok","hub","deviceID"}` (also sends a best-effort warm nudge to `hub-transcribe.sock`) |
+| `GET /v1/context` | — | `{"ok","activeT3":[{"project","title","updatedAt"}],"recentDictations":[{"text","at","source"}],"domainPhrases":[…]}` (below) |
+| `POST /v1/context` | `{"text"}`: a dictation this device just finished | `{"ok"}` |
 
 Connected Macs receive their own `hub.json` token over their existing restricted SSH key (`training-pull.py serve http-endpoint`). On iPhone keyboard and Macs not running Cohere 2.0 (2B) locally, dictations pre-warm the connection with `GET /v1/ping` at press and race `POST /v1/transcribe` against the local model under a pre-insertion hard deadline (`500 ms` iPhone, `350 ms` Mac), falling straight back to the local model on `503`, offline, or deadline expiry without overwriting inserted text. The iPhone waits for a hub only if it answered when last asked, and dictates Verbatim without it (the hub always cleans up as it transcribes).
+
+**What the owner is doing now (`/v1/context`, DEC-101)** is background for cleanup's prompt ([DECISIONS.md §31](DECISIONS.md)). Devices fetch it as a dictation starts, keep it in memory and never wait for it, and post each finished dictation that didn't go into a secure field or a denied app. `activeT3` is T3 Code's five most recently active top-level threads, read from `~/.t3/userdata/statev2.sqlite` strictly read-only (`mode=ro`, at most 250 ms on a lock; empty when it can't be read). `recentDictations` holds five dictations for five minutes, 240 characters each, in memory only; a device's finished text replaces what the hub heard for it. `domainPhrases` is up to 40 phrases and names that come up in at least three of the last 21 days' kept dictations (undone and re-dictated ones left out), then the personal dictionary, worked out in the background every 15 minutes at most. After pulling a new `scripts/training-pull.py`, run `install-listener` again: the listener runs the copy in `TrainingVault/bin/`.
 
 Every request carries `Authorization: Bearer <token>`. An upload holds `device.json`,
 `tombstones.jsonl`, every day folder still holding audio (not yet collected), and every day whose
@@ -819,19 +823,21 @@ for it. The process below needs no labelling from him.
   resampler can shift Nano's output slightly.
 
 **Hourly, by itself (CBT-69, DEC-56):** blind listening. An audio-capable model hears each flagged
-clip (fallback, undone or re-dictated, a gap, noisy, captured short, engines disagree) captured in
+clip (fallback, undone or re-dictated, a gap, noisy, captured short, engines disagree) — or all
+unheard clips when `--all` is passed (owner-approved to remove selection bias) — captured in
 the last 7 days that nobody has heard yet, before it sees any engine's text, the owner's edits or
-what he remembers. The owner chose this knowing the clips go to the model's provider; the
+what he remembers. Unflagged clips are tagged `"selection": "unflagged"` and scored in a separate
+table from flagged clips. The owner chose this knowing the clips go to the model's provider; the
 transcripts still stay in the vault and expire with their clip.
 
 ```bash
 # On the hub, once: run `listen-auto` hourly and at login (LaunchAgent com.kmedved.afterword.training-listen,
 # log TrainingVault/logs/listen.log: one line per run, counts and the listener used, never the words)
-python3 scripts/training-pull.py install-listen-agent [--interval 3600] [--codex ~/.local/bin/codex]
+python3 scripts/training-pull.py install-listen-agent [--all] [--interval 3600] [--codex ~/.local/bin/codex]
 # The off switch: no clip is sent any more (what was heard stays, and expires with its clip)
 python3 "$HOME/Library/Application Support/Afterword/TrainingVault/bin/training-pull.py" uninstall-listen-agent
 # By hand: what would go now, or send it now
-python3 scripts/training-pull.py listen-auto [--days 7] [--max 20] [--dry-run]
+python3 scripts/training-pull.py listen-auto [--all] [--days 7] [--max 20] [--workers 1] [--dry-run]
 ```
 
 Each clip goes alone, as a 24 kHz copy named `clip.wav` in a scratch folder under `.replay/`
@@ -863,8 +869,9 @@ words heard for certain only (uncertain words and inaudible stretches count for 
 how much was unscorable, and sorts each clip's trouble into **capture** (audio measurably lost: a
 gap or a short capture; the noise the listener describes is shown beside the clip, not counted as
 lost audio), **fallback**, **recognition** (what ran, before cleanup) and **cleanup** (what went in
-is worse than what ran), in a **Listened (Blind)** section with each engine's error
-rate on audible words pooled across the clips. `derived/<id>.listen.json` holds the transcript, so
+is worse than what ran), in a **Listened (Blind)** section (separate **Flagged clips** and
+**Unflagged clips** tables when both exist) showing each engine's pooled Verbatim WER, Wrong+Extra
+(`Sub+Ins`) rate, and No-filler WER on audible words. `derived/<id>.listen.json` holds the transcript, so
 it follows the dictation's window, Forget and Delete Everything like every derived file; nothing is
 kept longer on the hub. The clip itself does leave it: the scheduled listener sends it to the model's
 provider (OpenAI, for Codex).

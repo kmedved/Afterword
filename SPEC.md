@@ -120,7 +120,7 @@ suspension). What to do if one fails is in
 | --- | --- |
 | **Watch, wrist down:** 15 minutes with the iPhone out of range (clock against file duration, battery), then Siri and a phone call interrupting (`endReason: interrupted`). | **Open** |
 | **Watch to a locked iPhone:** a 20 MB clip with the app not running; corrupt bytes get no receipt; duplicate delivery, reboot before first unlock, and a Watch force-quit in every outbox state. | **Open** |
-| **Production CloudKit:** deploy `App/Config/CloudKitSchema.ckdb`, `DictationProjectSymbols` included, before the first Production build ([RELEASE_PIPELINE.md](docs/RELEASE_PIPELINE.md)). | **Open** |
+| **Production CloudKit:** deploy `App/Config/CloudKitSchema.ckdb`, `DictationProjectSymbols` and `DictationCloudSettings` included, before the first Production build ([RELEASE_PIPELINE.md](docs/RELEASE_PIPELINE.md)). | **Open** |
 | **Kill test:** force-kill a recording and recover it on relaunch. | Mac done (`scripts/verify-mac-aac-crash.sh`); open on iPhone and Watch |
 | **Long files:** seek and transcribe a 45-minute ADTS capture. | Open for ADTS; the hub has transcribed the hour-long imports |
 | **Two-zone sync:** a 150 MB `AudioFile` round trip; the iPhone never fetches audio by itself; hashes match. | `Library` sync done on both iPhones; the 150 MB round trip is open |

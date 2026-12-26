@@ -230,6 +230,10 @@ struct TrainingHFPTelemetryTests {
             id: items[0].record.id, capturedAt: items[0].record.capturedAt, generation: 1, at: items[0].record.capturedAt + 60,
             listener: "test", transcript: "send it now", defects: []
         )
+        items[3].listening = TrainingListening(
+            id: items[3].record.id, capturedAt: items[3].record.capturedAt, generation: 1, at: items[3].record.capturedAt + 60,
+            listener: "test", transcript: "send it now", defects: [], selection: "unflagged"
+        )
         var group = TrainingReportGroup()
         for item in items { group.add(item) }
         #expect(group.hfpClips == 3 && group.hfpLowSNR == 2 && group.hfpLowSNRRejected == 2)
@@ -241,9 +245,31 @@ struct TrainingHFPTelemetryTests {
         let markdown = TrainingReportBuilder.markdown(report)
         #expect(markdown.contains("3 on a headset call link (10.7 kHz cliff) with no audio lost; 2 of them at low SNR"))
         #expect(markdown.contains("2 of those undone or re-dictated; voice processing requested on those call-link clips: on ×2 (1 undone or re-dictated), off ×1 (1 undone or re-dictated)"))
+        #expect(markdown.contains("### Flagged clips (1)"))
+        #expect(markdown.contains("### Unflagged clips (1)"))
+        #expect(markdown.contains("| Engine | Errors / audible words | Verbatim WER | Wrong+Extra (Sub+Ins) | No-filler WER |"))
+        #expect(markdown.contains("· unflagged"))
         #expect(markdown.contains("· cliff -32.4 dB · SNR 20.0 dB · voiceProcessing on"))
         let trend = try JSONDecoder().decode(TrainingReportGroup.self, from: JSONEncoder().encode(group))
         #expect(trend == group)
+    }
+
+    @Test("TrainingAudible separates substitutions+insertions and filler-stripped WER from clean-mode omissions")
+    func audibleSubInsAndNoFillerBreakdown() {
+        let heard = TrainingAudible.words("um send it uh now")
+        // Clean-mode engine drops fillers ("um", "uh") with zero wrong words.
+        let cohere = TrainingAudible.score("send it now", heard: heard)
+        #expect(cohere.words == 5 && cohere.errors == 2)
+        #expect(cohere.substitutions == 0 && cohere.deletions == 2 && cohere.insertions == 0)
+        #expect(cohere.subInsRate == 0.0)
+        #expect(cohere.cleanWords == 3 && cohere.cleanErrors == 0 && cohere.cleanRate == 0.0)
+
+        // Verbatim engine keeps fillers but mishears one word.
+        let parakeet = TrainingAudible.score("um sent it uh now", heard: heard)
+        #expect(parakeet.words == 5 && parakeet.errors == 1)
+        #expect(parakeet.substitutions == 1 && parakeet.deletions == 0 && parakeet.insertions == 0)
+        #expect(parakeet.subInsRate == 0.2)
+        #expect(parakeet.cleanWords == 3 && parakeet.cleanErrors == 1)
     }
 }
 

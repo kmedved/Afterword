@@ -132,7 +132,7 @@ public struct DictationAppProfiles: Codable, Equatable, Sendable {
     ]
 
     /// Known remote-desktop viewer apps whose remote window content is opaque (could be T3 Code
-    /// or a terminal on another Mac). `Automatic` cleanup ALWAYS stays `.rulesOnly` in these apps.
+    /// or a terminal on another Mac). Fast Local never runs in them, and a model's reply goes in on one line.
     public static let remoteViewerBundleIDs: Set<String> = [
         "com.kmedved.darko-display.viewer",
         "com.apple.ScreenSharing",
@@ -153,10 +153,9 @@ public struct DictationAppProfiles: Codable, Equatable, Sendable {
         return false
     }
 
-    /// Explicit allowlist of chat, mail, and notes/writing apps that receive on-device Apple
-    /// Foundation Models cleanup under `DictationCleanupTier.automatic`. Everything else (coding
-    /// apps, terminals, unknown IDEs, browsers, and remote viewers) stays on instant `.rulesOnly`.
-    public static let automaticAIAllowlist: Set<String> = [
+    /// The chat, mail, and notes/writing apps Fast Local (`DictationCleanupTier.localTagger`) runs in as the global
+    /// tier. Its tagger drops words that matter in code ("commit"), so everything else stays on `.rulesOnly`.
+    public static let fastLocalAllowlist: Set<String> = [
         // Chat
         "com.apple.MobileSMS",
         "com.tinyspeck.slackmacgap",
@@ -186,12 +185,19 @@ public struct DictationAppProfiles: Codable, Equatable, Sendable {
 
 /// Raw transcript in, text to insert out, in a fixed stage order:
 /// raw → profile (per-app style + options) → `DictationFormatter.format` → cleanup slot
-/// (deadline, falls back to its input) → newline flattening (profile) →
+/// (deadline, falls back to its input) → newline flattening (profile, or a model's reply in a terminal) →
 /// `DictationFormatter.insertionText(before:after:)`. Never adds a trailing newline or Return.
 public enum DictationPipeline {
     public struct Input: Sendable {
         public var rawText: String
         public var appBundleID: String?
+        /// The app and its window, for the cleanup model (`DictationCleanupRequest`) and to know a remote desktop.
+        public var appName: String?
+        public var windowTitle: String?
+        /// Background for the cleanup model: `DictationCleanupRequest`'s fields of the same names.
+        public var recentDictations: [String]
+        public var domainPhrases: [String]
+        public var activeWorkContext: String?
         /// Text just before / after the cursor in the target, when readable (never from secure fields).
         public var textBefore: String?
         public var textAfter: String?
@@ -221,10 +227,20 @@ public enum DictationPipeline {
             preferences: MacDictationPreferences,
             projectSymbols: [String] = [],
             isWord: (@Sendable (String) -> Bool)? = nil,
-            applyCleanupGuards: Bool = false
+            applyCleanupGuards: Bool = false,
+            appName: String? = nil,
+            windowTitle: String? = nil,
+            recentDictations: [String] = [],
+            domainPhrases: [String] = [],
+            activeWorkContext: String? = nil
         ) {
             self.rawText = rawText
             self.appBundleID = appBundleID
+            self.appName = appName
+            self.windowTitle = windowTitle
+            self.recentDictations = recentDictations
+            self.domainPhrases = domainPhrases
+            self.activeWorkContext = activeWorkContext
             self.textBefore = textBefore
             self.textAfter = textAfter
             self.selectedText = selectedText
@@ -345,7 +361,13 @@ public enum DictationPipeline {
                 textBefore: input.isSecureTarget ? nil : input.textBefore,
                 textAfter: input.isSecureTarget ? nil : input.textAfter,
                 customMode: preferences.activeCustomMode,
-                isSecureTarget: input.isSecureTarget
+                isSecureTarget: input.isSecureTarget,
+                appName: input.appName,
+                windowTitle: input.windowTitle,
+                recentDictations: input.recentDictations,
+                projectSymbols: input.projectSymbols,
+                domainPhrases: input.domainPhrases,
+                activeWorkContext: input.activeWorkContext
             ),
             options: resolved.options,
             projectSymbols: input.projectSymbols,
@@ -359,7 +381,9 @@ public enum DictationPipeline {
             if cleaned.outcome == .timedOut, Task.isCancelled { cleaned.outcome = .failed }
         }
 
-        var text = resolved.flattensNewlines ? flatteningNewlines(cleaned.text) : cleaned.text
+        let flattens = resolved.flattensNewlines || (cleaned.outcome == .applied
+            && preferences.flattensCleanupReply(forBundleID: input.appBundleID, windowTitle: input.windowTitle))
+        var text = flattens ? flatteningNewlines(cleaned.text) : cleaned.text
         while let last = text.last, last.isWhitespace || last.isNewline {
             text.removeLast()
         }
@@ -370,10 +394,12 @@ public enum DictationPipeline {
             insertion = ""
         } else if effectiveSelectedText != nil, let selected = input.selectedText {
             // Select-to-Rewrite replaces the exact selected range directly without extra join spaces, and keeps
-            // the spaces and line breaks at its ends (a triple-click selects the paragraph's own).
+            // the spaces and line breaks at its ends (a triple-click selects the paragraph's own) unless the
+            // target flattens newlines (terminals / remote viewers must never receive a Return).
             let before = selected.prefix { $0.isWhitespace }
             let after = String(selected.reversed().prefix { $0.isWhitespace }.reversed())
-            insertion = before + text + after
+            let rewritten = String(before) + text + after
+            insertion = flattens ? flatteningNewlines(rewritten) : rewritten
         } else {
             insertion = DictationFormatter.insertionText(
                 for: text,

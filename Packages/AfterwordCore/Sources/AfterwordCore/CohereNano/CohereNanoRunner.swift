@@ -22,6 +22,30 @@ public enum CohereNanoRunnerError: Error, LocalizedError, Equatable {
         }
     }
 }
+
+/// Token log-probability summary from greedy Cohere Nano decoding (all values <= 0; 0 = certain).
+public struct CohereNanoConfidence: Equatable, Sendable {
+    public var minLogProb: Double
+    public var meanLogProb: Double
+    public var tokenCount: Int
+
+    public init(minLogProb: Double, meanLogProb: Double, tokenCount: Int) {
+        self.minLogProb = minLogProb
+        self.meanLogProb = meanLogProb
+        self.tokenCount = tokenCount
+    }
+}
+
+/// A Cohere Nano transcript paired with its token confidence summary (nil when empty).
+public struct CohereNanoTranscript: Equatable, Sendable {
+    public var text: String
+    public var confidence: CohereNanoConfidence?
+
+    public init(text: String, confidence: CohereNanoConfidence? = nil) {
+        self.text = text
+        self.confidence = confidence
+    }
+}
 #endif
 
 #if os(iOS)
@@ -107,16 +131,34 @@ public final class CohereNanoRunner: @unchecked Sendable {
     /// recording of any length holds about one window of audio (2.5 MB) and memory stays flat
     /// across a multi-minute dictation. Silent windows give nothing, a silent recording "".
     public func transcribe(audioURL: URL, languageTokenID: Int32 = englishTokenID, verbatim: Bool = false) throws -> String {
+        try transcribeWithConfidence(audioURL: audioURL, languageTokenID: languageTokenID, verbatim: verbatim).text
+    }
+
+    /// Like `transcribe(audioURL:...)`, also returning per-token greedy log-probability confidence.
+    public func transcribeWithConfidence(
+        audioURL: URL, languageTokenID: Int32 = englishTokenID, verbatim: Bool = false
+    ) throws -> CohereNanoTranscript {
         var parts: [String] = []
+        var minLP = Double.infinity
+        var sumLP = 0.0
+        var tokenCount = 0
         try CohereNanoFrontend.forEachChunk(of: audioURL) { chunk in
             try Task.checkCancellation()
             guard !CohereNanoFrontend.isSilent(chunk) else { return }
-            let text = try autoreleasepool {
+            let result = try autoreleasepool {
                 try transcribeChunk(chunk, languageTokenID: languageTokenID, verbatim: verbatim)
             }
-            if !text.isEmpty { parts.append(text) }
+            if !result.text.isEmpty { parts.append(result.text) }
+            if let conf = result.confidence, conf.tokenCount > 0 {
+                minLP = min(minLP, conf.minLogProb)
+                sumLP += conf.meanLogProb * Double(conf.tokenCount)
+                tokenCount += conf.tokenCount
+            }
         }
-        return CohereNanoFrontend.joinTranscripts(parts)
+        let confidence = tokenCount > 0
+            ? CohereNanoConfidence(minLogProb: minLP, meanLogProb: sumLP / Double(tokenCount), tokenCount: tokenCount)
+            : nil
+        return CohereNanoTranscript(text: CohereNanoFrontend.joinTranscripts(parts), confidence: confidence)
     }
 
     /// Transcribes 16 kHz mono samples; silence (and silent chunks) give "".
@@ -126,17 +168,17 @@ public final class CohereNanoRunner: @unchecked Sendable {
         for chunk in CohereNanoFrontend.splitChunks(samples) {
             try Task.checkCancellation()
             guard !CohereNanoFrontend.isSilent(chunk) else { continue }
-            let text = try autoreleasepool {
+            let result = try autoreleasepool {
                 try transcribeChunk(chunk, languageTokenID: languageTokenID, verbatim: verbatim)
             }
-            if !text.isEmpty { parts.append(text) }
+            if !result.text.isEmpty { parts.append(result.text) }
         }
         return CohereNanoFrontend.joinTranscripts(parts)
     }
 
-    private func transcribeChunk(_ samples: ArraySlice<Float>, languageTokenID: Int32, verbatim: Bool) throws -> String {
+    private func transcribeChunk(_ samples: ArraySlice<Float>, languageTokenID: Int32, verbatim: Bool) throws -> CohereNanoTranscript {
         let (melF32, validMel) = CohereNanoFrontend.extractMel(samples: samples, melFiltersTransposed: melFiltersTransposed)
-        guard validMel > 0 else { return "" }
+        guard validMel > 0 else { return CohereNanoTranscript(text: "") }
 
         let melArr = try MLMultiArray(shape: [1, NSNumber(value: Self.tMel), NSNumber(value: Self.melBins)], dataType: .float16)
         let m1Arr = try MLMultiArray(shape: [1, 1, NSNumber(value: Self.tMel / 2), 1], dataType: .float16)
@@ -246,30 +288,37 @@ public final class CohereNanoRunner: @unchecked Sendable {
         for (step, tokenID) in prompt.enumerated() {
             lastLogits = try runStep(tokenID: Int(tokenID), step: step)
         }
-        guard let initialLogits = lastLogits else { return "" }
+        guard let initialLogits = lastLogits else { return CohereNanoTranscript(text: "") }
 
         var generated: [Int] = []
         generated.reserveCapacity(64)
-        var nextToken = try Self.argmaxFinite(initialLogits)
+        var minLP = Double.infinity
+        var sumLP = 0.0
+        var next = try Self.argmaxFiniteWithLogProb(initialLogits)
         var step = prompt.count
         var prevToken = -1
         var repeatCount = 0
 
-        while nextToken != Self.eosTokenID {
-            if nextToken == prevToken {
+        while next.index != Self.eosTokenID {
+            if next.index == prevToken {
                 repeatCount += 1
                 if repeatCount > Self.maxConsecutiveRepeat { break }
             } else {
-                prevToken = nextToken
+                prevToken = next.index
                 repeatCount = 1
             }
-            generated.append(nextToken)
+            generated.append(next.index)
+            minLP = min(minLP, next.logProb)
+            sumLP += next.logProb
             guard step < Self.maxDecodeTokens else { break }
-            let logits = try runStep(tokenID: nextToken, step: step)
-            nextToken = try Self.argmaxFinite(logits)
+            let logits = try runStep(tokenID: next.index, step: step)
+            next = try Self.argmaxFiniteWithLogProb(logits)
             step += 1
         }
-        return tokenizer.decode(generated)
+        let confidence = generated.isEmpty
+            ? nil
+            : CohereNanoConfidence(minLogProb: minLP, meanLogProb: sumLP / Double(generated.count), tokenCount: generated.count)
+        return CohereNanoTranscript(text: tokenizer.decode(generated), confidence: confidence)
     }
 
     /// Reads one 1,024-byte row of the memory-mapped `int8` table and dequantizes it with its
@@ -353,12 +402,13 @@ public final class CohereNanoRunner: @unchecked Sendable {
         }
     }
 
-    private static func argmaxFinite(_ logits: MLMultiArray) throws -> Int {
+    private static func argmaxFiniteWithLogProb(_ logits: MLMultiArray) throws -> (index: Int, logProb: Double) {
         let n = logits.count
         guard n > 0 else { throw CohereNanoRunnerError.nonFiniteLogits }
         let stride = logits.strides.last?.intValue ?? 1
         var bestIdx = 0
         var bestVal = -Float.infinity
+        var sumExp: Double = 0
         switch logits.dataType {
         case .float16:
             let ptr = logits.dataPointer.bindMemory(to: Float16.self, capacity: n * stride)
@@ -370,6 +420,11 @@ public final class CohereNanoRunner: @unchecked Sendable {
                     bestIdx = i
                 }
             }
+            let cutoff = bestVal - 20.0
+            for i in 0..<n {
+                let v = Float(ptr[i * stride])
+                if v > cutoff { sumExp += exp(Double(v - bestVal)) }
+            }
         case .float32:
             let ptr = logits.dataPointer.bindMemory(to: Float.self, capacity: n * stride)
             for i in 0..<n {
@@ -380,10 +435,16 @@ public final class CohereNanoRunner: @unchecked Sendable {
                     bestIdx = i
                 }
             }
+            let cutoff = bestVal - 20.0
+            for i in 0..<n {
+                let v = ptr[i * stride]
+                if v > cutoff { sumExp += exp(Double(v - bestVal)) }
+            }
         default:
             throw CohereNanoRunnerError.invalidModelShape
         }
-        return bestIdx
+        let logProb = sumExp > 0 ? -log(sumExp) : 0.0
+        return (bestIdx, logProb)
     }
 
     private static func mapFile(_ url: URL, expectedBytes: Int) throws -> Data {

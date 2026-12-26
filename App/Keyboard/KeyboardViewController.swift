@@ -921,7 +921,8 @@ final class KeyboardViewController: UIInputViewController {
                 style: model.style,
                 isSearchOrURLField: isSearchOrURLTarget,
                 blocksCapture: !KeyboardCapturePolicy.allowsCapture(traits),
-                fieldTraits: nonPIIFieldTraitsSummary
+                fieldTraits: nonPIIFieldTraitsSummary,
+                textAround: textAroundCursor
             ) {
                 model.dictationBlock = .memory
             }
@@ -941,6 +942,19 @@ final class KeyboardViewController: UIInputViewController {
     /// with the keys' literal typing (`KeyboardFieldPolicy`), so typing and dictation agree.
     private var isSearchOrURLTarget: Bool {
         KeyboardFieldPolicy.blocksTextCleanup(KeyboardFieldTraits(textDocumentProxy))
+    }
+
+    /// What the field holds on each side of the cursor, for cleanup: as much as iOS gives, up to what a model gets.
+    /// Nothing with the switch off, or from a field nothing may be kept of (passwords, codes, search, addresses).
+    private var textAroundCursor: (before: String?, after: String?) {
+        let proxy = textDocumentProxy
+        guard preferences.hostSendsSurroundingContext,
+              KeyboardCapturePolicy.allowsCapture(KeyboardFieldTraits(proxy)) else { return (nil, nil) }
+        let limit = DictationCleanupPromptBuilder.surroundingCharacters
+        return (
+            proxy.documentContextBeforeInput.map { String($0.suffix(limit)) },
+            proxy.documentContextAfterInput.map { String($0.prefix(limit)) }
+        )
     }
 
     /// Privacy-safe summary of `UITextInputTraits` (never text) for keyboard diagnostics.
@@ -1016,9 +1030,10 @@ final class KeyboardViewController: UIInputViewController {
         // A hold on 中 turns this dictation into Mandarin: nothing to learn from.
         KeyboardTrainingHooks.skipsCurrentDictation = model.translatesNextDictation
         #endif
+        let around = textAroundCursor
         bridge.send(
             .start, jobID: job, style: model.style, sentAt: warmJobSentAt, document: warmJobDocument,
-            blocksCleanup: isSearchOrURLTarget
+            blocksCleanup: isSearchOrURLTarget, textBefore: around.before, textAfter: around.after
         )
         KeyboardBridgeSignal.command.post()
         setPhase(.starting)
@@ -1036,9 +1051,11 @@ final class KeyboardViewController: UIInputViewController {
         let job = UUID().uuidString
         let now = Date().timeIntervalSince1970
         let document = currentDocument
+        let around = textAroundCursor
         guard bridge.registerHandoff(
             KeyboardHandoffIntent(
-                id: job, createdAt: now, document: document, blocksCleanup: isSearchOrURLTarget
+                id: job, createdAt: now, document: document, blocksCleanup: isSearchOrURLTarget,
+                textBefore: around.before, textAfter: around.after
             ),
             at: Date(timeIntervalSince1970: now)
         ) else {
@@ -1147,9 +1164,17 @@ final class KeyboardViewController: UIInputViewController {
             #if AFTERWORD_OWNER_BUILD
             settleWarmTraining(job: job, inserted: report.finishedJobInserted ? inserted.first : nil)
             #endif
+            // It went into the field it started in, so this field's traits are that one's.
+            if report.finishedJobInserted, let text = inserted.first,
+               KeyboardCapturePolicy.allowsCapture(KeyboardFieldTraits(textDocumentProxy)) {
+                KeyboardLocalDictation.remember(text)
+            }
             if report.finishedHandoff { Self.handoffJob = nil }
             settledJobIDs.insert(job)
             if job == warmJobID { settleWarmJob() }
+            if let notice = report.finishedJobCleanupNotice {
+                showFallbackNotice(notice)
+            }
         }
         let text = delivery.offer?.text
         if model.offeredDictation != text { model.offeredDictation = text }

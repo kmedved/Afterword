@@ -490,7 +490,10 @@ final class AfterwordStore {
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.dictation?.applySyncedProjectSymbols(change) } }
         }
         #else
-        let projectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)? = nil
+        // And the iPhone's keyboard and warm session, through the App Group.
+        let projectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)? = { [weak self] change in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.shareProjectSymbols(change) } }
+        }
         #endif
         do {
             let sync = try AfterwordCloudSync(
@@ -510,7 +513,10 @@ final class AfterwordStore {
                 onDictationLedgerChanged: { [weak self] in
                     Task.detached { [weak self] in await self?.syncDictation(applyingLedger: true) }
                 },
-                onProjectSymbolsChanged: projectSymbolsChanged
+                onProjectSymbolsChanged: projectSymbolsChanged,
+                onCloudSettingsChanged: { [weak self] in
+                    Task.detached { [weak self] in await self?.syncDictation(applyingLedger: true) }
+                }
             )
             cloudSync = sync
             // Start CKSyncEngine eagerly so silent push/background wakes process even before UI opens.
@@ -735,7 +741,7 @@ final class AfterwordStore {
                 speechModel = id
             }
         }
-        let wantsTagger = (preferences.hostCleanupTier == .localTagger || preferences.hostCleanupTier == .automatic)
+        let wantsTagger = (preferences.effectiveHostCleanupTier == .localTagger || preferences.effectiveHostCleanupTier == .automatic)
             && PhoneCleanupTaggerInstaller.shared.status == .notInstalled
             && !keyboardModelAutoDownloads.contains("cleanup-tagger")
         guard speechModel != nil || wantsTagger else { return }
@@ -939,7 +945,27 @@ final class AfterwordStore {
         await refreshLibrary()
     }
 
-    /// Exchanges dictionary changes with the sync ledger, then uploads the ones made on this device.
+    #if os(iOS)
+    /// Puts a Mac's pinned-project identifiers where the keyboard and the warm session read them.
+    private func shareProjectSymbols(_ change: DictationProjectSymbolsChange) {
+        guard let bridge = dictationSession?.bridge ?? KeyboardBridge.shared() else { return }
+        var shared = SharedProjectSymbols.load(bridge: bridge)
+        let changed = switch change {
+        case .updated(let snapshot):
+            shared.apply(.init(symbols: snapshot.symbols, updatedAt: snapshot.updatedAt), from: snapshot.hostID)
+        case .removed(let hostID): shared.apply(nil, from: hostID)
+        }
+        guard changed else { return }
+        do {
+            try shared.save(bridge: bridge)
+            log.info("Shared \(shared.symbols.count) pinned-project symbols from \(shared.hosts.count) Mac(s) with the keyboard")
+        } catch {
+            log.warning("Couldn't share project symbols with the keyboard: \(error.localizedDescription)")
+        }
+    }
+    #endif
+
+    /// Exchanges dictionary and cleanup-setting changes with the sync ledger, then uploads the ones made on this device.
     private func syncDictation(applyingLedger: Bool) async {
         if await exchangeDictation(applyingLedger: applyingLedger) {
             _ = await cloudSync?.syncNow()
@@ -975,7 +1001,13 @@ final class AfterwordStore {
             startedFrom: dictationAtLaunch
         )
         dictationAtLaunch = nil
+        let settings = await cloudSync.exchangeCloudSettings(dictation.preferences.cloudSettings)
+        hasLocalChanges = hasLocalChanges || settings.hasLocalChanges
         guard applyingLedger else { return hasLocalChanges }
+        if let pending = settings.pending {
+            dictation.applySyncedCloudSettings(pending)
+            await cloudSync.didApplyCloudSettings(pending)
+        }
         dictation.applySyncedLedger(ledger)
         ledger.matchBase(vocabulary: dictation.preferences.vocabulary, appProfiles: dictation.preferences.appProfiles)
         #else
@@ -985,7 +1017,18 @@ final class AfterwordStore {
             appProfiles: nil,
             atLaunch: atLaunch
         )
+        let settings = await cloudSync.exchangeCloudSettings(bridge.preferences.cloudSettings)
+        hasLocalChanges = hasLocalChanges || settings.hasLocalChanges
         guard applyingLedger else { return hasLocalChanges }
+        if let pending = settings.pending {
+            _ = bridge.updatePreferences { $0.cloudSettings = pending }
+            // Read back: a write the App Group refused (e.g., lock failure) must be tried again next time.
+            if bridge.preferences.cloudSettings.hasSameChoices(as: pending) {
+                KeyboardBridgeSignal.preferences.post()
+                await cloudSync.didApplyCloudSettings(pending)
+                log.info("Applied CloudKit cleanup settings (\(pending.cleanupTier.rawValue), \(pending.cloudModel.rawValue))")
+            }
+        }
         let before = bridge.preferences
         var projected = before
         ledger.applyVocabulary(to: &projected)

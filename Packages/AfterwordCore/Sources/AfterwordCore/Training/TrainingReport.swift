@@ -519,34 +519,90 @@ public enum TrainingReportBuilder {
 
     private static func listenedLines(_ listened: [TrainingListenedClip]) -> [String] {
         guard !listened.isEmpty else { return [] }
-        var pooled: [String: TrainingAudibleScore] = [:]
-        for clip in listened {
-            for (engine, score) in clip.scores {
-                pooled[engine, default: TrainingAudibleScore(errors: 0, words: 0)].errors += score.errors
-                pooled[engine]!.words += score.words
+        func table(for subset: [TrainingListenedClip], heading: String?) -> [String] {
+            struct Pooled {
+                var errors = 0
+                var words = 0
+                var sub = 0
+                var ins = 0
+                var breakdownWords = 0
+                var cleanErrors = 0
+                var cleanWords = 0
+
+                var rate: Double? { words > 0 ? Double(errors) / Double(words) : nil }
+                var subInsRate: Double? { breakdownWords > 0 ? Double(sub + ins) / Double(breakdownWords) : nil }
+                var cleanRate: Double? { cleanWords > 0 ? Double(cleanErrors) / Double(cleanWords) : nil }
             }
+            var pooled: [String: Pooled] = [:]
+            for clip in subset {
+                for (engine, score) in clip.scores {
+                    var entry = pooled[engine, default: Pooled()]
+                    entry.errors += score.errors
+                    entry.words += score.words
+                    if let s = score.substitutions, let i = score.insertions {
+                        entry.sub += s
+                        entry.ins += i
+                        entry.breakdownWords += score.words
+                    }
+                    if let ce = score.cleanErrors, let cw = score.cleanWords {
+                        entry.cleanErrors += ce
+                        entry.cleanWords += cw
+                    }
+                    pooled[engine] = entry
+                }
+            }
+            let order = ["used", "inserted"] + pooled.keys.filter { $0 != "used" && $0 != "inserted" }.sorted()
+            let uncertain = subset.reduce(0) { $0 + $1.uncertainWords }
+            let inaudible = subset.reduce(0) { $0 + $1.inaudibleStretches }
+            let audible = subset.reduce(0) { $0 + $1.audibleWords }
+            let hasBreakdown = pooled.values.contains { $0.breakdownWords > 0 || $0.cleanWords > 0 }
+            var out: [String] = []
+            if let heading { out += ["### \(heading) (\(subset.count))", ""] }
+            if hasBreakdown {
+                out += [
+                    "| Engine | Errors / audible words | Verbatim WER | Wrong+Extra (Sub+Ins) | No-filler WER |",
+                    "| --- | ---: | ---: | ---: | ---: |",
+                ] + order.compactMap { engine in
+                    pooled[engine].map { score in
+                        let name = engine == "used" ? "What ran (before cleanup)" : engine == "inserted" ? "What went in (after cleanup)" : engine
+                        return "| \(name) | \(score.errors) / \(score.words) | \(percent(score.rate)) | \(percent(score.subInsRate)) | \(percent(score.cleanRate)) |"
+                    }
+                }
+            } else {
+                out += [
+                    "| Engine | Errors / audible words | Word error rate (audible) |",
+                    "| --- | ---: | ---: |",
+                ] + order.compactMap { engine in
+                    pooled[engine].map { score in
+                        let name = engine == "used" ? "What ran (before cleanup)" : engine == "inserted" ? "What went in (after cleanup)" : engine
+                        return "| \(name) | \(score.errors) / \(score.words) | \(percent(score.rate)) |"
+                    }
+                }
+            }
+            out += [
+                "",
+                "Unscorable: \(uncertain) uncertain word\(uncertain == 1 ? "" : "s") and \(inaudible) inaudible stretch\(inaudible == 1 ? "" : "es"), against \(audible) words heard for certain.",
+                "",
+            ]
+            return out
         }
-        let order = ["used", "inserted"] + pooled.keys.filter { $0 != "used" && $0 != "inserted" }.sorted()
-        let uncertain = listened.reduce(0) { $0 + $1.uncertainWords }
-        let inaudible = listened.reduce(0) { $0 + $1.inaudibleStretches }
-        let audible = listened.reduce(0) { $0 + $1.audibleWords }
-        return [
+
+        let flagged = listened.filter { !$0.isUnflagged }
+        let unflagged = listened.filter(\.isUnflagged)
+        var lines = [
             "An agent listened to these clips before seeing any engine's text, your edits or what you remember. Engines are scored only on the words it heard for certain; uncertain words and inaudible stretches count for nothing.",
             "",
-            "| Engine | Errors / audible words | Word error rate (audible) |",
-            "| --- | ---: | ---: |",
-        ] + order.compactMap { engine in
-            pooled[engine].map { score in
-                let name = engine == "used" ? "What ran (before cleanup)" : engine == "inserted" ? "What went in (after cleanup)" : engine
-                return "| \(name) | \(score.errors) / \(score.words) | \(percent(score.rate)) |"
-            }
-        } + [
-            "",
-            "Unscorable: \(uncertain) uncertain word\(uncertain == 1 ? "" : "s") and \(inaudible) inaudible stretch\(inaudible == 1 ? "" : "es"), against \(audible) words heard for certain.",
-            "",
-        ] + listened.map { clip in
+        ]
+        if !flagged.isEmpty && !unflagged.isEmpty {
+            lines += table(for: flagged, heading: "Flagged clips")
+            lines += table(for: unflagged, heading: "Unflagged clips")
+        } else {
+            lines += table(for: listened, heading: nil)
+        }
+        lines += listened.map { clip in
             let scores = clip.scores.sorted { $0.key < $1.key }.map { "\($0.key) \(percent($0.value.rate))" }
             var line = "- \(sourceName(clip.source)) · \(clip.engine ?? "?") · \(stamp(clip.ref.capturedAt)) · \(clip.kinds.isEmpty ? "no trouble heard" : clip.kinds.joined(separator: ", "))"
+            if clip.isUnflagged { line += " · unflagged" }
             line += " · \(clip.audibleWords) audible words, \(clip.uncertainWords) uncertain, \(clip.inaudibleStretches) inaudible: \(scores.joined(separator: ", "))"
             if let gap = clip.gapSeconds { line += String(format: " · %.1f s of digital silence inside", gap) }
             if let cliff = clip.callBandDropDB { line += String(format: " · cliff %.1f dB", cliff) }
@@ -556,6 +612,7 @@ public enum TrainingReportBuilder {
             if let reason = clip.fallbackReason { line += " · fell back: \(reason)" }
             return line
         }
+        return lines
     }
 
     private static let stampFormatter: DateFormatter = {

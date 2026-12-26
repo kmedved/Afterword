@@ -3,9 +3,10 @@
 Afterword records and transcribes audio on the owner's Apple Watch, iPhone and Macs, and types what they
 dictate: Mac push-to-talk (hold Right Option) and an iPhone keyboard. Swift 6, one owner, personal builds.
 Speech is transcribed on the owner's own devices. What leaves them: the text of a dictation, for cleanup and
-translation through the owner's API keys (a saved Google key turns on Gemini cleanup in chat, mail and notes apps),
-with up to 80 personal dictionary words, a custom mode's instructions, the text around the cursor if that is turned
-on and, in Edit Mode, the selection, never the audio; a recording's transcript text when the owner asks for a summary
+translation through the owner's API keys (a saved key turns on cloud cleanup in every app), with up to 80 personal
+dictionary words, a custom mode's instructions and, in Edit Mode, the selection, and unless "Send context" is off, the
+text around the cursor, the app and window names, the last five minutes' dictations and project identifiers, never the
+audio; a recording's transcript text when the owner asks for a summary
 from a cloud model (on demand only; Apple Intelligence on the device is the default); and, in personal builds only,
 clips the hub flags as damaged, which it sends to a Codex audio model ([TRAINING_CAPTURE.md](docs/TRAINING_CAPTURE.md)).
 
@@ -25,6 +26,14 @@ Machines: the Mac Studio is the daily Mac. The M5 Max MacBook Pro is the always-
 library in the background and runs the Training Capture agents. In personal builds the iPhone keyboard, and a Mac
 without Cohere 2B, also send each dictation to the hub and use whichever answer comes first
 (`HubTranscriptionRacer`). Agents usually run on the hub, beside the owner's live app.
+
+## Personal builds have no privacy limits (DEC-101, the owner's standing rule, 2026-12-26)
+
+- In personal builds (`AFTERWORD_OWNER_BUILD`), optimize only for accuracy, latency and everyday use. Never gate,
+  throttle or warn about data leaving the device, and don't propose it.
+- `AFTERWORD_DISTRIBUTION` stays clean: no Training Capture or hub code, strings included.
+- What protects the text stays: never into a password or secure field, never press Return, never change literal paths
+  or CLI flags, never lose audio, never swap an engine asked for by name.
 
 ## Never break these
 

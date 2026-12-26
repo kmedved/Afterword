@@ -30,6 +30,7 @@ import select
 import shlex
 import shutil
 import socket
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -96,7 +97,8 @@ AGENT_RESTART_WAIT = 30.0  # for launchd to let the old agent go and a listener 
 RESERVED_HTTPS_PORTS = (443, 8443)  # served on the hub by other things
 TAILSCALE_APP = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
-ROUTES = {"/v1/handoff": "POST", "/v1/diagnostics": "POST", "/v1/ping": "GET", "/v1/transcribe": "POST"}
+ROUTES = {"/v1/handoff": ("POST",), "/v1/diagnostics": ("POST",), "/v1/ping": ("GET",), "/v1/transcribe": ("POST",),
+          "/v1/context": ("GET", "POST")}
 # Afterword's iPhone app over the air on the same listener (DEC-89 Option 1b): iOS's installer (`appstored`) fetches
 # the manifest and the .ipa out of process, with no cookie or Authorization header, so these few URLs carry their own
 # capability, an unguessable token that expires (`publish-ota`). Tailnet-only like the rest (never Funnel).
@@ -113,6 +115,34 @@ TRANSCRIBE_SAMPLE_RATE = 16000
 TRANSCRIBE_TIMEOUT = 5.0
 TRANSCRIBE_LOCALE_RE = re.compile(r"\A[A-Za-z0-9_-]{1,32}\Z")
 HUB_TRANSCRIBE_SOCKET = os.path.expanduser("~/Library/Application Support/Afterword/shared-speech/hub-transcribe.sock")
+# What the owner is doing now, for cleanup's prompt on every device (DEC-101, `HubContext`): active T3 Code threads, the
+# last few minutes' dictations (memory only) and recurring phrases from the vault.
+T3_DATABASE = "~/.t3/userdata/statev2.sqlite"
+SHARED_VOCABULARY = "~/Library/Application Support/Afterword/shared-speech/vocabulary.json"  # the Mac app's mirror
+ENGLISH_WORDS = "/usr/share/dict/web2"
+CONTEXT_THREADS, CONTEXT_THREADS_TTL = 5, 10.0
+CONTEXT_RECENT, CONTEXT_RECENT_TTL, CONTEXT_TEXT_CHARS = 5, 300.0, 240  # RecentDictationContextStore's limits
+CONTEXT_BODY_MAX = 64 << 10
+CONTEXT_PHRASES, CONTEXT_PHRASES_TTL = 40, 900.0
+CONTEXT_PHRASE_DAYS = 21.0
+CONTEXT_PHRASE_MIN = 3  # in this many dictations: said once or twice, it may be one mishearing
+# Words that end or begin no phrase worth telling a model about.
+CONTEXT_STOPWORDS = frozenset("""
+a about actually after again ago ahead all almost already also always am an and another any anything are around as ask
+at away back bad be because been before being best better between big bit both but by call came can cannot come could
+day days did different do does doing done down each else end enough even ever every everything few find fine first fix
+for from full get gets getting give go goes going gone good got great guess had happen hard has have having he hello
+help her here hey him his hour hours how i if in instead into is isn it its itself just keep kind know last later least
+leave left less let like little ll long look looking looks lot made make makes making many may maybe me mean might
+minute minutes more morning most much must my myself near need needs never new next nice night no not nothing now of off
+ok okay old on once one ones only open or other our out over own part people please point pretty probably put question
+quick quite rather re ready real really right run said same say says see seems send she should show side since so some
+something soon sort start started still stop such sure take talk tell than thank thanks that the their them then there
+these they thing things think this those though thought three through time times to today together told tomorrow tonight
+too took top try trying two um uh under until up us use used using ve very wait want wanted wants was way we week weeks
+well went were what when where which while who whole why will with without won work working works would write yeah year
+years yes yesterday yet you your
+""".split())
 DRAIN_LIMIT = 16 << 20  # a refused body this small is read first, so the client gets the reply, not a reset
 DIAGNOSTICS_DIR = "diagnostics"
 DIAGNOSTICS_FILES = ("keyboard.log", "keyboard.prev.log", "afterword.log", "afterword.prev.log", "last-dictation.json")
@@ -343,10 +373,13 @@ def ensure_dir(root, *parts):
     path = root
     for part in parts:
         path = os.path.join(path, part)
-        if not is_dir(path):
-            if _mode(path) is not None:
-                raise PullError(f"refusing to write through non-directory or symlink {path}")
+        if is_dir(path):
+            continue
+        try:
             os.mkdir(path, 0o700)
+        except FileExistsError:
+            if not is_dir(path):
+                raise PullError(f"refusing to write through non-directory or symlink {path}")
     return path
 
 
@@ -1657,9 +1690,10 @@ def alerts_to_t3(vault, thread=None, t3=None, off=False, out=sys.stdout):
     return sent
 
 
-def listen_queue(vault, days=2.0, now=None):
-    """Flagged clips no listener has heard yet, newest first, for an audio-capable agent to hear blind: where the
-    audio is and why it was flagged, never what any engine wrote, what was edited or what the owner remembers."""
+def listen_queue(vault, days=2.0, now=None, include_unflagged=False):
+    """Clips no listener has heard yet, newest first, for an audio-capable agent to hear blind: where the audio is
+    and why it was flagged (empty when `include_unflagged` includes unflagged clips), never what any engine wrote,
+    what was edited or what the owner remembers."""
     now = time.time() if now is None else now
     out = []
     for dev, o, outcome in kept_dictations(vault, now, now - days * DAY):
@@ -1707,16 +1741,17 @@ def listen_queue(vault, days=2.0, now=None):
         attr = read_json(os.path.join(derived, f"{o['id']}.attr.json"))
         if attr and attr.get("inferred") is True:
             flags.append("engines disagree")
-        if not flags:
+        if not flags and not include_unflagged:
             continue
         dj = read_json(vault.p("devices", dev, "device.json")) or {}
         out.append({"id": o["id"], "deviceID": dev, "device": dj.get("name") or "A device",
                     "capturedAt": o["capturedAt"], "local": local_time(o["capturedAt"], now), "audio": path,
-                    "seconds": o.get("audioSeconds"), "sampleRate": o.get("sampleRate"), "flags": flags})
+                    "seconds": o.get("audioSeconds"), "sampleRate": o.get("sampleRate"), "flags": flags,
+                    "selection": "flagged" if flags else "unflagged"})
     return out
 
 
-def listen_record(vault, rid, listener, body, now=None):
+def listen_record(vault, rid, listener, body, now=None, selection=None):
     """Keeps what a listener heard in clip `rid` (JSON: transcript, defects, notes) as `derived/<id>.listen.json`
     beside the dictation, so it expires and is forgotten with it. Returns the path."""
     now = time.time() if now is None else now
@@ -1724,6 +1759,8 @@ def listen_record(vault, rid, listener, body, now=None):
         raise PullError("--record needs a dictation id")
     if not (isinstance(listener, str) and 0 < len(listener) <= 100):
         raise PullError("--listener needs a name")
+    if selection is not None and selection not in ("flagged", "unflagged"):
+        raise PullError("--selection must be flagged or unflagged")
     try:
         heard = json.loads(body)
     except ValueError:
@@ -1751,6 +1788,8 @@ def listen_record(vault, rid, listener, body, now=None):
                 record = {"schema": LISTEN_SCHEMA, "v": 1, "id": rid, "capturedAt": o["capturedAt"],
                           "generation": o["generation"], "at": now, "listener": listener, "transcript": transcript,
                           "defects": defects}
+                if selection is not None:
+                    record["selection"] = selection
                 if notes:
                     record["notes"] = notes
                 write_json(path, record)
@@ -1811,15 +1850,18 @@ def hear_clip(vault, clip, model, codex, run=subprocess.run, timeout=LISTEN_TIME
 
 
 def listen_auto(vault, codex=None, days=LISTEN_DAYS, max_clips=LISTEN_MAX, dry_run=False, now=None,
-                run=subprocess.run, clock=time.time, out=sys.stdout):
-    """Scheduled blind listening (CBT-69, DEC-56): every flagged clip nobody has heard yet goes to the first
+                run=subprocess.run, clock=time.time, out=sys.stdout, include_unflagged=False, workers=1):
+    """Scheduled blind listening (CBT-69, DEC-56): every eligible clip nobody has heard yet goes to the first
     listener in LISTENERS that isn't out of usage, and what it heard is kept beside the dictation (`listen_record`),
-    so it expires with it. A listener out of usage rests until the time it gave (else an hour) and the next one takes
-    over; with none left the clips wait for the next run. A clip Codex fails on costs it a try only in a run where
-    Codex answered for another (else Codex is down), and two in a row end the run. Prints one line per run: counts,
-    the listeners used and any out of usage, never the words."""
+    so it expires with it. With `include_unflagged=True` (`--all`), unflagged clips are heard too and tagged
+    `selection: "unflagged"` so reports keep flagged and unflagged error rates separate. A listener out of usage
+    rests until the time it gave (else an hour) and the next one takes over; with none left the clips wait for the
+    next run. A clip Codex fails on costs it a try only in a run where Codex answered for another (else Codex is
+    down), and two in a row end the run. Prints one line per run: counts, the listeners used and any out of usage,
+    never the words."""
     started = clock()
     now = started if now is None else now
+    workers = max(1, min(8, int(workers)))
     rec = {"at": now, "listeners": [], "queued": 0, "heard": 0, "failed": 0, "skipped": 0, "outOfUsage": {}}
     codex = codex or shutil.which("codex") or os.path.expanduser("~/.local/bin/codex")
     os.makedirs(vault.root, exist_ok=True)
@@ -1837,7 +1879,7 @@ def listen_auto(vault, codex=None, days=LISTEN_DAYS, max_clips=LISTEN_MAX, dry_r
         tries = {k: v for k, v in (state.get("tries") or {}).items() if is_int(v)}
         # In how many runs Codex has failed on each clip. The most-failed go last.
         failed_runs = {k: v for k, v in (state.get("refused") or {}).items() if is_int(v)}
-        queue = listen_queue(vault, days, now)
+        queue = listen_queue(vault, days, now, include_unflagged=include_unflagged)
         rec["queued"] = len(queue)
         todo = []
         for clip in queue:
@@ -1848,42 +1890,81 @@ def listen_auto(vault, codex=None, days=LISTEN_DAYS, max_clips=LISTEN_MAX, dry_r
                 todo.append(clip)
         todo = sorted(todo, key=lambda clip: failed_runs.get(clip["id"], 0))[:max_clips]
         refused, in_a_row, answered = [], 0, False
-        while todo and in_a_row < 2:
-            name, model = next((x for x in LISTENERS if x[0] not in blocked), (None, None))
-            if name is None:
-                rec["note"] = "every listener is out of usage; the clips wait for a later run"
-                break
-            clip = todo.pop(0)
-            if dry_run:
-                print(f"# would send {clip['id']} ({clip['device']}, {clip['local']}, {', '.join(clip['flags'])}) to {name}",
-                      file=out)
-                continue
-            try:
-                heard = hear_clip(vault, clip, model, codex, run)
+
+        def handle_outcome(clip, name, heard=None, err=None):
+            nonlocal in_a_row, answered
+            if err is None:
                 answered, in_a_row = True, 0
                 if not heard or heard.get("heard") is not True:
-                    raise PullError("couldn't hear the audio" if heard else "no answer")
-                body = json.dumps({k: heard.get(k) for k in ("transcript", "defects", "notes")})
-                listen_record(vault, clip["id"], name, body, now=now + (clock() - started))
-                rec["heard"] += 1
-                tries.pop(clip["id"], None)
-                failed_runs.pop(clip["id"], None)
-            except OutOfUsage as e:
-                until = now + (clock() - started) + usage_retry_after(str(e))
-                blocked[name] = {"until": until, "reason": "out of usage"}
-                todo.insert(0, clip)  # to the next listener
-                continue
-            except PullError as e:
+                    err = PullError("couldn't hear the audio" if heard else "no answer")
+                else:
+                    body = json.dumps({k: heard.get(k) for k in ("transcript", "defects", "notes")})
+                    sel = clip.get("selection") or ("flagged" if clip.get("flags") else "unflagged")
+                    listen_record(vault, clip["id"], name, body, now=now + (clock() - started), selection=sel)
+                    rec["heard"] += 1
+                    tries.pop(clip["id"], None)
+                    failed_runs.pop(clip["id"], None)
+            if err is not None:
+                if isinstance(err, OutOfUsage):
+                    until = now + (clock() - started) + usage_retry_after(str(err))
+                    blocked[name] = {"until": until, "reason": "out of usage"}
+                    todo.insert(0, clip)
+                    return False
                 rec["failed"] += 1
-                rec.setdefault("errors", []).append(str(e))
-                if isinstance(e, CodexFailed):
+                rec.setdefault("errors", []).append(str(err))
+                if isinstance(err, CodexFailed):
                     refused.append(clip["id"])
                     in_a_row += 1
                 else:
                     tries[clip["id"]] = tries.get(clip["id"], 0) + 1
             if name not in rec["listeners"]:
                 rec["listeners"].append(name)
-        if in_a_row == 2:
+            return True
+
+        if workers == 1 or dry_run:
+            while todo and in_a_row < 2:
+                name, model = next((x for x in LISTENERS if x[0] not in blocked), (None, None))
+                if name is None:
+                    rec["note"] = "every listener is out of usage; the clips wait for a later run"
+                    break
+                clip = todo.pop(0)
+                if dry_run:
+                    label = ", ".join(clip["flags"]) if clip["flags"] else "unflagged"
+                    print(f"# would send {clip['id']} ({clip['device']}, {clip['local']}, {label}) to {name}",
+                          file=out)
+                    continue
+                try:
+                    heard = hear_clip(vault, clip, model, codex, run)
+                    handle_outcome(clip, name, heard=heard)
+                except PullError as e:
+                    handle_outcome(clip, name, err=e)
+        else:
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                in_flight = {}
+                while todo or in_flight:
+                    while todo and len(in_flight) < workers and in_a_row < 2:
+                        name, model = next((x for x in LISTENERS if x[0] not in blocked), (None, None))
+                        if name is None:
+                            rec["note"] = "every listener is out of usage; the clips wait for a later run"
+                            todo.clear()
+                            break
+                        clip = todo.pop(0)
+                        fut = pool.submit(hear_clip, vault, clip, model, codex, run)
+                        in_flight[fut] = (clip, name)
+                    if in_a_row >= 2:
+                        todo.clear()
+                    if not in_flight:
+                        break
+                    done, _ = concurrent.futures.wait(in_flight, return_when=concurrent.futures.FIRST_COMPLETED)
+                    for fut in done:
+                        clip, name = in_flight.pop(fut)
+                        try:
+                            heard = fut.result()
+                            handle_outcome(clip, name, heard=heard)
+                        except PullError as e:
+                            handle_outcome(clip, name, err=e)
+        if in_a_row >= 2:
             rec["note"] = "Codex isn't answering; the clips wait for a later run"
         for rid in refused:
             failed_runs[rid] = failed_runs.get(rid, 0) + 1
@@ -2453,6 +2534,165 @@ def authorize_mac(vault, text, authorized_keys=None, dry_run=False, out=sys.stdo
     return code
 
 
+# ---------------------------------------------------------------------------------------------- hub: what the owner is doing now
+
+def one_line(text, limit):
+    """`text` on one line, at most `limit` characters; "" for anything else."""
+    return " ".join(text.split())[:limit].strip() if isinstance(text, str) else ""
+
+
+def t3_threads(path, limit=CONTEXT_THREADS):
+    """T3 Code's most recently active top-level threads, newest first: [{"project", "title", "updatedAt"}]. Its database
+    is only ever read (`mode=ro`, at most 250 ms on a lock); [] when it isn't there, is locked or has other tables."""
+    path = os.path.abspath(os.path.expanduser(path)) if path else None
+    if not path or not is_file(path):
+        return []
+    top_level = """COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent'
+        AND COALESCE(json_extract(t.payload_json, '$.lineage.sideChat'), 0) = 0
+        AND COALESCE(json_extract(t.payload_json, '$.lineage.workflowStep'), 0) = 0
+        AND json_type(t.payload_json, '$.delegatedFrom') IS NOT 'object'"""
+    # T3 Code's current projection, then the one it kept threads in before (left empty since).
+    queries = [("orchestration_v2_projection_threads", "t.updated_at", f"AND json_valid(t.payload_json) AND {top_level}"),
+               ("projection_threads", "COALESCE(t.latest_user_message_at, t.updated_at)", "")]
+    try:
+        db = sqlite3.connect(f"file:{urllib.parse.quote(path)}?mode=ro", uri=True, timeout=0.25)
+    except sqlite3.Error:
+        return []
+    with contextlib.closing(db):
+        scan_limit = max(limit * 8, 25)
+        for table, active_at, only in queries:
+            try:
+                rows = db.execute(f"""SELECT p.title, t.title, {active_at} FROM {table} t
+                    JOIN projection_projects p ON p.project_id = t.project_id
+                    WHERE t.deleted_at IS NULL AND t.archived_at IS NULL {only}
+                    ORDER BY {active_at} DESC LIMIT ?""", (scan_limit,)).fetchall()
+            except sqlite3.Error:
+                continue
+            cleaned = [{"project": one_line(project, 60), "title": one_line(title, 100), "updatedAt": at}
+                       for project, title, at in rows]
+            cleaned = [t for t in cleaned if t["project"] and t["title"]]
+            if cleaned:
+                # Pick the newest thread per distinct project first so one busy multi-agent project
+                # doesn't crowd out other active projects (e.g. nba_darko beside Afterword).
+                seen_projects, diverse, overflow = set(), [], []
+                for t in cleaned:
+                    key = t["project"].lower()
+                    if key not in seen_projects:
+                        seen_projects.add(key)
+                        diverse.append(t)
+                    else:
+                        overflow.append(t)
+                return (diverse + overflow)[:limit]
+    return []
+
+
+def english_words(path=ENGLISH_WORDS):
+    return {w.decode("ascii", "ignore").lower() for w in (read_bytes(path) or b"").split()}
+
+
+def domain_phrases(texts, terms=(), english=frozenset(), limit=CONTEXT_PHRASES):
+    """What the owner keeps talking about: phrases of two or three words, and names no dictionary has, that come up in
+    at least CONTEXT_PHRASE_MIN of `texts`, each the most frequent first (names, which an old dictionary finds too many
+    of, get at most half the room); then the personal dictionary's `terms`."""
+    counts, spelled = {}, {}
+
+    def is_name(word):
+        if re.search(r"[a-z][A-Z]", word) or (word.isupper() and 2 <= len(word) <= 8):
+            return True
+        low = word.lower()
+        return bool(english) and len(low) >= 5 and not any(
+            low[:len(low) - len(end)] + rest in english for end, rest in
+            (("", ""), ("s", ""), ("es", ""), ("ies", "y"), ("ed", ""), ("ed", "e"), ("ing", ""), ("ing", "e"), ("ly", ""))
+            if low.endswith(end))
+
+    for text in texts:
+        seen = {}
+        for clause in re.split(r"[^\w'\s-]+|\n", text):
+            words = re.findall(r"[A-Za-z][A-Za-z0-9]*(?:'[a-z]+)?", clause)
+            useful = [len(w) > 1 and "'" not in w and w.lower() not in CONTEXT_STOPWORDS for w in words]
+            for i in range(len(words)):
+                for n in (1, 2, 3):
+                    if i + n > len(words) or not all(useful[i:i + n]) or (n == 1 and not is_name(words[i])):
+                        continue
+                    phrase = " ".join(words[i:i + n])
+                    seen.setdefault(phrase.lower(), phrase)
+        for key, phrase in seen.items():
+            counts[key] = counts.get(key, 0) + 1
+            spelled.setdefault(key, {}).setdefault(phrase, 0)
+            spelled[key][phrase] += 1
+    ranked = sorted((k for k, n in counts.items() if n >= CONTEXT_PHRASE_MIN), key=lambda k: (-counts[k], -len(k), k))
+    # A phrase that only ever comes up inside a longer one says nothing more.
+    kept = [k for k in ranked if not any(k != o and counts[o] == counts[k] and f" {k} " in f" {o} " for o in ranked)]
+    kept = [k for k in kept if " " in k] + [k for k in kept if " " not in k][:limit // 2]
+    out, taken = [], set()
+    for phrase in [max(spelled[k], key=lambda p: (spelled[k][p], p)) for k in kept] + [one_line(t, 60) for t in terms]:
+        if phrase and phrase.lower() not in taken and len(out) < limit:
+            taken.add(phrase.lower())
+            out.append(phrase)
+    return out
+
+
+class HubContext:
+    """What `GET /v1/context` answers. The recent dictations are in memory only; the phrases are worked out in the
+    background and served as they last were, so a request never waits for the vault."""
+
+    def __init__(self, vault, now=None, t3_database=T3_DATABASE, vocabulary=SHARED_VOCABULARY, words=ENGLISH_WORDS):
+        self.vault, self.fixed_now = vault, now
+        self.t3_database, self.vocabulary, self.words = t3_database, vocabulary, words
+        self.lock = threading.Lock()
+        self.recent = []  # [{"text", "at", "source", "device"}], oldest first
+        self.threads, self.threads_at = [], -math.inf
+        self.phrases, self.phrases_at, self.refreshing = [], -math.inf, False
+
+    def now(self):
+        return time.time() if self.fixed_now is None else self.fixed_now
+
+    def record(self, device, text, source):
+        """Keeps a dictation five minutes. A device's finished text replaces what this hub heard for it moments ago."""
+        text, now = one_line(text, CONTEXT_TEXT_CHARS), self.now()
+        if not text:
+            return
+        with self.lock:
+            kept = [r for r in self.recent if now - r["at"] < CONTEXT_RECENT_TTL and r["text"] != text]
+            heard = next((r for r in reversed(kept) if (r["device"], r["source"]) == (device, "transcribe")), None)
+            if source == "dictation" and heard:
+                kept.remove(heard)
+            self.recent = (kept + [{"text": text, "at": now, "source": source, "device": device}])[-CONTEXT_RECENT:]
+
+    def refresh_phrases(self):
+        try:
+            now = self.now()
+            texts = [expected_text(o, outcome) or produced(o)
+                     for _, o, outcome in kept_dictations(self.vault, now, now - CONTEXT_PHRASE_DAYS * DAY)
+                     if (outcome or {}).get("outcome") not in ("undone", "redictated")]
+            terms = (read_json(os.path.expanduser(self.vocabulary)) or {}).get("terms") if self.vocabulary else None
+            phrases = domain_phrases(texts, terms if isinstance(terms, list) else (), english_words(self.words))
+            with self.lock:
+                self.phrases = phrases
+        finally:
+            with self.lock:
+                self.phrases_at, self.refreshing = self.now(), False
+
+    def refresh_phrases_if_due(self):
+        with self.lock:
+            if self.refreshing or self.now() - self.phrases_at < CONTEXT_PHRASES_TTL:
+                return
+            self.refreshing = True
+        threading.Thread(target=self.refresh_phrases, daemon=True).start()
+
+    def answer(self):
+        self.refresh_phrases_if_due()
+        now = self.now()
+        if not 0 <= now - self.threads_at < CONTEXT_THREADS_TTL:
+            threads = t3_threads(self.t3_database)
+            with self.lock:
+                self.threads, self.threads_at = threads, now
+        with self.lock:
+            recent = [{"text": r["text"], "at": r["at"], "source": r["source"]} for r in self.recent
+                      if now - r["at"] < CONTEXT_RECENT_TTL]
+            return {"ok": True, "activeT3": self.threads, "recentDictations": recent, "domainPhrases": self.phrases}
+
+
 # ---------------------------------------------------------------------------------------------- hub: iPhones over the tailnet
 
 def hub_dir(vault):
@@ -2890,8 +3130,9 @@ class HubServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, vault, address=("127.0.0.1", DEFAULT_LISTEN_PORT), limits=None, now=None, log=None,
-                 hub_socket=HUB_TRANSCRIBE_SOCKET):
+                 hub_socket=HUB_TRANSCRIBE_SOCKET, context=None):
         self.vault, self.now = vault, now
+        self.context = context if context is not None else HubContext(vault, now)
         self.hub_socket = hub_socket
         self.limits = dict(HANDOFF_LIMITS, **(limits or {}))
         self.log, self.log_lock = log if log is not None else sys.stderr, threading.Lock()
@@ -2901,7 +3142,8 @@ class HubServer(http.server.ThreadingHTTPServer):
 
 
 class HubRequestHandler(http.server.BaseHTTPRequestHandler):
-    """`GET /v1/ping`, `POST /v1/handoff` (a phone's store, as a tar) and `POST /v1/diagnostics` (its logs), each with
+    """`GET /v1/ping`, `POST /v1/handoff` (a phone's store, as a tar), `POST /v1/diagnostics` (its logs), `POST
+    /v1/transcribe` and `GET`/`POST /v1/context` (what the owner is doing now; a finished dictation), each with
     `Authorization: Bearer <token>`; the body may be raw DEFLATE (`X-Afterword-Encoding: deflate`). Every reply is one
     JSON object. One request per connection (HTTP/1.0)."""
     server_version = "AfterwordHub/1"
@@ -3010,7 +3252,7 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         want = ROUTES.get(path)
         if want is None:
             return 404, {"ok": False, "error": "not found"}
-        if self.command != want:
+        if self.command not in want:
             return 405, {"ok": False, "error": "method not allowed"}
         dev = token_device(self.server.vault, self.headers.get("Authorization"))
         if dev is None:
@@ -3021,10 +3263,27 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
                 threading.Thread(target=warm_hub_socket, args=(self.server.hub_socket,), daemon=True).start()
             return 200, {"ok": True, "hub": hub_name(), "deviceID": dev}
         if path == "/v1/transcribe":
-            return self.transcribe()
+            return self.transcribe(dev)
+        if path == "/v1/context":
+            return self.context(dev)
         return self.upload(path, dev)
 
-    def transcribe(self):
+    def context(self, dev):
+        """What the owner is doing now, or a dictation a device just finished: {"text": "..."}."""
+        if self.command == "GET":
+            return 200, self.server.context.answer()
+        try:
+            text = json.loads(self.read_body(CONTEXT_BODY_MAX, TRANSCRIBE_TIMEOUT).getvalue().decode("utf-8"))["text"]
+            if not isinstance(text, str):
+                raise TypeError
+        except PullError as e:
+            return e.status, {"ok": False, "error": str(e)}
+        except (ValueError, KeyError, TypeError):
+            return 400, {"ok": False, "error": "a JSON object with a text is required"}
+        self.server.context.record(dev, text, "dictation")
+        return 200, {"ok": True}
+
+    def transcribe(self, dev):
         """The body (16 kHz mono Int16 PCM) through the Mac app's warm Cohere 2B, answered with the app's own reply."""
         try:
             rate = (self.headers.get("X-Afterword-Sample-Rate") or str(TRANSCRIBE_SAMPLE_RATE)).strip()
@@ -3055,6 +3314,7 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         if not isinstance(reply, dict):
             return 502, {"ok": False, "code": "failed", "error": "invalid hub engine reply"}
         if reply.get("ok") is True:
+            self.server.context.record(dev, reply.get("text"), "transcribe")
             return 200, reply
         return {"busy": 503, "unavailable": 503, "invalid": 400}.get(str(reply.get("code")), 502), reply
 
@@ -3163,6 +3423,7 @@ def serve_http(vault, port=None, bind="127.0.0.1", log=None):
     exclude_from_backup(vault.root)
     sys.setswitchinterval(0.0002)  # filing an upload mustn't hold up a live /v1/transcribe
     srv = HubServer(vault, (bind, port), log=log)
+    srv.context.refresh_phrases_if_due()  # so the first dictation already has them
     print(f"{utc_iso(time.time())} listening on {bind}:{srv.server_address[1]} for {vault.root}", file=log, flush=True)
     try:
         srv.serve_forever()
@@ -3349,8 +3610,11 @@ def listener_agent(vault, port):
                  port=port, RunAtLoad=True, KeepAlive=True)
 
 
-def listen_agent(vault, interval, codex):
-    return agent(vault, LISTEN_LABEL, ["listen-auto", "--vault", vault.root, "--codex", codex], "listen.log",
+def listen_agent(vault, interval, codex, include_unflagged=False):
+    args = ["listen-auto", "--vault", vault.root, "--codex", codex]
+    if include_unflagged:
+        args.append("--all")
+    return agent(vault, LISTEN_LABEL, args, "listen.log",
                  EnvironmentVariables={"PATH": f"{os.path.dirname(codex)}:/usr/bin:/bin:/usr/sbin:/sbin"},
                  StartInterval=int(interval), RunAtLoad=True, ProcessType="Background")
 
@@ -3449,11 +3713,11 @@ def install_agent(vault, device, group, interval, dry_run, out=sys.stdout, night
     return agents
 
 
-def install_listen_agent(vault, interval, codex=None, dry_run=False, out=sys.stdout):
+def install_listen_agent(vault, interval, codex=None, dry_run=False, out=sys.stdout, include_unflagged=False):
     codex = os.path.abspath(os.path.expanduser(codex or shutil.which("codex") or "~/.local/bin/codex"))
     if not os.access(codex, os.X_OK):
         raise PullError(f"no Codex CLI at {codex} (pass --codex)")
-    install_agents(vault, [listen_agent(vault, interval, codex)], dry_run, out)
+    install_agents(vault, [listen_agent(vault, interval, codex, include_unflagged=include_unflagged)], dry_run, out)
 
 
 # ---------------------------------------------------------------------------------------------- self-test
@@ -4054,6 +4318,34 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(flags[uid(5)], ["noisy"])
         self.assertEqual(flags[uid(6)], ["voice processing"])
         self.assertNotIn(uid(7), flags)
+        all_clips = {c["id"]: c for c in listen_queue(self.vault, 2.0, now, include_unflagged=True)}
+        self.assertIn(uid(7), all_clips)
+        self.assertEqual(all_clips[uid(7)]["flags"], [])
+        self.assertEqual(all_clips[uid(7)]["selection"], "unflagged")
+        self.assertEqual(all_clips[uid(1)]["selection"], "flagged")
+
+    def test_listen_auto_all_tags_unflagged_clips_separately(self):
+        now = round(time.time())
+        self.dictation(1, now - 200)
+        self.dictation(2, now - 100)
+        self.put("outcomes.jsonl", {"schema": "afterword.training.outcome", "v": 1, "id": uid(2),
+                                    "capturedAt": now - 100, "observedAt": now - 95, "outcome": "undone"}, now - 100)
+        self.pull(now=now)
+
+        def fake(cmd, **kw):
+            if cmd[0] == "/usr/bin/afconvert":
+                shutil.copyfile(cmd[-2], cmd[-1])
+                return subprocess.CompletedProcess(cmd, 0)
+            with open(cmd[cmd.index("-o") + 1], "w") as f:
+                json.dump({"heard": True, "transcript": "hello world", "defects": [], "notes": ""}, f)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        rec = listen_auto(self.vault, codex="codex", now=now, run=fake, out=io.StringIO(),
+                          include_unflagged=True, workers=2)
+        self.assertEqual((rec["queued"], rec["heard"], rec["failed"]), (2, 2, 0))
+        d = self.vault.p("devices", DEV, utc_day(now - 200), "derived")
+        self.assertEqual(read_json(os.path.join(d, f"{uid(1)}.{LISTEN_SUFFIX}"))["selection"], "unflagged")
+        self.assertEqual(read_json(os.path.join(d, f"{uid(2)}.{LISTEN_SUFFIX}"))["selection"], "flagged")
 
     def test_alerts_go_to_t3_once_and_wait_while_it_is_down(self):
         sent, up = [], [True]
@@ -4593,10 +4885,11 @@ class TrainingPullTests(unittest.TestCase):
         c = zlib.compressobj(9, zlib.DEFLATED, -15)
         return c.compress(data) + c.flush()
 
-    def hub_server(self, limits=None, hub_socket=None):
+    def hub_server(self, limits=None, hub_socket=None, context=None):
         self.http_log = io.StringIO()
+        context = context or HubContext(self.vault, NOW, t3_database=None, vocabulary=None, words="")
         srv = HubServer(self.vault, ("127.0.0.1", 0), limits=dict({"idle": 5.0}, **(limits or {})), now=NOW,
-                        log=self.http_log, hub_socket=hub_socket)
+                        log=self.http_log, hub_socket=hub_socket, context=context)
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
 
@@ -4906,13 +5199,15 @@ class TrainingPullTests(unittest.TestCase):
         t.start()
         self.addCleanup(lambda: (stop_ev.set(), srv_sock.close(), t.join(2)))
 
-        port = self.hub_server(hub_socket=sock_path)
+        context = HubContext(self.vault, NOW, t3_database=None, vocabulary=None, words="")
+        port = self.hub_server(hub_socket=sock_path, context=context)
         self.assertEqual(self.call(port, "POST", "/v1/transcribe", pcm, token=token,
                                    headers={"X-Afterword-Locale": "en-US"}),
                          (200, {"ok": True, "text": "hello from 2b", "engine": "cohere-2.0", "asrMs": 31, "audioMs": 100}))
         self.assertEqual(seen[-1][0], {"v": 1, "sampleRate": 16000, "bytes": len(pcm), "locale": "en-US"})
         self.assertEqual(seen[-1][1], pcm)
         self.assertNotIn("hello from 2b", self.http_log.getvalue())
+        self.assertEqual([r["text"] for r in context.answer()["recentDictations"]], ["hello from 2b"])
 
         mode["reply"] = {"ok": False, "code": "busy", "error": "hub engine busy"}
         self.assertEqual(self.call(port, "POST", "/v1/transcribe", pcm, token=token),
@@ -4925,6 +5220,116 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(rc, 0, ep)
         self.assertEqual(ep["endpoint"]["deviceID"], DEV)
         self.assertEqual(token_device(self.vault, f"Bearer {ep['endpoint']['token']}"), DEV)
+
+    def t3_database(self, *tables):
+        """A stand-in for T3 Code's database: `tables` of (name, extra column, rows)."""
+        path = os.path.join(self.tmp.name, "statev2.sqlite")
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT)")
+            db.executemany("INSERT INTO projection_projects VALUES (?, ?)", [("p1", "nba_darko"), ("p2", "Afterword")])
+            for name, extra, rows in tables:
+                db.execute(f"CREATE TABLE {name} (thread_id TEXT, project_id TEXT, title TEXT, updated_at TEXT, "
+                           f"archived_at TEXT, deleted_at TEXT, {extra} TEXT)")
+                db.executemany(f"INSERT INTO {name} VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+            db.commit()
+        return path
+
+    def test_context_reads_t3_threads(self):
+        self.assertEqual(t3_threads(None), [])
+        self.assertEqual(t3_threads(os.path.join(self.tmp.name, "missing.sqlite")), [])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "missing.sqlite")))
+        top, child = "{}", json.dumps({"lineage": {"relationshipToParent": "subagent"}})
+        current = [("a", "p1", "Shot Clock\nResearch", "2026-12-26T15:00:00Z", None, None, top),
+                   ("b", "p2", "CBT-118", "2026-12-26T16:00:00Z", None, None, top),
+                   ("c", "p2", "A subagent", "2026-12-26T17:00:00Z", None, None, child),
+                   ("d", "p2", "Delegated", "2026-12-26T17:00:00Z", None, None, json.dumps({"delegatedFrom": {}})),
+                   ("e", "p2", "Archived", "2026-12-26T17:00:00Z", "2026-12-26T17:00:00Z", None, top),
+                   ("f", "p2", "Deleted", "2026-12-26T17:00:00Z", None, "2026-12-26T17:00:00Z", top),
+                   ("g", "gone", "No project", "2026-12-26T17:00:00Z", None, None, top)]
+        older = [("h", "p1", "Older table", "2026-12-26T10:00:00Z", None, None, "2026-12-26T18:00:00Z")]
+        path = self.t3_database(("orchestration_v2_projection_threads", "payload_json", current),
+                                ("projection_threads", "latest_user_message_at", older))
+        before = read_bytes(path)
+        self.assertEqual([(t["project"], t["title"]) for t in t3_threads(path)],
+                         [("Afterword", "CBT-118"), ("nba_darko", "Shot Clock Research")])
+        self.assertEqual([t["title"] for t in t3_threads(path, limit=1)], ["CBT-118"])
+        self.assertEqual(read_bytes(path), before)
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.execute("DROP TABLE orchestration_v2_projection_threads")
+            db.commit()
+        self.assertEqual(t3_threads(path), [{"project": "nba_darko", "title": "Older table",
+                                             "updatedAt": "2026-12-26T18:00:00Z"}])
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db:  # a writer holds it: no wait past 250 ms
+            db.execute("BEGIN EXCLUSIVE")
+            started = time.monotonic()
+            self.assertEqual(t3_threads(path), [])
+            self.assertLess(time.monotonic() - started, 2.0)
+            db.execute("ROLLBACK")
+        with open(path, "wb") as f:
+            f.write(b"not a database")
+        self.assertEqual(t3_threads(path), [])
+
+    def test_context_domain_phrases(self):
+        texts = ["I built a shot clock parser into pbpstats.", "The shot clock data is in DARKO.",
+                 "Look at the shot clock. The DARKO numbers in pbpstats are odd.", "Is pbpstats down?", "DARKO again",
+                 "Shot Clock Clock.", "Shut clockwork.", "Did you call mom?"]
+        english = {"built", "shot", "clock", "parser", "data", "number", "look", "odd", "call"}
+        self.assertEqual(domain_phrases(texts, ["Siobhan", "darko", "shot clock"], english),
+                         ["shot clock", "pbpstats", "DARKO", "Siobhan"])
+        self.assertEqual(domain_phrases(["one shot clock"], (), english), [])  # once may be a mishearing
+        many = [f"alpha{c} beta{c}" for c in "abcdefghijklmnopqrstuvwxyz"] * 3
+        self.assertEqual(len(domain_phrases(many, [f"Term {i}" for i in range(99)], english)), CONTEXT_PHRASES)
+
+    def test_context_over_http(self):
+        phone, mac = mint_token(self.vault, DEV, NOW), mint_token(self.vault, uid(9), NOW)
+        for i in range(3):
+            self.dictation(i + 1, NOW - DAY * (i + 1), extra={"insertedText": "The shot clock parser works."})
+        self.dictation(7, NOW - DAY, extra={"insertedText": "Wrong clock data. Wrong clock data. Wrong clock data."})
+        self.pull()
+        vocabulary = os.path.join(self.tmp.name, "vocabulary.json")
+        write_json(vocabulary, {"terms": ["Siobhan"], "replacements": []})
+        path = self.t3_database(("orchestration_v2_projection_threads", "payload_json",
+                                 [("a", "p1", "Shot Clock Research", "2026-12-26T15:00:00Z", None, None, "{}")]))
+        context = HubContext(self.vault, NOW, t3_database=path, vocabulary=vocabulary, words="")
+        context.refresh_phrases()
+        port = self.hub_server(context=context)
+
+        self.assertEqual(self.call(port, "GET", "/v1/context")[0], 401)
+        self.assertEqual(self.call(port, "POST", "/v1/context", b'{"text":"no"}')[0], 401)
+        self.assertEqual(self.call(port, "PUT", "/v1/context", b"{}", token=phone)[0], 405)
+        self.assertEqual(self.call(port, "GET", "/v1/context", token=phone), (200, {
+            "ok": True, "recentDictations": [], "domainPhrases": ["shot clock parser", "Siobhan"],
+            "activeT3": [{"project": "nba_darko", "title": "Shot Clock Research", "updatedAt": "2026-12-26T15:00:00Z"}]}))
+
+        def post(text, token):
+            return self.call(port, "POST", "/v1/context", json.dumps({"text": text}).encode(), token=token)
+
+        def recent():
+            return [r["text"] for r in self.call(port, "GET", "/v1/context", token=mac)[1]["recentDictations"]]
+        self.assertEqual(post("On the\n phone", phone), (200, {"ok": True}))
+        for bad in (b"", b"[]", b"{}", b'{"text":7}', b"\xff"):
+            self.assertEqual(self.call(port, "POST", "/v1/context", bad, token=phone)[0], 400, bad)
+        self.assertEqual(self.call(port, "POST", "/v1/context", b" " * (CONTEXT_BODY_MAX + 1), token=phone)[0], 413)
+        context.fixed_now = NOW + 100
+        context.record(DEV, "shockwalk", "transcribe")  # what the hub heard, then the phone's finished text for it
+        context.record(uid(9), "On the Mac", "dictation")
+        self.assertEqual(recent(), ["On the phone", "shockwalk", "On the Mac"])
+        post("Shot clock.", phone)
+        self.assertEqual(recent(), ["On the phone", "On the Mac", "Shot clock."])
+        post("y" * 900, phone)
+        self.assertEqual(recent()[-1], "y" * CONTEXT_TEXT_CHARS)
+        context.fixed_now = NOW + 301  # five minutes after the first
+        self.assertEqual(recent(), ["On the Mac", "Shot clock.", "y" * CONTEXT_TEXT_CHARS])
+        for i in range(8):
+            post(f"Dictation {i}", mac)
+        self.assertEqual(recent(), [f"Dictation {i}" for i in range(3, 8)])
+        context.fixed_now = NOW + 1000
+        self.assertEqual(recent(), [])
+        log = self.http_log.getvalue()
+        self.assertIn("GET /v1/context 200 ", log)
+        for secret in ("Shot", "phone", phone, "nba"):
+            self.assertNotIn(secret, log)
+        self.assertEqual(self.call(port, "GET", "/v1/ping", token=phone)[1], {"ok": True, "hub": "Test Hub", "deviceID": DEV})
 
     def test_sweep_expires_diagnostics(self):
         os.makedirs(self.vault.root)
@@ -5278,20 +5683,25 @@ def parse_args(argv):
     at3.add_argument("--t3", help="t3 CLI (default: on PATH, else ~/.local/bin/t3)")
     at3.add_argument("--off", action="store_true", help="stop sending alerts to T3 Code")
     ls = sub.add_parser("listen", parents=[common],
-                        help="list flagged clips for a blind listener (paths and flags only), or keep what it heard")
+                        help="list clips for a blind listener (paths and flags only), or keep what it heard")
     ls.add_argument("--days", type=float, default=2.0, help="clips captured in the last N days (default 2)")
+    ls.add_argument("--all", action="store_true", help="include unflagged clips too")
     ls.add_argument("--record", metavar="ID", help="keep what a listener heard in this clip (JSON on stdin)")
     ls.add_argument("--listener", help="who listened (a model name), with --record")
+    ls.add_argument("--selection", choices=("flagged", "unflagged"), help="why this clip was chosen, with --record")
     la = sub.add_parser("listen-auto", parents=[common, dry],
-                        help="send flagged clips nobody has heard yet to an audio-capable model and keep what it "
+                        help="send clips nobody has heard yet to an audio-capable model and keep what it "
                              "heard (the listen agent's command)")
     la.add_argument("--days", type=float, default=LISTEN_DAYS, help=f"clips captured in the last N days (default "
                     f"{LISTEN_DAYS:g})")
     la.add_argument("--max", type=int, default=LISTEN_MAX, help=f"most clips this run (default {LISTEN_MAX})")
+    la.add_argument("--all", action="store_true", help="include unflagged clips too (tagged selection=unflagged)")
+    la.add_argument("--workers", type=int, default=1, help="concurrent Codex listeners (1-8, default 1)")
     la.add_argument("--codex", help="Codex CLI (default: on PATH, else ~/.local/bin/codex)")
     ila = sub.add_parser("install-listen-agent", parents=[common, dry],
-                         help="listen to flagged clips by themselves: run listen-auto hourly (LaunchAgent)")
+                         help="listen to clips by themselves: run listen-auto hourly (LaunchAgent)")
     ila.add_argument("--interval", type=interval, default=3600, help="seconds between runs (default 3600)")
+    ila.add_argument("--all", action="store_true", help="include unflagged clips too in hourly runs")
     ila.add_argument("--codex", help="Codex CLI (default: on PATH, else ~/.local/bin/codex)")
     sub.add_parser("uninstall-listen-agent", parents=[dry], help="stop listening by itself (keeps what was heard)")
     cal = sub.add_parser("calibration", parents=[common],
@@ -5381,7 +5791,7 @@ def run_command(args):
     elif cmd == "uninstall-listener":
         uninstall_listener(vault, args.https_port, args.dry_run)
     elif cmd == "install-listen-agent":
-        install_listen_agent(vault, args.interval, args.codex, args.dry_run)
+        install_listen_agent(vault, args.interval, args.codex, args.dry_run, include_unflagged=args.all)
     elif cmd == "install-agent":
         install_agent(vault, args.device, resolve_app_group(args.app_group), args.interval, args.dry_run,
                       nightly_at=None if args.no_nightly else args.nightly_at, app=args.app)
@@ -5406,12 +5816,13 @@ def run_command(args):
     elif cmd == "alerts-to-t3":
         alerts_to_t3(vault, args.thread, args.t3, args.off)
     elif cmd == "listen" and args.record:
-        print(listen_record(vault, args.record, args.listener, sys.stdin.read(1 << 20)))
+        print(listen_record(vault, args.record, args.listener, sys.stdin.read(1 << 20), selection=args.selection))
     elif cmd == "listen":
-        for clip in listen_queue(vault, args.days):
+        for clip in listen_queue(vault, args.days, include_unflagged=args.all):
             print(json.dumps(clip, sort_keys=True), flush=True)
     elif cmd == "listen-auto":
-        rec = listen_auto(vault, args.codex, max(0.0, args.days), max(0, args.max), args.dry_run)
+        rec = listen_auto(vault, args.codex, max(0.0, args.days), max(0, args.max), args.dry_run,
+                          include_unflagged=args.all, workers=args.workers)
         return 1 if rec["failed"] and not rec["heard"] else 0
     elif cmd == "calibration":
         calibration(vault, app=args.app, retranscribe=not args.no_retranscribe)

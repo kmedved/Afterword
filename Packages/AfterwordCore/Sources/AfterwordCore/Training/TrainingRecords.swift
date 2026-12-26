@@ -208,6 +208,19 @@ public struct TrainingDictationRecord: Codable, Equatable, Sendable {
     public var micReason: String?
     public var voiceProcessingRequested: Bool?
     public var voiceProcessingApplied: Bool?
+    /// Build number (`CFBundleVersion`) of the app or extension that captured this dictation.
+    public var appBuild: String?
+    /// On-device Cohere Nano greedy token log-probability confidence (all <= 0; nil when another engine ran).
+    public var localMinLogProb: Double?
+    public var localMeanLogProb: Double?
+    public var localTokenCount: Int?
+    /// Milliseconds from recognition start until the local / hub recognizer produced a result.
+    public var localReadyMs: Int?
+    public var hubReadyMs: Int?
+
+    public static var currentAppBuild: String? {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+    }
 
     public init(
         id: String = UUID().uuidString,

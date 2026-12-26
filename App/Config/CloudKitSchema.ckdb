@@ -4,14 +4,14 @@
 // App/Shared/CloudSyncEngine.swift. All records live exclusively in the user's
 // Private Database across two custom zones:
 //   - Library zone: Recording, Transcript, Summary, DictationTerm, DictationReplacement,
-//                   DictationProfile, DictationProjectSymbols
+//                   DictationProfile, DictationProjectSymbols, DictationCloudSettings
 //   - Audio zone:   AudioFile
 //
 // Why this file exists: CloudKit Development creates fields lazily (JIT) only when
 // a non-nil value is written, whereas Production forbids JIT schema creation.
 // Importing this file into Development via `./scripts/cloudkit-schema.sh import`
 // guarantees every record type and nullable field (such as deletedAt, trashedAt,
-// continuationOf, profileJSON, DictationProjectSymbols, and the manifest v3 Recording
+// continuationOf, profileJSON, DictationProjectSymbols, DictationCloudSettings, and the manifest v3 Recording
 // fields originJSON, recordedAtJSON, tags, testing, and captureGroupID) exists before
 // promoting Development -> Production in CloudKit Console.
 
@@ -150,6 +150,23 @@ DEFINE SCHEMA
         schemaVersion INT64,
         symbols       LIST<STRING>,
         updatedAt     TIMESTAMP,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );
+
+    RECORD TYPE DictationCloudSettings (
+        "___createTime" TIMESTAMP,
+        "___createdBy"  REFERENCE,
+        "___etag"       STRING,
+        "___modTime"    TIMESTAMP,
+        "___modifiedBy" REFERENCE,
+        "___recordID"   REFERENCE QUERYABLE,
+        cleanupTier            STRING,
+        cloudModel             STRING,
+        modifiedAt             TIMESTAMP,
+        schemaVersion          INT64,
+        sendSurroundingContext INT64,
+        useCloudInAutomatic    INT64,
         GRANT WRITE TO "_creator",
         GRANT CREATE TO "_icloud"
     );
