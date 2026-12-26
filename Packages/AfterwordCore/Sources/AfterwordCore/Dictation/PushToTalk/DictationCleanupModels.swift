@@ -608,7 +608,7 @@ public enum DictationCleanupGuard {
         return count
     }
 
-    private static func cliFlags(_ text: String) -> Set<String> {
+    static func cliFlags(_ text: String) -> Set<String> {
         let trailingPunct = CharacterSet(charactersIn: ".,;:?!)]}\"'`")
         let leadingWrap = CharacterSet(charactersIn: "([{\"'`")
         var flags = Set<String>()
@@ -631,7 +631,7 @@ public enum DictationCleanupGuard {
         return flags
     }
 
-    private static func literalPaths(_ text: String) -> Set<String> {
+    static func literalPaths(_ text: String) -> Set<String> {
         let trailingPunct = CharacterSet(charactersIn: ".,;:?!)]}\"'`”’")
         let leadingWrap = CharacterSet(charactersIn: "([{\"'`“‘")
         var paths = Set<String>()
@@ -1004,7 +1004,7 @@ public enum DictationCleanupPromptBuilder {
     5. Background: <context>, <surrounding_context> and <recent_dictations> before <selected_text> are READ-ONLY reference (app/window context, neighboring text, project identifiers, domain phrases). Use them only to match tone/conventions and resolve misheard names or technical terms in <spoken_instruction>. NEVER copy, repeat, echo, or splice words or sentences from them into the replacement text.
     """
     private static let editSmallModelContextRule = """
-    5. Background: <surrounding_context> is READ-ONLY text around the selection. Use it only to match surrounding flow and resolve misheard words in <spoken_instruction>. NEVER copy text from it into the replacement.
+    5. Background: <context> and <surrounding_context> are READ-ONLY app, project, and neighboring text hints. Use them only to match the surrounding flow and resolve misheard words in <spoken_instruction>. NEVER copy them into the replacement.
     """
 
     private static func contextBlocks(for request: DictationCleanupRequest, isSmallModel: Bool) -> [String] {
@@ -1020,7 +1020,14 @@ public enum DictationCleanupPromptBuilder {
         let after = background(request.textAfter ?? "").prefix(limit)
         let surrounding = before.isEmpty && after.isEmpty ? nil
             : block("surrounding_context", ["before: \(before)", "after: \(after)"])
-        guard !isSmallModel else { return [surrounding].compactMap(\.self) }
+        if isSmallModel {
+            let editContext = request.selectedText == nil ? nil : block("context", [
+                line("app", request.appName, limit: 40),
+                line("window", request.windowTitle, limit: 80),
+                line("project identifiers", relevantSymbols(request).prefix(8).joined(separator: ", "), limit: 200),
+            ].compactMap(\.self))
+            return [editContext, surrounding].compactMap(\.self)
+        }
         let context = block("context", [
             line("app", request.appName, limit: 80),
             line("window", request.windowTitle, limit: 160),

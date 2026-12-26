@@ -96,7 +96,10 @@ struct VoiceEditModeV2Tests {
 
         let small = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: true, isSmallModel: true)
         #expect(small.userPrompt.contains("<surrounding_context>"))
-        #expect(!small.userPrompt.contains("<context>"))
+        #expect(small.userPrompt.contains("app: Mail"))
+        #expect(small.userPrompt.contains("window: Q4 Planning Sync"))
+        #expect(small.userPrompt.contains("project identifiers: DictationPipeline"))
+        #expect(!small.userPrompt.contains("<recent_dictations>"))
 
         request.isSecureTarget = true
         let secure = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: true)
@@ -377,16 +380,31 @@ struct VoiceEditModeV2Tests {
         #expect(validTargeted.cleanup == .applied)
         #expect(validTargeted.isSelectionRewrite)
 
-        // Explicitly asked to remove the flag or condense -> allowed!
+        // Removing one named flag leaves the other literals protected.
         #expect(DictationEditMode.validate(
             selectedText: selection,
             instruction: "remove the --dry-run flag",
             candidate: "Please run ./scripts/verify-all.sh on `DictationPipeline` and check https://example.com/pr/42 before Tuesday."
         ).accepted)
-        #expect(DictationEditMode.validate(
+        #expect(!DictationEditMode.validate(
             selectedText: selection,
             instruction: "tighten this by half",
             candidate: "Run ./scripts/verify-all.sh before Tuesday."
+        ).accepted)
+        #expect(DictationEditMode.validate(
+            selectedText: selection,
+            instruction: "remove the --dry-run flag",
+            candidate: "Run ./scripts/verify.sh on `DictationPipeline` and check https://example.com/pr/42 before Tuesday."
+        ).reason == "path_changed")
+        #expect(DictationEditMode.validate(
+            selectedText: "Bring 12 copies. Meet on Tuesday.",
+            instruction: "turn this into 2 concise bullets",
+            candidate: "- Bring 20 copies.\n- Meet on Tuesday."
+        ).reason == "number_changed")
+        #expect(DictationEditMode.validate(
+            selectedText: "Bring 12 copies. Meet on Tuesday.",
+            instruction: "change 12 to 20",
+            candidate: "Bring 20 copies. Meet on Tuesday."
         ).accepted)
 
         // Refusals and prompt leaks are rejected, while user-requested "I can't make it" is accepted.
@@ -410,6 +428,14 @@ struct VoiceEditModeV2Tests {
             instruction: "change this to say I can't make it on Tuesday",
             candidate: "I can't make it on Tuesday."
         ).accepted)
+    }
+
+    @Test("Only the exact originally selected text may be replaced")
+    func selectionIdentity() {
+        #expect(DictationEditMode.selectionMatches(" café\r\n", original: " café\r\n"))
+        #expect(!DictationEditMode.selectionMatches(" cafe\u{301}\r\n", original: " café\r\n"))
+        #expect(!DictationEditMode.selectionMatches(" café\n", original: " café\r\n"))
+        #expect(!DictationEditMode.selectionMatches(nil, original: " café\r\n"))
     }
 
     // MARK: - Terminal Edit Mode Refusal (PR #53 Safety)

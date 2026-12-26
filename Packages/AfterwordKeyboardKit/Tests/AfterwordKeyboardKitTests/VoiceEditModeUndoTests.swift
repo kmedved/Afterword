@@ -100,6 +100,25 @@ struct VoiceEditModeUndoTests {
         field.cursor = field.text.count
         #expect(host.insertEditRewrite("team", replacing: "world") == nil)
         #expect(field.text == "Hello world today")
+        #expect(field.selection == 0..<5)
+    }
+
+    @Test("A secure field receives neither an edit replacement nor an undo")
+    func secureFieldRefusesEditAndUndo() {
+        let field = TestField("Hello world", selection: 6..<11)
+        field.documentIdentifier = UUID()
+        let host = AfterwordKeyboardHost(model: KeyboardDictationModel(), target: field)
+
+        field.isSecureTextEntry = true
+        #expect(host.insertEditRewrite("team", replacing: "world") == nil)
+        #expect(field.text == "Hello world")
+        #expect(field.selection == 6..<11)
+
+        field.isSecureTextEntry = false
+        #expect(host.insertEditRewrite("team", replacing: "world") == "team")
+        field.isSecureTextEntry = true
+        host.keyboard.undoDictation()
+        #expect(field.text == "Hello team")
         #expect(host.keyboard.lastDictation == nil)
 
         // User selected something else.
@@ -158,6 +177,14 @@ struct VoiceEditModeUndoTests {
         #expect(!changedReport.finishedJobInserted)
         #expect(changedReport.finishedJobEditSelectionChanged)
         #expect(delivery.offer == nil)
+
+        let stale = KeyboardResult(jobID: "unknown", text: "Replacement", style: .clean, replacedSelection: "Original")
+        #expect(bridge.publishResult(stale))
+        delivery.poll(bridge: bridge, context: .init(isShown: true, currentDocument: doc)) { _, _ in
+            Issue.record("An edit from an unknown job must never be inserted")
+        }
+        #expect(delivery.offer == nil)
+        #expect(bridge.pendingResult() == nil)
     }
 
     @Test("KeyboardCleanupBackground forwards selectedText to cleanup request and skips hub pipelined cleanup during Edit Mode")

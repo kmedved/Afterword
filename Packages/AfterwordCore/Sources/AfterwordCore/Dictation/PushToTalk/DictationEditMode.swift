@@ -3,11 +3,16 @@ import Foundation
 /// Select-to-Rewrite Voice Edit Mode V2: output sanitization, safety guardrails, exact whitespace
 /// boundary preservation, and bounded in-memory 1-step undo state.
 public enum DictationEditMode {
+    /// Selection identity is byte-exact. Swift String equality also accepts canonically equivalent spellings.
+    public static func selectionMatches(_ current: String?, original: String?) -> Bool {
+        guard let current, let original, !original.isEmpty else { return false }
+        return current.utf8.elementsEqual(original.utf8)
+    }
+
     // MARK: - Output sanitization
 
     private static let wrapperTags: [String] = [
         "<rewritten>", "</rewritten>",
-        "<selected_text>", "</selected_text>",
         "<replacement>", "</replacement>",
         "<transcript>", "</transcript>",
         "<output>", "</output>",
@@ -23,13 +28,12 @@ public enum DictationEditMode {
     /// `selectedText` had none and `instruction` didn't ask for one), and stray outer quotes while
     /// preserving intentional formatting inside the rewrite.
     public static func sanitize(_ reply: String, selectedText: String, instruction: String) -> String {
-        let normalizedSelected = normalizeLineEndings(selectedText)
-        let trimmedSelected = normalizedSelected.trimmingCharacters(in: .whitespacesAndNewlines)
-        let selectedHasFence = normalizedSelected.contains("```")
+        let trimmedSelected = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selectedHasFence = selectedText.contains("```")
         let allowFenceUnwrap = !selectedHasFence && !instructionRequestsCodeFence(instruction)
 
-        var text = normalizeLineEndings(reply)
-        for tag in wrapperTags where !normalizedSelected.localizedCaseInsensitiveContains(tag) {
+        var text = reply
+        for tag in wrapperTags where !selectedText.localizedCaseInsensitiveContains(tag) {
             text = text.replacingOccurrences(of: tag, with: "", options: .caseInsensitive)
         }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -72,18 +76,8 @@ public enum DictationEditMode {
         "read-only background",
     ]
 
-    /// Global edit instructions where dropping, condensing, or recasing tokens is expected.
-    private static let globalTransformKeywords: Set<String> = [
-        "remove", "delete", "drop", "cut", "strip", "omit", "without",
-        "shorten", "tighten", "condense", "summarize", "summary", "tldr",
-        "half", "brief", "shorter", "concise", "simplify", "clear", "erase",
-        "translate", "uppercase", "lowercase", "caps", "capitalize",
-    ]
-
-    private static let globalTransformPhrases: [String] = [
-        "all caps", "title case", "plain english", "rewrite from scratch",
-        "start over", "replace everything", "replace it with", "replace with",
-    ]
+    private static let literalEditCommand = #"(?i)\b(?:change|replace|rename|update|correct|fix|remove|delete|drop|omit|strip)\b"#
+    private static let numberPattern = #"(?i)(?<![\w./-])[-+]?\d+(?:[.,:]\d+)*(?:[%°]|[ap]\.?m\.?)?(?![\w/])"#
 
     /// Validates a sanitized Edit Mode candidate against the original selection and spoken instruction.
     /// Rejects empty outputs, prompt-tag leaks, model refusals, and unrequested corruption of literal
@@ -108,48 +102,23 @@ public enum DictationEditMode {
             return .reject("refusal")
         }
 
-        // Literal paths, CLI flags, URLs, and inline code spans survive untouched unless the spoken
-        // instruction asks to condense, delete, re-case, or specifically alter them.
-        if !instructionAllowsGlobalLiteralChange(instructionLower) {
-            let instructionTokens = Set(wordTokens(instructionLower))
+        if candLower == instructionLower, candLower != selectedLower {
+            return .reject("instruction_echo")
+        }
 
-            if !instructionMentionsAny(["code", "backtick", "markdown", "symbol", "identifier", "function", "class", "method", "variable", "rename"], in: instructionTokens, phrase: "plain text", instructionLower: instructionLower) {
-                for span in inlineCodeSpans(in: selectedText) {
-                    guard !instructionReferencesLiteral(span, instructionLower: instructionLower, instructionTokens: instructionTokens) else { continue }
-                    if !trimmed.contains(span) {
-                        return .reject("code_span_changed")
-                    }
-                }
-            }
-
-            if !instructionMentionsAny(["url", "urls", "link", "links", "website", "site", "domain", "href"], in: instructionTokens, phrase: nil, instructionLower: instructionLower) {
-                for url in urls(in: selectedText) {
-                    guard !instructionReferencesLiteral(url, instructionLower: instructionLower, instructionTokens: instructionTokens) else { continue }
-                    if !trimmed.contains(url) {
-                        return .reject("url_changed")
-                    }
-                }
-            }
-
-            if !instructionMentionsAny(["path", "paths", "file", "files", "filename", "directory", "folder", "script"], in: instructionTokens, phrase: nil, instructionLower: instructionLower) {
-                for path in literalPaths(in: selectedText) {
-                    guard !instructionReferencesLiteral(path, instructionLower: instructionLower, instructionTokens: instructionTokens) else { continue }
-                    if !trimmed.contains(path) {
-                        return .reject("path_changed")
-                    }
-                }
-            }
-
-            if !instructionMentionsAny(["flag", "flags", "option", "options", "dash", "argument", "arguments", "arg", "parameter", "param"], in: instructionTokens, phrase: nil, instructionLower: instructionLower) {
-                let origFlags = cliFlags(in: selectedText)
-                if !origFlags.isEmpty {
-                    let candFlags = cliFlags(in: trimmed)
-                    for flag in origFlags {
-                        guard !instructionReferencesLiteral(flag, instructionLower: instructionLower, instructionTokens: instructionTokens) else { continue }
-                        if !candFlags.contains(flag) {
-                            return .reject("flag_dropped")
-                        }
-                    }
+        let groups: [(extract: (String) -> Set<String>, reason: String)] = [
+            (codeSpans, "code_span_changed"),
+            (urls, "url_changed"),
+            (DictationCleanupGuard.literalPaths, "path_changed"),
+            (DictationCleanupGuard.cliFlags, "flag_dropped"),
+            (numbers, "number_changed"),
+        ]
+        // A request to shorten prose cannot authorize changing its literals. Require an edit command
+        // that names the specific literal (or its spoken spelling).
+        for (extract, reason) in groups {
+            for literal in extract(selectedText).subtracting(extract(trimmed)) {
+                if !instructionRequestsEdit(of: literal, in: instructionLower) {
+                    return .reject(reason)
                 }
             }
         }
@@ -171,10 +140,7 @@ public enum DictationEditMode {
         matching originalSelection: String,
         flattenNewlines: Bool
     ) -> String {
-        var core = normalizeLineEndings(rewritten)
-        while let last = core.last, last.isWhitespace || last.isNewline {
-            core.removeLast()
-        }
+        let core = rewritten.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !core.isEmpty else { return "" }
 
         if flattenNewlines {
@@ -191,20 +157,10 @@ public enum DictationEditMode {
         let trailing = leading.count == originalSelection.count
             ? ""
             : String(originalSelection.reversed().prefix { $0.isWhitespace }.reversed())
-        // Strip leading whitespace from `core` only when `leading` already supplies the boundary
-        // (avoids doubling indentation if the model echoed leading spaces).
-        if !leading.isEmpty {
-            core = String(core.drop(while: { $0.isWhitespace }))
-        }
         return String(leading) + core + trailing
     }
 
     // MARK: - Helpers
-
-    private static func normalizeLineEndings(_ text: String) -> String {
-        text.replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-    }
 
     private static func normalizedQuoteCase(_ text: String) -> String {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -225,7 +181,7 @@ public enum DictationEditMode {
     private static func unwrapOuterCodeFence(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("```"), trimmed.hasSuffix("```") else { return trimmed }
-        let lines = trimmed.split(separator: "\n", omittingEmptySubsequences: false)
+        let lines = trimmed.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         if lines.count >= 3 {
             let first = lines.first?.trimmingCharacters(in: .whitespaces) ?? ""
             let last = lines.last?.trimmingCharacters(in: .whitespaces) ?? ""
@@ -234,7 +190,9 @@ public enum DictationEditMode {
                   middle.allSatisfy({ !$0.trimmingCharacters(in: .whitespaces).hasPrefix("```") }) else {
                 return trimmed
             }
-            return middle.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if let start = middle.first?.startIndex, let end = middle.last?.endIndex {
+                return trimmed[start..<end].trimmingCharacters(in: .whitespacesAndNewlines)
+            }
         }
         if lines.count == 1, trimmed.count > 6 {
             let inner = String(trimmed.dropFirst(3).dropLast(3))
@@ -251,11 +209,10 @@ public enum DictationEditMode {
         let selectedNorm = normalizedQuoteCase(selectedTrimmed)
 
         // 1. Standalone conversational opener line ("Sure!", "Certainly!", "Here you go:")
-        if let newline = trimmed.firstIndex(of: "\n") {
+        if let newline = trimmed.firstIndex(where: \.isNewline) {
             let firstLine = String(trimmed[..<newline]).trimmingCharacters(in: .whitespaces)
             let remainder = String(trimmed[trimmed.index(after: newline)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !remainder.isEmpty,
-               firstLine.range(of: openerLinePattern, options: [.regularExpression, .caseInsensitive]) != nil,
+            if firstLine.range(of: openerLinePattern, options: [.regularExpression, .caseInsensitive]) != nil,
                !selectedNorm.hasPrefix(normalizedQuoteCase(firstLine)) {
                 return remainder
             }
@@ -265,8 +222,7 @@ public enum DictationEditMode {
         let normalized = trimmed.replacingOccurrences(of: "’", with: "'")
         if let match = normalized.range(of: preamblePattern, options: .regularExpression) {
             let matchedPrefix = String(normalized[match]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let remainder = String(normalized[match.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !remainder.isEmpty, !selectedNorm.hasPrefix(normalizedQuoteCase(matchedPrefix)) {
+            if !selectedNorm.hasPrefix(normalizedQuoteCase(matchedPrefix)) {
                 // Apply the same UTF-16 offset back to `trimmed` (replacing ’ with ' is 1:1 in characters).
                 let distance = normalized.distance(from: normalized.startIndex, to: match.upperBound)
                 let cutIndex = trimmed.index(trimmed.startIndex, offsetBy: distance)
@@ -320,81 +276,54 @@ public enum DictationEditMode {
         return false
     }
 
-    private static func instructionAllowsGlobalLiteralChange(_ instructionLower: String) -> Bool {
-        if globalTransformPhrases.contains(where: { instructionLower.contains($0) }) {
-            return true
-        }
-        let tokens = wordTokens(instructionLower)
-        return tokens.contains { globalTransformKeywords.contains($0) }
-    }
-
-    private static func instructionMentionsAny(
-        _ keywords: [String],
-        in instructionTokens: Set<String>,
-        phrase: String?,
-        instructionLower: String
-    ) -> Bool {
-        if let phrase, instructionLower.contains(phrase) { return true }
-        return keywords.contains { instructionTokens.contains($0) }
-    }
-
-    private static func instructionReferencesLiteral(
-        _ literal: String,
-        instructionLower: String,
-        instructionTokens: Set<String>
-    ) -> Bool {
-        let litLower = literal.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "`"))
-        if litLower.count >= 3, instructionLower.contains(litLower) { return true }
-        let parts = litLower.split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count >= 3 }
-        return parts.contains { instructionTokens.contains($0) }
-    }
-
-    private static func wordTokens(_ text: String) -> [String] {
-        text.split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map(String.init)
-    }
-
-    // MARK: Literal extractors
-
-    static func inlineCodeSpans(in text: String) -> [String] {
-        var spans: [String] = []
-        let chars = Array(text)
-        var i = 0
-        while i < chars.count {
-            if chars[i] == "`" {
-                // Skip fenced blocks (``` ... ```).
-                if i + 2 < chars.count, chars[i + 1] == "`", chars[i + 2] == "`" {
-                    i += 3
-                    while i + 2 < chars.count {
-                        if chars[i] == "`", chars[i + 1] == "`", chars[i + 2] == "`" {
-                            i += 3
-                            break
-                        }
-                        i += 1
-                    }
-                    continue
-                }
-                var j = i + 1
-                while j < chars.count, chars[j] != "`", chars[j] != "\n" {
-                    j += 1
-                }
-                if j < chars.count, chars[j] == "`", j > i + 1 {
-                    let span = String(chars[i...j])
-                    if !span.dropFirst().dropLast().allSatisfy(\.isWhitespace) {
-                        spans.append(span)
-                    }
-                    i = j + 1
-                    continue
-                }
+    private static func instructionRequestsEdit(of literal: String, in instruction: String) -> Bool {
+        let target = spokenWords(literal)
+        guard !target.isEmpty else { return false }
+        // Keep "change Tuesday to Thursday and add the deck" from authorizing changes to the deck URL.
+        let clauses = instruction.components(separatedBy: " and ")
+        return clauses.contains { clause in
+            guard let command = clause.range(of: literalEditCommand, options: .regularExpression) else { return false }
+            let subject = String(clause[command.upperBound...])
+                .components(separatedBy: " to ").first ?? ""
+            let words = " " + spokenWords(subject) + " "
+            if words.contains(" " + target + " ") { return true }
+            // A named filename is enough to identify a path without reading its directories aloud.
+            if literal.contains("/"), !literal.contains("://"), let basename = literal.split(separator: "/").last {
+                return words.contains(" " + spokenWords(String(basename)) + " ")
             }
-            i += 1
+            return false
         }
-        return spans
     }
 
-    static func urls(in text: String) -> [String] {
+    private static func spokenWords(_ text: String) -> String {
+        text.lowercased()
+            .replacingOccurrences(of: "%", with: " percent")
+            .split { !$0.isLetter && !$0.isNumber }
+            .joined(separator: " ")
+    }
+
+    private static func matches(_ pattern: String, in text: String) -> Set<String> {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return Set(regex.matches(in: text, range: range).compactMap { match in
+            Range(match.range, in: text).map { String(text[$0]) }
+        })
+    }
+
+    private static func codeSpans(_ text: String) -> Set<String> {
+        matches(#"```[\s\S]*?```|``[^`\r\n]+``|`[^`\r\n]+`"#, in: text)
+    }
+
+    private static func numbers(_ text: String) -> Set<String> {
+        // List numbering is structure, so changing bullets to a numbered list is allowed.
+        let body = text.replacingOccurrences(of: #"(?m)^\h*\d+[.)]\h+"#, with: "", options: .regularExpression)
+        return matches(numberPattern, in: body)
+    }
+
+    private static func urls(_ text: String) -> Set<String> {
         let trailingPunct = CharacterSet(charactersIn: ".,;:?!)]}\"'`>")
         let leadingWrap = CharacterSet(charactersIn: "([{\"'`<")
-        var found: [String] = []
+        var found = Set<String>()
         for raw in text.split(whereSeparator: \.isWhitespace) {
             var tok = String(raw)
             while let last = tok.unicodeScalars.last, trailingPunct.contains(last) {
@@ -405,56 +334,12 @@ public enum DictationEditMode {
             }
             let lower = tok.lowercased()
             if (lower.hasPrefix("http://") || lower.hasPrefix("https://")), tok.count > 10 {
-                found.append(tok)
+                found.insert(tok)
             }
         }
         return found
     }
 
-    static func literalPaths(in text: String) -> [String] {
-        let trailingPunct = CharacterSet(charactersIn: ".,;:?!)]}\"'`")
-        let leadingWrap = CharacterSet(charactersIn: "([{\"'`")
-        var paths: [String] = []
-        for raw in text.split(whereSeparator: \.isWhitespace) {
-            var tok = String(raw)
-            while let last = tok.unicodeScalars.last, trailingPunct.contains(last) {
-                tok.removeLast()
-            }
-            while let first = tok.unicodeScalars.first, leadingWrap.contains(first) {
-                tok.removeFirst()
-            }
-            guard tok.count >= 3, tok.contains("/"), !tok.contains("://") else { continue }
-            let slashCount = tok.filter { $0 == "/" }.count
-            let hasPathPrefix = tok.hasPrefix("/") || tok.hasPrefix("./") || tok.hasPrefix("../") || tok.hasPrefix("~/")
-            if hasPathPrefix || slashCount >= 2 {
-                paths.append(tok)
-            }
-        }
-        return paths
-    }
-
-    static func cliFlags(in text: String) -> Set<String> {
-        let trailingPunct = CharacterSet(charactersIn: ".,;:?!)]}\"'`")
-        let leadingWrap = CharacterSet(charactersIn: "([{\"'`")
-        var flags = Set<String>()
-        for raw in text.split(whereSeparator: \.isWhitespace) {
-            var tok = String(raw).trimmingCharacters(in: trailingPunct)
-            while let first = tok.unicodeScalars.first, leadingWrap.contains(first) {
-                tok.removeFirst()
-            }
-            guard tok.hasPrefix("-") else { continue }
-            if tok.hasPrefix("--") {
-                let rest = tok.dropFirst(2)
-                if let first = rest.first, first.isLetter,
-                   rest.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "=" || $0 == "." || $0 == "/" }) {
-                    flags.insert(tok)
-                }
-            } else if (2...4).contains(tok.count), tok.dropFirst().allSatisfy(\.isLetter) {
-                flags.insert(tok)
-            }
-        }
-        return flags
-    }
 }
 
 // MARK: - Clean 1-step Edit Undo state

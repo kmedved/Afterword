@@ -1377,7 +1377,7 @@ final class KeyboardLocalDictation {
                 textBefore: context.textBefore, textAfter: context.textAfter, bridge: KeyboardKitStorage.bridge
             )
             if isEditMode, let originalSelection {
-                loaded.selectedText = originalSelection.trimmingCharacters(in: .whitespacesAndNewlines)
+                loaded.selectedText = originalSelection
             }
             return loaded
         }

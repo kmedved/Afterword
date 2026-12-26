@@ -151,6 +151,9 @@ public final class KeyboardDictationDelivery {
                         offeredResultIDs.insert(result.id)
                         next = Offer(result)
                     }
+                } else if result.replacedSelection != nil {
+                    // A rewrite belongs only to the selection its own keyboard captured.
+                    bridge.claimResult(result.id)
                 } else {
                     // Another keyboard's job, or one this keyboard never saw start: offered.
                     next = Offer(result)

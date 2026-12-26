@@ -1036,6 +1036,7 @@ final class FullKeyboardView: UIView {
     private func undoPlan(_ undo: DictationUndo) -> DictationUndo.Plan? {
         let target = engine.target
         guard undo.belongs(to: target.documentIdentifier) else { return nil }
+        if undo.isEdit, !KeyboardCapturePolicy.allowsCapture(KeyboardFieldTraits(target: target)) { return nil }
         let selected = target.selectedText
         guard selected?.isEmpty ?? true else { return nil }
         let text = undo.text

@@ -367,7 +367,7 @@ public enum DictationPipeline {
         let rewrites = preferences.editModeApplies(forBundleID: input.appBundleID, isSecureTarget: input.isSecureTarget)
             && isSelectionToRewrite(input.selectedText, length: input.selectionLength)
         let isTooLong = rewrites && isTooLong(input.selectedText, length: input.selectionLength)
-        let effectiveSelectedText = rewrites ? (input.selectedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        let effectiveSelectedText = rewrites ? (input.selectedText ?? "") : nil
         let slot = DictationCleanup(
             DictationCleanupRequest(
                 text: formatted,
@@ -392,7 +392,7 @@ public enum DictationPipeline {
             isCommonWord: input.isWord
         )
         var cleaned = slot.keepingText(.skipped, nil)
-        if let prepared {
+        if let prepared, !rewrites {
             cleaned = prepared.cleaned
             if cleaned.outcome != .failed { cleaned.reason = nil }
         } else if let cleanup, !isTooLong {

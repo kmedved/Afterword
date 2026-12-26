@@ -255,7 +255,6 @@ public final class AfterwordKeyboardHost {
         #endif
         let before = keyboard.engine.target.documentContextBeforeInput ?? ""
         let after = keyboard.engine.target.documentContextAfterInput ?? ""
-        let replacedSelection = keyboard.engine.target.selectedText.flatMap { $0.isEmpty ? nil : $0 }
         let isWord: (String) -> Bool
         if let check = dictationWordCheck {
             isWord = check
@@ -275,7 +274,7 @@ public final class AfterwordKeyboardHost {
         lastInsertion = (insertion, before, after, keyboard.engine.target.documentIdentifier, KeyboardFieldTraits(target: keyboard.engine.target))
         #endif
         keyboard.engine.target.insertText(insertion)
-        keyboard.didInsertDictation(insertion, before: before, after: after, replacedSelection: replacedSelection)
+        keyboard.didInsertDictation(insertion, before: before, after: after)
         return insertion
     }
 
@@ -288,7 +287,9 @@ public final class AfterwordKeyboardHost {
         guard !rewritten.isEmpty, !originalSelection.isEmpty else { return nil }
         if keyboard.routedTarget.isSearching { keyboard.closeEmojiPanel() }
         keyboard.endTranslationCompose()
-        guard keyboard.engine.target.selectedText == originalSelection else { return nil }
+        let target = keyboard.engine.target
+        guard KeyboardCapturePolicy.allowsCapture(KeyboardFieldTraits(target: target)),
+              DictationEditMode.selectionMatches(target.selectedText, original: originalSelection) else { return nil }
         #if !AFTERWORD_DISTRIBUTION
         if outcomeTracker.current != nil, outcomeFieldStillQualifies() {
             let field = outcomeField()
@@ -296,9 +297,9 @@ public final class AfterwordKeyboardHost {
         }
         outcomeTracker.freeze()
         #endif
-        let before = keyboard.engine.target.documentContextBeforeInput ?? ""
-        let after = keyboard.engine.target.documentContextAfterInput ?? ""
-        keyboard.engine.target.insertText(rewritten)
+        let before = target.documentContextBeforeInput ?? ""
+        let after = target.documentContextAfterInput ?? ""
+        target.insertText(rewritten)
         keyboard.didInsertDictation(rewritten, before: before, after: after, replacedSelection: originalSelection)
         return rewritten
     }

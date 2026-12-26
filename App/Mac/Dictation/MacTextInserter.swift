@@ -26,6 +26,7 @@ struct MacDictationTarget: @unchecked Sendable {
     /// beginning of a long selection, and nil when the app won't give it: `selectionLength` counts all of it.
     var selectedText: String?
     var selectionLength = 0
+    var selectionLocation: Int?
 
     static let unknown = MacDictationTarget(
         appBundleID: nil, appName: nil, processID: nil, windowTitle: nil,
@@ -62,6 +63,7 @@ final class MacTextInserter {
         case accessibilityNotTrusted
         /// The focused app or element is no longer the dictation's target (checked right before writing).
         case focusChanged
+        case selectionChanged
         case failed(String)
 
         var errorDescription: String? {
@@ -69,6 +71,7 @@ final class MacTextInserter {
             case .secureField: "Not inserted into a password field"
             case .accessibilityNotTrusted: "Allow Afterword in System Settings → Privacy & Security → Accessibility"
             case .focusChanged: "Focus changed before insertion"
+            case .selectionChanged: "Selection changed, unchanged"
             case .failed(let reason): reason
             }
         }
@@ -154,7 +157,7 @@ final class MacTextInserter {
             AXWorker.readFocus(
                 fallbackPID: fallbackPID,
                 contextLength: readContext ? contextLength : 0,
-                readsSelection: readsSelection
+                readsSelection: secureInput ? nil : readsSelection
             )
         }
         // Keystrokes go to the AX-focused element's process, which can differ from NSWorkspace's
@@ -172,6 +175,7 @@ final class MacTextInserter {
             target.textAfter = focus.textAfter
             target.selectedText = readsSelection == nil ? nil : focus.selectedText
             target.selectionLength = readsSelection == nil ? 0 : focus.selectionLength
+            target.selectionLocation = readsSelection == nil ? nil : focus.selectionLocation
         }
         return target
     }
@@ -206,7 +210,8 @@ final class MacTextInserter {
         _ text: String,
         method: MacInsertionMethod,
         restoreClipboard: Bool,
-        expectedTarget: MacDictationTarget?
+        expectedTarget: MacDictationTarget?,
+        expectedSelection: MacDictationTarget? = nil
     ) async throws -> MacInsertionOutcome {
         let started = ContinuousClock.now
         // Posting synthetic events (⌘V) and AX writes both need Accessibility.
@@ -227,12 +232,14 @@ final class MacTextInserter {
         let (focus, pid) = try await readValidatedFocus(
             expectedTarget,
             note: waitNote,
-            includeWindowTitle: expectedTarget?.windowTitle == nil
+            includeWindowTitle: expectedTarget?.windowTitle == nil,
+            expectedSelection: expectedSelection
         )
         let app = pid.flatMap { NSRunningApplication(processIdentifier: $0) }
         let bundleID = app?.bundleIdentifier ?? "unknown"
 
-        if method == .automatic, let element = focus.element.map({ AXElementRef(element: $0) }) {
+        // Paste registers one undo operation in the host. AX replacement can bypass its undo manager.
+        if expectedSelection == nil, method == .automatic, let element = focus.element.map({ AXElementRef(element: $0) }) {
             if let reason = Self.accessibilityDenyReason(for: app) {
                 log.info("Dictation insert: AX skipped for \(bundleID) (\(reason))")
             } else {
@@ -268,7 +275,8 @@ final class MacTextInserter {
             text,
             restoreClipboard: restoreClipboard,
             remoteViewer: isRemoteViewer,
-            expectedTarget: expectedTarget
+            expectedTarget: expectedTarget,
+            expectedSelection: expectedSelection
         )
         log.info(
             "Dictation insert: paste into \(bundleID)\(isRemoteViewer ? " [remote-viewer]" : "")\(waitNote) "
@@ -300,11 +308,21 @@ final class MacTextInserter {
     private func readValidatedFocus(
         _ expectedTarget: MacDictationTarget?,
         note: String,
-        includeWindowTitle: Bool = false
+        includeWindowTitle: Bool = false,
+        expectedSelection: MacDictationTarget? = nil
     ) async throws -> (FocusSnapshot, pid_t?) {
         let fallbackPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let readsSelection: (@Sendable (String?) -> Bool)?
+        if expectedSelection != nil, !IsSecureEventInputEnabled() {
+            readsSelection = { _ in true }
+        } else {
+            readsSelection = nil
+        }
         let focus = await AXWorker.run {
-            AXWorker.readFocus(fallbackPID: fallbackPID, contextLength: 0, includeWindowTitle: includeWindowTitle)
+            AXWorker.readFocus(
+                fallbackPID: fallbackPID, contextLength: 0, includeWindowTitle: includeWindowTitle,
+                readsSelection: readsSelection
+            )
         }
         let pid = focus.processID ?? fallbackPID
         if let expectedTarget, !Self.focus(focus, processID: pid, matches: expectedTarget) {
@@ -314,6 +332,15 @@ final class MacTextInserter {
         if IsSecureEventInputEnabled() || focus.isSecureField {
             log.info("Dictation insert: refused (secure field or secure input)")
             throw InsertionError.secureField
+        }
+        if let expectedSelection {
+            guard !focus.isSearchOrURLField,
+                  focus.selectionLocation != nil,
+                  focus.selectionLocation == expectedSelection.selectionLocation,
+                  focus.selectionLength == expectedSelection.selectionLength,
+                  DictationEditMode.selectionMatches(focus.selectedText, original: expectedSelection.selectedText) else {
+                throw InsertionError.selectionChanged
+            }
         }
         return (focus, pid)
     }
@@ -380,7 +407,8 @@ final class MacTextInserter {
         _ text: String,
         restoreClipboard: Bool,
         remoteViewer: Bool,
-        expectedTarget: MacDictationTarget?
+        expectedTarget: MacDictationTarget?,
+        expectedSelection: MacDictationTarget?
     ) async throws {
         let pasteboard = NSPasteboard.general
 
@@ -433,7 +461,9 @@ final class MacTextInserter {
             do {
                 try await Task.sleep(for: Self.remoteViewerPrePasteDelay)
                 if expectedTarget != nil {
-                    _ = try await readValidatedFocus(expectedTarget, note: " before remote-viewer paste")
+                    _ = try await readValidatedFocus(
+                        expectedTarget, note: " before remote-viewer paste", expectedSelection: expectedSelection
+                    )
                 }
             } catch {
                 if let snapshot, restoreClipboard,
@@ -759,6 +789,7 @@ private struct FocusSnapshot: @unchecked Sendable {
     var textAfter: String?
     var selectedText: String?
     var selectionLength = 0
+    var selectionLocation: Int?
 }
 
 private enum AXInsertResult: Sendable {
@@ -841,17 +872,20 @@ private enum AXWorker {
             snapshot.windowTitle = window.flatMap { session.string($0, kAXTitleAttribute) }
         }
 
-        if contextLength > 0, !snapshot.isSecureField {
+        if (contextLength > 0 || readsSelection != nil), !snapshot.isSecureField {
             // NSRunningApplication is thread safe; the bundle ID decides the selection policy
             // (never for terminals, where a selection is scrollback, not text to rewrite).
-            let readSelected = readsSelection.map { policy in
+            let readSelected = !snapshot.isSearchOrURLField && (readsSelection.map { policy in
                 policy(snapshot.processID.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier })
-            } ?? false
-            let ctx = readContext(element, length: contextLength, readSelected: readSelected, session: session)
-            snapshot.textBefore = ctx.before
-            snapshot.textAfter = ctx.after
-            snapshot.selectedText = ctx.selected
-            snapshot.selectionLength = ctx.selectionLength
+            } ?? false)
+            if contextLength > 0 || readSelected {
+                let ctx = readContext(element, length: contextLength, readSelected: readSelected, session: session)
+                snapshot.textBefore = ctx.before
+                snapshot.textAfter = ctx.after
+                snapshot.selectedText = ctx.selected
+                snapshot.selectionLength = ctx.selectionLength
+                snapshot.selectionLocation = ctx.selectionLocation
+            }
         }
         return snapshot
     }
@@ -861,9 +895,9 @@ private enum AXWorker {
         length: Int,
         readSelected: Bool,
         session: AXSession
-    ) -> (before: String?, after: String?, selected: String?, selectionLength: Int) {
+    ) -> (before: String?, after: String?, selected: String?, selectionLength: Int, selectionLocation: Int?) {
         guard let selection = session.range(element, kAXSelectedTextRangeAttribute), selection.location >= 0 else {
-            return (nil, nil, nil, 0)
+            return (nil, nil, nil, 0, nil)
         }
         let total = session.int(element, kAXNumberOfCharactersAttribute)
         let beforeStart = max(0, selection.location - length)
@@ -898,7 +932,8 @@ private enum AXWorker {
             before.map { trimSurrogates($0 as NSString) },
             after.map { trimSurrogates($0 as NSString) },
             selected.map { trimSurrogates($0 as NSString) },
-            wantsSelected ? selection.length : 0
+            wantsSelected ? selection.length : 0,
+            wantsSelected ? selection.location : nil
         )
     }
 

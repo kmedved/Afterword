@@ -1553,6 +1553,13 @@ final class MacDictationController: ObservableObject {
         let blocksCleanup = destination.blocksCleanup
         let selection = destination.selection
         let hasSelection = destination.hasSelection
+        let startedAsEdit = Self.allowsEditMode(
+            prefs, bundleID: keyDownTarget.appBundleID, isSecure: keyDownTarget.isSecure || keyDownTarget.isSearchOrURLField
+        ) && DictationPipeline.isSelectionToRewrite(keyDownTarget.selectedText, length: keyDownTarget.selectionLength)
+        if startedAsEdit, !hasSelection {
+            showResult(.notInserted("Selection changed, unchanged"), for: dictation)
+            return
+        }
         // What the provider answered, for the training record, even when Automatic then cleans up on-device; Settings
         // warns of a rejected key or an empty account until a cleanup works again.
         let cloudAsked = OSAllocatedUnfairLock<(provider: DictationCloudProvider, httpStatus: Int?)?>(initialState: nil)
@@ -1660,13 +1667,18 @@ final class MacDictationController: ObservableObject {
         var insertion: DictationHistoryEntry.Insertion = .notInserted
         var resultPhase: Phase
         if ownApp || movedDuringRead {
+            if output.isSelectionRewrite {
+                showResult(.notInserted("Selection changed, unchanged"), for: dictation)
+                return
+            }
             log.info("Dictation not inserted: focus changed before insertion")
             resultPhase = .notInserted("Focus changed — press \(pasteLastShortcutDisplay) to paste")
         } else {
             do {
                 let outcome = try await inserter.insert(
                     text, method: prefs.insertion, restoreClipboard: prefs.restoreClipboard,
-                    expectedTarget: releaseTarget
+                    expectedTarget: releaseTarget,
+                    expectedSelection: output.isSelectionRewrite ? keyDownTarget : nil
                 )
                 dictation.timings.insertEnd = ProcessInfo.processInfo.systemUptime
                 insertion = outcome == .accessibility ? .accessibility : .paste
@@ -1677,11 +1689,22 @@ final class MacDictationController: ObservableObject {
                 log.info("Dictation not inserted: secure input at insertion")
                 showResult(.notInserted(Self.secureMessage), for: dictation)
                 return
+            } catch MacTextInserter.InsertionError.selectionChanged {
+                showResult(.notInserted("Selection changed, unchanged"), for: dictation)
+                return
             } catch MacTextInserter.InsertionError.focusChanged {
+                if output.isSelectionRewrite {
+                    showResult(.notInserted("Selection changed, unchanged"), for: dictation)
+                    return
+                }
                 log.info("Dictation not inserted: focus changed before insertion")
                 resultPhase = .notInserted("Focus changed — press \(pasteLastShortcutDisplay) to paste")
             } catch {
                 log.warning("Dictation insertion failed: \(error.localizedDescription)")
+                if output.isSelectionRewrite {
+                    showResult(.notInserted("Rewrite failed, selection unchanged"), for: dictation)
+                    return
+                }
                 resultPhase = .notInserted("\(error.localizedDescription) — press \(pasteLastShortcutDisplay) to paste")
             }
         }

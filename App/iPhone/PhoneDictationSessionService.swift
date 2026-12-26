@@ -818,7 +818,7 @@ final class PhoneDictationSessionService {
             let background = Task.detached(priority: .userInitiated) {
                 var loaded = KeyboardCleanupBackground.load(textBefore: job.textBefore, textAfter: job.textAfter, bridge: bridge)
                 if isEditMode, let originalSelection {
-                    loaded.selectedText = originalSelection.trimmingCharacters(in: .whitespacesAndNewlines)
+                    loaded.selectedText = originalSelection
                 }
                 return loaded
             }
