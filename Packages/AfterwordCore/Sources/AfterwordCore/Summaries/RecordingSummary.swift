@@ -109,3 +109,152 @@ public enum SummaryInput {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }
+
+/// Cleans up a short topic title returned by an LLM (plain 4–7 word title, no quotes, Markdown, or preamble).
+public enum SummaryTitle {
+    public static let maxLength = 100
+
+    public static func sanitize(_ raw: String) -> String? {
+        let firstLine = raw
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        guard var title = firstLine else { return nil }
+
+        // Strip leading Markdown heading markers (`#`, `##`, …) or list bullets (`- `, `* `, `• `),
+        // without eating `**bold**` wrappers.
+        var strippedLeading = true
+        while strippedLeading {
+            strippedLeading = false
+            if title.hasPrefix("#") {
+                title = String(title.drop { $0 == "#" }).trimmingCharacters(in: .whitespaces)
+                strippedLeading = true
+            } else {
+                for bullet in ["- ", "* ", "• "] where title.hasPrefix(bullet) {
+                    title = String(title.dropFirst(bullet.count)).trimmingCharacters(in: .whitespaces)
+                    strippedLeading = true
+                    break
+                }
+            }
+        }
+        // Strip leading "Title:" / "Topic:" prefixes and surrounding Markdown emphasis/code or quotes repeatedly.
+        let wrappers: [(String, String)] = [
+            ("**", "**"), ("__", "__"), ("*", "*"), ("_", "_"), ("`", "`"),
+            ("\"", "\""), ("'", "'"), ("“", "”"), ("‘", "’")
+        ]
+        var stripped = true
+        while stripped {
+            stripped = false
+            let lowered = title.lowercased()
+            for prefix in ["title:", "topic:", "subject:", "heading:"] where lowered.hasPrefix(prefix) {
+                title = String(title.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                stripped = true
+                break
+            }
+            for (open, close) in wrappers where title.hasPrefix(open) && title.hasSuffix(close) && title.count > open.count + close.count {
+                title = String(title.dropFirst(open.count).dropLast(close.count)).trimmingCharacters(in: .whitespaces)
+                stripped = true
+            }
+        }
+        // Collapse internal whitespace and trim trailing sentence-ending punctuation that doesn't belong in a title.
+        title = title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        while let last = title.last, [".", ":", ";"].contains(last) {
+            title.removeLast()
+        }
+        title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return nil }
+
+        if title.count > maxLength {
+            let prefix = String(title.prefix(maxLength))
+            if let cut = prefix.lastIndex(of: " "), prefix.distance(from: prefix.startIndex, to: cut) > maxLength / 2 {
+                title = String(prefix[..<cut]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                title = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return title.isEmpty ? nil : title
+    }
+}
+
+/// Decides whether a recording that just finished transcribing should be automatically given a topic title.
+/// Never bulk-titles historical or imported recordings, and never overwrites a user-entered (or user-cleared) title.
+public enum AutoTitlePolicy {
+    public static func shouldAutoTitle(
+        manifest: RecordingManifest,
+        transcript: Transcript,
+        enabled: Bool,
+        enabledSince: Date
+    ) -> Bool {
+        guard enabled, manifest.isLive, manifest.origin == nil, !transcript.isImported,
+              manifest.createdAt >= enabledSince,
+              manifest.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true,
+              manifest.titleModifiedAt == nil else { return false }
+        return !SummaryInput.lines(of: transcript).isEmpty
+    }
+}
+
+/// Formats a recording's summary (and optional speaker-fixed transcript) as clean Markdown for clipboard/notes export.
+public enum SummaryMarkdown {
+    public static func format(
+        title: String,
+        createdAt: Date,
+        deviceName: String? = nil,
+        summaryTitle: String,
+        summaryText: String,
+        summaryMeta: String? = nil,
+        transcript: Transcript? = nil,
+        engineDisplayName: String? = nil,
+        includeTranscript: Bool = true
+    ) -> String {
+        var lines: [String] = []
+        let heading = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        lines.append("# \(heading.isEmpty ? "Afterword Recording" : heading)")
+        lines.append("")
+
+        let formattedDate = createdAt.formatted(date: .abbreviated, time: .shortened)
+        if let deviceName, !deviceName.isEmpty {
+            lines.append("- **Recorded:** \(formattedDate) · \(deviceName)")
+        } else {
+            lines.append("- **Recorded:** \(formattedDate)")
+        }
+        if let transcript {
+            let engineLabel = engineDisplayName ?? transcript.engine
+            let modelPart = transcript.model.flatMap { $0.isEmpty ? nil : " (`\($0)`)" } ?? ""
+            lines.append("- **Engine:** \(engineLabel)\(modelPart) · `\(transcript.localeIdentifier)`")
+            if !transcript.orderedSpeakers.isEmpty {
+                let names = transcript.orderedSpeakers.map { transcript.displaySpeakerName(for: $0) }.joined(separator: ", ")
+                lines.append("- **Speakers:** \(names)")
+            }
+        }
+
+        let sectionHeading = summaryTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        lines.append("")
+        lines.append("## \(sectionHeading.isEmpty ? "Summary" : sectionHeading)")
+        if let meta = summaryMeta?.trimmingCharacters(in: .whitespacesAndNewlines), !meta.isEmpty {
+            lines.append("")
+            lines.append("_\(meta)_")
+        }
+        lines.append("")
+        lines.append(summaryText.trimmingCharacters(in: .whitespacesAndNewlines))
+
+        if includeTranscript, let transcript, !transcript.segments.isEmpty {
+            lines.append("")
+            lines.append("---")
+            lines.append("")
+            lines.append("## Transcript")
+            lines.append("")
+            for segment in transcript.segments {
+                let trimmed = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                if let label = transcript.speaker(of: segment) {
+                    let speaker = transcript.displaySpeakerName(for: label)
+                    lines.append("- **`\(segment.formattedStartTimestamp)`** **\(speaker):** \(trimmed)")
+                } else {
+                    lines.append("- **`\(segment.formattedStartTimestamp)`** \(trimmed)")
+                }
+            }
+        }
+
+        return lines.joined(separator: "\n") + "\n"
+    }
+}

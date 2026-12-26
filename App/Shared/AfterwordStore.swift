@@ -127,6 +127,15 @@ final class AfterwordStore {
     /// Summaries being made, or that failed, by recording and preset (`generateSummary`).
     private(set) var summaryJobs: [String: SummaryJob] = [:]
     @ObservationIgnored private var summaryTasks: [String: Task<Void, Never>] = [:]
+    /// One-off custom prompt answers ("Ask about this recording") and their running/failed jobs, per recording.
+    private(set) var customSummaryJobs: [UUID: SummaryJob] = [:]
+    private(set) var customSummaryAnswers: [UUID: CustomSummaryAnswer] = [:]
+    @ObservationIgnored private var customSummaryTasks: [UUID: Task<Void, Never>] = [:]
+    /// On-demand or automatic title generation jobs, per recording.
+    private(set) var titleJobs: [UUID: SummaryJob] = [:]
+    @ObservationIgnored private var titleTasks: [UUID: Task<Void, Never>] = [:]
+    /// Cross-recording recency memory of speaker names entered by the user or synced from other devices.
+    private(set) var speakerNameHistory: SpeakerNameHistory
     #endif
     #if os(iOS) || os(macOS)
     /// The latest dictionary exchange with the sync ledger; each waits for the one before it.
@@ -162,6 +171,9 @@ final class AfterwordStore {
 
         #if !os(watchOS)
         self.playback = AudioPlaybackService(log: log)
+        self.speakerNameHistory = SpeakerNameHistory.load(
+            from: baseRoot.appendingPathComponent("SpeakerNameHistory.json")
+        )
         #endif
 
         #if os(iOS)
@@ -284,10 +296,13 @@ final class AfterwordStore {
                 settings: settings,
                 supportsAutomaticQueue: device == .mac,
                 log: log,
-                onTranscriptSaved: { [weak self] recordingID, engineID in
+                onTranscriptSaved: { [weak self] recordingID, engineID, reason in
                     await self?.cloudSync?.recordTranscriptCreated(recordingID: recordingID, engineID: engineID)
                     await self?.refreshLibrary()
                     self?.syncInBackground()
+                    if reason == .firstTranscription {
+                        self?.maybeAutoTitle(recordingID: recordingID, engineID: engineID)
+                    }
                 }
             )
             transcription = coordinator
@@ -880,8 +895,9 @@ final class AfterwordStore {
             capture.livePCMObserver = nil
             if let transcript = await liveRecordingTranscriber?.finishAndBuildTranscript(recordingID: clip.manifest.id) {
                 do {
-                    try await repository.saveTranscript(transcript, rejectLowerQualityModel: false)
+                    let isFirstTranscript = try await repository.saveTranscript(transcript)
                     await cloudSync?.recordTranscriptCreated(recordingID: clip.manifest.id, engineID: transcript.engine)
+                    if isFirstTranscript { maybeAutoTitle(recordingID: clip.manifest.id, engineID: transcript.engine) }
                 } catch {
                     log.warning("Could not save live recording transcript: \(error.localizedDescription)")
                 }
@@ -1059,7 +1075,7 @@ final class AfterwordStore {
     }
 
     /// Structured search (`source:jpr tag:meetings is:testing`, see `LibrarySearch`) plus free text over titles,
-    /// devices, origins and transcripts. Metadata only: searching never downloads audio.
+    /// devices, origins, transcripts, and cached/synced summaries. Metadata only: searching never downloads audio.
     func filter(_ items: [StoredRecording], query: String) -> [StoredRecording] {
         let search = LibrarySearch.parse(query)
         let needle = search.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1075,7 +1091,7 @@ final class AfterwordStore {
                 || LibraryOriginDescription.line(for: recording.manifest).localizedCaseInsensitiveContains(needle) {
                 return true
             }
-            return recording.transcriptsContain(folded)
+            return recording.contentContains(folded)
         }
     }
 
@@ -1158,6 +1174,9 @@ final class AfterwordStore {
             // Setting an unchanged list would still drop the search result.
             if live != liveRecordings { liveRecordings = live }
             if trashed != trashedRecordings { trashedRecordings = trashed }
+            if ownsLibrary, speakerNameHistory.record(from: live) {
+                persistSpeakerNameHistory()
+            }
             cachedAudioBytes = all.reduce(0) { $0 + ($1.hasLocalAudio ? $1.manifest.audioByteCount : 0) }
         } catch {
             log.error("Failed loading library: \(error)")
@@ -1413,6 +1432,7 @@ final class AfterwordStore {
     // MARK: - Edit, Trash, Restore, Purge
 
     func renameRecording(id: UUID, title: String) async {
+        cancelTitleGeneration(recordingID: id)
         let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
         await edit([id], orSay: "Could not rename recording") {
             try await repository.updateTitle(id: $0, title: cleaned.isEmpty ? nil : cleaned)
@@ -1589,31 +1609,83 @@ final class AfterwordStore {
         }
     }
 
-    /// Renames (or resets with `nil`) a diarized speaker label on one transcript and syncs it.
-    func renameSpeaker(recordingID: UUID, engineID: String, rawSpeaker: String, newName: String?) async {
-        await editSpeakers(recordingID: recordingID, engineID: engineID, action: "rename the speaker") {
-            $0.renamingSpeaker(rawSpeaker, to: newName)
+    /// Cross-recording autocomplete suggestions for speaker renaming/reassignment, in recency order.
+    func speakerNameSuggestions(
+        matching query: String = "",
+        excluding: Set<String> = [],
+        includeMe: Bool = true,
+        limit: Int = 12
+    ) -> [String] {
+        speakerNameHistory.suggestions(matching: query, excluding: excluding, includeMe: includeMe, limit: limit)
+    }
+
+    private var speakerNameHistoryURL: URL {
+        rootURL.appendingPathComponent("SpeakerNameHistory.json")
+    }
+
+    private func rememberSpeakerName(_ rawName: String?) {
+        guard let rawName, speakerNameHistory.record(rawName) else { return }
+        persistSpeakerNameHistory()
+    }
+
+    private func persistSpeakerNameHistory() {
+        do {
+            try speakerNameHistory.save(to: speakerNameHistoryURL)
+        } catch {
+            log.warning("Could not save speaker name history: \(error.localizedDescription)")
         }
     }
 
-    /// Moves one segment to another speaker (`Transcript.meSpeakerLabel` for the person recording), or back to its
-    /// diarized speaker with nil.
+    /// Renames (or resets with `nil`) a diarized speaker label on one transcript and syncs it.
+    func renameSpeaker(recordingID: UUID, engineID: String, rawSpeaker: String, newName: String?) async {
+        let saved = await editSpeakers(recordingID: recordingID, engineID: engineID, action: "rename the speaker") {
+            $0.renamingSpeaker(rawSpeaker, to: newName)
+        }
+        if saved {
+            rememberSpeakerName(newName)
+        }
+    }
+
+    /// Moves one segment to another speaker (`Transcript.meSpeakerLabel` for the person recording, an existing
+    /// speaker label, or a real name), or back to its diarized speaker with nil.
     func reassignSegment(recordingID: UUID, engineID: String, segmentIndex: Int, to speaker: String?) async {
-        await editSpeakers(recordingID: recordingID, engineID: engineID, action: "change the speaker") {
-            $0.reassigningSegment(segmentIndex, to: speaker)
+        var resolvedDisplayName: String?
+        let saved = await editSpeakers(recordingID: recordingID, engineID: engineID, action: "change the speaker") { transcript in
+            let target: String? = speaker.flatMap { raw in
+                let speakers = transcript.orderedSpeakers
+                if speakers.contains(raw) {
+                    resolvedDisplayName = transcript.displaySpeakerName(for: raw)
+                    return raw
+                }
+                let cleaned = SpeakerNameMemory.normalized(raw)
+                guard !cleaned.isEmpty else { return nil }
+                // Match an existing speaker's custom display name so reassigning to "Alex" reuses that speaker pill.
+                if let existingRaw = speakers.first(where: {
+                    transcript.displaySpeakerName(for: $0).caseInsensitiveCompare(cleaned) == .orderedSame
+                }) {
+                    resolvedDisplayName = transcript.displaySpeakerName(for: existingRaw)
+                    return existingRaw
+                }
+                resolvedDisplayName = cleaned
+                return cleaned
+            }
+            return transcript.reassigningSegment(segmentIndex, to: target)
+        }
+        if saved {
+            rememberSpeakerName(resolvedDisplayName ?? speaker)
         }
     }
 
     /// Merges every segment of `speaker` into `target` across the transcript.
     func mergeSpeaker(recordingID: UUID, engineID: String, speaker: String, into target: String) async {
-        await editSpeakers(recordingID: recordingID, engineID: engineID, action: "merge the speakers") {
+        _ = await editSpeakers(recordingID: recordingID, engineID: engineID, action: "merge the speakers") {
             $0.mergingSpeaker(speaker, into: target)
         }
     }
 
     /// Brings back the speakers merged into `target`.
     func unmergeSpeakers(recordingID: UUID, engineID: String, into target: String) async {
-        await editSpeakers(recordingID: recordingID, engineID: engineID, action: "separate the speakers") {
+        _ = await editSpeakers(recordingID: recordingID, engineID: engineID, action: "separate the speakers") {
             $0.unmergingSpeakers(into: target)
         }
     }
@@ -1621,26 +1693,29 @@ final class AfterwordStore {
     /// A speaker edit on one transcript, saved and synced. Each edit bumps `completedAt` monotonically so CloudKit's
     /// newest-wins merge keeps it; the diarized labels themselves are never rewritten. Summaries of the transcript go
     /// stale on their own (their source hash no longer matches).
+    @discardableResult
     private func editSpeakers(
         recordingID: UUID, engineID: String, action: String, _ change: (Transcript) -> Transcript
-    ) async {
-        guard requireLibrary() else { return }
+    ) async -> Bool {
+        guard requireLibrary() else { return false }
         do {
             guard let recording = try await repository.loadRecording(id: recordingID),
                   !recording.manifest.isTombstoned,
                   let transcript = recording.transcriptsByEngine[engineID] else {
                 bannerMessage = "Could not find that transcript to \(action)."
-                return
+                return false
             }
             let updated = change(transcript)
-            guard updated != transcript else { return }
+            guard updated != transcript else { return false }
             try await repository.saveTranscript(updated, allowTrashed: recording.manifest.isTrashed)
             await cloudSync?.recordTranscriptCreated(recordingID: recordingID, engineID: updated.engine)
             await refreshLibrary()
             syncInBackground()
+            return true
         } catch {
             bannerMessage = "Could not \(action): \(error.localizedDescription)"
             log.error("Speaker edit (\(action)) failed for \(recordingID): \(error)")
+            return false
         }
     }
 
@@ -1672,11 +1747,204 @@ final class AfterwordStore {
     /// A recording left the library (Trash, deleted here or elsewhere): no more of its text goes to a model.
     private func cancelSummaries(of recordingID: UUID) {
         for preset in SummaryPreset.allCases { cancelSummary(recordingID: recordingID, preset: preset) }
+        customSummaryTasks[recordingID]?.cancel()
+        customSummaryJobs[recordingID] = nil
+        customSummaryAnswers[recordingID] = nil
+        titleTasks[recordingID]?.cancel()
+        titleJobs[recordingID] = nil
     }
 
     func dismissSummaryError(recordingID: UUID, preset: SummaryPreset) {
         let key = Self.summaryJobKey(recordingID, preset)
         if summaryJobs[key]?.isRunning == false { summaryJobs[key] = nil }
+    }
+
+    // MARK: - Custom Summary Prompt ("Ask about this recording")
+
+    func customSummaryJob(for recordingID: UUID) -> SummaryJob? {
+        customSummaryJobs[recordingID]
+    }
+
+    func customSummaryAnswer(for recordingID: UUID) -> CustomSummaryAnswer? {
+        customSummaryAnswers[recordingID]
+    }
+
+    func askAboutRecording(recordingID: UUID, engineID: String, prompt: String) {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, customSummaryTasks[recordingID] == nil, requireLibrary() else { return }
+        let provider = settings.summaryProvider
+        customSummaryJobs[recordingID] = SummaryJob(providerName: provider.displayName, isRunning: true)
+        customSummaryTasks[recordingID] = Task { [weak self] in
+            await self?.runCustomSummary(recordingID: recordingID, engineID: engineID, prompt: trimmed, provider: provider)
+            self?.customSummaryTasks[recordingID] = nil
+        }
+    }
+
+    func cancelCustomSummary(recordingID: UUID) {
+        customSummaryTasks[recordingID]?.cancel()
+    }
+
+    func dismissCustomSummaryError(recordingID: UUID) {
+        if customSummaryJobs[recordingID]?.isRunning == false {
+            customSummaryJobs[recordingID] = nil
+        }
+    }
+
+    func clearCustomSummary(recordingID: UUID) {
+        customSummaryTasks[recordingID]?.cancel()
+        customSummaryJobs[recordingID] = nil
+        customSummaryAnswers[recordingID] = nil
+    }
+
+    private func runCustomSummary(
+        recordingID: UUID,
+        engineID: String,
+        prompt: String,
+        provider: SummaryProvider
+    ) async {
+        do {
+            guard let recording = try await repository.loadRecording(id: recordingID), recording.manifest.isLive,
+                  let transcript = recording.transcriptsByEngine[engineID] else {
+                throw RecordingRepositoryError.recordingNotFound(recordingID)
+            }
+            let generator = SummaryGenerator(provider: provider, generate: try summaryModel(for: provider, transcript: transcript))
+            let text = try await generator.ask(transcript, prompt: prompt) { [weak self] done, planned in
+                Task { @MainActor in
+                    if self?.customSummaryJobs[recordingID]?.isRunning == true {
+                        self?.customSummaryJobs[recordingID]?.progress = Double(done) / Double(max(1, planned))
+                    }
+                }
+            }
+            // Re-check liveness before showing the answer so a trashed/deleted recording never shows stale results.
+            guard try await repository.manifestState(id: recordingID)?.isLive == true else {
+                customSummaryJobs[recordingID] = nil
+                return
+            }
+            try Task.checkCancellation()
+            customSummaryAnswers[recordingID] = CustomSummaryAnswer(
+                prompt: prompt,
+                text: text,
+                generatedAt: Date(),
+                provider: provider.id,
+                providerName: provider.displayName,
+                sourceEngine: transcript.engine,
+                sourceHash: SummaryInput.hash(of: transcript)
+            )
+            customSummaryJobs[recordingID] = nil
+            log.info("Answered custom prompt for \(recordingID) with \(provider.id)")
+        } catch {
+            if error is CancellationError || Task.isCancelled {
+                customSummaryJobs[recordingID] = nil
+                return
+            }
+            log.error("Custom prompt (\(provider.id)) failed for \(recordingID): \(CloudTextError.label(for: error))")
+            customSummaryJobs[recordingID] = SummaryJob(
+                providerName: provider.displayName,
+                isRunning: false,
+                error: summaryErrorMessage(error, provider: provider, verb: "answer")
+            )
+        }
+    }
+
+    // MARK: - Title Generation (On-Demand & Auto-Title)
+
+    func titleJob(for recordingID: UUID) -> SummaryJob? {
+        titleJobs[recordingID]
+    }
+
+    /// On-demand "Generate Title" action from recording detail views (uses the selected summary provider).
+    func generateTitle(recordingID: UUID, engineID: String) {
+        guard titleTasks[recordingID] == nil, requireLibrary() else { return }
+        let provider = settings.summaryProvider
+        titleJobs[recordingID] = SummaryJob(providerName: provider.displayName, isRunning: true)
+        titleTasks[recordingID] = Task { [weak self] in
+            await self?.runTitleGeneration(recordingID: recordingID, engineID: engineID, provider: provider)
+            self?.titleTasks[recordingID] = nil
+        }
+    }
+
+    func cancelTitleGeneration(recordingID: UUID) {
+        titleTasks[recordingID]?.cancel()
+    }
+
+    func dismissTitleError(recordingID: UUID) {
+        if titleJobs[recordingID]?.isRunning == false {
+            titleJobs[recordingID] = nil
+        }
+    }
+
+    /// Event-driven auto-title for newly finished recordings once transcribed. Never runs on launch, never
+    /// bulk-titles historical or imported recordings, and never overwrites a user-entered title.
+    private func maybeAutoTitle(recordingID: UUID, engineID: String) {
+        guard !Self.isDemoMode, ownsLibrary, settings.autoTitleNewRecordings,
+              titleTasks[recordingID] == nil else { return }
+        let provider = settings.summaryProvider
+        let enabledSince = settings.autoTitleEnabledSince
+        titleTasks[recordingID] = Task { [weak self] in
+            await self?.runTitleGeneration(
+                recordingID: recordingID, engineID: engineID, provider: provider, automaticSince: enabledSince
+            )
+            self?.titleTasks[recordingID] = nil
+        }
+    }
+
+    private func runTitleGeneration(
+        recordingID: UUID,
+        engineID: String,
+        provider: SummaryProvider,
+        automaticSince: Date? = nil
+    ) async {
+        do {
+            guard let recording = try await repository.loadRecording(id: recordingID), recording.manifest.isLive,
+                  let transcript = recording.transcriptsByEngine[engineID] else {
+                throw RecordingRepositoryError.recordingNotFound(recordingID)
+            }
+            try Task.checkCancellation()
+            if let automaticSince {
+                guard AutoTitlePolicy.shouldAutoTitle(
+                    manifest: recording.manifest,
+                    transcript: transcript,
+                    enabled: settings.autoTitleNewRecordings,
+                    enabledSince: automaticSince
+                ) else { return }
+                titleJobs[recordingID] = SummaryJob(providerName: provider.displayName, isRunning: true)
+            }
+            let generator = SummaryGenerator(provider: provider, generate: try summaryModel(
+                for: provider, transcript: transcript, asksPaused: automaticSince == nil
+            ))
+            let title = try await generator.generateTitle(transcript)
+            try Task.checkCancellation()
+            if let automaticSince {
+                titleJobs[recordingID] = nil
+                guard settings.autoTitleNewRecordings, settings.autoTitleEnabledSince == automaticSince else { return }
+                let updated = try await repository.setAutoTitleIfUnset(id: recordingID, title: title)
+                guard updated != nil else { return }
+                log.info("Auto-titled \(recordingID) with \(provider.id)")
+            } else {
+                try await repository.updateTitle(id: recordingID, title: title, requireLive: true)
+                titleJobs[recordingID] = nil
+                log.info("Generated title for \(recordingID) with \(provider.id)")
+            }
+            await refreshLibrary()
+            await cloudSync?.markManifestsUpdated(ids: [recordingID])
+        } catch {
+            if error is CancellationError || Task.isCancelled {
+                titleJobs[recordingID] = nil
+                return
+            }
+            let label = CloudTextError.label(for: error)
+            if automaticSince != nil {
+                titleJobs[recordingID] = nil
+                log.info("Skipped auto-title for \(recordingID) (\(provider.id)): \(label)")
+            } else {
+                log.error("Generate title (\(provider.id)) failed for \(recordingID): \(label)")
+                titleJobs[recordingID] = SummaryJob(
+                    providerName: provider.displayName,
+                    isRunning: false,
+                    error: summaryErrorMessage(error, provider: provider, verb: "generate a title")
+                )
+            }
+        }
     }
 
     private static func summaryJobKey(_ recordingID: UUID, _ preset: SummaryPreset) -> String {
@@ -1725,8 +1993,11 @@ final class AfterwordStore {
         }
     }
 
-    /// The chosen model, ready to call, or why it can't be used now (with what to do about it).
-    private func summaryModel(for provider: SummaryProvider, transcript: Transcript) throws -> SummaryGenerator.Generate {
+    /// The chosen model, ready to call, or why it can't be used now (with what to do about it). `asksPaused`: also with a
+    /// key its provider refused, for what the owner asked for and waits on; never for an automatic title.
+    private func summaryModel(
+        for provider: SummaryProvider, transcript: Transcript, asksPaused: Bool = true
+    ) throws -> SummaryGenerator.Generate {
         switch provider {
         case .appleIntelligence:
             // Engines that detect the language themselves record "auto": nothing to check then.
@@ -1746,7 +2017,7 @@ final class AfterwordStore {
             guard !keys.isEmpty else { throw CloudTextError.missingAPIKey }
             let client = CloudTextClient()
             return { system, user, maxTokens in
-                try await failures.rotate(through: keys, asksPaused: true) { key in
+                try await failures.rotate(through: keys, asksPaused: asksPaused) { key in
                     try await client.generate(
                         system: system, user: user, model: model, apiKey: key.value, maxTokens: maxTokens, timeout: 180
                     )
@@ -1764,7 +2035,7 @@ final class AfterwordStore {
         }
     }
 
-    private func summaryErrorMessage(_ error: Error, provider: SummaryProvider) -> String {
+    private func summaryErrorMessage(_ error: Error, provider: SummaryProvider, verb: String = "summarize") -> String {
         #if os(macOS)
         let keyPlace = "Settings → Dictation (Cloud Model)"
         let device = "Mac"
@@ -1789,7 +2060,7 @@ final class AfterwordStore {
         case CloudTextError.truncated:
             detail = "The reply hit the model's length limit. Try the Concise preset or another model."
         case CloudTextError.refused(let reason):
-            detail = "The model declined to summarize this transcript (\(reason))."
+            detail = "The model declined to \(verb) this transcript (\(reason))."
         case AppleFoundationModels.Unavailable.appleIntelligenceOff:
             detail = "Apple Intelligence is turned off. Turn it on in Settings → Apple Intelligence & Siri, or choose another model."
         case AppleFoundationModels.Unavailable.deviceNotEligible:
@@ -1814,7 +2085,7 @@ final class AfterwordStore {
         default:
             detail = error.localizedDescription
         }
-        return "\(name) couldn't summarize: \(detail)"
+        return "\(name) couldn't \(verb): \(detail)"
     }
 
     #if os(iOS)
@@ -1952,6 +2223,22 @@ struct SummaryJob: Equatable {
     /// Share of the model requests done (a long transcript takes several).
     var progress: Double?
     var error: String?
+}
+
+/// One-off custom prompt answer ("Ask about this recording"), held in memory per recording.
+struct CustomSummaryAnswer: Equatable, Sendable {
+    let prompt: String
+    let text: String
+    let generatedAt: Date
+    let provider: String
+    let providerName: String
+    let sourceEngine: String
+    let sourceHash: String
+
+    func isStale(in recording: StoredRecording) -> Bool {
+        guard let transcript = recording.transcriptsByEngine[sourceEngine] else { return true }
+        return SummaryInput.hash(of: transcript) != sourceHash
+    }
 }
 #endif
 

@@ -153,8 +153,8 @@ public struct LibrarySearch: Sendable, Equatable {
     }
 }
 
-/// The words and speaker names of a recording's transcripts, or what someone typed to find in them, folded once for
-/// case-insensitive search.
+/// The words and speaker names of a recording's transcripts and cached/synced summaries, or what someone typed to
+/// find in them, folded once for case-insensitive search.
 public struct SearchText: Sendable, Equatable {
     private let bytes: [UInt8]
 
@@ -162,11 +162,13 @@ public struct SearchText: Sendable, Equatable {
         bytes = Array(text.precomposedStringWithCanonicalMapping.folding(options: .caseInsensitive, locale: .current).utf8)
     }
 
-    public init(_ transcripts: some Sequence<Transcript>) {
-        self.init(transcripts.flatMap { transcript in
+    public init(_ transcripts: some Sequence<Transcript>, summaries: some Sequence<RecordingSummary> = []) {
+        let transcriptLines = transcripts.flatMap { transcript in
             transcript.segments.map(\.text)
                 + transcript.orderedSpeakers.flatMap { [$0, transcript.displaySpeakerName(for: $0)] }
-        }.joined(separator: "\n"))
+        }
+        let summaryLines = summaries.map(\.text)
+        self.init((transcriptLines + summaryLines).joined(separator: "\n"))
     }
 
     /// An empty `needle` is in nothing, as with `localizedCaseInsensitiveContains`.

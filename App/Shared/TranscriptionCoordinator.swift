@@ -86,6 +86,11 @@ final class TranscriptionCoordinator {
     /// "use the Default language from Settings".
     nonisolated static let automaticLocaleIdentifier = "auto"
 
+    enum TranscriptSaveReason: Sendable {
+        case firstTranscription
+        case update
+    }
+
     /// Shown when an optional enhancement (noise cleaning) couldn't run and the original audio was used.
     struct EnhancementFallbackNotice: Equatable, Sendable {
         let recordingID: UUID
@@ -175,7 +180,7 @@ final class TranscriptionCoordinator {
     private let diarizerService: SpeakerDiarizationService
     private let log: AppLog
     private let supportsAutomaticQueue: Bool
-    private let onTranscriptSaved: @MainActor (UUID, String) async -> Void
+    private let onTranscriptSaved: @MainActor (UUID, String, TranscriptSaveReason) async -> Void
 
     private var registry = TranscriptionEngineRegistry()
     @ObservationIgnored nonisolated(unsafe) private var activeCancel: (() -> Void)?
@@ -215,7 +220,7 @@ final class TranscriptionCoordinator {
         settings: AfterwordSettings,
         supportsAutomaticQueue: Bool,
         log: AppLog,
-        onTranscriptSaved: @escaping @MainActor (UUID, String) async -> Void
+        onTranscriptSaved: @escaping @MainActor (UUID, String, TranscriptSaveReason) async -> Void
     ) throws {
         self.repository = repository
         self.queue = try TranscriptionQueuePlanner(stateFileURL: stateFileURL)
@@ -928,7 +933,7 @@ final class TranscriptionCoordinator {
         let updated = Self.pruningStaleSpeakerNames(base.withSegments(aligned))
         try await repository.saveTranscript(updated, allowTrashed: latest.manifest.isTrashed)
         log.info("Identified \(updated.orderedSpeakers.count) speaker(s) for \(recordingID) (\(engineID))")
-        await onTranscriptSaved(recordingID, updated.engine)
+        await onTranscriptSaved(recordingID, updated.engine, .update)
         return updated
     }
 
@@ -1067,14 +1072,14 @@ final class TranscriptionCoordinator {
                         do {
                             // Automatic work never replaces a transcript from a stronger model (e.g. one that synced
                             // in from the hub Mac while this ran); a manual request does what the user asked.
-                            try await repository.saveTranscript(
+                            let isFirstTranscript = try await repository.saveTranscript(
                                 transcript,
                                 rejectLowerQualityModel: !attempt.isManualRetry
                             )
                             _ = try await queue.markCompleted(attemptId: attempt.attemptId)
                             log.info("Completed transcription for \(transcript.recordingId) via \(transcript.engine) (\(transcript.segments.count) segments)")
                             await refreshPublishedQueueState()
-                            await onTranscriptSaved(transcript.recordingId, transcript.engine)
+                            await onTranscriptSaved(transcript.recordingId, transcript.engine, isFirstTranscript ? .firstTranscription : .update)
                         } catch RecordingRepositoryError.lowerQualityTranscript {
                             _ = try? await queue.markCompleted(attemptId: attempt.attemptId)
                             log.info("Kept the existing higher-quality transcript for \(attempt.key.recordingId); discarded the automatic result")

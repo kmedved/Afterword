@@ -37,6 +37,10 @@ final class AfterwordSettings {
         #else
         modelListDefaults = defaults
         #endif
+        // Stamp the auto-title cutoff on first run so existing historical recordings are never bulk-titled.
+        if defaults.object(forKey: Self.autoTitleEnabledSinceKey) == nil {
+            defaults.set(Date(), forKey: Self.autoTitleEnabledSinceKey)
+        }
     }
 
     /// Per-Mac toggle: ON on an always-on transcription hub (e.g., Mac Studio), OFF on laptops. Off on a fresh Mac, so
@@ -75,6 +79,30 @@ final class AfterwordSettings {
     /// What writes recording summaries on this device (`SummaryProvider.id`). On-device Apple Intelligence until the
     /// user picks a cloud model (their own key) or, on a Mac, the local LLM server.
     @ObservationIgnored @StoredSetting("summaries.provider") var summaryProviderID = SummaryProvider.appleIntelligence.id
+
+    /// Automatically generate a short topic title for newly finished recordings once transcribed.
+    /// Never bulk-titles historical or imported recordings on launch.
+    @ObservationIgnored @StoredSetting("recordings.autoTitleNewRecordings") var autoTitleNewRecordings = true
+
+    private static let autoTitleEnabledSinceKey = "afterword.recordings.autoTitleEnabledSince"
+
+    /// Recordings created before this timestamp are historical and are never auto-titled.
+    var autoTitleEnabledSince: Date {
+        if let stored = defaults.object(forKey: Self.autoTitleEnabledSinceKey) as? Date {
+            return stored
+        }
+        let now = Date()
+        defaults.set(now, forKey: Self.autoTitleEnabledSinceKey)
+        return now
+    }
+
+    func setAutoTitleNewRecordings(_ enabled: Bool) {
+        let wasEnabled = autoTitleNewRecordings
+        autoTitleNewRecordings = enabled
+        if enabled && !wasEnabled {
+            defaults.set(Date(), forKey: Self.autoTitleEnabledSinceKey)
+        }
+    }
 
     var summaryProvider: SummaryProvider {
         get {

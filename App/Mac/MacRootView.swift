@@ -464,6 +464,12 @@ private struct MacRecordingList: View {
         .disabled(transcript == nil)
         if !scope.isTrash {
             Button("Rename…", systemImage: "pencil") { actions.rename(recording) }
+            if let transcript, !transcript.segments.isEmpty {
+                Button("Generate Title", systemImage: "sparkles") {
+                    store.generateTitle(recordingID: recording.id, engineID: transcript.engine)
+                }
+                .disabled(store.titleJob(for: recording.id)?.isRunning == true)
+            }
             Button("Tag…", systemImage: "number") { actions.tag(targets(recording)) }
             Button(
                 recording.manifest.isMarkedForTesting ? "Don’t Use for Testing" : "Use for Testing",
@@ -1015,7 +1021,9 @@ private struct MacRecordingDetailView: View {
     // MARK: Header
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let titleJob = store.titleJob(for: recording.id)
+        let hasCustomTitle = !(manifest.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(AfterwordFormatters.displayTitle(for: manifest))
@@ -1035,6 +1043,17 @@ private struct MacRecordingDetailView: View {
                         .buttonStyle(.borderless)
                         .opacity(isHoveringTitle ? 0.95 : 0.35)
                         .help("Rename")
+
+                        if hasCustomTitle, titleJob?.isRunning != true,
+                           let transcript = selectedTranscript, !transcript.segments.isEmpty {
+                            Button("Generate Title", systemImage: "sparkles") {
+                                store.generateTitle(recordingID: recording.id, engineID: transcript.engine)
+                            }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                            .opacity(isHoveringTitle ? 0.95 : 0.4)
+                            .help("Generate Title from Transcript")
+                        }
                     }
                 }
                 .onHover { isHoveringTitle = $0 }
@@ -1043,18 +1062,52 @@ private struct MacRecordingDetailView: View {
                 headerActions
             }
 
-            HStack(spacing: 8) {
-                let origin = AfterwordFormatters.origin(of: manifest)
-                Label(origin.text, systemImage: origin.symbol)
-                Text("·").foregroundStyle(.tertiary)
-                Text(manifest.createdAt.formatted(date: .abbreviated, time: .shortened))
-                Text("·").foregroundStyle(.tertiary)
-                Text(AfterwordFormatters.duration(milliseconds: manifest.durationMs)).monospacedDigit()
-                Text("·").foregroundStyle(.tertiary)
-                Text(AfterwordFormatters.byteSize(manifest.audioByteCount))
+            if let error = titleJob?.error {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(error).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button("Dismiss") { store.dismissTitleError(recordingID: recording.id) }
+                        .controlSize(.small)
+                }
+                .tintedCard(.orange)
             }
-            .font(.callout)
-            .foregroundStyle(.secondary)
+
+            MacFlowLayout(spacing: 10) {
+                HStack(spacing: 8) {
+                    let origin = AfterwordFormatters.origin(of: manifest)
+                    Label(origin.text, systemImage: origin.symbol)
+                    Text("·").foregroundStyle(.tertiary)
+                    Text(manifest.createdAt.formatted(date: .abbreviated, time: .shortened))
+                    Text("·").foregroundStyle(.tertiary)
+                    Text(AfterwordFormatters.duration(milliseconds: manifest.durationMs)).monospacedDigit()
+                    Text("·").foregroundStyle(.tertiary)
+                    Text(AfterwordFormatters.byteSize(manifest.audioByteCount))
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+                if !isTrash {
+                    if titleJob?.isRunning == true {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.mini)
+                            Text("Generating title…").foregroundStyle(.secondary)
+                            Button("Cancel") { store.cancelTitleGeneration(recordingID: recording.id) }
+                                .buttonStyle(.borderless)
+                        }
+                        .font(.caption)
+                        .fixedSize()
+                    } else if !hasCustomTitle, let transcript = selectedTranscript, !transcript.segments.isEmpty {
+                        Button("Generate Title", systemImage: "sparkles") {
+                            store.generateTitle(recordingID: recording.id, engineID: transcript.engine)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("Generate a short topic title from the transcript")
+                    }
+                }
+            }
 
             if manifest.endReason != .userStopped || manifest.continuationOf != nil || !recording.hasLocalAudio
                 || !(manifest.tags ?? []).isEmpty || manifest.isMarkedForTesting || !pairedCaptures.isEmpty {
@@ -1601,6 +1654,7 @@ private struct MacTranscriptReader: View {
     let isTrash: Bool
 
     @State private var speakerToRename: MacSpeakerRenameTarget?
+    @State private var segmentToAssignSpeaker: MacSegmentSpeakerTarget?
     /// The segment being played.
     @State private var activeIndex: Int?
 
@@ -1639,7 +1693,20 @@ private struct MacTranscriptReader: View {
                                 isActive: activeIndex == segment.index,
                                 speaker: speaker,
                                 speakerMenu: SegmentSpeakerMenu(
-                                    store: store, recordingID: recording.id, transcript: transcript, segment: segment
+                                    store: store,
+                                    recordingID: recording.id,
+                                    transcript: transcript,
+                                    segment: segment,
+                                    onChooseOther: {
+                                        let currentLabel = transcript.speaker(of: segment)
+                                        let currentName = currentLabel.map { transcript.displaySpeakerName(for: $0) } ?? ""
+                                        segmentToAssignSpeaker = MacSegmentSpeakerTarget(
+                                            engineID: transcript.engine,
+                                            segmentIndex: segment.index,
+                                            currentDisplayName: currentName,
+                                            isReassigned: transcript.isReassigned(segment)
+                                        )
+                                    }
                                 )
                             ) {
                                 Task {
@@ -1670,7 +1737,17 @@ private struct MacTranscriptReader: View {
             }
             .sheet(item: $speakerToRename) { target in
                 MacRenameSheet(
-                    heading: "Rename Speaker", field: "Speaker Name", confirm: "Save", canReset: true, name: target.displayName
+                    heading: "Rename Speaker",
+                    field: "Speaker Name",
+                    confirm: "Save",
+                    canReset: true,
+                    allowsEmpty: false,
+                    suggestionsProvider: { query in
+                        store.speakerNameSuggestions(
+                            matching: query == target.displayName ? "" : query, excluding: [target.displayName]
+                        )
+                    },
+                    name: target.displayName
                 ) { newName in
                     Task {
                         await store.renameSpeaker(
@@ -1678,6 +1755,32 @@ private struct MacTranscriptReader: View {
                             engineID: target.engineID,
                             rawSpeaker: target.rawSpeaker,
                             newName: newName
+                        )
+                    }
+                }
+            }
+            .sheet(item: $segmentToAssignSpeaker) { target in
+                MacRenameSheet(
+                    heading: "Assign Speaker",
+                    field: "Speaker Name",
+                    prompt: "Me or speaker name",
+                    confirm: "Assign",
+                    canReset: target.isReassigned,
+                    resetLabel: "Original Speaker",
+                    allowsEmpty: false,
+                    suggestionsProvider: { query in
+                        store.speakerNameSuggestions(
+                            matching: query == target.currentDisplayName ? "" : query, excluding: [target.currentDisplayName]
+                        )
+                    },
+                    name: target.currentDisplayName
+                ) { newSpeaker in
+                    Task {
+                        await store.reassignSegment(
+                            recordingID: recording.id,
+                            engineID: target.engineID,
+                            segmentIndex: target.segmentIndex,
+                            to: newSpeaker
                         )
                     }
                 }
@@ -1844,6 +1947,15 @@ private struct MacSpeakerRenameTarget: Identifiable {
     var id: String { rawSpeaker }
 }
 
+private struct MacSegmentSpeakerTarget: Identifiable {
+    let engineID: String
+    let segmentIndex: Int
+    let currentDisplayName: String
+    let isReassigned: Bool
+
+    var id: String { "\(engineID)-\(segmentIndex)" }
+}
+
 // MARK: - Rename sheet
 
 private struct MacRenameSheet: View {
@@ -1854,6 +1966,11 @@ private struct MacRenameSheet: View {
     let confirm: String
     /// Offers the default name, instead of leaving the field empty for it.
     var canReset = false
+    var resetLabel = "Reset to Default"
+    /// True for recording rename (empty clears custom title); false for speaker rename/assign.
+    var allowsEmpty = true
+    /// Optional 1-tap autocomplete suggestions filtered by the current input.
+    var suggestionsProvider: ((String) -> [String])? = nil
     @State var name: String
     /// nil for the default name.
     let onRename: (String?) -> Void
@@ -1861,7 +1978,7 @@ private struct MacRenameSheet: View {
     @Environment(\.dismiss) private var dismiss
     @FocusState private var isFocused: Bool
 
-    private var isIncomplete: Bool { canReset && name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var isIncomplete: Bool { !allowsEmpty && name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1870,9 +1987,14 @@ private struct MacRenameSheet: View {
                 .textFieldStyle(.roundedBorder)
                 .focused($isFocused)
                 .onSubmit { if !isIncomplete { finish(name) } }
+            if let suggestionsProvider {
+                SpeakerAutocompleteChips(suggestions: suggestionsProvider(name)) { picked in
+                    finish(picked)
+                }
+            }
             if let note { Text(note).caption() }
             HStack {
-                if canReset { Button("Reset to Default") { finish(nil) } }
+                if canReset { Button(resetLabel) { finish(nil) } }
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -1882,7 +2004,7 @@ private struct MacRenameSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 380)
+        .frame(width: 400)
         .onAppear { isFocused = true }
     }
 
@@ -2034,62 +2156,7 @@ private struct MacChip: View {
     }
 }
 
-/// Wraps its children onto as many lines as needed.
-struct MacFlowLayout: Layout {
-    var spacing: CGFloat = 6
-    var lineSpacing: CGFloat = 6
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let rows = arrange(maxWidth: proposal.width ?? .infinity, subviews: subviews)
-        let height = rows.reduce(CGFloat(0)) { $0 + $1.height } + lineSpacing * CGFloat(max(0, rows.count - 1))
-        let width = rows.map(\.width).max() ?? 0
-        // An unbounded proposal (e.g. inside a horizontal stack) must not report an infinite width.
-        let proposed = proposal.width.flatMap { $0.isFinite ? $0 : nil }
-        return CGSize(width: proposed ?? width, height: height)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let rows = arrange(maxWidth: bounds.width, subviews: subviews)
-        var y = bounds.minY
-        for row in rows {
-            var x = bounds.minX
-            for index in row.indices {
-                let natural = subviews[index].sizeThatFits(.unspecified)
-                let size = CGSize(width: min(natural.width, max(0, bounds.width)), height: natural.height)
-                subviews[index].place(
-                    at: CGPoint(x: x, y: y + (row.height - size.height) / 2),
-                    proposal: ProposedViewSize(size)
-                )
-                x += size.width + spacing
-            }
-            y += row.height + lineSpacing
-        }
-    }
-
-    private struct Row {
-        var indices: [Int] = []
-        var width: CGFloat = 0
-        var height: CGFloat = 0
-    }
-
-    private func arrange(maxWidth: CGFloat, subviews: Subviews) -> [Row] {
-        var rows: [Row] = []
-        var current = Row()
-        for index in subviews.indices {
-            let size = subviews[index].sizeThatFits(.unspecified)
-            let proposedWidth = current.indices.isEmpty ? size.width : current.width + spacing + size.width
-            if proposedWidth > maxWidth, !current.indices.isEmpty {
-                rows.append(current)
-                current = Row()
-            }
-            current.width = current.indices.isEmpty ? size.width : current.width + spacing + size.width
-            current.height = max(current.height, size.height)
-            current.indices.append(index)
-        }
-        if !current.indices.isEmpty { rows.append(current) }
-        return rows
-    }
-}
+typealias MacFlowLayout = WrapFlowLayout
 
 // MARK: - Live Recording Panel & Multi-Engine Transcript Diff
 
