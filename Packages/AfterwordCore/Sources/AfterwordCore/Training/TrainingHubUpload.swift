@@ -138,8 +138,8 @@ enum TrainingArchive {
 /// Sends this device's Training Capture store (and the keyboard's diagnostics) to the hub over
 /// the tailnet (DEC-44): `POST <hub>/v1/handoff` with the store as a deflated tar, answered by
 /// the hub's receipt, which then lets this device delete the clips it lists. A background
-/// session, so an upload outlives the keyboard and waits out a dead zone; cellular is fine,
-/// Low Data Mode waits. The home `devicectl` pull stays as the backstop.
+/// session, so an upload outlives the keyboard and waits out a dead zone. The home
+/// `devicectl` pull stays as the backstop.
 public final class TrainingHubUploader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     public static let appSessionID = "com.kmedved.afterword.training-upload.app"
     public static let keyboardSessionID = "com.kmedved.afterword.training-upload.keyboard"
@@ -179,7 +179,7 @@ public final class TrainingHubUploader: NSObject, URLSessionDataDelegate, @unche
         var receipt: TrainingCollectionReceipt?
     }
 
-    /// The background configuration: cellular yes, Low Data Mode waits, files from the App Group.
+    /// The background configuration allows Wi-Fi and cellular, including Low Data Mode.
     public static func backgroundConfiguration(identifier: String, appGroup: String?) -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.background(withIdentifier: identifier)
         configuration.sharedContainerIdentifier = appGroup
@@ -187,7 +187,7 @@ public final class TrainingHubUploader: NSObject, URLSessionDataDelegate, @unche
         configuration.isDiscretionary = false
         configuration.allowsCellularAccess = true
         configuration.allowsExpensiveNetworkAccess = true
-        configuration.allowsConstrainedNetworkAccess = false
+        configuration.allowsConstrainedNetworkAccess = true
         // The hub answers only once it has filed the upload, after any pull holding its vault.
         configuration.timeoutIntervalForRequest = 15 * 60
         configuration.timeoutIntervalForResource = 6 * 3_600

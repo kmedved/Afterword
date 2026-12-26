@@ -366,6 +366,31 @@ struct CleanupContextTests {
         #expect(phone.effectiveHostCleanupTier == .automatic)
     }
 
+    @Test("A CloudKit save acknowledgement leaves a newer in-flight edit queued")
+    func cloudSettingsEditedDuringSave() throws {
+        var ledger = DictationCloudSettingsLedger()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var local = DictationCloudSettings()
+        let initialUpload = ledger.reconcileLocal(local, now: now)
+        #expect(!initialUpload)
+
+        local.cloudModel = .sonnet55
+        let firstUpload = ledger.reconcileLocal(local, now: now)
+        #expect(firstUpload)
+        let firstSave = try #require(ledger.current)
+
+        // A second edit can happen before CloudKit acknowledges the first, even within one clock tick.
+        local.sendSurroundingContext = false
+        let secondUpload = ledger.reconcileLocal(local, now: now)
+        #expect(secondUpload)
+        let secondSave = try #require(ledger.current)
+        #expect(secondSave.modifiedAt > firstSave.modifiedAt)
+        #expect(!ledger.acknowledgesCurrentEdit(firstSave))
+        #expect(ledger.current?.hasSameChoices(as: local) == true)
+        #expect(ledger.pending == nil)
+        #expect(ledger.acknowledgesCurrentEdit(secondSave))
+    }
+
     @Test("Terminal Edit Mode stays disabled even with a custom per-app Terminal override, and remote-viewer rewrites stay on one line")
     func terminalEditModeAndRemoteViewerSafety() async {
         var prefs = MacDictationPreferences()
@@ -416,10 +441,13 @@ struct CleanupContextTests {
                 let count = stream.read(&bytes, maxLength: bytes.count)
                 return Data(bytes.prefix(max(0, count)))
             }
-            Self.requests.withLock {
-                $0.append((request.httpMethod ?? "", request.url?.path ?? "", request.value(forHTTPHeaderField: "Authorization"), body))
+            let token = request.value(forHTTPHeaderField: "Authorization")
+            let status = Self.requests.withLock {
+                let failsFirst = token == "Bearer fail-once" && !$0.contains { $0.token == token }
+                $0.append((request.httpMethod ?? "", request.url?.path ?? "", token, body))
+                return failsFirst ? 503 : 200
             }
-            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: Data(Self.reply.utf8))
             client?.urlProtocolDidFinishLoading(self)
         }
@@ -437,19 +465,41 @@ struct CleanupContextTests {
         client.refresh(endpoint: endpoint) // too soon
         client.post("  I built a shot clock parser.  ", endpoint: endpoint)
         client.post(" ", endpoint: endpoint)
-        for _ in 0..<200 where client.snapshot() == nil || HubStub.requests.withLock({ $0.count }) < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<200 where client.snapshot() == nil || HubStub.requests.withLock({ $0.filter { $0.token == "Bearer secret" }.count }) < 2 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         let snapshot = try #require(client.snapshot())
         #expect(snapshot.activeWorkContext == "Active T3 threads: nba_darko — Shot Clock Research; Afterword — CBT-118")
         #expect(snapshot.domainPhrases == ["shot clock", "pbpstats"])
         #expect(snapshot.recentDictations == [RecentDictation(text: "From the phone", at: 1_800_000_000)])
         #expect(client.snapshot(now: Date().addingTimeInterval(HubContextClient.maxAge + 1)) == nil)
 
-        let sent = HubStub.requests.withLock { $0 }
+        let sent = HubStub.requests.withLock { $0.filter { $0.token == "Bearer secret" } }
         #expect(sent.map(\.method).sorted() == ["GET", "POST"])
         #expect(sent.allSatisfy { $0.path == "/v1/context" && $0.token == "Bearer secret" })
         let body = try #require(sent.first { $0.method == "POST" }?.body)
         let posted = try JSONDecoder().decode([String: String].self, from: body)
         #expect(posted == ["text": "I built a shot clock parser."])
+    }
+
+    @Test("A failed hub context request still throttles refreshes until the next interval")
+    func hubContextAfterFailedFetch() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [HubStub.self]
+        let client = HubContextClient(configuration: configuration)
+        let endpoint = TrainingHubEndpoint(url: "https://hub.example.ts.net:10000", token: "fail-once", deviceID: UUID().uuidString)
+        let start = Date()
+        let failed = try #require(client.refresh(endpoint: endpoint, now: start))
+        await failed.value
+        #expect(client.snapshot() == nil)
+
+        let interval = HubContextClient.refreshInterval
+        #expect(client.refresh(endpoint: endpoint, now: start.addingTimeInterval(interval - 1)) == nil)
+        let retry = try #require(client.refresh(endpoint: endpoint, now: start.addingTimeInterval(interval)))
+        await retry.value
+        #expect(client.snapshot()?.domainPhrases == ["shot clock", "pbpstats"])
+        let attempts = HubStub.requests.withLock { $0.filter { $0.token == "Bearer fail-once" } }
+        #expect(attempts.map(\.method) == ["GET", "GET"])
     }
     #endif
 }

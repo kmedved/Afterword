@@ -253,13 +253,12 @@ enum MacDictationCleanupFactory {
         case .localLLM:
             return Resolution(stage: LocalLLMCleanupStage(config: preferences.cloudCleanup), deadline: timeout)
         case .anthropicCloud:
-            let denied = preferences.deniedCloudBundleIDs
-            guard !DictationPrivacyDenyList.isDenied(bundleID: targetBundleID, extraDenied: denied) else { return Resolution() }
+            guard !DictationPrivacyDenyList.isDenied(bundleID: targetBundleID) else { return Resolution() }
             let isAutomatic = preferences.requestedCleanupTier(forBundleID: targetBundleID) == .automatic
             let cloud = CloudFailoverCleanupStage(
                 config: preferences.cloudCleanup,
                 isAutomatic: isAutomatic,
-                extraDeniedBundleIDs: denied,
+                extraDeniedBundleIDs: [],
                 apiKeyProvider: { provider in
                     // From memory; then re-read in the background so a key removed outside Afterword
                     // stops being used (CBT-92).

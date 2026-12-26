@@ -502,7 +502,10 @@ struct HubStreamingTests {
         wanted.textBefore = String(repeating: "é", count: 20_000) // well past the 4 KiB header this once took
         let wantedJSON = String(decoding: try JSONEncoder().encode(wanted), as: UTF8.self)
         async let first = ask(wantedJSON)
-        while decodes.withLock({ $0.done }) == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        for _ in 0..<400 where decodes.withLock({ $0.done }) == 0 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(decodes.withLock { $0.done } == 1, "First socket request never decoded")
         let plain = try await ask(nil)
         #expect(Set(plain.keys) == ["ok", "text", "engine", "asrMs", "audioMs"])
         let cleaned = try await first
@@ -564,6 +567,109 @@ struct HubStreamingTests {
         )
         guard case .local("local", .miss(.httpError, _, 409)) = lost else { Issue.record("Expected the local text"); return }
         #expect(started.duration(to: .now) < .seconds(2)) // not the deadline
+    }
+
+    private func fallbackCloud(asked: Asked, corrected: String, isMac: Bool) -> CloudFailoverCleanupStage {
+        let reply = gemini(corrected)
+        return CloudFailoverCleanupStage(
+            config: DictationCloudCleanupConfig(),
+            isAutomatic: true,
+            extraDeniedBundleIDs: isMac ? [] : nil,
+            apiKeyProvider: { $0 == .google ? "key" : nil },
+            failures: failureStore(),
+            client: CloudTextClient { request in
+                asked.append("google", String(decoding: request.httpBody ?? Data(), as: UTF8.self))
+                return (Data(reply.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+        )
+    }
+
+    @Test("A Mac push-to-talk release after a refused chunk produces one local insertion payload and one cloud request")
+    func macReleaseWithBrokenStream() async throws {
+        var machine = PushToTalkMachine()
+        let press = machine.handle(.hotkeyDown(at: 10))
+        #expect(press == [.startCapture])
+        let hub = StubHub { sent in
+            sent.step == "chunk" ? (409, #"{"ok":false,"code":"out-of-order"}"#, 0) : (200, #"{"ok":true}"#, 0)
+        }
+        let stream = HubStreamingSession(endpoint: hub.endpoint, client: hub.client)
+        stream.appendInt16(Data(count: 6_000), sampleRate: 16_000)
+        try await hub.wait(for: "chunk")
+        let releases = machine.handle(.hotkeyUp(at: 11)) + machine.handle(.hotkeyUp(at: 11.1))
+        let raw = "fix the shock walk parser before the next release"
+        let corrected = "Fix the shot clock parser before the next release."
+        var preferences = MacDictationPreferences()
+        preferences.vocabulary = DictationVocabulary(terms: ["shot clock"])
+        let metadata = HubFinishMetadata(cleanup: request())
+        let asked = Asked()
+        var payloads: [String] = []
+        for effect in releases where effect == .finishCapture {
+            let result = try await HubTranscriptionRacer.race(
+                hubDeadline: HubTranscriptionClient.macPipelinedDeadline,
+                hub: { await stream.finish(metadata: metadata) },
+                local: { raw }
+            )
+            guard case .local(let text, .miss(.httpError, _, 409)) = result else {
+                Issue.record("Expected local text after the hub refused audio")
+                return
+            }
+            let output = await DictationPipeline.process(
+                .init(
+                    rawText: text, appBundleID: "com.apple.TextEdit", textBefore: nil, textAfter: nil,
+                    preferences: preferences, applyCleanupGuards: true
+                ),
+                cleanup: fallbackCloud(asked: asked, corrected: corrected, isMac: true),
+                cleanupDeadline: .seconds(2)
+            )
+            #expect(output.cleanup == .applied)
+            payloads.append(output.insertionText)
+        }
+        #expect(payloads == [corrected])
+        #expect(asked.providers == ["google"])
+        #expect(hub.sent("finish").isEmpty)
+    }
+
+    @Test("A warm-session stream refused at Stop makes one cloud request and gives one keyboard the insertion claim")
+    func warmSessionDeliveryWithBrokenStream() async throws {
+        let hub = StubHub { sent in
+            sent.step == "finish" ? (503, #"{"ok":false,"code":"busy"}"#, 0) : (200, #"{"ok":true}"#, 0)
+        }
+        let stream = HubStreamingSession(endpoint: hub.endpoint, client: hub.client)
+        stream.appendInt16(Data(count: 6_000), sampleRate: 16_000)
+        try await hub.wait(for: "chunk")
+        let raw = "fix the shock walk parser before the next release"
+        let corrected = "Fix the shot clock parser before the next release."
+        let metadata = HubFinishMetadata(cleanup: request())
+        let result = try await HubTranscriptionRacer.race(
+            hubDeadline: HubTranscriptionClient.phonePipelinedDeadline(audioSeconds: 1),
+            hub: { await stream.finish(metadata: metadata) },
+            local: { raw }
+        )
+        guard case .local(let text, .miss(.busy, _, 503)) = result else {
+            Issue.record("Expected local text after the hub was busy at Stop")
+            return
+        }
+        let vocabulary = DictationVocabulary(terms: ["shot clock"])
+        let formatted = DictationFormatter.format(text, style: .clean, vocabulary: vocabulary)
+        let cleanup = DictationCleanup(.init(text: formatted, style: .clean, appBundleID: nil, vocabulary: vocabulary))
+        let asked = Asked()
+        let cleaned = await cleanup.run(fallbackCloud(asked: asked, corrected: corrected, isMac: false), deadline: .seconds(2))
+        #expect(cleaned.outcome == .applied)
+        #expect(asked.providers == ["google"])
+        #expect(hub.sent("finish").count == 1)
+
+        let folder = TemporaryFolder()
+        let phone = KeyboardBridge(directory: folder.url)
+        let keyboards = [KeyboardBridge(directory: folder.url), KeyboardBridge(directory: folder.url)]
+        let delivery = KeyboardResult(jobID: UUID().uuidString, text: cleaned.text, style: .clean, document: UUID())
+        try #require(phone.publishResult(delivery))
+        // Both readers saw the offer before either tried to claim it for insertion.
+        let pending = try keyboards.map { try #require($0.pendingResult()) }
+        let insertions = zip(keyboards, pending).compactMap { reader, offer in
+            reader.claimResult(offer.id) ? offer.text : nil
+        }
+        #expect(insertions == [corrected])
+        #expect(phone.pendingResult() == nil)
     }
 }
 #endif

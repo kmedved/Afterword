@@ -69,6 +69,11 @@ public struct DictationCloudSettingsLedger: Codable, Equatable, Sendable {
         return true
     }
 
+    /// A save clears the pending upload only if it acknowledges the edit still held here.
+    public func acknowledgesCurrentEdit(_ saved: DictationCloudSettings) -> Bool {
+        current?.modifiedAt == saved.modifiedAt
+    }
+
     /// What the preferences still have to take on, or nil when they are in step. Ask right after `reconcileLocal`.
     public var pending: DictationCloudSettings? {
         guard let current, let base, !current.hasSameChoices(as: base) else { return nil }

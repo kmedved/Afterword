@@ -1309,9 +1309,7 @@ final class MacDictationController: ObservableObject {
                         includeSurroundingContext: dictation.preferences.cloudCleanup.sendSurroundingContext,
                         locale: dictation.preferences.locale
                     )
-                } else if keyDownTier.usesCloud, !DictationPrivacyDenyList.isDenied(
-                    bundleID: target.appBundleID, extraDenied: dictation.preferences.deniedCloudBundleIDs
-                ) {
+                } else if keyDownTier.usesCloud, !DictationPrivacyDenyList.isDenied(bundleID: target.appBundleID) {
                     if let targetModel = CloudCleanupFailover.prewarmModel(
                         primary: dictation.preferences.cloudCleanup.model,
                         isAutomatic: requestedTier == .automatic,
@@ -1698,7 +1696,7 @@ final class MacDictationController: ObservableObject {
         record(finished.entry, historyAllowed: prefs.historyEnabled)
         let isPrivacyBlocked = releaseTarget.isSecure
             || (keyDownTarget.isSecure && sameTarget)
-            || DictationPrivacyDenyList.isDenied(bundleID: targetBundleID, extraDenied: prefs.deniedCloudBundleIDs)
+            || DictationPrivacyDenyList.isDenied(bundleID: targetBundleID)
         if !isPrivacyBlocked { remember(finished.entry) }
         #if AFTERWORD_OWNER_BUILD
         // Training Capture: only a dictation that went in, into the same non-secure target it
@@ -1726,12 +1724,11 @@ final class MacDictationController: ObservableObject {
     /// Whether the hub may hear a dictation into `target`: never a password field or a denied app, and not Verbatim,
     /// whose fillers the hub leaves out.
     private func hubMayHear(_ dictation: Dictation, into target: MacDictationTarget) -> Bool {
-        let denied = dictation.preferences.deniedCloudBundleIDs
         let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         return dictation.mayRaceHub && dictation.preferences.resolvedProfile(forBundleID: frontBundle).style != .verbatim
             && !target.isSecure && !MacDictationPermissions.isSecureInputActive
-            && !DictationPrivacyDenyList.isDenied(bundleID: target.appBundleID, extraDenied: denied)
-            && !DictationPrivacyDenyList.isDenied(bundleID: frontBundle, extraDenied: denied)
+            && !DictationPrivacyDenyList.isDenied(bundleID: target.appBundleID)
+            && !DictationPrivacyDenyList.isDenied(bundleID: frontBundle)
     }
 
     /// Starts sending a dictation to the hub while it's spoken, from its first sample: the sink kept what was said
@@ -1753,7 +1750,7 @@ final class MacDictationController: ObservableObject {
               prefs.resolvedCleanupTier(
                   forBundleID: destination.bundleID, windowTitle: destination.windowTitle, hasConfiguredCloudKey: true
               ).usesCloud,
-              !DictationPrivacyDenyList.isDenied(bundleID: destination.bundleID, extraDenied: prefs.deniedCloudBundleIDs) else { return nil }
+              !DictationPrivacyDenyList.isDenied(bundleID: destination.bundleID) else { return nil }
         var request = HubCleanupRequest()
         request.wantsCleanup = true
         request.style = profile.style
@@ -1860,9 +1857,7 @@ final class MacDictationController: ObservableObject {
     /// A shared-speech client has its text: remember it like this Mac's own dictations.
     func recordIPCDictation(_ finished: MacFinishedDictation, historyAllowed: Bool, trainingAllowed: Bool) {
         record(finished.entry, historyAllowed: historyAllowed)
-        let isDenied = DictationPrivacyDenyList.isDenied(
-            bundleID: finished.entry.appBundleID, extraDenied: preferences.deniedCloudBundleIDs
-        )
+        let isDenied = DictationPrivacyDenyList.isDenied(bundleID: finished.entry.appBundleID)
         if !isDenied { remember(finished.entry) }
         #if AFTERWORD_OWNER_BUILD
         if trainingAllowed, MacTrainingCapture.shared.isCapturing, !isDenied {
@@ -2489,9 +2484,7 @@ private struct Destination {
         windowTitle = release.windowTitle ?? keyDown.windowTitle
         isSecure = keyDown.isSecure || release.isSecure
         blocksCleanup = isSecure || keyDown.isSearchOrURLField || release.isSearchOrURLField
-            || (!sameTarget && DictationPrivacyDenyList.isDenied(
-                bundleID: keyDown.appBundleID, extraDenied: preferences.deniedCloudBundleIDs
-            ))
+            || (!sameTarget && DictationPrivacyDenyList.isDenied(bundleID: keyDown.appBundleID))
         textBefore = sameTarget && !blocksCleanup ? keyDown.textBefore : nil
         textAfter = sameTarget && !blocksCleanup ? keyDown.textAfter : nil
         let editModeAllowed = MacDictationController.allowsEditMode(preferences, bundleID: bundleID, isSecure: blocksCleanup)

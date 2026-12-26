@@ -184,8 +184,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
     public var customModes: [DictationCustomMode] = []
     /// Currently active custom mode ID (nil = default per-app behavior).
     public var activeCustomModeID: UUID? = nil
-    /// Additional user-configured bundle IDs blocked from cloud cleanup (layered over password managers).
-    public var deniedCloudBundleIDs: [String] = []
     /// When true and text is selected in a non-secure, non-terminal app, spoken instructions rewrite
     /// the selection. Off by default: a stray selection must never turn a dictation into an LLM
     /// rewrite unless the user opted in.
@@ -230,7 +228,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         if let v: DictationCloudCleanupConfig = value(.cloudCleanup) { cloudCleanup = v }
         if let v: [DictationCustomMode] = value(.customModes) { customModes = v }
         if let v: UUID = value(.activeCustomModeID) { activeCustomModeID = v }
-        if let v: [String] = value(.deniedCloudBundleIDs) { deniedCloudBundleIDs = v }
         if let v: Bool = value(.editModeEnabled) { editModeEnabled = v }
     }
 
@@ -326,9 +323,7 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         }
         guard rawTier == .automatic else { return rawTier }
         guard !DictationPrivacyDenyList.isDenied(bundleID: bundleID) else { return .rulesOnly }
-        if cloudCleanup.useCloudInAutomatic,
-           hasConfiguredCloudKey,
-           !DictationPrivacyDenyList.isDenied(bundleID: bundleID, extraDenied: deniedCloudBundleIDs) {
+        if cloudCleanup.useCloudInAutomatic, hasConfiguredCloudKey {
             return .anthropicCloud
         }
         return .foundationModels

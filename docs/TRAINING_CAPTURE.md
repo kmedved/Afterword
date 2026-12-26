@@ -623,10 +623,8 @@ anything deleted (the ledger refuses purged ids, and a `generation` going backwa
   answered yet (with the hub out of reach that can be hours), or while one the other process sent in
   the last 10 minutes is still out, except by Forget, Delete Everything and Send to Hub Now. The
   same goes for diagnostics.
-- **Cellular is fine** (about 2–10 MB a day: the day's keystrokes and dictation audio);
-  **Low Data Mode waits** until it's off or the phone is on Wi-Fi
-  (`allowsConstrainedNetworkAccess = false`). An upload gives up after 6 hours; the next trigger
-  sends again.
+- Uploads use Wi-Fi or cellular, including in Low Data Mode (about 2–10 MB a day for the day's
+  keystrokes and dictation audio). An upload gives up after 6 hours, and the next trigger sends again.
 - **Receipt-gated:** the phone deletes a clip only when the hub's receipt for this exact device and
   generation lists it, the same rule as the home pull. Expired records are swept before every
   snapshot and never leave.
@@ -638,10 +636,10 @@ the latest copy of each file, for **7 days**; Delete Everything on the hub (from
 
 ### Warm Session clips
 
-The app's Warm Session (and Whisper Mode) used to delete its WAV as soon as it was transcribed.
-In a personal build, when capture is on and the dictation didn't start in a search or URL field,
-the app moves it to `.warm/<job id>.wav` with a draft record before it publishes the text. The
-keyboard that started the job keeps it (`source: "ios-warm-session"`, through `appendDictation`,
+Whisper Mode is retired. When capture is on in a personal build, the app moves eligible Warm
+Session audio to `.warm/<job id>.wav` with a draft record before publishing the text. Dictations
+that start in a search or URL field are excluded. The keyboard that started the job keeps it
+(`source: "ios-warm-session"`, through `appendDictation`,
 so the WAV is moved again, never copied) only when the text went in by itself, into the field it
 started in, which still passes `KeyboardCapturePolicy`, and the tray wasn't tapped; it then tracks
 the outcome like any keyboard dictation. Otherwise the clip is dropped at once, and anything left
@@ -837,18 +835,17 @@ for it. The process below needs no labelling from him.
   each clip to 16 kHz with `AVAudioConverter` (`MacDictationAudioFile.read16kMono`); another
   resampler can shift Nano's output slightly.
 
-**Hourly, by itself (CBT-69, DEC-56):** blind listening. An audio-capable model hears each flagged
-clip (fallback, undone or re-dictated, a gap, noisy, captured short, engines disagree) — or all
-unheard clips when `--all` is passed (owner-approved to remove selection bias) — captured in
-the last 7 days that nobody has heard yet, before it sees any engine's text, the owner's edits or
-what he remembers. Unflagged clips are tagged `"selection": "unflagged"` and scored in a separate
-table from flagged clips. The owner chose this knowing the clips go to the model's provider; the
-transcripts still stay in the vault and expire with their clip.
+**Hourly, by itself (CBT-69, DEC-56).** The hub's scheduled blind listening runs with `--all`.
+An audio-capable model hears all eligible unheard clips from the last 7 days before it sees
+any engine's text, the owner's edits or what he remembers. A manual run without `--all` listens
+only to flagged clips (fallback, undone or re-dictated, a gap, noisy, captured short, engines
+disagree). Unflagged clips are tagged `"selection": "unflagged"` and scored separately. Listening
+transcripts stay in the vault and expire with their clip.
 
 ```bash
 # On the hub, once: run `listen-auto` hourly and at login (LaunchAgent com.kmedved.afterword.training-listen,
 # log TrainingVault/logs/listen.log: one line per run, counts and the listener used, never the words)
-python3 scripts/training-pull.py install-listen-agent [--all] [--interval 3600] [--codex ~/.local/bin/codex]
+python3 scripts/training-pull.py install-listen-agent --all [--interval 3600] [--codex ~/.local/bin/codex]
 # The off switch: no clip is sent any more (what was heard stays, and expires with its clip)
 python3 "$HOME/Library/Application Support/Afterword/TrainingVault/bin/training-pull.py" uninstall-listen-agent
 # By hand: what would go now, or send it now

@@ -173,10 +173,7 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
         }
 
         #if AFTERWORD_OWNER_BUILD
-        let isPrivacyDenied = DictationPrivacyDenyList.isDenied(
-            bundleID: effectiveBundleID,
-            extraDenied: sessionPrefs.deniedCloudBundleIDs
-        )
+        let isPrivacyDenied = DictationPrivacyDenyList.isDenied(bundleID: effectiveBundleID)
         let bufferTrainingAudio = request.captureHistory && snapshot.isTrainingCapturing && !isPrivacyDenied
         #else
         let bufferTrainingAudio = false

@@ -1645,7 +1645,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             }
             if let settings = DictationCloudSettings(record: saved) {
                 // Edited again while this save was on its way: the newer edit still has to go.
-                if state.cloudSettings?.current?.modifiedAt == settings.modifiedAt { state.dirtyCloudSettings = false }
+                if state.cloudSettings?.acknowledgesCurrentEdit(settings) == true { state.dirtyCloudSettings = false }
                 log.info("CloudKit saved the shared cleanup settings")
                 continue
             }

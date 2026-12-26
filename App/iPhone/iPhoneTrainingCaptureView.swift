@@ -96,7 +96,7 @@ struct iPhoneTrainingCaptureView: View {
                 } header: {
                     Text("Away From Home")
                 } footer: {
-                    Text(sendNotice ?? "Over Tailscale, kept dictations go to your hub Mac a minute after you dictate, and typing at most hourly, over Wi-Fi or cellular (not in Low Data Mode). At home the hub's hourly pull still collects everything. Audio leaves this iPhone only once the hub confirms it has it.")
+                    Text(sendNotice ?? "Over Tailscale, kept dictations go to your hub Mac a minute after you dictate, and typing goes at most hourly. Uploads use Wi-Fi or cellular, including in Low Data Mode. At home the hub's hourly pull still collects everything. This iPhone deletes each clip after the hub confirms receipt.")
                 }
                 Section {
                     Button("Forget Last Dictation") {

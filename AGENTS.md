@@ -8,7 +8,8 @@ dictionary words, a custom mode's instructions and, in Edit Mode, the selection,
 text around the cursor, the app and window names, the last five minutes' dictations and project identifiers, never the
 audio; a recording's transcript text when the owner asks for a summary
 from a cloud model (on demand only; Apple Intelligence on the device is the default); and, in personal builds only,
-clips the hub flags as damaged, which it sends to a Codex audio model ([TRAINING_CAPTURE.md](docs/TRAINING_CAPTURE.md)).
+eligible clips the hub sends to a Codex audio model for scheduled blind listening (`--all`)
+([TRAINING_CAPTURE.md](docs/TRAINING_CAPTURE.md)).
 
 ## Where things are
 

@@ -54,19 +54,21 @@ public final class HubContextClient: @unchecked Sendable {
     }
 
     /// Fetches the context in the background.
-    public func refresh(endpoint: TrainingHubEndpoint?, now: Date = Date()) {
-        guard let endpoint, let request = Self.request("GET", endpoint) else { return }
+    @discardableResult
+    public func refresh(endpoint: TrainingHubEndpoint?, now: Date = Date()) -> Task<Void, Never>? {
+        guard let endpoint, let request = Self.request("GET", endpoint) else { return nil }
         let isDue = lock.withLock {
             if let lastRefresh, now.timeIntervalSince(lastRefresh) < Self.refreshInterval { return false }
             lastRefresh = now
             return true
         }
-        guard isDue else { return }
-        session.dataTask(with: request) { [self] data, response, _ in
-            guard (response as? HTTPURLResponse)?.statusCode == 200, let data,
+        guard isDue else { return nil }
+        return Task { [self] in
+            guard let (data, response) = try? await session.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
                   let snapshot = try? JSONDecoder().decode(HubContextSnapshot.self, from: data) else { return }
             lock.withLock { cached = (snapshot, Date()) }
-        }.resume()
+        }
     }
 
     /// Tells the hub what was just dictated, for the owner's other devices. Nothing waits for it, and a hub that can't be

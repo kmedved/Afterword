@@ -14,8 +14,8 @@ Hex, and Superwhisper; the iPhone half is `Afterword-Keyboard`
   *Personal-build exceptions* (compiled out of every distributed build,
   [TRAINING_CAPTURE.md](TRAINING_CAPTURE.md)): with Settings › Dictation › Training on, as it is by
   default, push-to-talk dictations are kept in the local `TrainingVault` for the chosen window
-  (default 21 days) and then deleted; and a Mac without Cohere 2B also sends each dictation to the
-  owner's hub, which transcribes it in memory.
+  (default 21 days) and then deleted. A Mac using an engine other than Cohere 2B streams eligible Automatic
+  dictations to the paired hub, which transcribes them in memory.
 - **No silent engine fallback.** An explicitly chosen engine whose model isn't installed is an
   error in the HUD, never a different engine. The dictation model store never downloads and never
   deletes; Settings → Transcription manages models, and Remove unloads dictation's copy first.
@@ -48,16 +48,22 @@ Hex, and Superwhisper; the iPhone half is `Afterword-Keyboard`
 Right Option down ─► PushToTalkMachine ─► startCapture
                                            ├─ MacDictationAudioCapture.start(sink:)   (first: mic → 16 kHz mono Float32, in memory)
                                            ├─ MacDictationTranscriber.beginSession()  (dedicated warm engine; sink buffers until it attaches)
-                                           └─ MacTextInserter.currentTarget()          (key-down target: app, element, text around the cursor)
+                                           ├─ MacTextInserter.currentTarget()          (key-down target: app, element, text around the cursor)
+                                           └─ HubStreamingSession                     (stream eligible dictations as 16 kHz PCM while you speak in personal builds)
    …speaking… full windows are decoded as they fill (DictationWindowSession); a separate live preview feeds the HUD only.
 Right Option up ───► finishCapture
                       ├─ adaptive tail (0–250 ms), mic stops (unless Keep Warm)
-                      ├─ session.finish()          (decode the open window; join windows)
-                      ├─ DictationPipeline.process  (per-app profile → DictationFormatter → cleanup tier (Fast Local / FM / Local LLM / BYOK cloud) → newline flattening → insertionText)
+                      ├─ session.finish() races hub finish  (join the local decode windows while the hub receives the last PCM and optional cleanup request)
+                      ├─ DictationPipeline.process           (use the hub's prepared text or apply the per-app formatter and remaining cleanup, then flatten newlines as required)
                       ├─ focus re-check             (same app + same AX element as at release, not secure)
                       └─ MacTextInserter.insert     (verified AX insertion, else pasteboard → ⌘V → restore)
                     ─► history (text only) + DictationStageTimings + rolling p50/p95
 ```
+
+The hub wait is up to 350 ms for transcription alone and 1.2 s when the hub can also run cloud
+cleanup. The local recognizer has the whole clip and takes over when the stream fails or the
+hub misses its deadline. Verbatim and explicitly selected engines stay on-device, and Edit Mode
+cleanup runs on the Mac. See [TRAINING_CAPTURE.md](TRAINING_CAPTURE.md) for the full routing rules.
 
 All stage times are `ProcessInfo.systemUptime` in `DictationStageTimings` (key-down, key-up,
 capture end, ASR start/end, format end, cleanup end, insert end), stored on each history entry and

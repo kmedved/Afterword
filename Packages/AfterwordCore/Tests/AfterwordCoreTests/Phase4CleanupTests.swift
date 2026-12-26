@@ -788,8 +788,8 @@ struct Phase4CleanupTests {
         #expect(prefs.resolvedCleanupTier(forBundleID: "com.1password.1password", hasConfiguredCloudKey: true) == .rulesOnly)
         #expect(prefs.resolvedCleanupTier(forBundleID: nil, hasConfiguredCloudKey: true) == .rulesOnly)
 
-        prefs.deniedCloudBundleIDs = ["com.apple.mail"]
-        #expect(!prefs.resolvedCleanupTier(forBundleID: "com.apple.mail", hasConfiguredCloudKey: true).usesCloud)
+        let legacy = try JSONDecoder().decode(MacDictationPreferences.self, from: Data(#"{"deniedCloudBundleIDs":["com.apple.mail"]}"#.utf8))
+        #expect(legacy.resolvedCleanupTier(forBundleID: "com.apple.mail", hasConfiguredCloudKey: true) == .anthropicCloud)
         // Even with a key, an explicit opt-out stays local.
         prefs.cloudCleanup.useCloudInAutomatic = false
         #expect(prefs.resolvedCleanupTier(forBundleID: "net.whatsapp.WhatsApp", hasConfiguredCloudKey: true) == .foundationModels)
