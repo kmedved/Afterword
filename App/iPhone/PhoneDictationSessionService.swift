@@ -1681,7 +1681,7 @@ enum PhoneDictationCleanup {
                 isCloudCleanupPaused: isPaused
             )
         }
-        let foundationStage: @Sendable () -> (any DictationCleanupStage)? = {
+        let foundationStage: @Sendable () -> (any DictationCleanupStage)? = { [config] in
             guard AppleFoundationModels.unavailable() == nil else { return nil }
             return FoundationModelsCleanupStage(
                 includeSurroundingContext: config.sendSurroundingContext,
