@@ -174,13 +174,14 @@ public enum ProviderKeyStore {
 
     private static func withoutLoginKeychainPrompt(_ operation: () -> OSStatus) -> OSStatus {
         // The file-based keychain doesn't honor SecItem's per-query authentication UI option.
+        let prompts: any LoginKeychainPrompts.Type = LoginKeychain.self
         var allowed = DarwinBoolean(false)
-        let status = SecKeychainGetUserInteractionAllowed(&allowed)
+        let status = prompts.getAllowed(&allowed)
         guard status == errSecSuccess else { return status }
         guard allowed.boolValue else { return operation() }
-        let disabled = SecKeychainSetUserInteractionAllowed(false)
+        let disabled = prompts.setAllowed(false)
         guard disabled == errSecSuccess else { return disabled }
-        defer { SecKeychainSetUserInteractionAllowed(true) }
+        defer { _ = prompts.setAllowed(true) }
         return operation()
     }
     #endif
@@ -340,3 +341,20 @@ public enum ProviderKeyStore {
         return attributes
     }
 }
+
+#if os(macOS)
+/// The two deprecated calls that turn the login keychain's prompts off and on. Nothing newer does it for that keychain.
+/// Called through the protocol, they don't warn; any other deprecated call still does.
+private protocol LoginKeychainPrompts {
+    static func getAllowed(_ allowed: inout DarwinBoolean) -> OSStatus
+    static func setAllowed(_ allowed: Bool) -> OSStatus
+}
+
+private enum LoginKeychain: LoginKeychainPrompts {
+    @available(macOS, deprecated: 10.10)
+    static func getAllowed(_ allowed: inout DarwinBoolean) -> OSStatus { SecKeychainGetUserInteractionAllowed(&allowed) }
+
+    @available(macOS, deprecated: 10.10)
+    static func setAllowed(_ allowed: Bool) -> OSStatus { SecKeychainSetUserInteractionAllowed(allowed) }
+}
+#endif

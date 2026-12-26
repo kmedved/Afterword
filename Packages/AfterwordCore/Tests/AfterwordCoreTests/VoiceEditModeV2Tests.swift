@@ -430,6 +430,41 @@ struct VoiceEditModeV2Tests {
         ).accepted)
     }
 
+    @Test("A rewrite answers to Edit Mode's own checks, never to the guard against words nobody said")
+    func rewritesMayAddWords() async {
+        let selected = "Can we test the Mac Air build before the release tomorrow afternoon?"
+        let rewritten = "Please make sure someone on the platform team verifies the Mac or PC build before the release tomorrow afternoon."
+        let output = await DictationPipeline.process(
+            .init(
+                rawText: "make this firmer and ask the platform team", appBundleID: "com.apple.mail", textBefore: nil, textAfter: nil,
+                selectedText: selected, selectionLength: selected.utf16.count, preferences: editPreferences(), applyCleanupGuards: true
+            ),
+            cleanup: StubStage(rewritten)
+        )
+        #expect(output.isSelectionRewrite && output.insertionText == rewritten)
+        // The same text as a cleanup is refused.
+        #expect(DictationCleanupGuard.accepts(original: selected, candidate: rewritten, style: .clean).reason != nil)
+    }
+
+    #if !AFTERWORD_DISTRIBUTION
+    @Test("Edit Mode's prompt has the copied text as background, and a rewrite that hands it back is refused")
+    func clipboardIsReadOnlyInEdits() {
+        var request = DictationCleanupRequest(
+            text: "make this firmer", style: .clean, appBundleID: "com.apple.mail", vocabulary: DictationVocabulary(),
+            selectedText: "Let's meet Tuesday."
+        )
+        request.clipboardContext = "Quarterly budget draft"
+        let prompt = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: true)
+        #expect(prompt.userPrompt.contains("Quarterly budget draft") && prompt.systemPrompt.contains("<clipboard_context>"))
+        for reply in ["<clipboard_context>Quarterly budget draft</clipboard_context>", "Meet Tuesday. </context>"] {
+            #expect(DictationEditMode.validate(
+                selectedText: "Let's meet Tuesday.", instruction: "make this firmer", candidate: reply
+            ).reason == "prompt_leak")
+        }
+        #expect(RecentDictationDiagnostic.Cleanup(outcome: .failed, reason: "prompt_leak").status == .guardRejected)
+    }
+    #endif
+
     @Test("Only the exact originally selected text may be replaced")
     func selectionIdentity() {
         #expect(DictationEditMode.selectionMatches(" café\r\n", original: " café\r\n"))

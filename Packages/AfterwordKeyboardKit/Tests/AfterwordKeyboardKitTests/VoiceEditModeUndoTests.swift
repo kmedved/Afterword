@@ -137,13 +137,17 @@ struct VoiceEditModeUndoTests {
         let doc = UUID()
 
         // 1. Selection matches: applied via insertEdit, never via plain insert.
-        let editResult = KeyboardResult(
+        var editResult = KeyboardResult(
             jobID: "job-edit-1",
             text: "Firmer sentence.",
             style: .clean,
             document: doc,
             replacedSelection: "Soft sentence."
         )
+        #if !AFTERWORD_DISTRIBUTION
+        editResult.recentDictationDiagnostic = RecentDictationDiagnostic(winner: .hubStream, audioSeconds: 2, asrMs: 100)
+        editResult.hubDictation = HubHeardDictation(id: "stream", text: "make this firmer")
+        #endif
         #expect(bridge.publishResult(editResult))
         var plainInserts: [String] = []
         var editInserts: [(String, String)] = []
@@ -160,6 +164,11 @@ struct VoiceEditModeUndoTests {
         #expect(editInserts.count == 1 && editInserts.first?.0 == "Firmer sentence." && editInserts.first?.1 == "Soft sentence.")
         #expect(report.finishedJobInserted)
         #expect(!report.finishedJobEditSelectionChanged)
+        #if !AFTERWORD_DISTRIBUTION
+        // An edit is measured, and told to the hub, like any dictation.
+        #expect(report.insertedDiagnostics[editResult.id]?.winner == .hubStream)
+        #expect(report.finishedJobHubDictation?.id == "stream")
+        #endif
 
         // 2. Selection changed: insertEdit returns false, delivery flags finishedJobEditSelectionChanged and leaves offer nil.
         let changedResult = KeyboardResult(
