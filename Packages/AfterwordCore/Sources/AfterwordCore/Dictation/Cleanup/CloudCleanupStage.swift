@@ -55,9 +55,9 @@ public struct CloudCleanupStage: DictationCleanupStage {
 
 /// Runs cloud cleanup with per-provider 7-day backoff on auth/billing/out-of-tokens failures.
 ///
-/// - In `Automatic` mode, when the primary provider (e.g. Google Gemini Flash-Lite) is backed off or returns an
-///   auth/billing/out-of-tokens error (401/402/403), records the 7-day backoff and immediately tries the backup
-///   cloud model (`CloudCleanupFailover.backupModel`, e.g. Claude Sonnet 5.5) if keyed and not backed off.
+/// - In `Automatic` mode, when a provider has no key, is backed off or returns an auth/billing/out-of-tokens error
+///   (401/402/403, which records the 7-day backoff), immediately tries the next one
+///   (`CloudCleanupFailover.orderedModels`: Gemini, then OpenAI, then Claude, after the selected model).
 /// - In manual mode (`isAutomatic == false`), respects Invariant 5: never silently swaps models, and skips calls
 ///   while the chosen provider is backed off (`CloudTextError.backedOff`).
 public struct CloudFailoverCleanupStage: DictationCleanupStage {
@@ -100,44 +100,27 @@ public struct CloudFailoverCleanupStage: DictationCleanupStage {
             throw CloudTextError.deniedApp
         }
         let timestamp = now()
-        let primary = config.model
-        guard let primaryKey = apiKeyProvider(primary.provider), !primaryKey.isEmpty else {
-            throw CloudTextError.missingAPIKey
-        }
-        if !isAutomatic {
-            if failures.isBackedOff(provider: primary.provider, now: timestamp) {
-                throw CloudTextError.backedOff(primary.provider)
-            }
-            return try await runSingle(model: primary, apiKey: primaryKey, request: request, now: timestamp)
-        }
-
-        let ordered = [primary, CloudCleanupFailover.backupModel(for: primary)]
-        var seen = Set<DictationCloudProvider>()
-        var lastError: (any Error)?
-        for model in ordered where seen.insert(model.provider).inserted {
+        // What to report when no provider could be asked: the first that refused or is backed off, not that a later
+        // one has no key.
+        var firstError: (any Error)?
+        for model in isAutomatic ? CloudCleanupFailover.orderedModels(primary: config.model) : [config.model] {
+            // The key first: a provider whose key was removed is not "paused".
+            guard let apiKey = apiKeyProvider(model.provider), !apiKey.isEmpty else { continue }
             if failures.isBackedOff(provider: model.provider, now: timestamp) {
-                lastError = CloudTextError.backedOff(model.provider)
-                continue
-            }
-            let apiKey = model.provider == primary.provider ? primaryKey : apiKeyProvider(model.provider)
-            guard let apiKey, !apiKey.isEmpty else {
-                if lastError == nil { lastError = CloudTextError.missingAPIKey }
+                firstError = firstError ?? CloudTextError.backedOff(model.provider)
                 continue
             }
             do {
                 return try await runSingle(model: model, apiKey: apiKey, request: request, now: timestamp)
             } catch {
-                lastError = error
-                if Task.isCancelled { throw error }
-                // Only auth/billing/out-of-tokens errors trigger immediate failover to the backup cloud model;
-                // transient outages/timeouts let AutomaticCleanupStage drop straight to local cleanup.
-                if let status = CloudTextError.httpStatus(of: error), CloudCleanupFailure.isAuthOrBillingStatus(status) {
-                    continue
-                }
-                throw error
+                // Only auth/billing/out-of-tokens errors go on to the next provider; transient outages/timeouts
+                // let AutomaticCleanupStage drop straight to local cleanup.
+                guard isAutomatic, !Task.isCancelled, let status = CloudTextError.httpStatus(of: error),
+                      CloudCleanupFailure.isAuthOrBillingStatus(status) else { throw error }
+                firstError = firstError ?? error
             }
         }
-        throw lastError ?? CloudTextError.missingAPIKey
+        throw firstError ?? CloudTextError.missingAPIKey
     }
 
     private func runSingle(

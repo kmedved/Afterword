@@ -1416,6 +1416,70 @@ struct AutomaticMicrophoneTests {
     }
 }
 
+// MARK: - UX: Cloud cleanup
+
+@Suite("Cloud Cleanup Notice and Background")
+struct CloudCleanupNoticeTests {
+    private let folder = TemporaryFolder()
+
+    private func notice(
+        engine: String?, status: String?, provider: DictationCloudProvider? = nil, http: Int? = nil, paused: Bool = false,
+        defaults: UserDefaults? = nil, now: Date = Date()
+    ) -> KeyboardFallbackNotice? {
+        KeyboardCleanupNotice.notice(
+            engine: engine, status: status, provider: provider, httpStatus: http, isPaused: paused, defaults: defaults, now: now
+        )
+    }
+
+    @Test("A refused key or an empty account says so; a cleanup that worked, or trouble that passes, says nothing")
+    func refusals() {
+        #expect(notice(engine: "claude-sonnet-5-5", status: "failed", provider: .anthropic, http: 402)
+            == KeyboardFallbackNotice(title: "Cloud cleanup unavailable", detail: "Anthropic out of credit (HTTP 402) · Check Settings"))
+        #expect(notice(engine: "fast-local", status: "applied", provider: .google, http: 401)?.detail
+            == "Google refused the API key (HTTP 401) · Check Settings")
+        // Gemini refused and GPT did the work.
+        #expect(notice(engine: "gpt-6.1-terra", status: "applied", provider: .google, http: 402) == nil)
+        #expect(notice(engine: "fast-local", status: "applied", provider: .google, http: 503) == nil)
+        #expect(notice(engine: "fast-local", status: "applied") == nil)
+        #expect(notice(engine: nil, status: "skipped") == nil)
+    }
+
+    @Test("A pause that lasts all week is mentioned every ten minutes at most")
+    func pauses() throws {
+        let suite = "afterword.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let shown = notice(engine: "fast-local", status: "applied", paused: true, defaults: defaults, now: now)
+        #expect(shown == KeyboardFallbackNotice(title: "Using Fast Local", detail: "Cloud cleanup paused · Check Settings"))
+        #expect(notice(engine: "fast-local", status: "applied", paused: true, defaults: defaults, now: now.addingTimeInterval(599)) == nil)
+        #expect(notice(engine: "gemini-3.5-flash-lite", status: "skipped", paused: true, defaults: defaults, now: now.addingTimeInterval(601))?.title
+            == "Text not cleaned up")
+        // A fresh refusal isn't held back by it.
+        #expect(notice(engine: "fast-local", status: "applied", provider: .openai, http: 403, paused: true, defaults: defaults, now: now.addingTimeInterval(602)) != nil)
+    }
+
+    @Test("A dictation's background comes from the App Group: the field's text, recent dictations, project names")
+    func background() throws {
+        let bridge = makeBridge(in: folder)
+        RecentDictationContextStore(bridge: bridge).record("I built a shot clock parser.", isSecureTarget: false)
+        var symbols = SharedProjectSymbols()
+        symbols.apply(.init(symbols: ["ShotClockParser"], updatedAt: Date()), from: "hub")
+        try symbols.save(bridge: bridge)
+
+        let loaded = KeyboardCleanupBackground.load(textBefore: "Look at the", textAfter: nil, bridge: bridge)
+        #expect(loaded.recentDictations == ["I built a shot clock parser."] && loaded.projectSymbols == ["ShotClockParser"])
+        let request = loaded.request(text: "shockwalk", style: .clean, vocabulary: DictationVocabulary())
+        #expect(request.textBefore == "Look at the" && request.projectSymbols == ["ShotClockParser"] && !request.isSecureTarget)
+        let prompt = DictationCleanupPromptBuilder.build(request: request, includeSurroundingContext: true).userPrompt
+        #expect(prompt.contains("I built a shot clock parser.") && prompt.contains("ShotClockParser") && prompt.contains("before: Look at the"))
+
+        // Without an App Group (no Full Access) only the field's own text is left.
+        let alone = KeyboardCleanupBackground.load(textBefore: "Look at the", textAfter: nil, bridge: nil)
+        #expect(alone.textBefore == "Look at the" && alone.recentDictations.isEmpty && alone.projectSymbols.isEmpty)
+    }
+}
+
 // MARK: - UX: Last dictation
 
 @Suite("Last Dictation Telemetry")
@@ -1438,10 +1502,33 @@ struct LastDictationTelemetryTests {
             "engineID", "engineLabel", "selectedEngineLabel", "fallbackReason", "stopToFieldMs",
             "audioSeconds", "result", "retried", "droppedChunks", "microphoneName", "at",
             "captureIncomplete", "zeroSeconds", "missingSeconds",
+            "cleanupEngine", "cleanupStatus", "cleanupReason",
         ]))
         let permissions = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
         #expect(permissions == 0o600)
         #expect(KeyboardLastDictationTelemetry.read(bridge: nil) == nil)
+    }
+
+    @Test("What became of cleanup, in one plain line", arguments: [
+        ("gemini-3.5-flash-lite", "applied", nil, "Cleaned up with Gemini 3.5 Flash-Lite"),
+        ("fast-local", "applied", nil, "Cleaned up with Fast Local"),
+        ("claude-sonnet-5-5", "failed", "http_402", "Not cleaned up: billing/credits (HTTP 402)"),
+        ("gemini-3.5-flash-lite", "skipped", "backed_off_google", "Not cleaned up: cloud cleanup paused"),
+        ("gemini-3.5-flash-lite", "timedOut", "deadline", "Not cleaned up: too slow"),
+        ("gemini-3.5-flash-lite", "failed", "clause_dropped", "Not cleaned up: clause dropped"),
+        ("gemini-3.5-flash-lite", "skipped", "short_clean", "Too short to need cleanup"),
+        (nil, nil, nil, nil),
+    ] as [(String?, String?, String?, String?)])
+    func cleanupSummaries(engine: String?, status: String?, reason: String?, summary: String?) throws {
+        let entry = KeyboardLastDictation(
+            engineID: "cohere-nano", engineLabel: "Cohere Nano", cleanupEngine: engine, cleanupStatus: status, cleanupReason: reason
+        )
+        #expect(entry.cleanupSummary == summary)
+        #expect(KeyboardLastDictationTelemetry.record(entry, bridge: bridge))
+        #expect(KeyboardLastDictationTelemetry.read(bridge: bridge)?.cleanupSummary == summary)
+        // One written before these fields still reads.
+        let older = #"{"engineID":"cohere-nano","engineLabel":"Cohere Nano","at":1}"#
+        #expect(try JSONDecoder().decode(KeyboardLastDictation.self, from: Data(older.utf8)).cleanupSummary == nil)
     }
 
     @Test("One plain line for Settings")

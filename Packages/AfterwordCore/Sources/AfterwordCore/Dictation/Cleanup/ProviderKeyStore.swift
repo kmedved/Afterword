@@ -46,7 +46,8 @@ public enum ProviderKeyStore {
         Set(DictationCloudProvider.allCases.filter { loadAPIKey(for: $0) != nil })
     }
 
-    /// Replaces the key; an empty one only removes it. `synchronizable` also keeps it in iCloud Keychain.
+    /// Replaces the key; an empty one only removes it. `synchronizable` also keeps it in iCloud Keychain, or on this
+    /// device alone when it can't be (a Mac build signed without a keychain access group).
     @discardableResult
     public static func saveAPIKey(_ rawKey: String, for provider: DictationCloudProvider, synchronizable: Bool) -> Bool {
         let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -57,8 +58,25 @@ public enum ProviderKeyStore {
         // Dictations also run in the background and right after an unlock.
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
         attributes[kSecValueData as String] = Data(key.utf8)
+        if SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess { return true }
+        guard synchronizable else { return false }
+        attributes[kSecAttrSynchronizable as String] = false
         return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
     }
+
+    #if os(iOS)
+    /// Puts keys saved while sync was off by default into iCloud Keychain. iOS never asks before an app reads its own
+    /// keys; a Mac can, so there only a key saved (or the switch turned) in Settings syncs.
+    public static func syncSavedKeys() {
+        for provider in DictationCloudProvider.allCases {
+            var synced = item(for: provider)
+            synced[kSecAttrSynchronizable as String] = true
+            guard SecItemCopyMatching(synced as CFDictionary, nil) == errSecItemNotFound,
+                  let key = loadAPIKey(for: provider) else { continue }
+            saveAPIKey(key, for: provider, synchronizable: true)
+        }
+    }
+    #endif
 
     public static func deleteAPIKey(for provider: DictationCloudProvider) {
         SecItemDelete(item(for: provider) as CFDictionary)

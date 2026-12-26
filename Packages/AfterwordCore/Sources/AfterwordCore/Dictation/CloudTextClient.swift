@@ -302,6 +302,9 @@ public enum CloudTextModel: String, Codable, Sendable, Identifiable {
         }
     }
 
+    /// Its name alone ("Gemini 3.5 Flash-Lite").
+    public var shortName: String { displayName.components(separatedBy: " (")[0] }
+
     public var translationName: String {
         switch self {
         case .sonnet55: "Claude Sonnet 5.5 (Most natural · Recommended)"

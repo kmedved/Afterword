@@ -13,7 +13,9 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
     struct SessionSnapshot: Sendable {
         var preferences: MacDictationPreferences
         var projectSymbols: [String]
-        var hasSelectedCloudAPIKey: Bool
+        var configuredCloudProviders: Set<DictationCloudProvider>
+        var cloudFailures: CloudCleanupFailureStore
+        var recentDictations: RecentDictationContextStore
         var isTrainingCapturing: Bool
     }
 
@@ -128,11 +130,18 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
 
         let effectiveBundleID = request.appBundleId ?? peer.signingIdentifier
         let model = await transcriber.resolveModel(sessionPrefs.engine, parakeetVariant: sessionPrefs.parakeetVariant)
+        let hasCloudKey = sessionPrefs.requestedCleanupTier(forBundleID: effectiveBundleID) == .automatic
+            ? !snapshot.configuredCloudProviders.isEmpty
+            : snapshot.configuredCloudProviders.contains(sessionPrefs.cloudCleanup.model.provider)
 
         if request.runPipeline {
+            #if AFTERWORD_OWNER_BUILD
+            let vault = await MainActor.run { MacTrainingCapture.shared.vault }
+            Task.detached(priority: .utility) { HubContextClient.shared.refresh(endpoint: vault.localStore().hubEndpoint()) }
+            #endif
             let resolvedTier = sessionPrefs.resolvedCleanupTier(
                 forBundleID: effectiveBundleID,
-                hasConfiguredCloudKey: snapshot.hasSelectedCloudAPIKey
+                hasConfiguredCloudKey: hasCloudKey
             )
             if resolvedTier == .localTagger {
                 _ = await MainActor.run {
@@ -185,7 +194,9 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
                 appName: peerAppName,
                 preferences: sessionPrefs,
                 projectSymbols: snapshot.projectSymbols,
-                hasSelectedCloudAPIKey: snapshot.hasSelectedCloudAPIKey,
+                hasCloudKey: hasCloudKey,
+                cloudFailures: snapshot.cloudFailures,
+                recentDictations: snapshot.recentDictations,
                 keepsTrainingAudio: bufferTrainingAudio
             ),
             session: session,
@@ -211,7 +222,9 @@ private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandl
         var appName: String
         var preferences: MacDictationPreferences
         var projectSymbols: [String]
-        var hasSelectedCloudAPIKey: Bool
+        var hasCloudKey: Bool
+        var cloudFailures: CloudCleanupFailureStore
+        var recentDictations: RecentDictationContextStore
         var keepsTrainingAudio: Bool
     }
 
@@ -384,9 +397,11 @@ private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandl
             targetWindowTitle: nil,
             isSecure: false,
             hasSelectionForEdit: false,
-            hasConfiguredCloudKey: context.hasSelectedCloudAPIKey,
+            hasConfiguredCloudKey: context.hasCloudKey,
+            failures: context.cloudFailures,
             log: log
         )
+        let background = MacCleanupBackground.now(context.recentDictations)
         var output = await DictationPipeline.process(
             DictationPipeline.Input(
                 rawText: raw,
@@ -396,7 +411,11 @@ private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandl
                 preferences: context.preferences,
                 projectSymbols: context.projectSymbols,
                 isWord: MacDictationController.continuationWordChecker(for: context.preferences),
-                applyCleanupGuards: true
+                applyCleanupGuards: true,
+                appName: context.appName,
+                recentDictations: background.recentDictations,
+                domainPhrases: background.domainPhrases,
+                activeWorkContext: background.activeWorkContext
             ),
             cleanup: cleanup.stage,
             cleanupDeadline: cleanup.deadline

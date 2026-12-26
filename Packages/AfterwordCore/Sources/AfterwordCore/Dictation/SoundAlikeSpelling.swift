@@ -261,6 +261,9 @@ public enum SoundAlikeSpelling {
     /// The words are joined, then must share `term`'s folded spelling, or its consonant skeleton (Metaphone
     /// consonants with vowels dropped, at least two of them) within `max(2, term letters / 3)` letter edits.
     /// `"Quabina"` never matches `"Oluwaseun"`, and `"cancel"` never matches `"Adeyemi"`.
+    ///
+    /// The lips make "b", "p" and "v" alike, and recognizers mix them up (`"PvP stats"` for `"pbpstats"`), so they count
+    /// as one consonant here. Never in `apply`, which respells without a model's judgement.
     public static func spokenSpanMatches(_ heard: [String], term: String) -> Bool {
         let joined = letters(heard.joined())
         let target = letters(term)
@@ -271,9 +274,26 @@ public enum SoundAlikeSpelling {
         return editDistance(joined, target, limit: max(2, target.count / 3)) != nil
     }
 
-    /// Metaphone consonants of `word` with every vowel (including a sounded leading one) removed.
+    /// The same for a phrase of several words, whose words needn't break where the heard ones did: `"shockwalk"` or
+    /// `"shock walk"` for `"shot clock"`. It matches as one word would, or when both have as many syllables, start and
+    /// end on the same consonant and differ in at most two of five consonants.
+    public static func spokenSpanMatches(_ heard: [String], phrase: [String]) -> Bool {
+        if spokenSpanMatches(heard, term: phrase.joined()) { return true }
+        guard phrase.count > 1 else { return false }
+        let joined = letters(heard.joined())
+        let target = letters(phrase.joined())
+        let heardSkeleton = consonantSkeleton(joined)
+        let skeleton = consonantSkeleton(target)
+        guard min(heardSkeleton.count, skeleton.count) >= 4,
+              heardSkeleton.first == skeleton.first, heardSkeleton.last == skeleton.last,
+              SoundKey(joined).syllables == SoundKey(target).syllables else { return false }
+        return editDistance(heardSkeleton, skeleton, limit: max(heardSkeleton.count, skeleton.count) * 2 / 5) != nil
+    }
+
+    /// Metaphone consonants of `word` with every vowel (including a sounded leading one) removed, and "p" and "v"
+    /// written "b".
     private static func consonantSkeleton(_ word: String) -> String {
-        String(consonants(Array(word)).filter { !isVowel($0) })
+        String(consonants(Array(word)).filter { !isVowel($0) }.map { "pv".contains($0) ? "b" : $0 })
     }
 
     /// Whether the word at `range` is part of a literal token (e-mail, URL, path, `snake_case`

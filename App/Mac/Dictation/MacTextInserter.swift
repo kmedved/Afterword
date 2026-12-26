@@ -138,7 +138,7 @@ final class MacTextInserter {
     /// The selected text (Select-to-Rewrite Edit Mode) is read only when `readsSelection` says so
     /// for the focused app's bundle ID; nil never reads it. Secure fields never yield any text.
     func currentTarget(
-        contextLength: Int = 200,
+        contextLength: Int = DictationCleanupPromptBuilder.surroundingCharacters,
         readsSelection: (@Sendable (String?) -> Bool)? = nil
     ) async -> MacDictationTarget {
         let frontmost = NSWorkspace.shared.frontmostApplication

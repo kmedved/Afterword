@@ -62,7 +62,7 @@ case "$CMD" in
       --environment development \
       --validate \
       --file "$SCHEMA"
-    echo "[OK] Development schema updated with all 8 record types and fields."
+    echo "[OK] Development schema updated with all 9 record types and fields."
     echo ""
     echo "Next step (required by Apple for Production promotion):"
     echo "  Open https://icloud.developer.apple.com/dashboard/database/${CONTAINER_ID}/schema/deploy"

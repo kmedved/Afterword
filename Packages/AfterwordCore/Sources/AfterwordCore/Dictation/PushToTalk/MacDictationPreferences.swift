@@ -176,8 +176,7 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
     public var pinnedProjectPaths: [String] = []
     /// Run FluidAudio CTC vocabulary boosting on Parakeet dictation when the CTC model is installed.
     public var vocabularyBoostingEnabled: Bool = false
-    /// Automatic uses the selected text model in allowlisted prose apps when keyed.
-    /// Without a key it uses on-device cleanup. Coding and terminal apps stay on rules.
+    /// Automatic uses the selected text model in every app when a provider is keyed, else on-device cleanup.
     public var cleanupTier: DictationCleanupTier = .automatic
     /// Cloud / local-LLM cleanup settings (API key stays in macOS Keychain, never here).
     public var cloudCleanup: DictationCloudCleanupConfig = DictationCloudCleanupConfig()
@@ -235,6 +234,23 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         if let v: Bool = value(.editModeEnabled) { editModeEnabled = v }
     }
 
+    /// The cleanup choices every device shares (`DictationCloudSettings`; setting ignores `modifiedAt`).
+    public var cloudSettings: DictationCloudSettings {
+        get {
+            DictationCloudSettings(
+                cleanupTier: cleanupTier, cloudModel: cloudCleanup.model,
+                useCloudInAutomatic: cloudCleanup.useCloudInAutomatic,
+                sendSurroundingContext: cloudCleanup.sendSurroundingContext
+            )
+        }
+        set {
+            cleanupTier = newValue.cleanupTier
+            cloudCleanup.model = newValue.cloudModel
+            cloudCleanup.useCloudInAutomatic = newValue.useCloudInAutomatic
+            cloudCleanup.sendSurroundingContext = newValue.sendSurroundingContext
+        }
+    }
+
     public var activeCustomMode: DictationCustomMode? {
         guard let activeCustomModeID else { return nil }
         return customModes.first { $0.id == activeCustomModeID }
@@ -253,6 +269,15 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         activeCustomMode?.cleanupTier ?? cleanupTier
     }
 
+    /// Whether cleanup's reply for this app has to go on one line even if the profile doesn't say so: a built-in
+    /// terminal with its own per-app style, or a remote desktop, where a terminal may have the focus. A line break
+    /// a model added there could run a command.
+    func flattensCleanupReply(forBundleID bundleID: String?, windowTitle: String?) -> Bool {
+        guard let bundleID else { return false }
+        return DictationAppProfiles.builtInDefaults[bundleID]?.flattensNewlines == true
+            || DictationAppProfiles.isRemoteViewer(bundleID: bundleID, windowTitle: windowTitle)
+    }
+
     /// The saved choice before applying key availability and target restrictions.
     public func requestedCleanupTier(forBundleID bundleID: String?) -> DictationCleanupTier {
         if let modeTier = activeCustomMode?.cleanupTier { return modeTier }
@@ -267,15 +292,14 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
     /// 1. Active custom mode's `cleanupTier` override wins if set.
     /// 2. Explicit user per-app override (`appProfiles.overrides[bundleID]?.cleanupTier`, when
     ///    `perAppProfiles` is on) wins next.
-    /// 3. `.automatic` uses an explicit allowlist: ONLY known chat, mail, and notes/writing apps
-    ///    (`DictationAppProfiles.automaticAIAllowlist`) get AI cleanup using BYOK Cloud AI
-    ///    when `cloudCleanup.useCloudInAutomatic` is enabled and `hasConfiguredCloudKey` is true
-    ///    (and the app is not on the privacy deny-list), otherwise on-device `.foundationModels`.
-    ///    Remote viewers (Darko Viewer, Screen Sharing, Chrome Remote Desktop), coding tools,
-    ///    terminals, browsers, and unknown apps ALWAYS stay on instant `.rulesOnly` even if
-    ///    `perAppProfiles` is off.
-    /// 4. `.localTagger` (Fast Local) follows the same allowlist as `.automatic` when it is the
-    ///    global or custom-mode tier; an explicit per-app choice is honored anywhere except
+    /// 3. `.automatic` runs in every app (DEC-101), terminals, coding tools, browsers and remote viewers
+    ///    included: BYOK Cloud AI when `cloudCleanup.useCloudInAutomatic` is on and `hasConfiguredCloudKey`,
+    ///    otherwise on-device `.foundationModels`. Password managers, and an app that can't be named, stay
+    ///    on `.rulesOnly`; an app the user denied the cloud stays on device. `DictationPipeline` puts a
+    ///    terminal's text on one line after cleanup.
+    /// 4. `.localTagger` (Fast Local) runs only in chat, mail and notes apps
+    ///    (`DictationAppProfiles.fastLocalAllowlist`) when it is the global or custom-mode tier: it drops
+    ///    words like "commit" from code. An explicit per-app choice is honored anywhere except
     ///    terminal and coding profiles (`flattensNewlines` or `codeSymbols`, built-in or resolved)
     ///    and remote viewers, where it is always `.rulesOnly`.
     public func resolvedCleanupTier(
@@ -284,10 +308,6 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         hasConfiguredCloudKey: Bool = false
     ) -> DictationCleanupTier {
         let rawTier = requestedCleanupTier(forBundleID: bundleID)
-        if let bundleID, rawTier.usesCloud || rawTier == .automatic,
-           flattensNewlines(forBundleID: bundleID) || DictationAppProfiles.builtInDefaults[bundleID]?.flattensNewlines == true {
-            return .rulesOnly
-        }
         if rawTier == .localTagger {
             guard let bundleID,
                   !DictationAppProfiles.isRemoteViewer(bundleID: bundleID, windowTitle: windowTitle) else {
@@ -296,7 +316,7 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
             let chosenForThisApp = activeCustomMode?.cleanupTier == nil && perAppProfiles
                 && appProfiles.overrides[bundleID]?.cleanupTier != nil
             guard chosenForThisApp else {
-                return DictationAppProfiles.automaticAIAllowlist.contains(bundleID) ? .localTagger : .rulesOnly
+                return DictationAppProfiles.fastLocalAllowlist.contains(bundleID) ? .localTagger : .rulesOnly
             }
             let builtIn = DictationAppProfiles.builtInDefaults[bundleID]
             let resolved = resolvedProfile(forBundleID: bundleID)
@@ -305,11 +325,7 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
             return literal ? .rulesOnly : .localTagger
         }
         guard rawTier == .automatic else { return rawTier }
-        guard let bundleID,
-              !DictationAppProfiles.isRemoteViewer(bundleID: bundleID, windowTitle: windowTitle),
-              DictationAppProfiles.automaticAIAllowlist.contains(bundleID) else {
-            return .rulesOnly
-        }
+        guard !DictationPrivacyDenyList.isDenied(bundleID: bundleID) else { return .rulesOnly }
         if cloudCleanup.useCloudInAutomatic,
            hasConfiguredCloudKey,
            !DictationPrivacyDenyList.isDenied(bundleID: bundleID, extraDenied: deniedCloudBundleIDs) {

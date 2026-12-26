@@ -104,7 +104,7 @@ struct iPhoneKeyboardSettingsView: View {
     @State private var configuredCloudProviders: Set<DictationCloudProvider> = []
     /// The cloud provider's last auth or billing failure, as the keyboard or the warm session kept it.
     @State private var cloudCleanupFailure: CloudCleanupFailure?
-    @State private var syncsCloudKeys = false
+    @State private var syncsCloudKeys = true
     @State private var diagnostics: KeyboardDiagnosticCapture.Summary?
     @State private var diagnosticExportURL: URL?
     @State private var confirmsPurgeDiagnostics = false
@@ -123,6 +123,7 @@ struct iPhoneKeyboardSettingsView: View {
         microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
         configuredCloudProviders = PhoneKeychainStore.configuredProviders()
         syncsCloudKeys = PhoneDictationCleanup.cloudConfig.syncKeyInICloudKeychain
+        if syncsCloudKeys { PhoneKeychainStore.syncSavedKeys() }
         reloadCloudCleanupFailure()
     }
 
@@ -486,6 +487,7 @@ struct iPhoneKeyboardSettingsView: View {
                     Text(last.summary)
                         .multilineTextAlignment(.trailing)
                 }
+                if let cleanup = last.cleanupSummary { Text(cleanup).caption() }
                 Text(Date(timeIntervalSince1970: last.at).formatted(.relative(presentation: .named)))
                     .caption()
             }
@@ -556,9 +558,6 @@ struct iPhoneKeyboardSettingsView: View {
     }
 
     private func selectCloudModel(_ choice: CloudTextModel) {
-        var config = PhoneDictationCleanup.cloudConfig
-        config.model = choice
-        PhoneDictationCleanup.cloudConfig = config
         model.update { $0.hostCloudModel = choice }
         reloadCloudCleanupFailure()
     }
@@ -584,11 +583,18 @@ struct iPhoneKeyboardSettingsView: View {
             Text("Cloud AI (Text-Only BYOK)").tag(DictationCleanupTier.anthropicCloud)
         }
         if tier == .automatic {
-            let keyed = configuredCloudProviders.contains(cloudModel.provider)
-            Text(keyed
-                ? "Uses \(cloudModel.displayName) for dictation text. Offline, it uses Fast Local."
-                : "Using Fast Local. Save a \(cloudModel.provider.displayName) key to use \(cloudModel.displayName) when online.")
-                .caption()
+            let active = CloudCleanupFailover.candidateModels(
+                primary: cloudModel, isAutomatic: true,
+                failures: CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults),
+                hasAPIKey: { configuredCloudProviders.contains($0) }
+            ).first
+            let usesCloud = model.preferences.hostUsesCloudInAutomatic
+            Toggle("Use Cloud AI", isOn: model.binding(\.hostUsesCloudInAutomatic))
+            if usesCloud {
+                Text(active.map { "Uses \($0.shortName) for dictation text. Offline, it uses Fast Local." }
+                    ?? "Using Fast Local. Save a \(cloudModel.provider.displayName) key to use \(cloudModel.shortName) when online.")
+                    .caption()
+            }
         }
         if tier == .localTagger || tier == .automatic {
             LabeledContent("Fast Local Model") {
@@ -664,9 +670,11 @@ struct iPhoneKeyboardSettingsView: View {
                         .font(.footnote)
                 }
             }
+            Toggle("Send context", isOn: model.binding(\.hostSendsSurroundingContext))
+                .font(.footnote)
             Toggle("Sync API keys via iCloud Keychain", isOn: Binding(get: { syncsCloudKeys }, set: syncCloudKeys))
                 .font(.footnote)
-            Text("The keyboard with Full Access and warm sessions send your provider only the dictation text and the words in your personal dictionary. Audio and text around the cursor stay out of cleanup requests.")
+            Text("The keyboard with Full Access and warm sessions send your provider the dictation text and the words in your personal dictionary. With context on, they also send up to 1,000 characters on each side of the cursor, your dictations of the last 5 minutes and names from your Macs' pinned projects. Never audio, and nothing from password, code, search or address fields.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

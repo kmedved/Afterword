@@ -121,10 +121,19 @@ final class MacDictationController: ObservableObject {
         configuredCloudProviders.contains(preferences.cloudCleanup.model.provider)
     }
 
+    /// Whether `tier` has a cloud model to ask: the selected one or, in Automatic, any provider with a key.
+    private func hasCloudKey(for tier: DictationCleanupTier) -> Bool {
+        tier == .automatic ? !configuredCloudProviders.isEmpty : hasSelectedCloudAPIKey
+    }
+
+    /// The last few minutes' dictations into this Mac, background for the next one's cleanup. In memory only.
+    let recentDictations = RecentDictationContextStore()
+
     /// Where cloud cleanup's auth and billing failures are kept (`.standard` outside demo runs).
     private var cloudCleanupFailures: CloudCleanupFailureStore { CloudCleanupFailureStore(defaults: defaults) }
 
-    /// Fired when the user modifies `vocabulary` or `appProfiles` locally so CloudKit syncs them.
+    /// Fired when the user modifies `vocabulary`, `appProfiles` or the shared cleanup settings locally so CloudKit
+    /// syncs them.
     var onSyncedPreferencesChanged: (() -> Void)?
     /// Fired after this Mac scans its pinned project folders (empty when none are pinned) so
     /// CloudKit can share the symbols with the user's other Macs.
@@ -308,7 +317,7 @@ final class MacDictationController: ObservableObject {
         if let cleansUpInCloud { return cleansUpInCloud }
         let tier = preferences.effectiveCleanupTier
         return tier.usesCloud
-            || (tier == .automatic && preferences.cloudCleanup.useCloudInAutomatic && hasSelectedCloudAPIKey)
+            || (tier == .automatic && preferences.cloudCleanup.useCloudInAutomatic && hasCloudKey(for: tier))
     }
 
     /// True when the user selected a cloud-capable cleanup tier (`Cloud AI` or `Automatic` with
@@ -319,7 +328,7 @@ final class MacDictationController: ObservableObject {
         guard wantsCloud, !hasSelectedCloudAPIKey else { return nil }
         let provider = preferences.cloudCleanup.model.provider
         if preferences.effectiveCleanupTier == .automatic {
-            return "No \(provider.displayName) key saved. Automatic uses on-device cleanup."
+            return "No \(provider.displayName) key saved. Automatic uses \(automaticFallbackLabel)."
         }
         return "No \(provider.displayName) key saved. Dictation uses Rules Only until you save a key."
     }
@@ -330,14 +339,18 @@ final class MacDictationController: ObservableObject {
         let wantsCloud = tier.usesCloud || (tier == .automatic && preferences.cloudCleanup.useCloudInAutomatic)
         guard wantsCloud, hasSelectedCloudAPIKey, let failure = cloudCleanupFailure,
               failure.provider == preferences.cloudCleanup.model.provider else { return nil }
-        let fallback = CloudCleanupFailover.activeFallbackLabel(
+        return failure.backoffBannerMessage(fallback: tier == .automatic ? automaticFallbackLabel : "Rules Only")
+    }
+
+    /// What Automatic cleans up with while the selected model can't be used.
+    private var automaticFallbackLabel: String {
+        CloudCleanupFailover.activeFallbackLabel(
             primary: preferences.cloudCleanup.model,
-            isAutomatic: tier == .automatic,
+            isAutomatic: true,
             failures: cloudCleanupFailures,
             hasAPIKey: { configuredCloudProviders.contains($0) },
             localFallback: "on-device cleanup"
         )
-        return failure.backoffBannerMessage(fallback: fallback)
     }
 
     /// Re-reads the selected provider's failure (the dictation that heard it may have finished off the main actor).
@@ -1052,7 +1065,9 @@ final class MacDictationController: ObservableObject {
         return MacSharedSpeechIPCBridge.SessionSnapshot(
             preferences: preferences,
             projectSymbols: projectSymbols,
-            hasSelectedCloudAPIKey: hasSelectedCloudAPIKey,
+            configuredCloudProviders: configuredCloudProviders,
+            cloudFailures: cloudCleanupFailures,
+            recentDictations: recentDictations,
             isTrainingCapturing: trainingCapturing
         )
     }
@@ -1214,14 +1229,14 @@ final class MacDictationController: ObservableObject {
         setPhase(.listening)
         signposter.emitEvent("Dictation start")
         #if AFTERWORD_OWNER_BUILD
-        if mayRaceHub {
-            let vault = MacTrainingCapture.shared.vault
-            // Reads files other work can hold locked, so not on the main thread.
-            dictation.hubEndpoint = Task.detached(priority: .userInitiated) {
-                let endpoint = vault.localStore().hubEndpoint()
-                HubTranscriptionClient.shared.warmUp(endpoint: endpoint)
-                return endpoint
-            }
+        dictation.mayRaceHub = mayRaceHub
+        let vault = MacTrainingCapture.shared.vault
+        // Reads files other work can hold locked, so not on the main thread.
+        dictation.hubEndpoint = Task.detached(priority: .userInitiated) {
+            let endpoint = vault.localStore().hubEndpoint()
+            if mayRaceHub { HubTranscriptionClient.shared.warmUp(endpoint: endpoint) }
+            HubContextClient.shared.refresh(endpoint: endpoint)
+            return endpoint
         }
         #endif
 
@@ -1261,10 +1276,11 @@ final class MacDictationController: ObservableObject {
                 self.activeStyle = resolvedProfile.style
                 // Prewarm Apple Foundation Models while the user is still speaking so cold loads
                 // hide behind capture time.
+                let requestedTier = dictation.preferences.requestedCleanupTier(forBundleID: target.appBundleID)
                 let keyDownTier = dictation.preferences.resolvedCleanupTier(
                     forBundleID: target.appBundleID,
                     windowTitle: target.windowTitle,
-                    hasConfiguredCloudKey: self.hasSelectedCloudAPIKey
+                    hasConfiguredCloudKey: self.hasCloudKey(for: requestedTier)
                 )
                 if keyDownTier == .localTagger {
                     // A no-op once loaded; otherwise it loads while the user speaks.
@@ -1276,15 +1292,15 @@ final class MacDictationController: ObservableObject {
                         style: resolvedProfile.style,
                         vocabulary: dictation.preferences.vocabulary,
                         customMode: dictation.preferences.activeCustomMode,
+                        includeSurroundingContext: dictation.preferences.cloudCleanup.sendSurroundingContext,
                         locale: dictation.preferences.locale
                     )
-                } else if keyDownTier.usesCloud, self.hasSelectedCloudAPIKey, !DictationPrivacyDenyList.isDenied(
+                } else if keyDownTier.usesCloud, !DictationPrivacyDenyList.isDenied(
                     bundleID: target.appBundleID, extraDenied: dictation.preferences.deniedCloudBundleIDs
                 ) {
-                    let isAutomatic = dictation.preferences.requestedCleanupTier(forBundleID: target.appBundleID) == .automatic
                     if let targetModel = CloudCleanupFailover.prewarmModel(
                         primary: dictation.preferences.cloudCleanup.model,
-                        isAutomatic: isAutomatic,
+                        isAutomatic: requestedTier == .automatic,
                         failures: self.cloudCleanupFailures,
                         hasAPIKey: { self.configuredCloudProviders.contains($0) }
                     ) {
@@ -1503,13 +1519,14 @@ final class MacDictationController: ObservableObject {
         // warns of a rejected key or an empty account until a cleanup works again.
         let cloudAsked = OSAllocatedUnfairLock<(provider: DictationCloudProvider, httpStatus: Int?)?>(initialState: nil)
         let failures = cloudCleanupFailures
+        let hasCloudKey = hasCloudKey(for: prefs.requestedCleanupTier(forBundleID: targetBundleID))
         let cleanupResolution = MacDictationCleanupFactory.resolve(
             preferences: prefs,
             targetBundleID: targetBundleID,
             targetWindowTitle: targetWindowTitle,
             isSecure: blocksCleanup,
             hasSelectionForEdit: hasSelection,
-            hasConfiguredCloudKey: hasSelectedCloudAPIKey,
+            hasConfiguredCloudKey: hasCloudKey,
             failures: failures,
             log: log,
             onCloudOutcome: { [weak self] provider, outcome in
@@ -1518,11 +1535,12 @@ final class MacDictationController: ObservableObject {
                 Task { @MainActor in self?.refreshCloudCleanupFailure() }
             }
         )
-        if cleanupResolution.usesCloud && !hasSelectedCloudAPIKey {
+        if cleanupResolution.usesCloud && !hasCloudKey {
             log.warning("Cloud cleanup skipped: no \(prefs.cloudCleanup.model.provider.displayName) API key saved in Keychain")
         }
-        cleansUpInCloud = cleanupResolution.usesCloud && hasSelectedCloudAPIKey
+        cleansUpInCloud = cleanupResolution.usesCloud && hasCloudKey
         isEditModeActive = hasSelection && cleanupResolution.stage != nil
+        let background = MacCleanupBackground.now(recentDictations)
         let output = await DictationPipeline.process(
             DictationPipeline.Input(
                 rawText: raw,
@@ -1535,7 +1553,12 @@ final class MacDictationController: ObservableObject {
                 preferences: prefs,
                 projectSymbols: projectSymbols,
                 isWord: Self.continuationWordChecker(for: prefs),
-                applyCleanupGuards: true
+                applyCleanupGuards: true,
+                appName: releaseTarget.appName ?? keyDownTarget.appName,
+                windowTitle: targetWindowTitle,
+                recentDictations: background.recentDictations,
+                domainPhrases: background.domainPhrases,
+                activeWorkContext: background.activeWorkContext
             ),
             cleanup: cleanupResolution.stage,
             cleanupDeadline: cleanupResolution.deadline
@@ -1635,6 +1658,7 @@ final class MacDictationController: ObservableObject {
         let isPrivacyBlocked = releaseTarget.isSecure
             || (keyDownTarget.isSecure && sameTarget)
             || DictationPrivacyDenyList.isDenied(bundleID: targetBundleID, extraDenied: prefs.deniedCloudBundleIDs)
+        if !isPrivacyBlocked { remember(finished.entry) }
         #if AFTERWORD_OWNER_BUILD
         // Training Capture: only a dictation that went in, into the same non-secure target it
         // started in, outside the privacy deny list.
@@ -1665,7 +1689,7 @@ final class MacDictationController: ObservableObject {
         #if AFTERWORD_OWNER_BUILD
         let denied = dictation.preferences.deniedCloudBundleIDs
         let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        if let endpoint = await dictation.hubEndpoint?.value, !samples.isEmpty,
+        if dictation.mayRaceHub, let endpoint = await dictation.hubEndpoint?.value, !samples.isEmpty,
            dictation.preferences.resolvedProfile(forBundleID: frontBundle).style != .verbatim, // the hub leaves out fillers
            !target.isSecure, !MacDictationPermissions.isSecureInputActive,
            !DictationPrivacyDenyList.isDenied(bundleID: target.appBundleID, extraDenied: denied),
@@ -1705,6 +1729,18 @@ final class MacDictationController: ObservableObject {
         return (try await session.finish(), "")
     }
 
+    /// Keeps a finished dictation a few minutes as background for the next ones' cleanup, here and, through the hub, on
+    /// the owner's other devices. Callers pass none from a secure field or a denied app.
+    private func remember(_ entry: DictationHistoryEntry) {
+        recentDictations.record(entry.text, isSecureTarget: false, appBundleID: entry.appBundleID, now: entry.createdAt)
+        #if AFTERWORD_OWNER_BUILD
+        let vault = MacTrainingCapture.shared.vault
+        Task.detached(priority: .utility) {
+            HubContextClient.shared.post(entry.text, endpoint: vault.localStore().hubEndpoint())
+        }
+        #endif
+    }
+
     private func record(_ entry: DictationHistoryEntry, historyAllowed: Bool) {
         lastDictation = entry
         if let releaseToInsert = entry.timings.releaseToInsertMs {
@@ -1726,10 +1762,12 @@ final class MacDictationController: ObservableObject {
     /// A shared-speech client has its text: remember it like this Mac's own dictations.
     func recordIPCDictation(_ finished: MacFinishedDictation, historyAllowed: Bool, trainingAllowed: Bool) {
         record(finished.entry, historyAllowed: historyAllowed)
-        #if AFTERWORD_OWNER_BUILD
-        if trainingAllowed, MacTrainingCapture.shared.isCapturing, !DictationPrivacyDenyList.isDenied(
+        let isDenied = DictationPrivacyDenyList.isDenied(
             bundleID: finished.entry.appBundleID, extraDenied: preferences.deniedCloudBundleIDs
-        ) {
+        )
+        if !isDenied { remember(finished.entry) }
+        #if AFTERWORD_OWNER_BUILD
+        if trainingAllowed, MacTrainingCapture.shared.isCapturing, !isDenied {
             MacTrainingCapture.shared.keep(finished.trainingRecord(delivery: "ipc"), samples: finished.samples)
         }
         #endif
@@ -2094,6 +2132,14 @@ final class MacDictationController: ObservableObject {
         log.info("Applied CloudKit dictation dictionary (\(vocabulary.cleanedTerms.count) terms, \(vocabulary.replacements.count) replacements)")
     }
 
+    /// Takes on the cleanup settings another device chose, without sending them back.
+    func applySyncedCloudSettings(_ settings: DictationCloudSettings) {
+        isApplyingSyncedLedger = true
+        defer { isApplyingSyncedLedger = false }
+        preferences.cloudSettings = settings
+        log.info("Applied CloudKit cleanup settings (\(settings.cleanupTier.rawValue), \(settings.cloudModel.rawValue))")
+    }
+
     // MARK: - Preferences
 
     private func preferencesDidChange(from oldValue: MacDictationPreferences) {
@@ -2103,7 +2149,8 @@ final class MacDictationController: ObservableObject {
             mirrorSharedSpeechVocabulary()
         }
         if !isApplyingSyncedLedger,
-           preferences.vocabulary != oldValue.vocabulary || preferences.appProfiles != oldValue.appProfiles {
+           preferences.vocabulary != oldValue.vocabulary || preferences.appProfiles != oldValue.appProfiles
+            || preferences.cloudSettings != oldValue.cloudSettings {
             onSyncedPreferencesChanged?()
         }
         if preferences.pinnedProjectPaths != oldValue.pinnedProjectPaths {
@@ -2346,6 +2393,8 @@ private final class Dictation {
     var keyDownTarget: Task<MacDictationTarget, Never>?
     #if AFTERWORD_OWNER_BUILD
     var hubEndpoint: Task<TrainingHubEndpoint?, Never>?
+    /// The hub's model is better than the one this Mac dictates with, so they race.
+    var mayRaceHub = false
     #endif
 
     init(

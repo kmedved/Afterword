@@ -32,7 +32,9 @@ public struct CloudCleanupFailure: Codable, Equatable, Sendable {
     }
 
     /// What the status means, in a few words.
-    public var detail: String {
+    public var detail: String { Self.detail(ofStatus: statusCode) }
+
+    public static func detail(ofStatus statusCode: Int) -> String {
         switch statusCode {
         case 401: "invalid API key"
         case 402: "billing/credits"
@@ -162,19 +164,16 @@ public struct CloudCleanupFailureStore: @unchecked Sendable {
     }
 }
 
-/// Automatic's 7-day failover policy: when the primary provider (e.g. Google Gemini Flash-Lite) is out of API
-/// tokens or rejected, back off that provider for a week and switch to Claude Sonnet 5.5 in the meantime.
+/// Automatic's failover policy: when the primary provider (e.g. Google Gemini Flash-Lite) has no key, is out of API
+/// tokens or was rejected (backed off for a week), the next keyed provider takes over in the meantime.
 /// Manual named cloud models never substitute another model (Invariant 5), but still skip backed-off calls.
 public enum CloudCleanupFailover {
-    /// Automatic's backup cloud model when `primary`'s provider is backed off.
-    public static func backupModel(for primary: CloudTextModel) -> CloudTextModel {
-        primary.provider == .anthropic ? .gemini35FlashLite : .sonnet55
+    /// Automatic's models: `primary`, then the other providers' in this order.
+    public static func orderedModels(primary: CloudTextModel) -> [CloudTextModel] {
+        [primary] + [.gemini35FlashLite, .gpt61Terra, .sonnet55].filter { $0.provider != primary.provider }
     }
 
-    /// Ordered cloud models to consider right now, skipping any provider in its 7-day backoff window.
-    /// Failover to the backup cloud model applies only when the primary provider actually has a key
-    /// configured and is backed off (a missing primary key never silently spends another provider's key
-    /// that may be saved only for translation).
+    /// Ordered cloud models to consider right now, skipping any provider without a key or in its 7-day backoff window.
     public static func candidateModels(
         primary: CloudTextModel,
         isAutomatic: Bool,
@@ -182,15 +181,8 @@ public enum CloudCleanupFailover {
         hasAPIKey: (DictationCloudProvider) -> Bool,
         now: Date = Date()
     ) -> [CloudTextModel] {
-        guard hasAPIKey(primary.provider) else { return [] }
-        guard isAutomatic else {
-            return failures.isBackedOff(provider: primary.provider, now: now) ? [] : [primary]
-        }
-        let ordered = [primary, backupModel(for: primary)]
-        var seen = Set<DictationCloudProvider>()
-        return ordered.filter { model in
-            guard seen.insert(model.provider).inserted else { return false }
-            return hasAPIKey(model.provider) && !failures.isBackedOff(provider: model.provider, now: now)
+        (isAutomatic ? orderedModels(primary: primary) : [primary]).filter {
+            hasAPIKey($0.provider) && !failures.isBackedOff(provider: $0.provider, now: now)
         }
     }
 
@@ -216,12 +208,7 @@ public enum CloudCleanupFailover {
         now: Date = Date()
     ) -> String {
         guard isAutomatic else { return manualFallback }
-        let backup = backupModel(for: primary)
-        if backup.provider != primary.provider,
-           hasAPIKey(backup.provider),
-           !failures.isBackedOff(provider: backup.provider, now: now) {
-            return backup.displayName
-        }
-        return localFallback
+        return candidateModels(primary: primary, isAutomatic: true, failures: failures, hasAPIKey: hasAPIKey, now: now)
+            .first { $0.provider != primary.provider }?.displayName ?? localFallback
     }
 }

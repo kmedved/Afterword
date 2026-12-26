@@ -62,7 +62,8 @@ final class PhoneDictationSessionService {
     /// transcribes with those, whatever Settings says by then.
     private var activeJob: (
         id: String, style: DictationStyle, document: UUID?, blocksCleanup: Bool, microphoneName: String?,
-        engine: WarmSessionEngine, parakeetVariant: String, record: KeyboardPendingRecording
+        engine: WarmSessionEngine, parakeetVariant: String, record: KeyboardPendingRecording,
+        textBefore: String?, textAfter: String?
     )?
     private var recordingStartedAt: Date?
     /// Mic Calibration (CBT-75): the round's sentence for the dictation under way, the keyboard's
@@ -165,7 +166,10 @@ final class PhoneDictationSessionService {
                 return
             }
             guard await self.startWarmSession(jobID: jobID) else { return }
-            self.begin(jobID: jobID, style: recordingStyle, document: intent.document, blocksCleanup: intent.blocksCleanup)
+            self.begin(
+                jobID: jobID, style: recordingStyle, document: intent.document, blocksCleanup: intent.blocksCleanup,
+                textBefore: intent.textBefore, textAfter: intent.textAfter
+            )
         }
     }
 
@@ -637,7 +641,10 @@ final class PhoneDictationSessionService {
             } else {
                 guard await startWarmSession(jobID: command.jobID) else { return }
             }
-            begin(jobID: command.jobID, style: command.style, document: command.document, blocksCleanup: command.blocksCleanup)
+            begin(
+                jobID: command.jobID, style: command.style, document: command.document, blocksCleanup: command.blocksCleanup,
+                textBefore: command.textBefore, textAfter: command.textAfter
+            )
         case .stop:
             guard activeJob?.id == command.jobID else { return }
             finish()
@@ -649,7 +656,9 @@ final class PhoneDictationSessionService {
         }
     }
 
-    private func begin(jobID: String, style: DictationStyle, document: UUID?, blocksCleanup: Bool = false) {
+    private func begin(
+        jobID: String, style: DictationStyle, document: UUID?, blocksCleanup: Bool, textBefore: String?, textAfter: String?
+    ) {
         switch WarmDictationPolicy.startDecision(activeJobID: activeJob?.id, requestedJobID: jobID, isTranscribing: state == .transcribing) {
         case .alreadyRunning:
             return
@@ -684,7 +693,10 @@ final class PhoneDictationSessionService {
             style: style, blocksCleanup: blocksCleanup, seconds: 0, attempts: 0, reported: true
         )
         recovery.begin(record)
-        activeJob = (jobID, style, document, blocksCleanup, micName, preferences.warmEngine, preferences.parakeetVariant, record)
+        activeJob = (
+            jobID, style, document, blocksCleanup, micName, preferences.warmEngine, preferences.parakeetVariant, record,
+            textBefore, textAfter
+        )
         recordingStartedAt = Date()
         let fromTapMs = startCommandAt.map { Int((Date().timeIntervalSince($0) * 1_000).rounded()) }
         startCommandAt = nil
@@ -694,6 +706,9 @@ final class PhoneDictationSessionService {
         state = .recording
         // Fast Local loads while the user speaks (a no-op once loaded, or on another tier).
         if !blocksCleanup { PhoneDictationCleanup.prepareLocalTaggerIfSelected() }
+        #if AFTERWORD_OWNER_BUILD
+        HubContextClient.shared.refresh(endpoint: PhoneTrainingCapture.store?.hubEndpoint())
+        #endif
         lastMessage = nil
         extendExpiry()
         publishSnapshot(signal: true)
@@ -787,6 +802,7 @@ final class PhoneDictationSessionService {
             // published; until then it stays the active job, so nothing starts beside it.
             guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
             var formatted: String?
+            var cleanedUp: PhoneDictationCleanup.Cleaned?
             #if AFTERWORD_OWNER_BUILD
             var training: TrainingDictationRecord?
             #endif
@@ -810,8 +826,15 @@ final class PhoneDictationSessionService {
                 // formatter's text.
                 // Never in a field that keeps dictation as heard (logins, URLs, search, terminals).
                 if let text = formatted, !text.isEmpty, preferences.hostCleanupTier != .rulesOnly, !job.blocksCleanup {
-                    let cleanedUp = await PhoneDictationCleanup.clean(text, style: job.style, preferences: preferences, log: self.log)
-                    let cleaned = cleanedUp.result
+                    let bridge = self.bridge
+                    let background = await Task.detached(priority: .userInitiated) {
+                        KeyboardCleanupBackground.load(textBefore: job.textBefore, textAfter: job.textAfter, bridge: bridge)
+                    }.value
+                    let ran = await PhoneDictationCleanup.clean(
+                        text, style: job.style, background: background, preferences: preferences, log: self.log
+                    )
+                    cleanedUp = ran
+                    let cleaned = ran.result
                     guard !Task.isCancelled, self.activeJob?.id == job.id else { return }
                     formatted = cleaned.text
                     self.log.info("Keyboard dictation cleanup (\(preferences.hostCleanupTier.rawValue)): \(cleaned.outcome.rawValue) in \(cleaned.milliseconds) ms")
@@ -820,9 +843,9 @@ final class PhoneDictationSessionService {
                     training?.cleanupStatus = cleaned.outcome.rawValue
                     training?.cleanupMs = cleaned.milliseconds
                     training?.cleanupReason = cleaned.reason
-                    training?.cleanupEngine = cleanedUp.engine
-                    training?.cleanupHTTPStatus = cleanedUp.httpStatus
-                    training?.cleanupProvider = cleanedUp.provider?.rawValue
+                    training?.cleanupEngine = ran.engine
+                    training?.cleanupHTTPStatus = ran.httpStatus
+                    training?.cleanupProvider = ran.provider?.rawValue
                     #endif
                 }
             }
@@ -891,7 +914,8 @@ final class PhoneDictationSessionService {
                     audioSeconds: captured.duration,
                     stopToFieldMs: stopToFieldMs,
                     result: .held,
-                    captureIncomplete: captured.hadWriteErrors
+                    captureIncomplete: captured.hadWriteErrors,
+                    cleanedUp: cleanedUp
                 )
                 self.state = self.engine != nil ? .ready : .offline
                 // Names the finished job, so the keyboard ties the result to its own dictation.
@@ -968,7 +992,8 @@ final class PhoneDictationSessionService {
         audioSeconds: Double,
         stopToFieldMs: Int?,
         result: KeyboardLastDictation.Result,
-        captureIncomplete: Bool = false
+        captureIncomplete: Bool = false,
+        cleanedUp: PhoneDictationCleanup.Cleaned? = nil
     ) {
         let engineID: String
         let engineLabel: String
@@ -989,7 +1014,10 @@ final class PhoneDictationSessionService {
             stopToFieldMs: stopToFieldMs,
             audioSeconds: audioSeconds,
             result: result,
-            microphoneName: microphoneName
+            microphoneName: microphoneName,
+            cleanupEngine: cleanedUp?.engine,
+            cleanupStatus: cleanedUp?.result.outcome.rawValue,
+            cleanupReason: cleanedUp?.result.reason
         )
         // A write that failed (numbers only, never text): Settings says "audio incomplete".
         if captureIncomplete { entry.captureIncomplete = true }
@@ -1335,8 +1363,8 @@ final class PhoneCleanupTaggerInstaller: ObservableObject {
 /// (when Full Access is enabled) can invoke the user's selected cloud model.
 ///
 /// The formatter's text wins on refusal, deadline or when no model is available.
-/// The iPhone never includes surrounding text. The keyboard supplies the field policy
-/// because iOS does not identify the host app to third-party keyboards.
+/// The keyboard supplies the field policy, and the text around the cursor where that policy
+/// allows it, because iOS does not identify the host app to third-party keyboards.
 enum PhoneDictationCleanup {
     /// Loads Fast Local's model ahead of a dictation when it's the tier (a no-op once loaded).
     static func prepareLocalTaggerIfSelected() {
@@ -1347,19 +1375,20 @@ enum PhoneDictationCleanup {
 
     private static let cloudConfigKey = "AfterwordPhoneDictationCloudCleanup"
 
-    /// The iPhone never sends surrounding text.
+    /// The model and what it gets come from the keyboard's preferences, which every device shares
+    /// (`DictationCloudSettings`), so the warm session never uses another model than the keyboard.
     static var cloudConfig: DictationCloudCleanupConfig {
         get {
+            let shared = (KeyboardBridge.shared()?.preferences ?? .default).cloudSettings
             var config = UserDefaults.standard.data(forKey: cloudConfigKey)
-                .flatMap { try? JSONDecoder().decode(DictationCloudCleanupConfig.self, from: $0) }
-                ?? DictationCloudCleanupConfig(model: KeyboardBridge.shared()?.preferences.hostCloudModel ?? .gemini35FlashLite)
-            config.sendSurroundingContext = false
+                .flatMap { try? JSONDecoder().decode(DictationCloudCleanupConfig.self, from: $0) } ?? DictationCloudCleanupConfig()
+            config.model = shared.cloudModel
+            config.useCloudInAutomatic = shared.useCloudInAutomatic
+            config.sendSurroundingContext = shared.sendSurroundingContext
             return config
         }
         set {
-            var config = newValue
-            config.sendSurroundingContext = false
-            if let data = try? JSONEncoder().encode(config) {
+            if let data = try? JSONEncoder().encode(newValue) {
                 UserDefaults.standard.set(data, forKey: cloudConfigKey)
             }
         }
@@ -1376,11 +1405,13 @@ enum PhoneDictationCleanup {
 
     /// The formatter's text cleaned up by the chosen tier, or as it is when there's no cleanup to run.
     static func clean(
-        _ formatted: String, style: DictationStyle, preferences: KeyboardPreferences, log: AppLog
+        _ formatted: String, style: DictationStyle, background: KeyboardCleanupBackground,
+        preferences: KeyboardPreferences, log: AppLog
     ) async -> Cleaned {
         let cleanup = DictationCleanup(
-            DictationCleanupRequest(text: formatted, style: style, appBundleID: nil, vocabulary: preferences.vocabulary),
+            background.request(text: formatted, style: style, vocabulary: preferences.vocabulary),
             options: preferences.formatting,
+            projectSymbols: background.projectSymbols,
             isCommonWord: { KeyboardCommonWordChecker.isCommonEnglishWord($0) }
         )
         if let skipped = cleanup.skipped { return Cleaned(result: skipped) }
@@ -1424,7 +1455,8 @@ enum PhoneDictationCleanup {
         switch preferences.hostCleanupTier {
         case .rulesOnly, .localLLM:
             break
-        case .localTagger:
+        case .localTagger,
+             .automatic where !config.useCloudInAutomatic:
             if let tagger = fastLocal() {
                 return Cleaned(result: await cleanup.run(tagger, deadline: CleanupTaggerStage.deadline), engine: "fast-local")
             }

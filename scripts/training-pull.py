@@ -30,6 +30,7 @@ import select
 import shlex
 import shutil
 import socket
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -96,7 +97,8 @@ AGENT_RESTART_WAIT = 30.0  # for launchd to let the old agent go and a listener 
 RESERVED_HTTPS_PORTS = (443, 8443)  # served on the hub by other things
 TAILSCALE_APP = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
-ROUTES = {"/v1/handoff": "POST", "/v1/diagnostics": "POST", "/v1/ping": "GET", "/v1/transcribe": "POST"}
+ROUTES = {"/v1/handoff": ("POST",), "/v1/diagnostics": ("POST",), "/v1/ping": ("GET",), "/v1/transcribe": ("POST",),
+          "/v1/context": ("GET", "POST")}
 # Afterword's iPhone app over the air on the same listener (DEC-89 Option 1b): iOS's installer (`appstored`) fetches
 # the manifest and the .ipa out of process, with no cookie or Authorization header, so these few URLs carry their own
 # capability, an unguessable token that expires (`publish-ota`). Tailnet-only like the rest (never Funnel).
@@ -113,6 +115,34 @@ TRANSCRIBE_SAMPLE_RATE = 16000
 TRANSCRIBE_TIMEOUT = 5.0
 TRANSCRIBE_LOCALE_RE = re.compile(r"\A[A-Za-z0-9_-]{1,32}\Z")
 HUB_TRANSCRIBE_SOCKET = os.path.expanduser("~/Library/Application Support/Afterword/shared-speech/hub-transcribe.sock")
+# What the owner is doing now, for cleanup's prompt on every device (DEC-101, `HubContext`): active T3 Code threads, the
+# last few minutes' dictations (memory only) and recurring phrases from the vault.
+T3_DATABASE = "~/.t3/userdata/statev2.sqlite"
+SHARED_VOCABULARY = "~/Library/Application Support/Afterword/shared-speech/vocabulary.json"  # the Mac app's mirror
+ENGLISH_WORDS = "/usr/share/dict/web2"
+CONTEXT_THREADS, CONTEXT_THREADS_TTL = 5, 10.0
+CONTEXT_RECENT, CONTEXT_RECENT_TTL, CONTEXT_TEXT_CHARS = 5, 300.0, 240  # RecentDictationContextStore's limits
+CONTEXT_BODY_MAX = 64 << 10
+CONTEXT_PHRASES, CONTEXT_PHRASES_TTL = 40, 900.0
+CONTEXT_PHRASE_DAYS = 21.0
+CONTEXT_PHRASE_MIN = 3  # in this many dictations: said once or twice, it may be one mishearing
+# Words that end or begin no phrase worth telling a model about.
+CONTEXT_STOPWORDS = frozenset("""
+a about actually after again ago ahead all almost already also always am an and another any anything are around as ask
+at away back bad be because been before being best better between big bit both but by call came can cannot come could
+day days did different do does doing done down each else end enough even ever every everything few find fine first fix
+for from full get gets getting give go goes going gone good got great guess had happen hard has have having he hello
+help her here hey him his hour hours how i if in instead into is isn it its itself just keep kind know last later least
+leave left less let like little ll long look looking looks lot made make makes making many may maybe me mean might
+minute minutes more morning most much must my myself near need needs never new next nice night no not nothing now of off
+ok okay old on once one ones only open or other our out over own part people please point pretty probably put question
+quick quite rather re ready real really right run said same say says see seems send she should show side since so some
+something soon sort start started still stop such sure take talk tell than thank thanks that the their them then there
+these they thing things think this those though thought three through time times to today together told tomorrow tonight
+too took top try trying two um uh under until up us use used using ve very wait want wanted wants was way we week weeks
+well went were what when where which while who whole why will with without won work working works would write yeah year
+years yes yesterday yet you your
+""".split())
 DRAIN_LIMIT = 16 << 20  # a refused body this small is read first, so the client gets the reply, not a reset
 DIAGNOSTICS_DIR = "diagnostics"
 DIAGNOSTICS_FILES = ("keyboard.log", "keyboard.prev.log", "afterword.log", "afterword.prev.log", "last-dictation.json")
@@ -2504,6 +2534,154 @@ def authorize_mac(vault, text, authorized_keys=None, dry_run=False, out=sys.stdo
     return code
 
 
+# ---------------------------------------------------------------------------------------------- hub: what the owner is doing now
+
+def one_line(text, limit):
+    """`text` on one line, at most `limit` characters; "" for anything else."""
+    return " ".join(text.split())[:limit].strip() if isinstance(text, str) else ""
+
+
+def t3_threads(path, limit=CONTEXT_THREADS):
+    """T3 Code's most recently active top-level threads, newest first: [{"project", "title", "updatedAt"}]. Its database
+    is only ever read (`mode=ro`, at most 250 ms on a lock); [] when it isn't there, is locked or has other tables."""
+    path = os.path.abspath(os.path.expanduser(path)) if path else None
+    if not path or not is_file(path):
+        return []
+    top_level = """COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent'
+        AND COALESCE(json_extract(t.payload_json, '$.lineage.sideChat'), 0) = 0
+        AND COALESCE(json_extract(t.payload_json, '$.lineage.workflowStep'), 0) = 0
+        AND json_type(t.payload_json, '$.delegatedFrom') IS NOT 'object'"""
+    # T3 Code's current projection, then the one it kept threads in before (left empty since).
+    queries = [("orchestration_v2_projection_threads", "t.updated_at", f"AND json_valid(t.payload_json) AND {top_level}"),
+               ("projection_threads", "COALESCE(t.latest_user_message_at, t.updated_at)", "")]
+    try:
+        db = sqlite3.connect(f"file:{urllib.parse.quote(path)}?mode=ro", uri=True, timeout=0.25)
+    except sqlite3.Error:
+        return []
+    with contextlib.closing(db):
+        for table, active_at, only in queries:
+            try:
+                rows = db.execute(f"""SELECT p.title, t.title, {active_at} FROM {table} t
+                    JOIN projection_projects p ON p.project_id = t.project_id
+                    WHERE t.deleted_at IS NULL AND t.archived_at IS NULL {only}
+                    ORDER BY {active_at} DESC LIMIT ?""", (limit,)).fetchall()
+            except sqlite3.Error:
+                continue
+            threads = [{"project": one_line(project, 60), "title": one_line(title, 100), "updatedAt": at}
+                       for project, title, at in rows]
+            threads = [t for t in threads if t["project"] and t["title"]]
+            if threads:
+                return threads
+    return []
+
+
+def english_words(path=ENGLISH_WORDS):
+    return {w.decode("ascii", "ignore").lower() for w in (read_bytes(path) or b"").split()}
+
+
+def domain_phrases(texts, terms=(), english=frozenset(), limit=CONTEXT_PHRASES):
+    """What the owner keeps talking about: phrases of two or three words, and names no dictionary has, that come up in
+    at least CONTEXT_PHRASE_MIN of `texts`, each the most frequent first (names, which an old dictionary finds too many
+    of, get at most half the room); then the personal dictionary's `terms`."""
+    counts, spelled = {}, {}
+
+    def is_name(word):
+        if re.search(r"[a-z][A-Z]", word) or (word.isupper() and 2 <= len(word) <= 8):
+            return True
+        low = word.lower()
+        return bool(english) and len(low) >= 5 and not any(
+            low[:len(low) - len(end)] + rest in english for end, rest in
+            (("", ""), ("s", ""), ("es", ""), ("ies", "y"), ("ed", ""), ("ed", "e"), ("ing", ""), ("ing", "e"), ("ly", ""))
+            if low.endswith(end))
+
+    for text in texts:
+        seen = {}
+        for clause in re.split(r"[^\w'\s-]+|\n", text):
+            words = re.findall(r"[A-Za-z][A-Za-z0-9]*(?:'[a-z]+)?", clause)
+            useful = [len(w) > 1 and "'" not in w and w.lower() not in CONTEXT_STOPWORDS for w in words]
+            for i in range(len(words)):
+                for n in (1, 2, 3):
+                    if i + n > len(words) or not all(useful[i:i + n]) or (n == 1 and not is_name(words[i])):
+                        continue
+                    phrase = " ".join(words[i:i + n])
+                    seen.setdefault(phrase.lower(), phrase)
+        for key, phrase in seen.items():
+            counts[key] = counts.get(key, 0) + 1
+            spelled.setdefault(key, {}).setdefault(phrase, 0)
+            spelled[key][phrase] += 1
+    ranked = sorted((k for k, n in counts.items() if n >= CONTEXT_PHRASE_MIN), key=lambda k: (-counts[k], -len(k), k))
+    # A phrase that only ever comes up inside a longer one says nothing more.
+    kept = [k for k in ranked if not any(k != o and counts[o] == counts[k] and f" {k} " in f" {o} " for o in ranked)]
+    kept = [k for k in kept if " " in k] + [k for k in kept if " " not in k][:limit // 2]
+    out, taken = [], set()
+    for phrase in [max(spelled[k], key=lambda p: (spelled[k][p], p)) for k in kept] + [one_line(t, 60) for t in terms]:
+        if phrase and phrase.lower() not in taken and len(out) < limit:
+            taken.add(phrase.lower())
+            out.append(phrase)
+    return out
+
+
+class HubContext:
+    """What `GET /v1/context` answers. The recent dictations are in memory only; the phrases are worked out in the
+    background and served as they last were, so a request never waits for the vault."""
+
+    def __init__(self, vault, now=None, t3_database=T3_DATABASE, vocabulary=SHARED_VOCABULARY, words=ENGLISH_WORDS):
+        self.vault, self.fixed_now = vault, now
+        self.t3_database, self.vocabulary, self.words = t3_database, vocabulary, words
+        self.lock = threading.Lock()
+        self.recent = []  # [{"text", "at", "source", "device"}], oldest first
+        self.threads, self.threads_at = [], -math.inf
+        self.phrases, self.phrases_at, self.refreshing = [], -math.inf, False
+
+    def now(self):
+        return time.time() if self.fixed_now is None else self.fixed_now
+
+    def record(self, device, text, source):
+        """Keeps a dictation five minutes. A device's finished text replaces what this hub heard for it moments ago."""
+        text, now = one_line(text, CONTEXT_TEXT_CHARS), self.now()
+        if not text:
+            return
+        with self.lock:
+            kept = [r for r in self.recent if now - r["at"] < CONTEXT_RECENT_TTL and r["text"] != text]
+            heard = next((r for r in reversed(kept) if (r["device"], r["source"]) == (device, "transcribe")), None)
+            if source == "dictation" and heard:
+                kept.remove(heard)
+            self.recent = (kept + [{"text": text, "at": now, "source": source, "device": device}])[-CONTEXT_RECENT:]
+
+    def refresh_phrases(self):
+        try:
+            now = self.now()
+            texts = [expected_text(o, outcome) or produced(o)
+                     for _, o, outcome in kept_dictations(self.vault, now, now - CONTEXT_PHRASE_DAYS * DAY)
+                     if (outcome or {}).get("outcome") not in ("undone", "redictated")]
+            terms = (read_json(os.path.expanduser(self.vocabulary)) or {}).get("terms") if self.vocabulary else None
+            phrases = domain_phrases(texts, terms if isinstance(terms, list) else (), english_words(self.words))
+            with self.lock:
+                self.phrases = phrases
+        finally:
+            with self.lock:
+                self.phrases_at, self.refreshing = self.now(), False
+
+    def refresh_phrases_if_due(self):
+        with self.lock:
+            if self.refreshing or self.now() - self.phrases_at < CONTEXT_PHRASES_TTL:
+                return
+            self.refreshing = True
+        threading.Thread(target=self.refresh_phrases, daemon=True).start()
+
+    def answer(self):
+        self.refresh_phrases_if_due()
+        now = self.now()
+        if not 0 <= now - self.threads_at < CONTEXT_THREADS_TTL:
+            threads = t3_threads(self.t3_database)
+            with self.lock:
+                self.threads, self.threads_at = threads, now
+        with self.lock:
+            recent = [{"text": r["text"], "at": r["at"], "source": r["source"]} for r in self.recent
+                      if now - r["at"] < CONTEXT_RECENT_TTL]
+            return {"ok": True, "activeT3": self.threads, "recentDictations": recent, "domainPhrases": self.phrases}
+
+
 # ---------------------------------------------------------------------------------------------- hub: iPhones over the tailnet
 
 def hub_dir(vault):
@@ -2941,8 +3119,9 @@ class HubServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, vault, address=("127.0.0.1", DEFAULT_LISTEN_PORT), limits=None, now=None, log=None,
-                 hub_socket=HUB_TRANSCRIBE_SOCKET):
+                 hub_socket=HUB_TRANSCRIBE_SOCKET, context=None):
         self.vault, self.now = vault, now
+        self.context = context if context is not None else HubContext(vault, now)
         self.hub_socket = hub_socket
         self.limits = dict(HANDOFF_LIMITS, **(limits or {}))
         self.log, self.log_lock = log if log is not None else sys.stderr, threading.Lock()
@@ -2952,7 +3131,8 @@ class HubServer(http.server.ThreadingHTTPServer):
 
 
 class HubRequestHandler(http.server.BaseHTTPRequestHandler):
-    """`GET /v1/ping`, `POST /v1/handoff` (a phone's store, as a tar) and `POST /v1/diagnostics` (its logs), each with
+    """`GET /v1/ping`, `POST /v1/handoff` (a phone's store, as a tar), `POST /v1/diagnostics` (its logs), `POST
+    /v1/transcribe` and `GET`/`POST /v1/context` (what the owner is doing now; a finished dictation), each with
     `Authorization: Bearer <token>`; the body may be raw DEFLATE (`X-Afterword-Encoding: deflate`). Every reply is one
     JSON object. One request per connection (HTTP/1.0)."""
     server_version = "AfterwordHub/1"
@@ -3061,7 +3241,7 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         want = ROUTES.get(path)
         if want is None:
             return 404, {"ok": False, "error": "not found"}
-        if self.command != want:
+        if self.command not in want:
             return 405, {"ok": False, "error": "method not allowed"}
         dev = token_device(self.server.vault, self.headers.get("Authorization"))
         if dev is None:
@@ -3072,10 +3252,27 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
                 threading.Thread(target=warm_hub_socket, args=(self.server.hub_socket,), daemon=True).start()
             return 200, {"ok": True, "hub": hub_name(), "deviceID": dev}
         if path == "/v1/transcribe":
-            return self.transcribe()
+            return self.transcribe(dev)
+        if path == "/v1/context":
+            return self.context(dev)
         return self.upload(path, dev)
 
-    def transcribe(self):
+    def context(self, dev):
+        """What the owner is doing now, or a dictation a device just finished: {"text": "..."}."""
+        if self.command == "GET":
+            return 200, self.server.context.answer()
+        try:
+            text = json.loads(self.read_body(CONTEXT_BODY_MAX, TRANSCRIBE_TIMEOUT).getvalue().decode("utf-8"))["text"]
+            if not isinstance(text, str):
+                raise TypeError
+        except PullError as e:
+            return e.status, {"ok": False, "error": str(e)}
+        except (ValueError, KeyError, TypeError):
+            return 400, {"ok": False, "error": "a JSON object with a text is required"}
+        self.server.context.record(dev, text, "dictation")
+        return 200, {"ok": True}
+
+    def transcribe(self, dev):
         """The body (16 kHz mono Int16 PCM) through the Mac app's warm Cohere 2B, answered with the app's own reply."""
         try:
             rate = (self.headers.get("X-Afterword-Sample-Rate") or str(TRANSCRIBE_SAMPLE_RATE)).strip()
@@ -3106,6 +3303,7 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         if not isinstance(reply, dict):
             return 502, {"ok": False, "code": "failed", "error": "invalid hub engine reply"}
         if reply.get("ok") is True:
+            self.server.context.record(dev, reply.get("text"), "transcribe")
             return 200, reply
         return {"busy": 503, "unavailable": 503, "invalid": 400}.get(str(reply.get("code")), 502), reply
 
@@ -3214,6 +3412,7 @@ def serve_http(vault, port=None, bind="127.0.0.1", log=None):
     exclude_from_backup(vault.root)
     sys.setswitchinterval(0.0002)  # filing an upload mustn't hold up a live /v1/transcribe
     srv = HubServer(vault, (bind, port), log=log)
+    srv.context.refresh_phrases_if_due()  # so the first dictation already has them
     print(f"{utc_iso(time.time())} listening on {bind}:{srv.server_address[1]} for {vault.root}", file=log, flush=True)
     try:
         srv.serve_forever()
@@ -4675,10 +4874,11 @@ class TrainingPullTests(unittest.TestCase):
         c = zlib.compressobj(9, zlib.DEFLATED, -15)
         return c.compress(data) + c.flush()
 
-    def hub_server(self, limits=None, hub_socket=None):
+    def hub_server(self, limits=None, hub_socket=None, context=None):
         self.http_log = io.StringIO()
+        context = context or HubContext(self.vault, NOW, t3_database=None, vocabulary=None, words="")
         srv = HubServer(self.vault, ("127.0.0.1", 0), limits=dict({"idle": 5.0}, **(limits or {})), now=NOW,
-                        log=self.http_log, hub_socket=hub_socket)
+                        log=self.http_log, hub_socket=hub_socket, context=context)
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
 
@@ -4988,13 +5188,15 @@ class TrainingPullTests(unittest.TestCase):
         t.start()
         self.addCleanup(lambda: (stop_ev.set(), srv_sock.close(), t.join(2)))
 
-        port = self.hub_server(hub_socket=sock_path)
+        context = HubContext(self.vault, NOW, t3_database=None, vocabulary=None, words="")
+        port = self.hub_server(hub_socket=sock_path, context=context)
         self.assertEqual(self.call(port, "POST", "/v1/transcribe", pcm, token=token,
                                    headers={"X-Afterword-Locale": "en-US"}),
                          (200, {"ok": True, "text": "hello from 2b", "engine": "cohere-2.0", "asrMs": 31, "audioMs": 100}))
         self.assertEqual(seen[-1][0], {"v": 1, "sampleRate": 16000, "bytes": len(pcm), "locale": "en-US"})
         self.assertEqual(seen[-1][1], pcm)
         self.assertNotIn("hello from 2b", self.http_log.getvalue())
+        self.assertEqual([r["text"] for r in context.answer()["recentDictations"]], ["hello from 2b"])
 
         mode["reply"] = {"ok": False, "code": "busy", "error": "hub engine busy"}
         self.assertEqual(self.call(port, "POST", "/v1/transcribe", pcm, token=token),
@@ -5007,6 +5209,116 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(rc, 0, ep)
         self.assertEqual(ep["endpoint"]["deviceID"], DEV)
         self.assertEqual(token_device(self.vault, f"Bearer {ep['endpoint']['token']}"), DEV)
+
+    def t3_database(self, *tables):
+        """A stand-in for T3 Code's database: `tables` of (name, extra column, rows)."""
+        path = os.path.join(self.tmp.name, "statev2.sqlite")
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT)")
+            db.executemany("INSERT INTO projection_projects VALUES (?, ?)", [("p1", "nba_darko"), ("p2", "Afterword")])
+            for name, extra, rows in tables:
+                db.execute(f"CREATE TABLE {name} (thread_id TEXT, project_id TEXT, title TEXT, updated_at TEXT, "
+                           f"archived_at TEXT, deleted_at TEXT, {extra} TEXT)")
+                db.executemany(f"INSERT INTO {name} VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+            db.commit()
+        return path
+
+    def test_context_reads_t3_threads(self):
+        self.assertEqual(t3_threads(None), [])
+        self.assertEqual(t3_threads(os.path.join(self.tmp.name, "missing.sqlite")), [])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "missing.sqlite")))
+        top, child = "{}", json.dumps({"lineage": {"relationshipToParent": "subagent"}})
+        current = [("a", "p1", "Shot Clock\nResearch", "2026-12-26T15:00:00Z", None, None, top),
+                   ("b", "p2", "CBT-118", "2026-12-26T16:00:00Z", None, None, top),
+                   ("c", "p2", "A subagent", "2026-12-26T17:00:00Z", None, None, child),
+                   ("d", "p2", "Delegated", "2026-12-26T17:00:00Z", None, None, json.dumps({"delegatedFrom": {}})),
+                   ("e", "p2", "Archived", "2026-12-26T17:00:00Z", "2026-12-26T17:00:00Z", None, top),
+                   ("f", "p2", "Deleted", "2026-12-26T17:00:00Z", None, "2026-12-26T17:00:00Z", top),
+                   ("g", "gone", "No project", "2026-12-26T17:00:00Z", None, None, top)]
+        older = [("h", "p1", "Older table", "2026-12-26T10:00:00Z", None, None, "2026-12-26T18:00:00Z")]
+        path = self.t3_database(("orchestration_v2_projection_threads", "payload_json", current),
+                                ("projection_threads", "latest_user_message_at", older))
+        before = read_bytes(path)
+        self.assertEqual([(t["project"], t["title"]) for t in t3_threads(path)],
+                         [("Afterword", "CBT-118"), ("nba_darko", "Shot Clock Research")])
+        self.assertEqual([t["title"] for t in t3_threads(path, limit=1)], ["CBT-118"])
+        self.assertEqual(read_bytes(path), before)
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.execute("DROP TABLE orchestration_v2_projection_threads")
+            db.commit()
+        self.assertEqual(t3_threads(path), [{"project": "nba_darko", "title": "Older table",
+                                             "updatedAt": "2026-12-26T18:00:00Z"}])
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db:  # a writer holds it: no wait past 250 ms
+            db.execute("BEGIN EXCLUSIVE")
+            started = time.monotonic()
+            self.assertEqual(t3_threads(path), [])
+            self.assertLess(time.monotonic() - started, 2.0)
+            db.execute("ROLLBACK")
+        with open(path, "wb") as f:
+            f.write(b"not a database")
+        self.assertEqual(t3_threads(path), [])
+
+    def test_context_domain_phrases(self):
+        texts = ["I built a shot clock parser into pbpstats.", "The shot clock data is in DARKO.",
+                 "Look at the shot clock. The DARKO numbers in pbpstats are odd.", "Is pbpstats down?", "DARKO again",
+                 "Shot Clock Clock.", "Shut clockwork.", "Did you call mom?"]
+        english = {"built", "shot", "clock", "parser", "data", "number", "look", "odd", "call"}
+        self.assertEqual(domain_phrases(texts, ["Siobhan", "darko", "shot clock"], english),
+                         ["shot clock", "pbpstats", "DARKO", "Siobhan"])
+        self.assertEqual(domain_phrases(["one shot clock"], (), english), [])  # once may be a mishearing
+        many = [f"alpha{c} beta{c}" for c in "abcdefghijklmnopqrstuvwxyz"] * 3
+        self.assertEqual(len(domain_phrases(many, [f"Term {i}" for i in range(99)], english)), CONTEXT_PHRASES)
+
+    def test_context_over_http(self):
+        phone, mac = mint_token(self.vault, DEV, NOW), mint_token(self.vault, uid(9), NOW)
+        for i in range(3):
+            self.dictation(i + 1, NOW - DAY * (i + 1), extra={"insertedText": "The shot clock parser works."})
+        self.dictation(7, NOW - DAY, extra={"insertedText": "Wrong clock data. Wrong clock data. Wrong clock data."})
+        self.pull()
+        vocabulary = os.path.join(self.tmp.name, "vocabulary.json")
+        write_json(vocabulary, {"terms": ["Siobhan"], "replacements": []})
+        path = self.t3_database(("orchestration_v2_projection_threads", "payload_json",
+                                 [("a", "p1", "Shot Clock Research", "2026-12-26T15:00:00Z", None, None, "{}")]))
+        context = HubContext(self.vault, NOW, t3_database=path, vocabulary=vocabulary, words="")
+        context.refresh_phrases()
+        port = self.hub_server(context=context)
+
+        self.assertEqual(self.call(port, "GET", "/v1/context")[0], 401)
+        self.assertEqual(self.call(port, "POST", "/v1/context", b'{"text":"no"}')[0], 401)
+        self.assertEqual(self.call(port, "PUT", "/v1/context", b"{}", token=phone)[0], 405)
+        self.assertEqual(self.call(port, "GET", "/v1/context", token=phone), (200, {
+            "ok": True, "recentDictations": [], "domainPhrases": ["shot clock parser", "Siobhan"],
+            "activeT3": [{"project": "nba_darko", "title": "Shot Clock Research", "updatedAt": "2026-12-26T15:00:00Z"}]}))
+
+        def post(text, token):
+            return self.call(port, "POST", "/v1/context", json.dumps({"text": text}).encode(), token=token)
+
+        def recent():
+            return [r["text"] for r in self.call(port, "GET", "/v1/context", token=mac)[1]["recentDictations"]]
+        self.assertEqual(post("On the\n phone", phone), (200, {"ok": True}))
+        for bad in (b"", b"[]", b"{}", b'{"text":7}', b"\xff"):
+            self.assertEqual(self.call(port, "POST", "/v1/context", bad, token=phone)[0], 400, bad)
+        self.assertEqual(self.call(port, "POST", "/v1/context", b" " * (CONTEXT_BODY_MAX + 1), token=phone)[0], 413)
+        context.fixed_now = NOW + 100
+        context.record(DEV, "shockwalk", "transcribe")  # what the hub heard, then the phone's finished text for it
+        context.record(uid(9), "On the Mac", "dictation")
+        self.assertEqual(recent(), ["On the phone", "shockwalk", "On the Mac"])
+        post("Shot clock.", phone)
+        self.assertEqual(recent(), ["On the phone", "On the Mac", "Shot clock."])
+        post("y" * 900, phone)
+        self.assertEqual(recent()[-1], "y" * CONTEXT_TEXT_CHARS)
+        context.fixed_now = NOW + 301  # five minutes after the first
+        self.assertEqual(recent(), ["On the Mac", "Shot clock.", "y" * CONTEXT_TEXT_CHARS])
+        for i in range(8):
+            post(f"Dictation {i}", mac)
+        self.assertEqual(recent(), [f"Dictation {i}" for i in range(3, 8)])
+        context.fixed_now = NOW + 1000
+        self.assertEqual(recent(), [])
+        log = self.http_log.getvalue()
+        self.assertIn("GET /v1/context 200 ", log)
+        for secret in ("Shot", "phone", phone, "nba"):
+            self.assertNotIn(secret, log)
+        self.assertEqual(self.call(port, "GET", "/v1/ping", token=phone)[1], {"ok": True, "hub": "Test Hub", "deviceID": DEV})
 
     def test_sweep_expires_diagnostics(self):
         os.makedirs(self.vault.root)

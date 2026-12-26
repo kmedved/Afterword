@@ -436,38 +436,25 @@ struct Phase4CleanupTests {
         #expect(!DictationCleanupTier.localTagger.usesCloud && !DictationCleanupTier.localTagger.usesFoundationModels)
     }
 
-    @Test("Automatic cleanup tier allowlists chat/mail/notes and keeps remote viewers and unknown IDEs on Rules Only")
+    @Test("Automatic cleans up in every app but password managers and ones it can't name, and a per-app choice still wins")
     func automaticPerAppCleanupRouting() throws {
         var prefs = MacDictationPreferences()
         prefs.cleanupTier = .automatic
         prefs.perAppProfiles = true
 
-        // Allowlisted chat, mail, and notes apps get on-device Apple Foundation Models.
-        #expect(prefs.resolvedCleanupTier(forBundleID: "net.whatsapp.WhatsApp") == .foundationModels)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.MobileSMS") == .foundationModels)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.tinyspeck.slackmacgap") == .foundationModels)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.mail") == .foundationModels)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.Notes") == .foundationModels)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.TextEdit") == .foundationModels)
-
-        // Code/prompt boxes, terminals, remote viewers, and unknown IDEs stay on fast Rules Only.
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.t3tools.t3code") == .rulesOnly)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.anthropic.claudefordesktop") == .rulesOnly)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.dt.Xcode") == .rulesOnly)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.Terminal") == .rulesOnly)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.kmedved.darko-display.viewer") == .rulesOnly)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.ScreenSharing") == .rulesOnly)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.google.Chrome", windowTitle: "M5 - Chrome Remote Desktop") == .rulesOnly)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.jetbrains.intellij") == .rulesOnly)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "org.alacritty") == .rulesOnly)
-        #expect(prefs.resolvedCleanupTier(forBundleID: nil) == .rulesOnly)
-
-        // Even with perAppProfiles off, code/terminal/remote viewers STILL stay Rules Only under Automatic.
-        prefs.perAppProfiles = false
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.Terminal") == .rulesOnly)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.t3tools.t3code") == .rulesOnly)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.kmedved.darko-display.viewer") == .rulesOnly)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "net.whatsapp.WhatsApp") == .foundationModels)
+        // Without a cloud key every app gets on-device Apple Foundation Models, with per-app profiles on or off.
+        for perAppProfiles in [true, false] {
+            prefs.perAppProfiles = perAppProfiles
+            for app in [
+                "net.whatsapp.WhatsApp", "com.apple.mail", "com.apple.Notes", "com.t3tools.t3code",
+                "com.anthropic.claudefordesktop", "com.apple.dt.Xcode", "com.apple.Terminal",
+                "com.kmedved.darko-display.viewer", "com.apple.ScreenSharing", "com.google.Chrome", "org.alacritty",
+            ] {
+                #expect(prefs.resolvedCleanupTier(forBundleID: app) == .foundationModels, "\(app)")
+            }
+            #expect(prefs.resolvedCleanupTier(forBundleID: "com.1password.1password") == .rulesOnly)
+            #expect(prefs.resolvedCleanupTier(forBundleID: nil) == .rulesOnly)
+        }
         prefs.perAppProfiles = true
 
         // Explicit per-app override wins over Automatic.
@@ -492,15 +479,18 @@ struct Phase4CleanupTests {
         #expect(try JSONDecoder().decode(DictationAppProfile.self, from: badTier).cleanupTier == nil)
     }
 
-    @Test("DictationCleanupSkipPolicy skips URL/search/secure/verbatim and clean 1-2 word replies including No problem and Sorry")
+    @Test("DictationCleanupSkipPolicy skips URL/search/secure/verbatim and everyday acknowledgements, never other short text")
     func cleanupSkipPolicy() {
         #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "Sounds good.", style: .casual))
         #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "No problem.", style: .casual))
         #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "Sorry!", style: .casual))
-        #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "Actually yes", style: .casual))
-        #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "Like this?", style: .casual))
-        #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "Wait up", style: .casual))
-        #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "Yes!", style: .clean))
+        for acknowledgement in ["Yes!", "ok", "Got it.", "THANK YOU", "my bad", "Never mind.", "Approved"] {
+            #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: acknowledgement, style: .clean), "\(acknowledgement)")
+        }
+        // Dictated 2026-12-26 and skipped as "short_clean": two misheard words are still misheard.
+        for short in ["Shut clockwork.", "Shot clock.", "PBP stats.", "Actually yes", "Like this?", "Wait up", "Shockwalk."] {
+            #expect(!DictationCleanupSkipPolicy.shouldSkipLLM(text: short, style: .casual), "\(short)")
+        }
         #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "open weather app", style: .clean, isSearchOrURLField: true))
         #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "hello world test", style: .verbatim))
         #expect(DictationCleanupSkipPolicy.shouldSkipLLM(text: "secret token value", style: .clean, isSecure: true))
@@ -773,31 +763,30 @@ struct Phase4CleanupTests {
         #expect(decodedExplicit.hostCloudModel == .sonnet55)
     }
 
-    @Test("Automatic defaults to Gemini for keyed prose apps while protecting code, terminals and denied apps")
-    func automaticBYOKCloudAllowlistAndModelReconciliation() throws {
+    @Test("Automatic defaults to Gemini in every app with a key, never in password managers or denied apps")
+    func automaticBYOKCloudRoutingAndModelReconciliation() throws {
         var prefs = MacDictationPreferences()
         #expect(prefs.cleanupTier == .automatic)
         #expect(prefs.cloudCleanup.useCloudInAutomatic)
         #expect(prefs.cloudCleanup.model == .gemini35FlashLite)
         #expect(prefs.cloudCleanup.model.provider == .google)
-        #expect(!prefs.cloudCleanup.sendSurroundingContext)
+        #expect(prefs.cloudCleanup.sendSurroundingContext)
+        #expect(prefs.cloudCleanup.syncKeyInICloudKeychain)
         let missing = try JSONDecoder().decode(MacDictationPreferences.self, from: Data("{}".utf8))
         #expect(missing.cleanupTier == prefs.cleanupTier)
         #expect(missing.cloudCleanup == prefs.cloudCleanup)
 
-        // Without a matching key, Automatic keeps prose on the Mac.
-        #expect(prefs.resolvedCleanupTier(forBundleID: "net.whatsapp.WhatsApp", hasConfiguredCloudKey: true) == .anthropicCloud)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.MobileSMS", hasConfiguredCloudKey: true) == .anthropicCloud)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.mail", hasConfiguredCloudKey: true) == .anthropicCloud)
+        // Without a key, Automatic keeps the text on the Mac.
         #expect(prefs.resolvedCleanupTier(forBundleID: "net.whatsapp.WhatsApp", hasConfiguredCloudKey: false) == .foundationModels)
-
-        // Coding apps, terminals, remote viewers, and password managers NEVER route to cloud under Automatic.
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.t3tools.t3code", hasConfiguredCloudKey: true) == .rulesOnly)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.Terminal", hasConfiguredCloudKey: true) == .rulesOnly)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.dt.Xcode", hasConfiguredCloudKey: true) == .rulesOnly)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.kmedved.darko-display.viewer", hasConfiguredCloudKey: true) == .rulesOnly)
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.google.Chrome", windowTitle: "M5 - Chrome Remote Desktop", hasConfiguredCloudKey: true) == .rulesOnly)
+        for app in [
+            "net.whatsapp.WhatsApp", "com.apple.mail", "com.apple.Notes", "com.t3tools.t3code", "com.apple.Terminal",
+            "com.apple.dt.Xcode", "com.kmedved.darko-display.viewer", "com.google.Chrome", "com.tinyspeck.slackmacgap",
+        ] {
+            #expect(prefs.resolvedCleanupTier(forBundleID: app, hasConfiguredCloudKey: true) == .anthropicCloud, "\(app)")
+        }
+        // Password managers, and an app that can't be named, NEVER route to cloud under Automatic.
         #expect(prefs.resolvedCleanupTier(forBundleID: "com.1password.1password", hasConfiguredCloudKey: true) == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: nil, hasConfiguredCloudKey: true) == .rulesOnly)
 
         prefs.deniedCloudBundleIDs = ["com.apple.mail"]
         #expect(!prefs.resolvedCleanupTier(forBundleID: "com.apple.mail", hasConfiguredCloudKey: true).usesCloud)
@@ -806,11 +795,15 @@ struct Phase4CleanupTests {
         #expect(prefs.resolvedCleanupTier(forBundleID: "net.whatsapp.WhatsApp", hasConfiguredCloudKey: true) == .foundationModels)
 
         prefs.cloudCleanup.model = .sonnet55
-        prefs.cloudCleanup.sendSurroundingContext = true
+        prefs.cloudCleanup.sendSurroundingContext = false
         let stored = try JSONDecoder().decode(MacDictationPreferences.self, from: JSONEncoder().encode(prefs))
         #expect(stored.cloudCleanup == prefs.cloudCleanup)
         prefs.cleanupTier = .anthropicCloud
-        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.Terminal", hasConfiguredCloudKey: true) == .rulesOnly)
+        #expect(prefs.resolvedCleanupTier(forBundleID: "com.apple.Terminal", hasConfiguredCloudKey: true) == .anthropicCloud)
+        // An older build saved "off" for both switches whether or not anyone chose it.
+        let olderFile = #"{"sendSurroundingContext":false,"syncKeyInICloudKeychain":false}"#
+        let older = try JSONDecoder().decode(DictationCloudCleanupConfig.self, from: Data(olderFile.utf8))
+        #expect(older.sendSurroundingContext && older.syncKeyInICloudKeychain)
 
         // Don't enable a different provider for existing legacy settings.
         let legacyConfig = try JSONDecoder().decode(DictationCloudCleanupConfig.self, from: Data(#"{"model":"claude-opus-5-5"}"#.utf8))
@@ -1226,7 +1219,7 @@ struct Phase4CleanupTests {
         #expect(CloudTextClient.normalizedHTTPStatus(status: 429, body: #"{"error":{"type":"rate_limit_error"}}"#, provider: .anthropic) == 429)
     }
 
-    @Test("CloudFailoverCleanupStage backs off Google for 7 days on out-of-tokens and switches Automatic to Sonnet, while manual preserves Invariant 5")
+    @Test("CloudFailoverCleanupStage backs off Google for 7 days on out-of-tokens and switches Automatic to the next keyed provider, while manual preserves Invariant 5")
     func cloudCleanupSevenDayBackoffAndSonnetFailover() async throws {
         let suite = "afterword.tests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -1275,7 +1268,7 @@ struct Phase4CleanupTests {
         #expect(state.withLock { $0.calls } == ["google", "anthropic"])
         #expect(seenModels.withLock { $0 } == [.sonnet55])
         #expect(CloudCleanupFailover.prewarmModel(
-            primary: .gemini35FlashLite, isAutomatic: true, failures: store, hasAPIKey: { _ in true }, now: day0
+            primary: .gemini35FlashLite, isAutomatic: true, failures: store, hasAPIKey: { $0 != .openai }, now: day0
         ) == .sonnet55)
 
         // Day 3: Google is skipped completely (0 calls to Google), Sonnet answers directly.
@@ -1308,7 +1301,7 @@ struct Phase4CleanupTests {
         #expect(store.current(for: .google) == nil)
         #expect(state.withLock { $0.calls } == ["google", "anthropic", "anthropic", "google"])
 
-        // Missing primary key: never silently spends another provider's key (e.g. Anthropic saved for translation).
+        // No key for the selected provider: Automatic goes on to one that has a key.
         let noGoogleKey = CloudFailoverCleanupStage(
             config: DictationCloudCleanupConfig(model: .gemini35FlashLite),
             isAutomatic: true,
@@ -1318,12 +1311,10 @@ struct Phase4CleanupTests {
             client: client,
             now: { clock.withLock { $0 } }
         )
-        await #expect(throws: CloudTextError.missingAPIKey) {
-            _ = try await noGoogleKey.cleanup(request)
-        }
-        #expect(state.withLock { $0.calls.count } == 4)
+        #expect(try await noGoogleKey.cleanup(request) == "Ship it with Sonnet.")
+        #expect(state.withLock { $0.calls.count } == 5)
         #expect(CloudCleanupFailover.prewarmModel(
             primary: .gemini35FlashLite, isAutomatic: true, failures: store, hasAPIKey: { $0 == .anthropic }, now: clock.withLock { $0 }
-        ) == nil)
+        ) == .sonnet55)
     }
 }

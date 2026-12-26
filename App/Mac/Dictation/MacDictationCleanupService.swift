@@ -34,7 +34,8 @@ struct LocalLLMCleanupStage: DictationCleanupStage, Sendable {
 
         let built = DictationCleanupPromptBuilder.build(
             request: request,
-            includeSurroundingContext: config.sendSurroundingContext
+            includeSurroundingContext: config.sendSurroundingContext,
+            isSmallModel: true
         )
         let payload: [String: Any] = [
             "model": config.localLLMModel,
@@ -176,6 +177,27 @@ final class MacCleanupTaggerService: ObservableObject {
     }
 }
 
+/// What this Mac knows as a dictation ends, for its cleanup: the recent dictations here and, in personal builds, what
+/// the hub last said. From memory, never the network.
+struct MacCleanupBackground: Sendable {
+    var recentDictations: [String]
+    var domainPhrases: [String] = []
+    var activeWorkContext: String?
+
+    static func now(_ recents: RecentDictationContextStore) -> MacCleanupBackground {
+        #if AFTERWORD_OWNER_BUILD
+        let hub = HubContextClient.shared.snapshot()
+        return MacCleanupBackground(
+            recentDictations: recents.recent(with: hub?.recentDictations ?? []),
+            domainPhrases: hub?.domainPhrases ?? [],
+            activeWorkContext: hub?.activeWorkContext
+        )
+        #else
+        return MacCleanupBackground(recentDictations: recents.recent())
+        #endif
+    }
+}
+
 enum MacDictationCleanupFactory {
     struct Resolution: Sendable {
         /// Nil: the formatter's text goes in as it is.
@@ -248,8 +270,8 @@ enum MacDictationCleanupFactory {
                 warn: { log?.warning($0) },
                 onModelOutcome: { model, outcome in onCloudOutcome?(model.provider, outcome) }
             )
-            // Automatic goes on to the backup cloud model (e.g. Sonnet) during a 7-day backoff, or on-device
-            // when neither cloud provider is usable.
+            // Automatic goes on to the next keyed provider when one has no key or is backed off, or on-device
+            // when no cloud provider is usable.
             return Resolution(
                 stage: isAutomatic ? AutomaticCleanupStage(cloud: cloud, local: { foundationModels }) : cloud,
                 deadline: timeout,

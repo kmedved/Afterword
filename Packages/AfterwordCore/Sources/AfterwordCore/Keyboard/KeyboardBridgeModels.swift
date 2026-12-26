@@ -50,6 +50,10 @@ public struct KeyboardCommand: Codable, Equatable, Sendable {
     /// The field leaves dictation as heard (`KeyboardFieldPolicy.blocksTextCleanup`: logins,
     /// URLs, search boxes, number pads, terminals), so the app runs no cleanup tier on it.
     public var blocksCleanup = false
+    /// The field's text on each side of the cursor as the dictation started, for its cleanup. Nil in a field
+    /// nothing may be kept of.
+    public var textBefore: String?
+    public var textAfter: String?
 
     /// Commands older than this are ignored by the app (it was suspended when it was sent).
     public static let staleAfter: TimeInterval = 15
@@ -248,17 +252,24 @@ public struct KeyboardHandoffIntent: Codable, Equatable, Sendable {
     public let document: UUID?
     /// That field leaves dictation as heard (`KeyboardCommand.blocksCleanup`).
     public let blocksCleanup: Bool
+    /// As in `KeyboardCommand`.
+    public let textBefore: String?
+    public let textAfter: String?
 
     public init(
         id: String,
         createdAt: TimeInterval = Date().timeIntervalSince1970,
         document: UUID?,
-        blocksCleanup: Bool = false
+        blocksCleanup: Bool = false,
+        textBefore: String? = nil,
+        textAfter: String? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
         self.document = document
         self.blocksCleanup = blocksCleanup
+        self.textBefore = textBefore
+        self.textAfter = textAfter
     }
 
     /// A handoff older than this is refused (the app took too long to open, or it is a replay).
@@ -312,6 +323,10 @@ public struct KeyboardPreferences: Codable, Equatable, Sendable {
     public var hostCleanupTier: DictationCleanupTier = .automatic
     /// Selected model for Automatic and Cloud AI in the keyboard and warm session.
     public var hostCloudModel: CloudTextModel = .gemini35FlashLite
+    /// Automatic may use the cloud model (off: only Fast Local).
+    public var hostUsesCloudInAutomatic = true
+    /// Cleanup also gets the text around the cursor and the other background (`DictationCleanupRequest`).
+    public var hostSendsSurroundingContext = true
     /// Settings › Keyboard › Translation: the 中 key (off by default) and how it translates.
     /// Missing in older files, it reads as the defaults (off).
     public var translation: KeyboardTranslationSettings = .default
@@ -341,7 +356,25 @@ extension KeyboardPreferences {
         var cloudModel: String?
         saved.read(.hostCloudModel, into: &cloudModel)
         hostCloudModel = CloudTextModel(saved: cloudModel, among: CloudTextModel.forCleanup) ?? hostCloudModel
+        saved.read(.hostUsesCloudInAutomatic, into: &hostUsesCloudInAutomatic)
+        saved.read(.hostSendsSurroundingContext, into: &hostSendsSurroundingContext)
         saved.read(.translation, into: &translation)
+    }
+
+    /// The cleanup choices every device shares (`DictationCloudSettings`; setting ignores `modifiedAt`).
+    public var cloudSettings: DictationCloudSettings {
+        get {
+            DictationCloudSettings(
+                cleanupTier: hostCleanupTier, cloudModel: hostCloudModel,
+                useCloudInAutomatic: hostUsesCloudInAutomatic, sendSurroundingContext: hostSendsSurroundingContext
+            )
+        }
+        set {
+            hostCleanupTier = newValue.cleanupTier
+            hostCloudModel = newValue.cloudModel
+            hostUsesCloudInAutomatic = newValue.useCloudInAutomatic
+            hostSendsSurroundingContext = newValue.sendSurroundingContext
+        }
     }
 
     // Targeted edits, each applied inside `KeyboardBridge.updatePreferences` to the stored
