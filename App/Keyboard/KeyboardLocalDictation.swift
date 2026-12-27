@@ -433,7 +433,9 @@ final class KeyboardLocalDictation {
         let record = KeyboardPendingRecording(
             id: checkpointRecord?.id ?? UUID().uuidString,
             fileName: pcm.url.lastPathComponent, document: jobDocument, style: style,
-            blocksCleanup: isSearchOrURLField, seconds: pcm.duration
+            blocksCleanup: isSearchOrURLField,
+            isEdit: selectedText?.contains(where: { !$0.isWhitespace }) == true,
+            seconds: pcm.duration
         )
         checkpointRecord = record
         KeyboardPendingRecordingStore.begin(record, bridge: heldDictationBridge() ?? retainedBridge)
@@ -864,6 +866,7 @@ final class KeyboardLocalDictation {
             document: document,
             style: style,
             blocksCleanup: isSearchOrURLField,
+            isEdit: context.selectedText?.contains(where: { !$0.isWhitespace }) == true,
             seconds: pcm.duration
         )
         KeyboardPendingRecordingStore.begin(record, bridge: bridge)
@@ -872,7 +875,7 @@ final class KeyboardLocalDictation {
             releaseCapture()
         }
         guard Self.memoryDecision(for: .transcription).isAllowed else {
-            let isKept = KeyboardPendingRecordingStore.end(record, bridge: bridge, keep: true)
+            let isKept = KeyboardPendingRecordingStore.end(record, bridge: bridge, keep: !record.isEdit)
             KeyboardDiagnostics.log.warning(KeyboardDiagnosticsLine.render(
                 "dictation:",
                 [("engine", "none"), ("result", isKept ? "kept" : "failed"), ("reason", "short of memory"),
@@ -1586,13 +1589,16 @@ final class KeyboardLocalDictation {
             finished = Finished(outcome: .nothingHeard, keep: false)
         } catch KeyboardSpeechEngine.Failure.needsApp {
             trace.reason = "apple speech model not installed"
-            finished = Finished(outcome: .blocked(.speechModel), keep: true)
+            finished = Finished(outcome: .blocked(.speechModel), keep: !isEditMode)
         } catch KeyboardSpeechEngine.Failure.unavailable {
             trace.reason = "apple speech unavailable"
-            finished = Finished(outcome: .blocked(.captureUnavailable("Apple Speech isn't available in the keyboard")), keep: true)
+            finished = Finished(outcome: .blocked(.captureUnavailable("Apple Speech isn't available in the keyboard")), keep: !isEditMode)
         } catch {
             trace.reason = "failed"
-            finished = Finished(outcome: .failed("Couldn't transcribe yet. Kept to try again"), keep: true)
+            finished = Finished(
+                outcome: .failed(isEditMode ? "Couldn't transcribe" : "Couldn't transcribe yet. Kept to try again"),
+                keep: !isEditMode
+            )
         }
         finished.engineID = trace.engine ?? "none"
         finished.engineLabel = engineLabel(trace.engine)

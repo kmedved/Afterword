@@ -790,6 +790,34 @@ struct KeyboardPendingRecordingTests {
         #expect(recording.disposition(at: 1_010) == .discard)
     }
 
+    @Test("Edit Mode pending records decode backward-compatibly and never auto-insert into a field")
+    func editModePendingRecordCompatibility() throws {
+        let field = UUID()
+        let legacyJSON = Data("""
+        {
+          "id": "legacy-1",
+          "fileName": "legacy.wav",
+          "document": "\(field.uuidString)",
+          "style": "clean",
+          "seconds": 2.5,
+          "recordedAt": 1000,
+          "attempts": 1,
+          "reported": false
+        }
+        """.utf8)
+        let decodedLegacy = try JSONDecoder().decode(KeyboardPendingRecording.self, from: legacyJSON)
+        #expect(!decodedLegacy.isEdit)
+        #expect(decodedLegacy.insertDocument(at: 1_010) == field)
+
+        let editRecord = KeyboardPendingRecording(
+            id: "edit-1", fileName: "edit.wav", document: field, style: .clean, isEdit: true,
+            seconds: 2.0, recordedAt: 1_000, attempts: 1, reported: false
+        )
+        let roundTripped = try JSONDecoder().decode(KeyboardPendingRecording.self, from: JSONEncoder().encode(editRecord))
+        #expect(roundTripped.isEdit)
+        #expect(roundTripped.insertDocument(at: 1_005) == nil)
+    }
+
     @Test("Diagnostics lines keep field order, skip nil values, and quote values with spaces")
     func diagnosticsLine() {
         let line = KeyboardDiagnosticsLine.render("dictation:", [

@@ -210,7 +210,7 @@ struct VoiceEditModeV2Tests {
             ("Certainly! Here is a friendlier version:\n\nWould you mind moving our meeting to Thursday?", "Would you mind moving our meeting to Thursday?"),
             ("Sure!\nHere's a firmer version:\n\n```markdown\nWe need to move the meeting to Thursday.\n```", "We need to move the meeting to Thursday."),
             ("Here are 3 concise bullets:\n- Move meeting to Thursday\n- Share deck\n- Confirm attendees", "- Move meeting to Thursday\n- Share deck\n- Confirm attendees"),
-            ("Rewritten text: Let's move the meeting to Thursday.", "Let's move the meeting to Thursday."),
+            ("Rewritten text:\nLet's move the meeting to Thursday.", "Let's move the meeting to Thursday."),
             ("Edited text:\nLet's move the meeting to Thursday.", "Let's move the meeting to Thursday."),
             ("<rewritten>\nLet's move the meeting to Thursday.\n</rewritten>", "Let's move the meeting to Thursday."),
             ("\"Let's move the meeting to Thursday.\"", "Let's move the meeting to Thursday."),
@@ -258,6 +258,12 @@ struct VoiceEditModeV2Tests {
         let summarySel = "Here is the summary: revenue rose 10%."
         let summaryReply = "Here is the summary: revenue rose 12%."
         #expect(DictationEditMode.sanitize(summaryReply, selectedText: summarySel, instruction: "change 10% to 12%") == summaryReply)
+
+        // Single-line lead-ins must never be stripped even when typo-fixing changes the prefix spelling.
+        #expect(DictationEditMode.sanitize("Here's my email: a@b.com", selectedText: "heres my email: a@b.com", instruction: "fix typos") == "Here's my email: a@b.com")
+        #expect(DictationEditMode.sanitize("Here's my email: a@b.com\nLet me know if you need anything.", selectedText: "heres my email: a@b.com\nlet me know if you need anything", instruction: "fix typos") == "Here's my email: a@b.com\nLet me know if you need anything.")
+        #expect(DictationEditMode.sanitize("Here's the summary: revenue rose 12%.", selectedText: "heres the summary: revenue rose 12%.", instruction: "fix typos") == "Here's the summary: revenue rose 12%.")
+        #expect(DictationEditMode.sanitize("Final draft: Q4 roadmap", selectedText: "final draft: q4 roadmap", instruction: "fix capitalization") == "Final draft: Q4 roadmap")
     }
 
     // MARK: - Leading/Trailing Whitespace Preservation & Zero Trailing Return

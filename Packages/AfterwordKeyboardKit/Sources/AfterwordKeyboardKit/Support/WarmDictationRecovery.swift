@@ -122,6 +122,10 @@ public final class WarmDictationRecovery {
             if record.isExpired() { KeyboardPendingRecordingStore.discardSaved(id: record.id, bridge: bridge) }
         }
         for var record in records where names.contains(record.fileName) && !isKnown(record.fileName) {
+            if record.isEdit {
+                finish(record, as: .cancelled)
+                continue
+            }
             // Afterword was ended while it recorded.
             if record.seconds == 0 {
                 guard let seconds = Self.mendedLength(audioURL(for: record)) else {
@@ -180,7 +184,8 @@ public final class WarmDictationRecovery {
 
     /// It couldn't be transcribed: the keyboard gets it, or it's kept here.
     public func keep(_ record: KeyboardPendingRecording, problem: String) -> Ending {
-        handOver(record) ? .handedOver : keepHere(record, problem: problem)
+        guard !record.isEdit else { return .cancelled }
+        return handOver(record) ? .handedOver : keepHere(record, problem: problem)
     }
 
     private func keepHere(_ record: KeyboardPendingRecording, problem: String = "", text: String? = nil) -> Ending {

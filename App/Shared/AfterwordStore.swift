@@ -619,6 +619,9 @@ final class AfterwordStore {
 
     func performLaunchRecovery() async {
         startServices()
+        #if os(watchOS)
+        capture.ensureRuntimeSession()
+        #endif
         #if os(macOS)
         guard ownsLibrary else {
             // `takeOverLibrary` runs the recovery. Until then, drafts may be the other copy's live recording.
@@ -681,6 +684,9 @@ final class AfterwordStore {
 
     func handleSceneBecameActive() async {
         startServices()
+        #if os(watchOS)
+        capture.ensureRuntimeSession()
+        #endif
         #if os(macOS)
         guard ownsLibrary else {
             await refreshLibrary()
@@ -692,6 +698,9 @@ final class AfterwordStore {
         if let launchRecoveryTask {
             await launchRecoveryTask.value
         }
+        #if os(watchOS)
+        capture.ensureRuntimeSession()
+        #endif
         #if os(iOS) || os(watchOS)
         await watchTransfer?.resume()
         #endif

@@ -125,6 +125,10 @@ final class AfterwordAppDelegate: NSObject, WKApplicationDelegate {
         AfterwordStore.shared.startServices()
         AfterwordWatchShortcuts.updateAppShortcutParameters()
     }
+
+    func applicationDidBecomeActive() {
+        AfterwordStore.shared.capture.ensureRuntimeSession()
+    }
 }
 #else
 @MainActor

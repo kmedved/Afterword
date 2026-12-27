@@ -950,6 +950,58 @@ struct PendingRecordingDurabilityTests {
         #expect(!FileManager.default.fileExists(atPath: orphan.path))
         KeyboardCaptureFiles.discard(wav)
     }
+
+    @Test("Interrupted Edit Mode pending recordings settle as discarded on retry, sweep, and warm recovery without holding plain text")
+    func editModePendingRecordNeverOverwritesSelection() async throws {
+        // 1. Direct retry settles cleanly with `.none(keep: false)` (`.discarded`) and never invokes transcribe or holds text.
+        let audio = directory.appendingPathComponent("audio-edit", isDirectory: true)
+        try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
+        let wav = KeyboardCaptureFiles.makeURL(in: audio)
+        try Data(repeating: 1, count: 4096).write(to: wav)
+        let editRecord = KeyboardPendingRecording(
+            fileName: wav.lastPathComponent, document: UUID(), style: .clean, isEdit: true,
+            seconds: 2, recordedAt: Date().timeIntervalSince1970, attempts: 1, reported: false
+        )
+        bridge.savePendingRecording(editRecord)
+
+        var transcribed = false
+        let started = KeyboardPendingRecordingStore.retry(bridge: bridge, directory: audio, transcribe: { _, _ in
+            transcribed = true
+            return .init(text: "Make this friendlier.", style: .clean, keep: false)
+        })
+        let settlement = await (try #require(started)).value
+        #expect(settlement == .discarded)
+        #expect(!transcribed)
+        #expect(bridge.heldDictation == nil)
+        #expect(bridge.pendingRecordings.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: wav.path))
+
+        // 2. Sweep on next keyboard load drops an interrupted Edit Mode checkpoint immediately.
+        let sweepWAV = KeyboardCaptureFiles.makeURL(in: audio)
+        try Data(repeating: 2, count: 512).write(to: sweepWAV)
+        bridge.savePendingRecording(KeyboardPendingRecording(
+            fileName: sweepWAV.lastPathComponent, document: UUID(), style: .clean, isEdit: true, seconds: 1
+        ))
+        #expect(KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge, directory: audio))
+        #expect(bridge.pendingRecordings.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: sweepWAV.path))
+
+        // 3. Warm session recovery discards interrupted Edit Mode recordings on keep and relaunch.
+        let warmDir = directory.appendingPathComponent("warm-edit", isDirectory: true)
+        let (warmBase, warmWAV) = try makeWarmRecording(in: warmDir, id: "warm-edit-1", finished: false)
+        let warmEdit = KeyboardPendingRecording(
+            id: warmBase.id, fileName: warmBase.fileName, place: .appGroup, document: warmBase.document,
+            style: warmBase.style, blocksCleanup: false, isEdit: true, seconds: 0,
+            recordedAt: warmBase.recordedAt, attempts: 0, reported: true
+        )
+        let recovery = WarmDictationRecovery(bridge: bridge, keyboardCanRetry: true, directory: warmDir)
+        recovery.begin(warmEdit)
+        #expect(recovery.keep(warmEdit, problem: "Offline") == .cancelled)
+        let relaunched = WarmDictationRecovery(bridge: bridge, keyboardCanRetry: true, directory: warmDir)
+        #expect(relaunched.kept.isEmpty)
+        #expect(bridge.pendingRecordings.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: warmWAV.path))
+    }
 }
 
 // MARK: - P2: a WAV the keyboard never closed
