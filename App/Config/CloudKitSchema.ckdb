@@ -12,7 +12,7 @@
 // Importing this file into Development via `./scripts/cloudkit-schema.sh import`
 // guarantees every record type and nullable field (such as deletedAt, trashedAt,
 // continuationOf, profileJSON, DictationProjectSymbols, DictationCloudSettings, and the manifest v3 Recording
-// fields originJSON, recordedAtJSON, tags, testing, and captureGroupID) exists before
+// fields originJSON, recordedAtJSON, tags, testing, captureGroupID, audioLayout and callApp) exists before
 // promoting Development -> Production in CloudKit Console.
 
 DEFINE SCHEMA
@@ -26,7 +26,9 @@ DEFINE SCHEMA
         "___recordID"   REFERENCE QUERYABLE,
         audioByteCount    INT64,
         audioFilename     STRING,
+        audioLayout       STRING,
         audioSHA256       STRING,
+        callApp           STRING,
         captureGroupID    STRING,
         continuationOf    STRING,
         createdAt         TIMESTAMP,
@@ -69,6 +71,7 @@ DEFINE SCHEMA
         "___modTime"    TIMESTAMP,
         "___modifiedBy" REFERENCE,
         "___recordID"   REFERENCE QUERYABLE,
+        audioLayout      STRING,
         completedAt      TIMESTAMP,
         engine           STRING,
         file             ASSET,

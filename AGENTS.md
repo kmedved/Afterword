@@ -1,7 +1,8 @@
 # Afterword: agent handoff
 
-Afterword records and transcribes audio on the owner's Apple Watch, iPhone and Macs, and types what they
-dictate: Mac push-to-talk (hold Right Option) and an iPhone keyboard. Swift 6, one owner, personal builds.
+Afterword records and transcribes audio on the owner's Apple Watch, iPhone and Macs, both sides of their calls on a
+Mac included, and types what they dictate: Mac push-to-talk (hold Right Option) and an iPhone keyboard. Swift 6, one
+owner, personal builds.
 Speech is transcribed on the owner's own devices. What leaves them: the text of a dictation, for cleanup and
 translation through the owner's API keys (a saved key turns on cloud cleanup in every app), with up to 80 personal
 dictionary words, a custom mode's instructions and, in Edit Mode, the selection, and unless "Send context" is off, the
@@ -19,7 +20,7 @@ listening (`--all`) ([TRAINING_CAPTURE.md](docs/TRAINING_CAPTURE.md)).
 | `Packages/AfterwordCore` | Everything without UI: models, local store, queue, formatting, dictionary, cleanup, Training Capture, importer, the `afterword` CLI |
 | `Packages/AfterwordKeyboardKit` | The iPhone keyboard, adapted from Hex. Read `UPSTREAM.md` before touching `FullKeyboard/` |
 | `App/Shared` | Capture, playback, CloudKit sync, engines, `AfterwordStore` |
-| `App/Mac`, `App/Mac/Dictation` | Mac app and push-to-talk |
+| `App/Mac`, `App/Mac/Dictation`, `App/Mac/Calls` | Mac app, push-to-talk, and call recording ([CALL_RECORDING.md](docs/CALL_RECORDING.md)) |
 | `App/iPhone`, `App/Keyboard`, `App/Watch`, `App/ShareExtension` | The other targets |
 | `scripts/training-pull.py` | The hub: collects devices' captures, nightly analysis, HTTPS listener |
 | `scripts/asr-bench` | Speech-engine accuracy and latency bench |
@@ -75,6 +76,6 @@ xcodebuild -project Afterword.xcodeproj -scheme Afterword-Mac -destination 'plat
 
 ## More
 
-[Mac dictation](docs/MAC_DICTATION.md) · [Training Capture and the hub](docs/TRAINING_CAPTURE.md) ·
+[Mac dictation](docs/MAC_DICTATION.md) · [Call recording](docs/CALL_RECORDING.md) · [Training Capture and the hub](docs/TRAINING_CAPTURE.md) ·
 [Speech bench](docs/ASR_BENCH.md) · [Importer](docs/IMPORT.md) ·
 [Personal and release builds](docs/RELEASE_PIPELINE.md) · [Architecture and hardware checks still open](SPEC.md)

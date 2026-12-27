@@ -3,10 +3,24 @@ import Foundation
 /// Relative quality of transcription models within one engine family, used to keep a higher-quality
 /// transcript (e.g. the Mac's Whisper Large v3 Turbo) from being replaced by a lower-quality one (e.g. an
 /// iPhone's Compact model) and to let a hub Mac upgrade lower-quality transcripts.
+///
+/// A call transcribed channel by channel is better than one transcribed mixed, whatever the models: only it tells who
+/// spoke. `grade` carries that along with the model, so every comparison here and in sync sees it.
 public enum TranscriptModelQuality {
+    private static let perChannelMark = "+channels"
+
+    /// What a transcript is compared by: its model, marked when each channel of a call was transcribed on its own. For
+    /// any other recording it is the model, as older builds compare it.
+    public static func grade(model: String?, audioLayout: RecordingAudioLayout?) -> String? {
+        audioLayout == nil ? model : (model ?? "") + perChannelMark
+    }
+
+    private static func isPerChannel(_ grade: String?) -> Bool { grade?.hasSuffix(perChannelMark) == true }
+
     /// Higher is better; nil when the engine or model is unknown (callers then fall back to recency).
-    public static func rank(engine: String, model: String?) -> Int? {
-        guard let model, !model.isEmpty else { return nil }
+    public static func rank(engine: String, model grade: String?) -> Int? {
+        guard let grade else { return nil }
+        let model = isPerChannel(grade) ? String(grade.dropLast(perChannelMark.count)) : grade
         switch engine.lowercased() {
         case WhisperModelCatalog.engineID:
             switch model {
@@ -36,25 +50,31 @@ public enum TranscriptModelQuality {
         }
     }
 
-    /// Whether a local transcript should win over a remote one of the same engine: the higher-ranked model first,
-    /// then the newer `completedAt` (re-transcriptions and speaker renames bump it).
+    /// Whether a local transcript should win over a remote one of the same engine: the higher grade first, then the
+    /// newer `completedAt` (re-transcriptions and speaker renames bump it).
     public static func prefersLocal(
         localModel: String?, localCompletedAt: Date,
         remoteModel: String?, remoteCompletedAt: Date,
         engine: String
     ) -> Bool {
-        if let local = rank(engine: engine, model: localModel),
-           let remote = rank(engine: engine, model: remoteModel),
-           local != remote {
-            return local > remote
-        }
+        if isLower(localModel, than: remoteModel, engine: engine) { return false }
+        if isLower(remoteModel, than: localModel, engine: engine) { return true }
         return localCompletedAt > remoteCompletedAt
     }
 
-    /// True only when both models are ranked and `model` ranks strictly below `other`.
+    /// True when only `other` was made channel by channel; else only when both models are ranked and `model` ranks
+    /// strictly below `other`.
     public static func isLower(_ model: String?, than other: String?, engine: String) -> Bool {
+        if isPerChannel(model) != isPerChannel(other) { return isPerChannel(other) }
         guard let lhs = rank(engine: engine, model: model),
               let rhs = rank(engine: engine, model: other) else { return false }
         return lhs < rhs
+    }
+}
+
+extension Transcript {
+    /// What this transcript is compared with others from the same engine by (`TranscriptModelQuality`).
+    public var grade: String? {
+        TranscriptModelQuality.grade(model: model, audioLayout: audioLayout)
     }
 }

@@ -228,6 +228,11 @@ struct AppNotice: Identifiable {
 }
 
 extension AfterwordStore {
+    #if os(macOS)
+    static let othersAreSilentMessage =
+        "Nothing has been heard from the other side of this call yet. If someone is talking, turn on System Audio Recording for Afterword."
+    #endif
+
     /// `followUp` starts a recording that continues the interrupted one.
     func notices(resumeSync: @escaping () -> Void, followUp: @escaping () -> Void) -> [AppNotice] {
         #if os(macOS)
@@ -246,6 +251,12 @@ extension AfterwordStore {
             notices.append(AppNotice(id: "capture", symbol: errorSymbol, tint: errorTint, message: error, dismiss: capture.clearLastError))
         }
         #if os(macOS)
+        if calls?.othersAreSilent == true {
+            notices.append(AppNotice(
+                id: "call", symbol: "speaker.slash.fill", tint: .orange, message: Self.othersAreSilentMessage,
+                action: ("Open Privacy Settings…", { MacDictationPermissions.openSystemAudioSettings() })
+            ))
+        }
         // On iPhone the player shows it.
         if let error = playback.lastError {
             notices.append(AppNotice(id: "playback", symbol: "speaker.slash.fill", tint: .orange, message: error, dismiss: playback.clearLastError))

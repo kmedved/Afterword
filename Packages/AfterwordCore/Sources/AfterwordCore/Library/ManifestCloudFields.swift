@@ -22,19 +22,23 @@ public struct ManifestV3CloudUpdates: Equatable, Sendable {
     public var testing: CloudFieldUpdate<Bool> = .keep
     public var testingModifiedAt: CloudFieldUpdate<Date> = .keep
     public var captureGroupID: CloudFieldUpdate<UUID> = .keep
+    public var audioLayout: CloudFieldUpdate<RecordingAudioLayout> = .keep
+    public var callApp: CloudFieldUpdate<String> = .keep
 
     /// - `storedTagsModifiedAt`: the record's current `tagsModifiedAt` (nil when it has none).
     public static func updates(for manifest: RecordingManifest, storedTagsModifiedAt: Date?) -> ManifestV3CloudUpdates {
         if manifest.isTombstoned {
             return ManifestV3CloudUpdates(
                 origin: .clear, recordedAt: .clear, tags: .clear, tagsModifiedAt: .clear,
-                testing: .clear, testingModifiedAt: .clear, captureGroupID: .clear
+                testing: .clear, testingModifiedAt: .clear, captureGroupID: .clear, audioLayout: .clear, callApp: .clear
             )
         }
         var updates = ManifestV3CloudUpdates()
         if let origin = manifest.origin { updates.origin = .set(origin) }
         if let recordedAt = manifest.recordedAt { updates.recordedAt = .set(recordedAt) }
         if let group = manifest.captureGroupID { updates.captureGroupID = .set(group) }
+        if let layout = manifest.audioLayout { updates.audioLayout = .set(layout) }
+        if let app = manifest.callApp { updates.callApp = .set(app) }
 
         if let tags = manifest.tags {
             updates.tags = .set(tags)

@@ -14,4 +14,4 @@ AFTERWORD_APS_ENVIRONMENT = production
 AFTERWORD_BUILD_CONDITION = AFTERWORD_DISTRIBUTION
 AFTERWORD_KEYBOARD_MIC_USAGE = The Afterword keyboard uses your microphone to dictate. The audio is transcribed on your iPhone and discarded right after; it never leaves the device.
 AFTERWORD_KEYBOARD_SPEECH_USAGE = The Afterword keyboard transcribes your dictation with Apple's on-device speech recognition. The audio stays on your iPhone and is discarded after transcription.
-AFTERWORD_MAC_MIC_USAGE = Afterword uses your microphone to record voice notes and for push-to-talk dictation. Everything is transcribed locally on this Mac; dictation audio is never saved.
+AFTERWORD_MAC_MIC_USAGE = Afterword uses your microphone to record voice notes and calls and for push-to-talk dictation. Everything is transcribed locally on this Mac; dictation audio is never saved.

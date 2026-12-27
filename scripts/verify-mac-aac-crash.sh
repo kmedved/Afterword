@@ -9,6 +9,7 @@ set -euo pipefail
 #   --mic               Record the microphone through AVAudioRecorder (the Mac's primary capture
 #                       backend; needs microphone permission) instead of a synthetic tone written
 #                       through AVAudioFile (the AVAudioEngine backend's writer).
+#   --call              Record a call's format instead: stereo, a tone of its own for Me and for Others.
 #   --keep DIR          Keep the killed recordings in DIR (default: a temporary directory).
 #
 # 1. Starts `--verify-aac-crash <file> --aac-crash-phase record`, which writes ADTS AAC with
@@ -20,7 +21,7 @@ set -euo pipefail
 #
 # Deleted recordings staying deleted (invariant 4) is covered by RecordingRepositoryTests.
 
-usage() { sed -n '4,13p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '4,14p' "$0" | sed 's/^# \{0,1\}//'; }
 
 BINARY=""
 KILL_AFTER_MS=3000
@@ -30,6 +31,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --kill-after-ms) KILL_AFTER_MS="${2:?--kill-after-ms needs a number}"; shift 2 ;;
     --mic) SOURCE=mic; shift ;;
+    --call) SOURCE=call; shift ;;
     --keep) KEEP_DIR="${2:?--keep needs a directory}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) if [[ -z "$BINARY" ]]; then BINARY="$1"; shift; else echo "Unknown argument: $1" >&2; exit 2; fi ;;
@@ -98,6 +100,7 @@ echo "[OK] SIGKILL at ${elapsed_ms} ms; $(stat -f %z "$AAC") bytes on disk"
 
 EXPECT=()
 [[ "$SOURCE" == tone ]] && EXPECT=(--aac-expect-signal)
+[[ "$SOURCE" == call ]] && EXPECT=(--aac-expect-signal --aac-expect-call)
 
 run_verify() {
   local file="$1" min_ms="$2"

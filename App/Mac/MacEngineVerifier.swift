@@ -566,14 +566,16 @@ enum MacEngineVerifier {
 /// Invariant 1 (never capture only into a close-written-index format), checked against a real `SIGKILL`.
 /// `scripts/verify-mac-aac-crash.sh` runs both phases:
 ///
-/// - `--verify-aac-crash <path> --aac-crash-phase record [--aac-source tone|mic]
+/// - `--verify-aac-crash <path> --aac-crash-phase record [--aac-source tone|call|mic]
 ///   [--aac-record-seconds N]` writes ADTS AAC with `AudioCaptureConfiguration`'s capture
 ///   settings, through `AVAudioFile` from a synthetic tone (the `AVAudioEngine` backend's writer, no
-///   microphone needed) or through `AVAudioRecorder` from the microphone (the Mac's primary
-///   backend), never closing the file, and prints `[AAC] PROGRESS` lines until it's killed.
+///   microphone needed), as a call with a tone of its own on each side, or through `AVAudioRecorder` from the
+///   microphone (the Mac's primary backend), never closing the file, and prints `[AAC] PROGRESS` lines until it's
+///   killed.
 /// - `--verify-aac-crash <path> [--aac-crash-phase verify] [--aac-min-duration-ms N]
-///   [--aac-expect-signal]` treats the killed file as launch recovery does (empty-draft policy,
-///   `AVAudioFile` length), decodes every frame, and opens it with `AVURLAsset`.
+///   [--aac-expect-signal] [--aac-expect-call]` treats the killed file as launch recovery does (empty-draft policy,
+///   `AVAudioFile` length), decodes every frame, opens it with `AVURLAsset`, and for a call splits it as
+///   transcription does.
 extension MacEngineVerifier {
     private static func verifyAACCrash(_ url: URL) async throws {
         switch try value("--aac-crash-phase") ?? "verify" {
@@ -593,11 +595,12 @@ extension MacEngineVerifier {
         try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? fileManager.removeItem(at: url)
 
-        let settings = AudioCaptureConfiguration.voiceDefault.avAudioRecorderAACSettings()
+        let configuration: AudioCaptureConfiguration = source == "call" ? .callStereo : .voiceDefault
+        let settings = configuration.avAudioRecorderAACSettings()
         var toneFile: AVAudioFile?
         var recorder: AVAudioRecorder?
         switch source {
-        case "tone":
+        case "tone", "call":
             toneFile = try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
         case "mic":
             let micRecorder = try AVAudioRecorder(url: url, settings: settings)
@@ -606,7 +609,7 @@ extension MacEngineVerifier {
             }
             recorder = micRecorder
         default:
-            throw VerificationError("Unknown --aac-source '\(source)' (tone or mic).")
+            throw VerificationError("Unknown --aac-source '\(source)' (tone, call or mic).")
         }
         print("[AAC] RECORDING pid=\(getpid()) source=\(source) \(url.path)")
 
@@ -618,13 +621,19 @@ extension MacEngineVerifier {
                 let format = toneFile.processingFormat
                 let frames = AVAudioFrameCount(format.sampleRate / 10)
                 guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
-                      let channel = buffer.floatChannelData?[0] else {
+                      let channels = buffer.floatChannelData else {
                     throw VerificationError("Could not allocate a tone buffer.")
                 }
                 buffer.frameLength = frames
                 for index in 0..<Int(frames) {
                     let t = Double(writtenFrames + Int64(index)) / format.sampleRate
-                    channel[index] = Float(0.25 * sin(2 * .pi * 440 * t) + 0.1 * sin(2 * .pi * 660 * t))
+                    let low = 0.25 * sin(2 * .pi * 440 * t)
+                    let high = 0.1 * sin(2 * .pi * 660 * t)
+                    if format.channelCount == 2 {
+                        (channels[0][index], channels[1][index]) = (Float(low), Float(high))
+                    } else {
+                        channels[0][index] = Float(low + high)
+                    }
                 }
                 try toneFile.write(from: buffer)
                 writtenFrames += Int64(frames)
@@ -696,6 +705,21 @@ extension MacEngineVerifier {
             throw VerificationError(String(format: "Decoded audio is near-silent (RMS %.4f); the tone did not survive.", rms))
         }
 
+        if has("--aac-expect-call") {
+            let folder = fileManager.temporaryDirectory.appendingPathComponent("AfterwordVerifyCall-\(UUID().uuidString)", isDirectory: true)
+            let sides = try CallChannels.split(url, into: folder)
+            defer { sides.delete() }
+            let (me, others) = (try Audio16kReader.load(sides.me.url), try Audio16kReader.load(sides.others.url))
+            let isolation = (
+                20 * log10(toneLevel(440, in: me) / max(toneLevel(440, in: others), 1e-9)),
+                20 * log10(toneLevel(660, in: others) / max(toneLevel(660, in: me), 1e-9))
+            )
+            guard me.count == others.count, isolation.0 > 40, isolation.1 > 40 else {
+                throw VerificationError(String(format: "The call's two sides aren't apart (%.0f and %.0f dB).", isolation.0, isolation.1))
+            }
+            print(String(format: "[OK] Call: Me and Others split, %.0f and %.0f dB apart", isolation.0, isolation.1))
+        }
+
         let asset = AVURLAsset(url: url)
         let assetDuration = try await asset.load(.duration)
         let tracks = try await asset.loadTracks(withMediaType: .audio)
@@ -705,6 +729,17 @@ extension MacEngineVerifier {
         }
         print("[OK] AVURLAsset: \(assetMs) ms, \(tracks.count) audio track(s)")
         print("[AAC-CRASH] PASS: SIGKILL-truncated ADTS .aac recovered (\(durationMs) ms)")
+    }
+
+    /// The amplitude of one frequency in 16 kHz samples.
+    private static func toneLevel(_ frequency: Double, in samples: [Float]) -> Double {
+        var (real, imaginary) = (0.0, 0.0)
+        for (index, sample) in samples.enumerated() {
+            let angle = 2 * .pi * frequency * Double(index) / Double(Audio16kReader.sampleRate)
+            real += Double(sample) * cos(angle)
+            imaginary += Double(sample) * sin(angle)
+        }
+        return 2 * (real * real + imaginary * imaginary).squareRoot() / Double(max(1, samples.count))
     }
 
     /// Walks ADTS frame headers from the start: complete frames, the sample rate of the first, and

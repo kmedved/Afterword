@@ -728,6 +728,21 @@ Undone is already under 0.5. What's left on the earlier half:
 
 ---
 
+## 39. Calls Are Recorded on the Mac, Each Side on Its Own Channel (CBT-144 / DEC-27 Option A1, DEC-29, 2026-12-26)
+
+Replaces MacWhisper for Zoom, Teams, Meet, FaceTime and iPhone calls. How it works, and what only a live call can show: [CALL_RECORDING.md](CALL_RECORDING.md). The owner chose to build before the live-call checklist (DEC-29).
+
+- **One stereo ADTS `.aac`, left = Me, right = Others**, from a system-wide process tap and the microphone in one drift-compensated aggregate device. One file keeps one SHA-256, one `AudioFile` and the existing crash recovery. Two files would drift apart and recover separately. A mono mix, as MacWhisper records, gives up knowing who spoke. The Phase 0 spike killed a stereo recording mid-write: about 170 ms lost, the sides still 68–70 dB apart.
+- **The tap takes the whole Mac's sound**, not the call app's: Meet and Teams play through helper processes, and half a call lost is worse than a stray notification. Afterword and the owner's screen-sharing viewer are left out.
+- **ScreenCaptureKit was turned down** (needs Screen Recording, which macOS keeps asking about, and its clock isn't the microphone's), and so was a virtual audio driver.
+- **The microphone is the call app's**, not dictation's choice: the call has already put a headset in its call profile, and the Mac Studio has no microphone of its own.
+- **Ask is the default for every app.** Auto starts only where the owner chose it, and Discard moves such a recording to Trash.
+- **A live preview is provisional.** It mixes both sides, so it can't tell who spoke, and saved under the hub's engine it would have kept the hub from ever transcribing the channels. A transcript made channel by channel now outranks any mixed one of the same engine: in the queue, when saving, and in both directions of sync (`TranscriptModelQuality.grade`). Without the second, a hub on Nano would have had its result refused beside a 2B preview and picked the call again forever.
+- **Echo is taken out of the transcript, never the audio.** On speakers, the others' words come in on Me's channel too; words on Me's side that repeat what the others were saying at that moment are dropped, and any word they didn't say stays. Not yet measured on real calls. The energy gate the design also had waits for such a measurement.
+- **Schema:** `Recording.audioLayout`, `Recording.callApp` and `Transcript.audioLayout`, all optional strings, on Development. An older build mixes the channels and gets a correct transcript without speakers.
+
+---
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |

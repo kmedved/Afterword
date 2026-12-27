@@ -63,8 +63,14 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
     /// labels instead of rewriting them. Optional; an older build drops it when it re-saves the transcript.
     public private(set) var speakerFixups: SpeakerFixups?
 
-    /// The label of the person recording, for "this was me" fix-ups.
+    /// Set when each channel of a recorded call was transcribed on its own, which tells who spoke. Nil for a call's live
+    /// preview, made from both channels mixed. Optional; an older build drops it when it re-saves the transcript.
+    public private(set) var audioLayout: RecordingAudioLayout?
+
+    /// The label of the person recording: their own channel of a call, and "this was me" fix-ups.
     public static let meSpeakerLabel = "Me"
+    /// The label of a call's other side, while its speakers aren't told apart.
+    public static let othersSpeakerLabel = "Others"
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
@@ -77,9 +83,11 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         speakerNames: [String: String]? = nil,
         speakerNamesModifiedAt: [String: Date]? = nil,
         provenance: TranscriptProvenance? = nil,
-        speakerFixups: SpeakerFixups? = nil
+        speakerFixups: SpeakerFixups? = nil,
+        audioLayout: RecordingAudioLayout? = nil
     ) {
         self.schemaVersion = schemaVersion
+        self.audioLayout = audioLayout
         self.provenance = provenance
         self.speakerFixups = speakerFixups?.isEmpty == false ? speakerFixups : nil
         self.recordingId = recordingId

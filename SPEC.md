@@ -54,6 +54,7 @@ flowchart LR
   1. `AVAudioRecorder` writing **ADTS `.aac`** (`audio.aac`), if supported and kill-safe on the device.
   2. `AVAudioRecorder` writing **constant-bitrate `.caf`** (e.g., IMA4 at 16 kHz or LPCM), if ADTS isn't accepted by `AVAudioRecorder` and constant-bitrate `.caf` survives kill.
   3. `AVAudioEngine` input tap writing ADTS `.aac` through `AVAudioFile`, where options 1 and 2 fail.
+- **Calls (Mac):** stereo 24 kHz, 96 kbps ADTS `.aac`, left = Me, right = Others, from a system-audio tap and the microphone in one aggregate device ([CALL_RECORDING.md](docs/CALL_RECORDING.md)).
 - **Archive format:** Keep the captured format directly in v1 (no automatic remuxing step on Watch, since watchOS lacks `AVAssetExportSession`/`AVAssetWriter`). Add off-Watch passthrough remuxing to `.m4a` only if long-file `AVAudioPlayer` seeking, `SpeechAnalyzer`, or `WhisperKit` turns out to mishandle ADTS.
 - **Finalization & integrity:** Compute duration from `AVAudioFile.length` (never container header estimates) and compute a **SHA-256** digest of the finalized audio file. On launch, any leftover capture file is finalized, hashed, and flagged with `endReason: recovered`.
 - **Lifecycle & interruptions:** Hold the recorder and `AVAudioSession` in an app-scoped controller (never transient SwiftUI view state). On `AVAudioSession.interruptionNotification` (`.began`), call `stop()`, finalize any playable audio with `endReason: interrupted`, and present a foreground control to start a new follow-up clip linked via `continuationOf: <previousUUID>`. (watchOS does not permit resuming recording from the background after an interruption.)
@@ -117,9 +118,9 @@ Each device treats its own local store as the UI source of truth (`Recordings/<U
 
 | File | Contents |
 | --- | --- |
-| `manifest.json` | `schemaVersion`, `id` (UUID), `createdAt` (UTC ISO-8601), `sourceDevice`, `audioFilename`, `durationMs`, `audioByteCount`, `audioSHA256`, optional `localeIdentifier`, `endReason` (`userStopped` \| `interrupted` \| `recovered`), optional `continuationOf`, optional `title`, optional `trashedAt`, optional `deletedAt`. |
+| `manifest.json` | `schemaVersion`, `id` (UUID), `createdAt` (UTC ISO-8601), `sourceDevice`, `audioFilename`, `durationMs`, `audioByteCount`, `audioSHA256`, optional `localeIdentifier`, `endReason` (`userStopped` \| `interrupted` \| `recovered`), optional `continuationOf`, optional `title`, optional `trashedAt`, optional `deletedAt`; for a call `audioLayout` (`stereo-me-others-v1`) and optional `callApp`. |
 | `audio.aac` / `audio.caf` / `audio.m4a` | Immutable original audio matching `audioSHA256`. |
-| `transcripts/<engineKey>.json` | `schemaVersion`, `recordingId`, `engine`, optional `model`, `localeIdentifier`, `completedAt`, and ordered `segments` (`index`, `startMs`, `endMs`, `text`, optional `speaker`). |
+| `transcripts/<engineKey>.json` | `schemaVersion`, `recordingId`, `engine`, optional `model`, `localeIdentifier`, `completedAt`, and ordered `segments` (`index`, `startMs`, `endMs`, `text`, optional `speaker`); `audioLayout` when a call's channels were transcribed on their own. |
 
 ## Hardware checks
 
@@ -136,5 +137,6 @@ suspension). What to do if one fails is in
 | **Long files:** seek and transcribe a 45-minute ADTS capture. | Open for ADTS; the hub has transcribed the hour-long imports |
 | **Two-zone sync:** a 150 MB `AudioFile` round trip; the iPhone never fetches audio by itself; hashes match. | `Library` sync done on both iPhones; the 150 MB round trip is open |
 | **Deletion:** trash on the Mac, Delete Now during a transcription, a late Watch re-send of a deleted clip. | Unit-tested; open on devices |
+| **Calls on a Mac:** a live call each in Zoom, Teams, Meet, FaceTime and from the iPhone, with a change of headset in the middle ([CALL_RECORDING.md](docs/CALL_RECORDING.md#to-check-in-a-live-call)). | **Open** |
 | **Signed Mac app outside Xcode:** CloudKit, and push wake with the window closed. | Installed and in use; push wake is open |
 | **Models offline:** Whisper downloaded, then reloaded with Wi-Fi off, on the Mac and an iPhone. | Open |

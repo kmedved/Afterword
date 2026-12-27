@@ -49,6 +49,8 @@ enum LocalModel: Hashable {
 ///   and **Built-in Whisper (WhisperKit)**.
 /// - Optional per-job pipeline stages: **background noise cleaning** (LocalVQE, on a temporary copy — the archived
 ///   audio is never modified) before ASR, and **speaker identification** (offline diarization) after ASR.
+/// - A recorded call goes through once per channel, in one attempt with one engine, so the transcript says who spoke
+///   (`CallTranscript`).
 /// - On macOS: supports automatic background hub transcription (`Auto-transcribe on this Mac`), per-job
 ///   `ProcessInfo.beginActivity(options: .userInitiated)`, and graceful quit via `applicationShouldTerminate`.
 /// - On iOS: runs user-initiated **Transcribe Now** / **Re-transcribe** requests locally on-device wrapped in a
@@ -889,7 +891,14 @@ final class TranscriptionCoordinator {
         activeDiarizationRecordingID = recordingID
         let modelsBefore = installedModels
         let stage = beginStage("Identifying speakers…", progress: 0)
-        let diarizeTask = Task { try await diarize(audioURL, stage: stage) }
+        // In a call only the others are told apart: which words are Me's is already known.
+        let isPerChannel = existingTranscript.audioLayout == .stereoMeOthers
+        let diarizeTask = Task<[DiarizedTurn], any Error> {
+            guard isPerChannel else { return try await diarize(audioURL, stage: stage) }
+            let channels = try await splitCall(audioURL)
+            defer { channels.delete() }
+            return try await diarize(channels.others.url, stage: stage)
+        }
         activeDiarizationCancel = { diarizeTask.cancel() }
         let job = RunningJob("Identifying speakers in Afterword recording \(recordingID.uuidString)") { diarizeTask.cancel() }
         defer {
@@ -929,7 +938,9 @@ final class TranscriptionCoordinator {
             throw SpeakerIdentificationError.transcriptChanged
         }
 
-        let aligned = SpeakerAlignment.assignSpeakers(to: base.segments, turns: turns)
+        let aligned = isPerChannel
+            ? CallTranscript.identifyingOthers(in: base.segments, turns: turns)
+            : SpeakerAlignment.assignSpeakers(to: base.segments, turns: turns)
         let updated = Self.pruningStaleSpeakerNames(base.withSegments(aligned))
         try await repository.saveTranscript(updated, allowTrashed: latest.manifest.isTrashed)
         log.info("Identified \(updated.orderedSpeakers.count) speaker(s) for \(recordingID) (\(engineID))")
@@ -1024,9 +1035,7 @@ final class TranscriptionCoordinator {
                     }
                     #endif
 
-                    let manifestLocaleID = recordings
-                        .first { $0.id == attempt.key.recordingId }?
-                        .manifest.localeIdentifier
+                    let manifest = recordings.first { $0.id == attempt.key.recordingId }?.manifest
 
                     // Consume transient overrides when the attempt starts (restored below if the attempt is
                     // released for resume, e.g. iOS background expiry).
@@ -1037,7 +1046,7 @@ final class TranscriptionCoordinator {
 
                     let jobTask = Task<Transcript, Error> { @MainActor in
                         try await self.runPipeline(
-                            attempt: attempt, manifestLocaleID: manifestLocaleID, choices: jobOverride ?? ManualOverride()
+                            attempt: attempt, manifest: manifest, choices: jobOverride ?? ManualOverride()
                         )
                     }
 
@@ -1133,17 +1142,15 @@ final class TranscriptionCoordinator {
         await refreshPublishedQueueState()
     }
 
-    /// Noise cleaning (optional) → ASR → speaker identification (optional) for one attempt.
-    /// Never mutates the archived audio: cleaning writes a temporary WAV that is deleted when this returns.
+    /// Transcribes one attempt's recording: a call channel by channel, anything else as it is.
     private func runPipeline(
         attempt: TranscriptionAttempt,
-        manifestLocaleID: String?,
+        manifest: RecordingManifest?,
         choices: ManualOverride
     ) async throws -> Transcript {
         // Read before anything is waited on: Settings changed during a job are for the next one.
         let denoiseQuality = settings.effectiveDenoiseQuality
         let shouldDiarize = choices.diarize ?? settings.diarizeDuringTranscription
-        let requireDenoise = choices.requireDenoise
         let engine = try registry.resolveEngine(requestedID: attempt.key.engineId)
         // Only a manual request carries an explicit language choice. Automatic attempts carry the recorder's
         // device locale, which must not override the Default language setting or engine auto-detection.
@@ -1153,7 +1160,7 @@ final class TranscriptionCoordinator {
             locale = requestedLocaleID.isEmpty ? settings.effectiveLocale : Locale(identifier: requestedLocaleID)
         }
         if locale == nil, !engine.descriptor.supportsAutomaticLanguageDetection {
-            locale = manifestLocaleID.flatMap { $0.isEmpty ? nil : Locale(identifier: $0) }
+            locale = manifest?.localeIdentifier.flatMap { $0.isEmpty ? nil : Locale(identifier: $0) }
         }
 
         // Fail fast on a language the selected model can't handle, before spending time on noise cleaning.
@@ -1161,7 +1168,50 @@ final class TranscriptionCoordinator {
             throw TranscriptionError.unsupportedLocale(locale?.identifier ?? "unknown")
         }
 
-        var workingAudioURL = attempt.audioURL
+        func transcript(of audioURL: URL, diarize: Bool) async throws -> Transcript {
+            try await runStages(
+                attempt: attempt, audioURL: audioURL, engine: engine, locale: locale, denoiseQuality: denoiseQuality,
+                shouldDiarize: diarize, choices: choices
+            )
+        }
+        guard manifest?.isCall == true else {
+            return try await transcript(of: attempt.audioURL, diarize: shouldDiarize)
+        }
+        let channels = try await splitCall(attempt.audioURL)
+        defer { channels.delete() }
+        var me: Transcript?
+        var others: Transcript?
+        // Left is one person, the owner: only the right can hold several.
+        if !channels.me.isSilent { me = try await transcript(of: channels.me.url, diarize: false) }
+        try Task.checkCancellation()
+        if !channels.others.isSilent { others = try await transcript(of: channels.others.url, diarize: shouldDiarize) }
+        return CallTranscript.combining(
+            me: me, others: others, recordingId: attempt.key.recordingId, engine: engine.descriptor.id
+        )
+    }
+
+    /// A call's two sides as temporary files, for the caller to delete.
+    private func splitCall(_ recording: URL) async throws -> CallChannels {
+        // With the noise cleaner's prefix, what a crash leaves behind is swept at a later launch.
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(AudioDenoiseService.temporaryDirectoryPrefix)call-\(UUID().uuidString)", isDirectory: true)
+        let split = Task.detached(priority: .userInitiated) { try CallChannels.split(recording, into: folder) }
+        return try await withTaskCancellationHandler { try await split.value } onCancel: { split.cancel() }
+    }
+
+    /// Noise cleaning (optional) → ASR → speaker identification (optional) for one voice track.
+    /// Never mutates the archived audio: cleaning writes a temporary WAV that is deleted when this returns.
+    private func runStages(
+        attempt: TranscriptionAttempt,
+        audioURL: URL,
+        engine: any TranscriptionEngine,
+        locale: Locale?,
+        denoiseQuality: DenoiseQuality,
+        shouldDiarize: Bool,
+        choices: ManualOverride
+    ) async throws -> Transcript {
+        let requireDenoise = choices.requireDenoise
+        var workingAudioURL = audioURL
         var denoiseTempDirectory: URL?
         defer {
             if let denoiseTempDirectory {
@@ -1175,7 +1225,7 @@ final class TranscriptionCoordinator {
         if let choice = choices.denoise {
             shouldDenoise = choice
         } else {
-            shouldDenoise = await automaticDenoise(engineID: engine.descriptor.id, audioURL: attempt.audioURL)
+            shouldDenoise = await automaticDenoise(engineID: engine.descriptor.id, audioURL: audioURL)
         }
         let modelMissing = !installedModels.contains(.noiseCleaner(denoiseQuality))
         let recentDownloadFailure = denoiseAutoDownloadFailedAt[denoiseQuality].map {
@@ -1195,7 +1245,7 @@ final class TranscriptionCoordinator {
             await prepareMemory(for: .noiseCleaner)
             do {
                 let cleaned = try await denoiseService.denoiseToTemporaryWAV(
-                    from: attempt.audioURL,
+                    from: audioURL,
                     quality: denoiseQuality,
                     downloadProgressHandler: stageDownloadHandler(token, label: "noise cleaner"),
                     processingProgressHandler: stageProgressHandler(token)

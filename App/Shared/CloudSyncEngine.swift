@@ -203,8 +203,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         /// with an attempt count. Re-fetched directly after each sync pass instead of being lost forever
         /// once the change token advances.
         @OrEmpty var pendingRefetches: [String: Int]
-        /// Last known server `model` per Transcript record name, so a lower-quality model's transcript
-        /// (e.g. iPhone Compact) is never pushed over a higher-quality one (e.g. Mac Large v3 Turbo).
+        /// Last known server `Transcript.grade` (the `model`, marked for a call transcribed channel by channel) per
+        /// Transcript record name, so a lower-quality model's transcript (e.g. iPhone Compact) is never pushed over a
+        /// higher-quality one (e.g. Mac Large v3 Turbo).
         @OrEmpty var serverTranscriptModels: [String: String]
         /// Set when the signed-in Apple Account differs from the one this library syncs with. Kept separate from
         /// `isPausedForUserPurge` so resuming after a purge can never upload one account's library to another.
@@ -1102,10 +1103,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         }
         guard !unknown.isEmpty else { return }
         do {
-            let (found, missing) = try await fetchRecords(Array(unknown.prefix(200)), keys: ["model"])
+            let (found, missing) = try await fetchRecords(Array(unknown.prefix(200)), keys: CloudKitSchema.transcriptGradeKeys)
             for (recordID, record) in found {
                 // "" = known to have no ranked model.
-                state.serverTranscriptModels[recordID.recordName] = (record["model"] as? String) ?? ""
+                state.serverTranscriptModels[recordID.recordName] = CloudKitSchema.transcriptGrade(of: record) ?? ""
             }
             for recordID in missing {
                 // Gone on the server: upload fresh instead of on top of stale system fields.
@@ -1424,9 +1425,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 // stronger transcript. It stays queued until the next pass resolves the model.
                 return .hold
             }
-            if let serverModel, TranscriptModelQuality.isLower(transcript.model, than: serverModel, engine: engineKey) {
+            if let serverModel, TranscriptModelQuality.isLower(transcript.grade, than: serverModel, engine: engineKey) {
                 // Never replace a higher-quality transcript (e.g. the Mac's Large v3 Turbo) with a
-                // lower-quality one (e.g. iPhone Compact). The local copy stays on this device.
+                // lower-quality one (e.g. iPhone Compact), nor a call's speakers with its live preview. The local copy
+                // stays on this device.
                 settleTranscript(id, engineKey)
                 log.info("Kept higher-quality CloudKit Transcript \(id) (\(serverModel)) over local \(transcript.model ?? "unknown")")
                 return .drop
@@ -1692,8 +1694,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                     || sentTranscriptGeneration[compound] == transcriptEditGeneration[compound, default: 0] {
                     settleTranscript(id, engineKey)
                 }
-                if let model = saved["model"] as? String {
-                    state.serverTranscriptModels[saved.recordID.recordName] = model
+                if let grade = CloudKitSchema.transcriptGrade(of: saved) {
+                    state.serverTranscriptModels[saved.recordID.recordName] = grade
                 }
                 state.knownTranscriptNames[id, default: []].insert(saved.recordID.recordName)
                 log.info("CloudKit saved Transcript \(id) (\(engineKey))")
@@ -1855,8 +1857,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             case .transcript(let id, let engineKey):
                 let serverCompleted = serverRecord["completedAt"] as? Date ?? .distantPast
                 let localCompleted = failure.record["completedAt"] as? Date ?? .distantPast
-                let serverModel = serverRecord["model"] as? String
-                let localModel = failure.record["model"] as? String
+                let serverModel = CloudKitSchema.transcriptGrade(of: serverRecord)
+                let localModel = CloudKitSchema.transcriptGrade(of: failure.record)
                 if let serverModel {
                     state.serverTranscriptModels[recordID.recordName] = serverModel
                 }
@@ -2017,8 +2019,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
         case .transcript(let id, let engineKey):
             state.knownTranscriptNames[id, default: []].insert(record.recordID.recordName)
-            if let model = record["model"] as? String {
-                state.serverTranscriptModels[record.recordID.recordName] = model
+            if let grade = CloudKitSchema.transcriptGrade(of: record) {
+                state.serverTranscriptModels[record.recordID.recordName] = grade
             }
 
             if let local = try await repository.loadRecording(id: id), local.manifest.isTombstoned {
@@ -2555,7 +2557,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private func queueServerRecordCache(_ record: CKRecord) {
         switch CloudKitSchema.RecordKind(recordID: record.recordID) {
         case .transcript:
-            state.serverTranscriptModels[record.recordID.recordName] = (record["model"] as? String) ?? ""
+            state.serverTranscriptModels[record.recordID.recordName] = CloudKitSchema.transcriptGrade(of: record) ?? ""
         case .recording(let id):
             if let manifest = try? CloudKitSchema.decodeManifest(from: record) {
                 state.serverTrashRevisions[id] = manifest.isTrashed ? (Self.trashRevision(of: manifest) ?? .distantPast) : .distantPast

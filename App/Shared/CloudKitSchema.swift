@@ -142,6 +142,8 @@ enum CloudKitSchema {
         if let value = v3.testing.resolved({ NSNumber(value: $0 ? 1 : 0) }) { record["testing"] = value }
         if let value = v3.testingModifiedAt.resolved({ $0 as NSDate }) { record["testingModifiedAt"] = value }
         if let value = v3.captureGroupID.resolved({ $0.uuidString as NSString }) { record["captureGroupID"] = value }
+        if let value = v3.audioLayout.resolved({ $0.rawValue as NSString }) { record["audioLayout"] = value }
+        if let value = v3.callApp.resolved({ $0 as NSString }) { record["callApp"] = value }
         return record
     }
 
@@ -186,7 +188,9 @@ enum CloudKitSchema {
             tagsModifiedAt: record["tagsModifiedAt"] as? Date,
             testing: (record["testing"] as? NSNumber).map { $0.intValue != 0 },
             testingModifiedAt: record["testingModifiedAt"] as? Date,
-            captureGroupID: (record["captureGroupID"] as? String).flatMap(UUID.init(uuidString:))
+            captureGroupID: (record["captureGroupID"] as? String).flatMap(UUID.init(uuidString:)),
+            audioLayout: (record["audioLayout"] as? String).map(RecordingAudioLayout.init(rawValue:)),
+            callApp: record["callApp"] as? String
         )
 
         if !manifest.isTombstoned {
@@ -228,10 +232,22 @@ enum CloudKitSchema {
         )
         record["engine"] = transcript.engine
         record["model"] = transcript.model
+        record["audioLayout"] = transcript.audioLayout?.rawValue
         record["localeIdentifier"] = transcript.localeIdentifier
         record["completedAt"] = transcript.completedAt
         record["file"] = CKAsset(fileURL: assetStagingURL)
         return record
+    }
+
+    /// The fields `transcriptGrade(of:)` reads.
+    static let transcriptGradeKeys = ["model", "audioLayout"]
+
+    /// `Transcript.grade` of the transcript in `record`, without opening its file.
+    static func transcriptGrade(of record: CKRecord) -> String? {
+        TranscriptModelQuality.grade(
+            model: record["model"] as? String,
+            audioLayout: (record["audioLayout"] as? String).map(RecordingAudioLayout.init(rawValue:))
+        )
     }
 
     static func decodeTranscript(from assetFileURL: URL, expectedRecordingID: UUID) throws -> Transcript {

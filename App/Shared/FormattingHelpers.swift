@@ -10,9 +10,9 @@ enum AfterwordFormatters {
         return defaultTitle(for: manifest)
     }
 
-    /// "iPhone · Dec 12, 2026 at 3:40 PM"
+    /// "iPhone · Dec 12, 2026 at 3:40 PM", or for a call "Zoom call · …"
     static func defaultTitle(for manifest: RecordingManifest) -> String {
-        "\(deviceLabel(for: manifest) ?? "Imported") · \(manifest.createdAt.formatted(date: .abbreviated, time: .shortened))"
+        "\(manifest.callLabel ?? deviceLabel(for: manifest) ?? "Imported") · \(manifest.createdAt.formatted(date: .abbreviated, time: .shortened))"
     }
 
     /// What it was recorded on, or nil for an import that doesn't say. Not `sourceDevice`, which says Mac for those.
@@ -25,7 +25,8 @@ enum AfterwordFormatters {
         guard manifest.origin == nil else {
             return (LibraryOriginDescription.line(for: manifest), LibrarySource.of(manifest).symbol)
         }
-        return (manifest.captureDevice.displayName, sfSymbol(for: manifest.captureDevice))
+        let device = manifest.captureDevice.displayName
+        return (manifest.callLabel.map { "\($0) · \(device)" } ?? device, sfSymbol(for: manifest))
     }
 
     static func duration(milliseconds: Int) -> String {
@@ -43,7 +44,12 @@ enum AfterwordFormatters {
         ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
     }
 
-    static func sfSymbol(for device: CaptureDevice) -> String {
+    /// A call, or the device it was recorded on.
+    static func sfSymbol(for manifest: RecordingManifest) -> String {
+        manifest.isCall ? "phone" : sfSymbol(for: manifest.captureDevice)
+    }
+
+    private static func sfSymbol(for device: CaptureDevice) -> String {
         switch device {
         case .appleWatch: return "applewatch"
         case .iPhone: return "iphone"

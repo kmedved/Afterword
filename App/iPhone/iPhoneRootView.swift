@@ -389,7 +389,7 @@ private struct PhoneRecordingRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: AfterwordFormatters.sfSymbol(for: manifest.captureDevice))
+            Image(systemName: AfterwordFormatters.sfSymbol(for: manifest))
                 .font(.system(size: 18, weight: .medium))
                 .foregroundStyle(deviceTint)
                 .frame(width: 42, height: 42)

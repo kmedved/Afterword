@@ -8,6 +8,8 @@
 	<string>$(AFTERWORD_CLOUDKIT_ENVIRONMENT)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Afterword records what this Mac plays while it records a call, so the others on the call are in it. Audio is transcribed on your own devices.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Afterword transcribes recordings and dictation with Apple's on-device speech recognition. Audio stays on this Mac.</string>
 </dict>

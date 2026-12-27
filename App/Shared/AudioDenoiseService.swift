@@ -117,17 +117,19 @@ actor AudioDenoiseService {
         Self.sweepStaleTemporaryOutputs()
     }
 
-    /// Removes cleaned WAVs left behind by a crash/kill mid-transcription (~115 MB per hour of audio).
-    /// Runs once per process at service creation, before any denoise pass can have started.
+    /// Removes cleaned WAVs and split calls left behind by a crash/kill mid-transcription (~115 MB per hour of audio).
+    /// Runs once per process at service creation. Only those over a day old: every copy of the Mac app shares this
+    /// folder, and a debug build starting up must not take the files of a job the installed app is running.
     private static func sweepStaleTemporaryOutputs() {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(
             at: fm.temporaryDirectory,
-            includingPropertiesForKeys: nil,
+            includingPropertiesForKeys: [.creationDateKey],
             options: [.skipsHiddenFiles]
         ) else { return }
         for entry in entries where entry.lastPathComponent.hasPrefix(temporaryDirectoryPrefix) {
-            try? fm.removeItem(at: entry)
+            let created = (try? entry.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? .distantPast
+            if created.timeIntervalSinceNow < -24 * 3_600 { try? fm.removeItem(at: entry) }
         }
     }
 

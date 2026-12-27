@@ -42,7 +42,7 @@ struct AfterwordApp: App {
         MenuBarExtra {
             MacMenuBarView(store: store)
         } label: {
-            MacMenuBarLabel(capture: store.capture)
+            MacMenuBarLabel(store: store)
         }
         .menuBarExtraStyle(.window)
 
