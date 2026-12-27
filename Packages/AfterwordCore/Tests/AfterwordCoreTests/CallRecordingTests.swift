@@ -234,12 +234,21 @@ struct CallRecordingTests {
         // Nobody else was speaking.
         #expect(kept(30_000, 36_000, "So the launch moves to Friday.") == ["So the launch moves to Friday."])
 
-        // Meaning-reversing substitutions or dropped negations/numbers are objections, never echo.
+        // Meaning-reversing substitutions, added/dropped negations, or differing numbers (including at span boundaries)
+        // are objections, never echo.
         let proposal = [segment(0, 4_000, "We can sign the deal today.")]
         #expect(CallTranscript.removingEcho(
             from: [segment(100, 4_100, "We can't sign the deal today.")],
             of: proposal
         ).map(\.text) == ["We can't sign the deal today."])
+        #expect(CallTranscript.removingEcho(
+            from: [segment(100, 4_100, "We will not sign the deal today.")],
+            of: [segment(0, 4_000, "We will sign the deal today.")]
+        ).map(\.text) == ["We will not sign the deal today."])
+        #expect(CallTranscript.removingEcho(
+            from: [segment(100, 4_100, "We never agreed to pay that amount.")],
+            of: [segment(0, 4_000, "We agreed to pay that amount.")]
+        ).map(\.text) == ["We never agreed to pay that amount."])
         #expect(CallTranscript.removingEcho(
             from: [segment(100, 4_100, "We will sign the deal today.")],
             of: [segment(0, 4_000, "We will not sign the deal today.")]
@@ -250,8 +259,34 @@ struct CallRecordingTests {
             of: count
         ).map(\.text) == ["We need 20 days for testing."])
         #expect(CallTranscript.removingEcho(
+            from: [segment(100, 4_100, "The total price is 20.")],
+            of: [segment(0, 4_000, "The total price is 10.")]
+        ).map(\.text) == ["The total price is 20."])
+        #expect(CallTranscript.removingEcho(
+            from: [segment(100, 4_100, "We need 35 days for testing.")],
+            of: [segment(0, 4_000, "We need twenty five days for testing.")]
+        ).map(\.text) == ["We need 35 days for testing."])
+
+        // Real echoes that only differ in number formatting, ASR homophones, or a dropped pronoun "one" are still removed.
+        #expect(CallTranscript.removingEcho(
             from: [segment(100, 4_100, "We need two more days for testing.")],
             of: [segment(0, 4_000, "We need 2 more days for testing.")]
+        ).isEmpty)
+        #expect(CallTranscript.removingEcho(
+            from: [segment(100, 4_100, "We need 25 days for testing.")],
+            of: [segment(0, 4_000, "We need twenty five days for testing.")]
+        ).isEmpty)
+        #expect(CallTranscript.removingEcho(
+            from: [segment(100, 4_100, "We need one hundred days for testing.")],
+            of: [segment(0, 4_000, "We need 100 days for testing.")]
+        ).isEmpty)
+        #expect(CallTranscript.removingEcho(
+            from: [segment(100, 4_100, "We are going two the office tomorrow.")],
+            of: [segment(0, 4_000, "We are going to the office tomorrow.")]
+        ).isEmpty)
+        #expect(CallTranscript.removingEcho(
+            from: [segment(100, 4_100, "That is the thing we talked about.")],
+            of: [segment(0, 4_000, "That is the one thing we talked about.")]
         ).isEmpty)
     }
 

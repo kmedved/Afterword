@@ -106,43 +106,107 @@ public enum CallTranscript {
         "unable", "impossible", "unlikely",
     ]
 
-    private static let numberWordValues: [String: String] = [
-        "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
-        "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
-        "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14", "fifteen": "15",
-        "sixteen": "16", "seventeen": "17", "eighteen": "18", "nineteen": "19",
-        "twenty": "20", "thirty": "30", "forty": "40", "fifty": "50",
-        "sixty": "60", "seventy": "70", "eighty": "80", "ninety": "90",
-        "hundred": "100", "thousand": "1000", "million": "1000000", "billion": "1000000000",
+    private static let cardinalNumberValues: [String: Int] = [
+        "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+        "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+        "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+        "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+        "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+        "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+        "hundred": 100, "thousand": 1_000, "million": 1_000_000, "billion": 1_000_000_000,
+    ]
+
+    private static let ordinalNumberValues: [String: String] = [
         "first": "1st", "second": "2nd", "third": "3rd", "fourth": "4th", "fifth": "5th",
     ]
 
-    private static func normalizedNumberToken(_ word: String) -> String? {
-        numberWordValues[word] ?? (word.contains(where: \.isNumber) ? word : nil)
+    /// Common ASR homophone confusions with number words ("to"/"too"/"two", "for"/"four", etc.) that occur in real echo.
+    private static let numberHomophonePairs: Set<String> = [
+        "to|two", "too|two", "for|four", "one|won", "ate|eight",
+    ]
+
+    private static func isCardinalToken(_ word: String) -> Bool {
+        Int(word) != nil || cardinalNumberValues[word] != nil
     }
 
-    private static func isMeaningCarrying(_ word: String) -> Bool {
-        negationWords.contains(word) || normalizedNumberToken(word) != nil
+    /// Evaluates a contiguous cardinal number run containing `index` (e.g. `["twenty", "five"]` → `25`, `["100"]` → `100`).
+    private static func cardinalSpan(in words: [String], around index: Int) -> (range: Range<Int>, value: Int)? {
+        guard words.indices.contains(index), isCardinalToken(words[index]) else { return nil }
+        var low = index
+        while low > 0, isCardinalToken(words[low - 1]) { low -= 1 }
+        var high = index + 1
+        while high < words.count, isCardinalToken(words[high]) { high += 1 }
+        if high - low == 1, let direct = Int(words[low]) {
+            return (low..<high, direct)
+        }
+        var total = 0
+        var current = 0
+        for token in words[low..<high] {
+            guard let v = Int(token) ?? cardinalNumberValues[token] else { return nil }
+            if v == 100 {
+                current = max(current, 1) * 100
+            } else if v >= 1_000 {
+                total += max(current, 1) * v
+                current = 0
+            } else {
+                current += v
+            }
+        }
+        return (low..<high, total + current)
     }
 
-    private static func isMeaningChangingSubstitution(_ meWord: String, _ otherWord: String) -> Bool {
+    private static func normalizedFigure(_ words: [String], at index: Int) -> String? {
+        if let span = cardinalSpan(in: words, around: index) {
+            return String(span.value)
+        }
+        let word = words[index]
+        if let ordinal = ordinalNumberValues[word] { return ordinal }
+        return word.contains(where: \.isNumber) ? word : nil
+    }
+
+    private static func isHomophonePair(_ a: String, _ b: String) -> Bool {
+        let pair = a < b ? "\(a)|\(b)" : "\(b)|\(a)"
+        return numberHomophonePairs.contains(pair)
+    }
+
+    private static func isMeaningChangingSubstitution(
+        me words: [String], at i: Int, others: [String], at j: Int
+    ) -> Bool {
+        let meWord = words[i]
+        let otherWord = others[j]
         guard meWord != otherWord else { return false }
         if negationWords.contains(meWord) != negationWords.contains(otherWord) {
             return true
         }
-        let meNum = normalizedNumberToken(meWord)
-        let otherNum = normalizedNumberToken(otherWord)
+        if isHomophonePair(meWord, otherWord) {
+            return false
+        }
+        let meNum = normalizedFigure(words, at: i)
+        let otherNum = normalizedFigure(others, at: j)
         if meNum != nil || otherNum != nil {
             return meNum != otherNum
         }
         return false
     }
 
+    /// True if `source[index]` is a part of a multi-word number spelling whose value matches an adjacent number in `target`.
+    private static func matchesAdjacentNumberSpan(
+        source: [String], at index: Int, target: [String], near targetIndex: Int
+    ) -> Bool {
+        guard let src = cardinalSpan(in: source, around: index) else { return false }
+        for candidate in [targetIndex, targetIndex - 1] where target.indices.contains(candidate) {
+            if let dst = cardinalSpan(in: target, around: candidate), dst.value == src.value {
+                return true
+            }
+        }
+        return false
+    }
+
     /// The stretch of `words` most like a stretch of `others` (Smith-Waterman): `range` is where it is, `words` those in
     /// it that stand for one of the others' words, `matched` how many of them are the same word, and `hasMeaningChange`
-    /// whether a substitution or dropped negation/number reversed polarity or changed a figure ("can" vs "can't",
-    /// "will not sign" vs "will sign", "10" vs "20") so echo removal never erases an objection. A word in `range` but
-    /// not in `words` was added between theirs (and is already kept by `removingEcho`).
+    /// whether a substitution, added/dropped negation, or differing number reversed polarity or changed a figure ("can"
+    /// vs "can't", "will sign" vs "will not sign", "10" vs "20") so echo removal never erases or fragments an objection.
+    /// A word in `range` but not in `words` was added between theirs (such as a standalone "No." interruption).
     private static func overlap(
         of words: [String], with others: [String]
     ) -> (range: Range<Int>, words: Set<Int>, matched: Int, hasMeaningChange: Bool) {
@@ -166,17 +230,42 @@ public enum CallTranscript {
                 if words[i] == others[j] {
                     stands.insert(i)
                     matched += 1
-                } else if isMeaningChangingSubstitution(words[i], others[j]) {
+                } else if isMeaningChangingSubstitution(me: words, at: i, others: others, at: j) {
                     hasMeaningChange = true
                 } else {
                     stands.insert(i)
                 }
             } else if score[i][j] == score[i - 1][j] - 1 {
                 i -= 1
+                if matchesAdjacentNumberSpan(source: words, at: i, target: others, near: j) {
+                    // Part of a multi-word number spelling matching the same figure on the other side ("one hundred" vs "100").
+                    stands.insert(i)
+                } else if negationWords.contains(words[i]) && words[i] != "no" {
+                    // Inserted negation flips the whole clause ("We will not sign..." vs "We will sign..."); exempt standalone "No.".
+                    hasMeaningChange = true
+                }
             } else {
                 j -= 1
-                if isMeaningCarrying(others[j]) { hasMeaningChange = true }
+                if matchesAdjacentNumberSpan(source: others, at: j, target: words, near: i) {
+                    continue
+                }
+                let dropped = others[j]
+                if negationWords.contains(dropped) {
+                    hasMeaningChange = true
+                } else if dropped != "one", normalizedFigure(others, at: j) != nil {
+                    hasMeaningChange = true
+                }
             }
+        }
+        // A changed number or polarity word right at the edge of the local alignment ("...is 10." vs "...is 20.") falls
+        // outside Smith-Waterman's positive-scoring span; check both immediate boundary pairs too.
+        if !hasMeaningChange, i > 0, j > 0,
+           isMeaningChangingSubstitution(me: words, at: i - 1, others: others, at: j - 1) {
+            hasMeaningChange = true
+        }
+        if !hasMeaningChange, best.i < words.count, best.j < others.count,
+           isMeaningChangingSubstitution(me: words, at: best.i, others: others, at: best.j) {
+            hasMeaningChange = true
         }
         return (i..<best.i, stands, matched, hasMeaningChange)
     }

@@ -874,6 +874,12 @@ final class TranscriptionCoordinator {
         audioURL: URL,
         existingTranscript: Transcript
     ) async throws -> Transcript {
+        if existingTranscript.audioLayout != .stereoMeOthers,
+           let stored = try? await repository.loadRecording(id: recordingID),
+           stored.manifest.isCall {
+            throw SpeakerIdentificationError.callPreviewPending
+        }
+
         guard activeDiarizationRecordingID == nil else {
             throw SpeakerIdentificationError.alreadyRunning
         }
@@ -889,11 +895,6 @@ final class TranscriptionCoordinator {
         #endif
         guard !existingTranscript.segments.isEmpty else {
             throw SpeakerIdentificationError.emptyTranscript
-        }
-        if let stored = try? await repository.loadRecording(id: recordingID),
-           stored.manifest.isCall,
-           existingTranscript.audioLayout != .stereoMeOthers {
-            throw SpeakerIdentificationError.callPreviewPending
         }
 
         activeDiarizationRecordingID = recordingID

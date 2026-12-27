@@ -235,7 +235,8 @@ private final class CallAudioRingBuffer: @unchecked Sendable {
     private let leftStorage: UnsafeMutablePointer<Float>
     private let rightStorage: UnsafeMutablePointer<Float>
     private let frameCounts: UnsafeMutablePointer<Int>
-    private let hostTimes: UnsafeMutablePointer<Double>
+    private let hostTimes: UnsafeMutablePointer<UInt64>
+    private let chunkOffsets: UnsafeMutablePointer<Int>
     private let hasHostTimes: UnsafeMutablePointer<Bool>
     private let writeIndex = Atomic<Int>(0)
     private let readIndex = Atomic<Int>(0)
@@ -261,11 +262,13 @@ private final class CallAudioRingBuffer: @unchecked Sendable {
         rightStorage = .allocate(capacity: slotCount * slotCapacity)
         frameCounts = .allocate(capacity: slotCount)
         hostTimes = .allocate(capacity: slotCount)
+        chunkOffsets = .allocate(capacity: slotCount)
         hasHostTimes = .allocate(capacity: slotCount)
         leftStorage.initialize(repeating: 0, count: slotCount * slotCapacity)
         rightStorage.initialize(repeating: 0, count: slotCount * slotCapacity)
         frameCounts.initialize(repeating: 0, count: slotCount)
         hostTimes.initialize(repeating: 0, count: slotCount)
+        chunkOffsets.initialize(repeating: 0, count: slotCount)
         hasHostTimes.initialize(repeating: false, count: slotCount)
     }
 
@@ -274,6 +277,7 @@ private final class CallAudioRingBuffer: @unchecked Sendable {
         rightStorage.deallocate()
         frameCounts.deallocate()
         hostTimes.deallocate()
+        chunkOffsets.deallocate()
         hasHostTimes.deallocate()
     }
 
@@ -283,8 +287,7 @@ private final class CallAudioRingBuffer: @unchecked Sendable {
         _ input: UnsafePointer<AudioBufferList>,
         microphoneChannels: Int,
         expectedTotalChannels: Int,
-        hostSeconds: Double?,
-        sampleRate: Double
+        rawHostTime: UInt64?
     ) -> Bool {
         let streams = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
         var totalChannels = 0
@@ -338,8 +341,9 @@ private final class CallAudioRingBuffer: @unchecked Sendable {
             }
 
             frameCounts[slot] = chunk
-            if let hostSeconds {
-                hostTimes[slot] = hostSeconds + Double(offset) / sampleRate
+            if let rawHostTime {
+                hostTimes[slot] = rawHostTime
+                chunkOffsets[slot] = offset
                 hasHostTimes[slot] = true
             } else {
                 hasHostTimes[slot] = false
@@ -358,7 +362,9 @@ private final class CallAudioRingBuffer: @unchecked Sendable {
             guard read < write else { return }
             let slot = read % slotCount
             let count = frameCounts[slot]
-            let hostSeconds: Double? = hasHostTimes[slot] ? hostTimes[slot] : nil
+            let hostSeconds: Double? = hasHostTimes[slot]
+                ? AVAudioTime.seconds(forHostTime: hostTimes[slot]) + Double(chunkOffsets[slot]) / format.sampleRate
+                : nil
             let base = slot * slotCapacity
             let srcLeft = leftStorage.advanced(by: base)
             let srcRight = rightStorage.advanced(by: base)
@@ -516,14 +522,12 @@ private final class CallAudioDevice {
             // zero locks, and zero filesystem I/O; `wake.add(data: 1)` signals `ioQueue` lock-free.
             try Self.check(
                 AudioDeviceCreateIOProcIDWithBlock(&ioProc, newAggregate.id, nil) { _, input, time, _, _ in
-                    let hostSeconds = time.pointee.mFlags.contains(.hostTimeValid)
-                        ? AVAudioTime.seconds(forHostTime: time.pointee.mHostTime) : nil
+                    let rawHostTime: UInt64? = time.pointee.mFlags.contains(.hostTimeValid) ? time.pointee.mHostTime : nil
                     let ok = ring.pushFromRT(
                         input,
                         microphoneChannels: microphoneChannels,
                         expectedTotalChannels: expectedTotalChannels,
-                        hostSeconds: hostSeconds,
-                        sampleRate: rate
+                        rawHostTime: rawHostTime
                     )
                     if !ok {
                         if ring.markLayoutMismatch() { wake.add(data: 1) }
