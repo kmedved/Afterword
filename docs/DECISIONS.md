@@ -738,7 +738,7 @@ Replaces MacWhisper for Zoom, Teams, Meet, FaceTime and iPhone calls. How it wor
 - **The microphone is the call app's**, not dictation's choice: the call has already put a headset in its call profile, and the Mac Studio has no microphone of its own.
 - **Ask is the default for every app.** Auto starts only where the owner chose it, and Discard moves such a recording to Trash.
 - **A live preview is provisional.** It mixes both sides, so it can't tell who spoke, and saved under the hub's engine it would have kept the hub from ever transcribing the channels. A transcript made channel by channel now outranks any mixed one of the same engine: in the queue, when saving, and in both directions of sync (`TranscriptModelQuality.grade`). Without the second, a hub on Nano would have had its result refused beside a 2B preview and picked the call again forever.
-- **Echo is taken out of the transcript, never the audio.** On speakers, the others' words come in on Me's channel too; Me's segments that repeat what others were saying at that moment are dropped. Not yet measured on real calls. The energy gate the design also had waits for such a measurement.
+- **Echo is taken out of the transcript, never the audio.** On speakers, the others' words come in on Me's channel too; words on Me's side that repeat what the others were saying at that moment are dropped, and any word they didn't say stays. Not yet measured on real calls. The energy gate the design also had waits for such a measurement.
 - **Schema:** `Recording.audioLayout`, `Recording.callApp` and `Transcript.audioLayout`, all optional strings, on Development. An older build mixes the channels and gets a correct transcript without speakers.
 
 ---

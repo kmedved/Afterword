@@ -216,6 +216,15 @@ struct CallRecordingTests {
         #expect(kept(10_200, 16_300, "So the lunch moves to Friday because the vendor needs two more days for testing.").isEmpty)
         // The echo's end and then my own words, in one segment.
         #expect(kept(13_500, 18_500, "needs two more days for testing. Okay, I'll tell the sales team today then.") == ["Okay, I'll tell the sales team today then."])
+        // An answer right after the question, in the question's segment, and one before it.
+        let question = [segment(0, 2_000, "Can you sign today?")]
+        for (heard, mine) in [("Can you sign today? No.", "No."), ("Yes. Can you sign today?", "Yes.")] {
+            #expect(CallTranscript.removingEcho(from: [segment(100, 2_600, heard)], of: question).map(\.text) == [mine])
+        }
+        // An answer in the middle of what they were saying.
+        let longer = [segment(0, 6_000, "Can you sign today because the vendor is waiting for it?")]
+        let interrupted = [segment(100, 6_300, "Can you sign today? No. because the vendor is waiting for it?")]
+        #expect(CallTranscript.removingEcho(from: interrupted, of: longer).map(\.text) == ["No."])
         // Said over them, in other words.
         #expect(kept(12_000, 14_000, "Wait, which vendor is that?") == ["Wait, which vendor is that?"])
         // A short answer, even with a word of theirs.

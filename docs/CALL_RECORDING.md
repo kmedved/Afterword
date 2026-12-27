@@ -23,7 +23,7 @@ Afterword.
   around the real microphone; then it is the microphone inside.
 - **When the microphone changes**, goes away or changes its sample rate, the device is built again and the recording goes
   on in the same file. The gap is filled with silence, so times stay right. With no microphone left the others are still
-  recorded. After five failed tries, a second apart, what there is is saved as interrupted, and Follow-up records a call
+  recorded. After five failed tries, a second apart, what there is so far is saved as interrupted, and Follow-up records a call
   again.
 - **System Audio Recording** is the only permission it adds. Without it macOS gives silence instead of an error, so after
   15 seconds of the call app playing and nothing heard, the menu bar and the library window say so.

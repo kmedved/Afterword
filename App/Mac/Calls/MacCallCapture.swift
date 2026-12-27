@@ -41,7 +41,8 @@ final class MacCallCapture: @unchecked Sendable {
     private static let excludedBundleIDs = [Bundle.main.bundleIdentifier, "com.kmedved.darko-display.viewer"].compactMap { $0 }
     /// A headset changes over in several steps: look at the result, not at each of them.
     private static let settles: DispatchTimeInterval = .milliseconds(300)
-    /// Tries to open again, a second apart, before giving up.
+    /// Tries to open, a second apart, before giving up: at first, and after a change of device.
+    private static let maxOpens = 3
     private static let maxReopens = 5
     /// Longer than this between two I/O cycles is a gap.
     private static let gapSeconds = 0.1
@@ -92,10 +93,17 @@ final class MacCallCapture: @unchecked Sendable {
     var isSettling: Bool { state.withLock { $0.settlesBy.map { $0 > .now } ?? false } }
     var hasFailed: Bool { state.withLock { $0.hasFailed } }
 
+    /// Joining a call is also when a headset changes over, so a device that won't open is tried again.
     func start() async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-            control.async { [self] in
-                continuation.resume(with: Result { try open() })
+        for attempt in 1... {
+            do {
+                return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                    control.async { [self] in continuation.resume(with: Result { try open() }) }
+                }
+            } catch {
+                guard attempt < Self.maxOpens else { throw error }
+                log.warning("Call capture couldn't start (\(attempt) of \(Self.maxOpens)): \(error.localizedDescription)")
+                try await Task.sleep(for: .seconds(1))
             }
         }
     }
@@ -275,15 +283,16 @@ private final class CallAudioDevice {
             }
             aggregate = newAggregate
 
-            // The clock's own channels come first, then the tap's.
-            let microphoneChannels = clock.inputChannels
-            let tapChannels = newAggregate.inputChannels - microphoneChannels
+            // The clock's own channels come first, then the tap's. A device in the middle of a change can report too few:
+            // refused, or Me would be recorded as one of the others.
+            let microphoneChannels = try clock.inputChannels
+            let tapChannels = Int(try newTap.format.mChannelsPerFrame)
             let rate = try newAggregate.nominalSampleRate
             let isFloat = try newAggregate.streams.filter { try $0.direction == .input }.allSatisfy {
                 let format = try $0.virtualFormat
                 return format.mFormatFlags & kAudioFormatFlagIsFloat != 0 && format.mBitsPerChannel == 32
             }
-            guard tapChannels > 0, isFloat,
+            guard tapChannels > 0, try newAggregate.inputChannels == microphoneChannels + tapChannels, isFloat,
                   let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 2, interleaved: false) else {
                 throw MacCallCapture.CaptureError.unavailable("read system audio with the microphone")
             }
@@ -370,7 +379,7 @@ private final class CallAudioDevice {
 
 extension AudioHardwareDevice {
     var inputChannels: Int {
-        ((try? inputStreamConfiguration) ?? []).reduce(0) { $0 + Int($1.mNumberChannels) }
+        get throws { try inputStreamConfiguration.reduce(0) { $0 + Int($1.mNumberChannels) } }
     }
 
     /// This device if it is a microphone that can go in an aggregate device. An aggregate can't: a call app that cancels

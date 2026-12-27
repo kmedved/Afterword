@@ -13,7 +13,8 @@ public struct CallChannels: Sendable {
     public let others: Channel
     private let folder: URL
 
-    /// Writes both into `folder`, a new one, about 115 MB each per hour. The recording is only read.
+    /// Writes both into `folder`, a new one, about 115 MB each per hour. The recording is only read. Stops when the task is
+    /// cancelled.
     public static func split(_ recording: URL, into folder: URL) throws -> CallChannels {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         do {
@@ -50,6 +51,7 @@ public struct CallChannels: Sendable {
         }
         var peak: Float = 0
         while let samples = try reader.next(), let start = samples.baseAddress {
+            try Task.checkCancellation()
             output.update(from: start, count: samples.count)
             buffer.frameLength = AVAudioFrameCount(samples.count)
             peak = samples.reduce(peak) { max($0, abs($1)) }

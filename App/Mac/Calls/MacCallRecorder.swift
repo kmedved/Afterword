@@ -37,6 +37,8 @@ final class MacCallRecorder {
     @ObservationIgnored private var microphones: [CallSource: String] = [:]
     /// Calls already offered, refused or recorded, so each is brought up once.
     @ObservationIgnored private var handled: Set<CallSource> = []
+    /// The call that began after its recording was started by hand. Its microphone is followed; stopping stays by hand.
+    @ObservationIgnored private var joined: CallSource?
     @ObservationIgnored private var silentSeconds = 0
 
     init(store: AfterwordStore) {
@@ -116,6 +118,7 @@ final class MacCallRecorder {
     func recordingEnded() {
         if case .started = prompt { prompt = nil }
         othersAreSilent = false
+        joined = nil
         for source in calls { consider(source) }
     }
 
@@ -134,12 +137,14 @@ final class MacCallRecorder {
             case .ended(let source):
                 store.log.info("\(source.name) call ended")
                 handled.remove(source)
+                if joined == source { joined = nil }
                 if prompt == .offer(source) { prompt = nil }
                 if store.capture.activeCall?.source == source { Task { await store.stopRecording() } }
             }
         }
 
-        guard let recorded = store.capture.activeCall?.source, let call = current.first(where: { $0.source == recorded }) else { return }
+        guard let active = store.capture.activeCall, let recorded = active.source ?? joined,
+              let call = current.first(where: { $0.source == recorded }) else { return }
         // Muted, some apps let go of the microphone: stay on it, they come back to it.
         if let microphone = call.microphoneUID { store.capture.followCallMicrophone(uid: microphone) }
         let hasHeardOthers = store.capture.currentCallLevels()?.hasHeardOthers ?? true
@@ -148,6 +153,11 @@ final class MacCallRecorder {
     }
 
     private func consider(_ source: CallSource) {
+        if let active = store.capture.activeCall, active.source == nil, joined == nil {
+            // Record a Call was pressed before joining: this is the call it is for.
+            joined = source
+            handled.insert(source)
+        }
         guard !store.capture.isRecording, !handled.contains(source) else { return }
         handled.insert(source)
         switch mode(for: source.app) {

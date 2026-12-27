@@ -1192,10 +1192,11 @@ final class TranscriptionCoordinator {
 
     /// A call's two sides as temporary files, for the caller to delete.
     private func splitCall(_ recording: URL) async throws -> CallChannels {
-        // With the noise cleaner's prefix, what a crash leaves behind is swept at the next launch.
+        // With the noise cleaner's prefix, what a crash leaves behind is swept at a later launch.
         let folder = FileManager.default.temporaryDirectory
             .appendingPathComponent("\(AudioDenoiseService.temporaryDirectoryPrefix)call-\(UUID().uuidString)", isDirectory: true)
-        return try await Task.detached(priority: .userInitiated) { try CallChannels.split(recording, into: folder) }.value
+        let split = Task.detached(priority: .userInitiated) { try CallChannels.split(recording, into: folder) }
+        return try await withTaskCancellationHandler { try await split.value } onCancel: { split.cancel() }
     }
 
     /// Noise cleaning (optional) → ASR → speaker identification (optional) for one voice track.

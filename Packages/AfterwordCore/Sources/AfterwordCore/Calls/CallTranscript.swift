@@ -43,52 +43,53 @@ public enum CallTranscript {
     private static let echoSlackMs = 500
     /// How far off a word's time can be when it is worked out from its place in its segment.
     private static let wordSlackMs = 2_000
-    /// The share of a segment's words, in order, that others were saying just then for it to be an echo.
-    private static let echoShare = 0.7
     /// A shorter segment always stays: "yeah" and "no" are said on both sides all the time.
     private static let echoMinWords = 3
-    /// The fewest words in a row taken off one end of a segment as an echo.
+    /// The fewest of the others' words that are an echo inside a longer segment.
     private static let echoRun = 4
+    /// The share of an echo's words that are the others', the rest misheard.
+    private static let echoShare = 0.7
 
     /// `me` without what the microphone heard of the others: on speakers instead of headphones, their words come in on
     /// both channels. Words count as an echo only while the others were saying them, so repeating someone afterwards
-    /// stays. The recording itself is never changed.
+    /// stays, and so does every word before, inside or after an echo that they didn't say ("Can you sign today? No.").
+    /// The recording itself is never changed.
     static func removingEcho(from me: [TranscriptSegment], of others: [TranscriptSegment]) -> [TranscriptSegment] {
-        me.compactMap { segment -> TranscriptSegment? in
+        me.flatMap { segment -> [TranscriptSegment] in
             let near = others.filter { $0.startMs < segment.endMs && $0.endMs + echoSlackMs > segment.startMs }
             let words = segment.text.split(whereSeparator: \.isWhitespace)
-            guard !near.isEmpty, words.count >= echoMinWords else { return segment }
+            guard !near.isEmpty, words.count >= echoMinWords else { return [segment] }
             let window = segment.startMs - wordSlackMs...segment.endMs + wordSlackMs
             let theirs = near.flatMap { other -> [String] in
                 let said = other.text.split(whereSeparator: \.isWhitespace)
                 return said.indices.filter { window.contains(other.time(ofWord: $0, of: said.count)) }.map { folded(said[$0]) }
             }
-            let isMatched = matches(words.map(folded), theirs)
-
-            func isDuringOthers(_ range: Range<Int>) -> Bool {
-                let start = segment.time(ofWord: range.lowerBound, of: words.count)
-                let end = max(segment.time(ofWord: range.upperBound, of: words.count), start + 1)
-                let shared = near.reduce(0) { $0 + max(0, min(end, $1.endMs + echoSlackMs) - max(start, $1.startMs)) }
-                return shared * 2 >= end - start
+            let echo = overlap(of: words.map(folded), with: theirs)
+            guard echo.matched >= min(echoRun, words.count), Double(echo.matched) >= echoShare * Double(echo.words.count) else {
+                return [segment]
             }
+            let start = segment.time(ofWord: echo.range.lowerBound, of: words.count)
+            let end = max(segment.time(ofWord: echo.range.upperBound, of: words.count), start + 1)
+            let shared = near.reduce(0) { $0 + max(0, min(end, $1.endMs + echoSlackMs) - max(start, $1.startMs)) }
+            guard shared * 2 >= end - start else { return [segment] }
 
-            let matched = isMatched.count { $0 }
-            if Double(matched) >= echoShare * Double(words.count), isDuringOthers(0..<words.count) { return nil }
-            // The others' last words and then my own, or the other way round, in one segment.
-            var kept = 0..<words.count
-            let head = isMatched.prefix { $0 }.count
-            if head >= echoRun, isDuringOthers(0..<head) { kept = head..<words.count }
-            let tail = isMatched[kept].reversed().prefix { $0 }.count
-            if tail >= echoRun, isDuringOthers(kept.upperBound - tail..<kept.upperBound) {
-                kept = kept.lowerBound..<kept.upperBound - tail
+            let kept = words.indices.filter { !echo.words.contains($0) }
+            var runs: [Range<Int>] = []
+            for index in kept {
+                if let last = runs.last, last.upperBound == index {
+                    runs[runs.count - 1] = last.lowerBound..<index + 1
+                } else {
+                    runs.append(index..<index + 1)
+                }
             }
-            guard kept.count < words.count else { return segment }
-            return TranscriptSegment(
-                index: segment.index,
-                startMs: segment.time(ofWord: kept.lowerBound, of: words.count),
-                endMs: segment.time(ofWord: kept.upperBound, of: words.count),
-                text: words[kept].joined(separator: " "), speaker: segment.speaker
-            )
+            return runs.map { run in
+                TranscriptSegment(
+                    index: segment.index,
+                    startMs: segment.time(ofWord: run.lowerBound, of: words.count),
+                    endMs: segment.time(ofWord: run.upperBound, of: words.count),
+                    text: words[run].joined(separator: " "), speaker: segment.speaker
+                )
+            }
         }
     }
 
@@ -96,27 +97,35 @@ public enum CallTranscript {
         word.lowercased().filter { $0.isLetter || $0.isNumber }
     }
 
-    /// Which of `words` are part of the longest run of words, in order but not always side by side, also in `others`.
-    private static func matches(_ words: [String], _ others: [String]) -> [Bool] {
-        var length = Array(repeating: Array(repeating: 0, count: others.count + 1), count: words.count + 1)
-        for i in words.indices.reversed() {
-            for j in others.indices.reversed() {
-                length[i][j] = words[i] == others[j] ? length[i + 1][j + 1] + 1 : max(length[i + 1][j], length[i][j + 1])
+    /// The stretch of `words` most like a stretch of `others` (Smith-Waterman): `range` is where it is, `words` those in
+    /// it that stand for one of the others' words, `matched` how many of them are the same word. A word in `range` but
+    /// not in `words` was added between theirs.
+    private static func overlap(of words: [String], with others: [String]) -> (range: Range<Int>, words: Set<Int>, matched: Int) {
+        func worth(_ i: Int, _ j: Int) -> Int { words[i] == others[j] ? 2 : -1 }
+        var score = Array(repeating: Array(repeating: 0, count: others.count + 1), count: words.count + 1)
+        var best = (score: 0, i: 0, j: 0)
+        for i in words.indices {
+            for j in others.indices {
+                let value = max(0, score[i][j] + worth(i, j), score[i][j + 1] - 1, score[i + 1][j] - 1)
+                score[i + 1][j + 1] = value
+                if value > best.score { best = (value, i + 1, j + 1) }
             }
         }
-        var isMatched = Array(repeating: false, count: words.count)
-        var (i, j) = (0, 0)
-        while i < words.count, j < others.count {
-            if words[i] == others[j] {
-                isMatched[i] = true
-                (i, j) = (i + 1, j + 1)
-            } else if length[i + 1][j] >= length[i][j + 1] {
-                i += 1
+        var (i, j) = (best.i, best.j)
+        var stands: Set<Int> = []
+        var matched = 0
+        while i > 0, j > 0, score[i][j] > 0 {
+            if score[i][j] == score[i - 1][j - 1] + worth(i - 1, j - 1) {
+                (i, j) = (i - 1, j - 1)
+                stands.insert(i)
+                if words[i] == others[j] { matched += 1 }
+            } else if score[i][j] == score[i - 1][j] - 1 {
+                i -= 1
             } else {
-                j += 1
+                j -= 1
             }
         }
-        return isMatched
+        return (i..<best.i, stands, matched)
     }
 }
 

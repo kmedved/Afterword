@@ -546,11 +546,12 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         engineWriter = writer
     }
 
-    /// The call app moved to another microphone: record from that one too.
+    /// The call app moved to another microphone: record from that one too. While capture is still starting this does
+    /// nothing, and the next call, a second later, does it.
     func followCallMicrophone(uid: String?) {
-        guard activeCall != nil, activeCall?.microphoneUID != uid else { return }
+        guard let callCapture, activeCall?.microphoneUID != uid else { return }
         activeCall?.microphoneUID = uid
-        callCapture?.follow(microphoneUID: uid)
+        callCapture.follow(microphoneUID: uid)
     }
 
     /// Each side's level now, and whether the others were ever heard; nil unless a call is being recorded.
