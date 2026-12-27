@@ -65,6 +65,7 @@ final class TranscriptionCoordinator {
         case noSpeakersDetected
         case transcriptChanged
         case modelDownloadInProgress
+        case callPreviewPending
 
         var errorDescription: String? {
             switch self {
@@ -80,6 +81,8 @@ final class TranscriptionCoordinator {
                 return "The transcript changed while speakers were being identified. Please try again."
             case .modelDownloadInProgress:
                 return "Wait for the model download in Settings to finish before identifying speakers."
+            case .callPreviewPending:
+                return "Wait for per-channel call transcription to finish before identifying speakers."
             }
         }
     }
@@ -886,6 +889,11 @@ final class TranscriptionCoordinator {
         #endif
         guard !existingTranscript.segments.isEmpty else {
             throw SpeakerIdentificationError.emptyTranscript
+        }
+        if let stored = try? await repository.loadRecording(id: recordingID),
+           stored.manifest.isCall,
+           existingTranscript.audioLayout != .stereoMeOthers {
+            throw SpeakerIdentificationError.callPreviewPending
         }
 
         activeDiarizationRecordingID = recordingID

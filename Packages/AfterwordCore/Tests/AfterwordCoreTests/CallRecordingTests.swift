@@ -233,6 +233,26 @@ struct CallRecordingTests {
         #expect(kept(16_400, 19_000, "The launch moves to Friday.") == ["The launch moves to Friday."])
         // Nobody else was speaking.
         #expect(kept(30_000, 36_000, "So the launch moves to Friday.") == ["So the launch moves to Friday."])
+
+        // Meaning-reversing substitutions or dropped negations/numbers are objections, never echo.
+        let proposal = [segment(0, 4_000, "We can sign the deal today.")]
+        #expect(CallTranscript.removingEcho(
+            from: [segment(100, 4_100, "We can't sign the deal today.")],
+            of: proposal
+        ).map(\.text) == ["We can't sign the deal today."])
+        #expect(CallTranscript.removingEcho(
+            from: [segment(100, 4_100, "We will sign the deal today.")],
+            of: [segment(0, 4_000, "We will not sign the deal today.")]
+        ).map(\.text) == ["We will sign the deal today."])
+        let count = [segment(0, 4_000, "We need 10 days for testing.")]
+        #expect(CallTranscript.removingEcho(
+            from: [segment(100, 4_100, "We need 20 days for testing.")],
+            of: count
+        ).map(\.text) == ["We need 20 days for testing."])
+        #expect(CallTranscript.removingEcho(
+            from: [segment(100, 4_100, "We need two more days for testing.")],
+            of: [segment(0, 4_000, "We need 2 more days for testing.")]
+        ).isEmpty)
     }
 
     // MARK: The live preview is provisional

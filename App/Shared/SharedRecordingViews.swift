@@ -78,14 +78,17 @@ struct IdentifySpeakersButton: View {
     let store: AfterwordStore
     let recordingID: UUID
     let transcript: Transcript?
+    var isCall: Bool = false
 
     var body: some View {
         if let transcript {
+            let isProvisionalCallPreview = isCall && transcript.audioLayout != .stereoMeOthers
             Button("Identify Speakers", systemImage: "person.2") {
                 Task { await store.identifySpeakers(recordingID: recordingID, engineID: transcript.engine) }
             }
             .disabled(
-                transcript.segments.isEmpty
+                isProvisionalCallPreview
+                || transcript.segments.isEmpty
                 || store.transcription?.activeDiarizationRecordingID != nil
                 || store.transcription?.activeAttempt != nil
             )

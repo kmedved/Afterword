@@ -65,7 +65,9 @@ public enum CallTranscript {
                 return said.indices.filter { window.contains(other.time(ofWord: $0, of: said.count)) }.map { folded(said[$0]) }
             }
             let echo = overlap(of: words.map(folded), with: theirs)
-            guard echo.matched >= min(echoRun, words.count), Double(echo.matched) >= echoShare * Double(echo.words.count) else {
+            guard !echo.hasMeaningChange,
+                  echo.matched >= min(echoRun, words.count),
+                  Double(echo.matched) >= echoShare * Double(echo.words.count) else {
                 return [segment]
             }
             let start = segment.time(ofWord: echo.range.lowerBound, of: words.count)
@@ -97,10 +99,53 @@ public enum CallTranscript {
         word.lowercased().filter { $0.isLetter || $0.isNumber }
     }
 
+    private static let negationWords: Set<String> = [
+        "no", "not", "never", "none", "nothing", "nobody", "nowhere", "neither", "nor", "without",
+        "cannot", "cant", "dont", "doesnt", "didnt", "wont", "wouldnt", "shouldnt", "couldnt",
+        "isnt", "arent", "wasnt", "werent", "havent", "hasnt", "hadnt", "aint", "mustnt",
+        "unable", "impossible", "unlikely",
+    ]
+
+    private static let numberWordValues: [String: String] = [
+        "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+        "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+        "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14", "fifteen": "15",
+        "sixteen": "16", "seventeen": "17", "eighteen": "18", "nineteen": "19",
+        "twenty": "20", "thirty": "30", "forty": "40", "fifty": "50",
+        "sixty": "60", "seventy": "70", "eighty": "80", "ninety": "90",
+        "hundred": "100", "thousand": "1000", "million": "1000000", "billion": "1000000000",
+        "first": "1st", "second": "2nd", "third": "3rd", "fourth": "4th", "fifth": "5th",
+    ]
+
+    private static func normalizedNumberToken(_ word: String) -> String? {
+        numberWordValues[word] ?? (word.contains(where: \.isNumber) ? word : nil)
+    }
+
+    private static func isMeaningCarrying(_ word: String) -> Bool {
+        negationWords.contains(word) || normalizedNumberToken(word) != nil
+    }
+
+    private static func isMeaningChangingSubstitution(_ meWord: String, _ otherWord: String) -> Bool {
+        guard meWord != otherWord else { return false }
+        if negationWords.contains(meWord) != negationWords.contains(otherWord) {
+            return true
+        }
+        let meNum = normalizedNumberToken(meWord)
+        let otherNum = normalizedNumberToken(otherWord)
+        if meNum != nil || otherNum != nil {
+            return meNum != otherNum
+        }
+        return false
+    }
+
     /// The stretch of `words` most like a stretch of `others` (Smith-Waterman): `range` is where it is, `words` those in
-    /// it that stand for one of the others' words, `matched` how many of them are the same word. A word in `range` but
-    /// not in `words` was added between theirs.
-    private static func overlap(of words: [String], with others: [String]) -> (range: Range<Int>, words: Set<Int>, matched: Int) {
+    /// it that stand for one of the others' words, `matched` how many of them are the same word, and `hasMeaningChange`
+    /// whether a substitution or dropped negation/number reversed polarity or changed a figure ("can" vs "can't",
+    /// "will not sign" vs "will sign", "10" vs "20") so echo removal never erases an objection. A word in `range` but
+    /// not in `words` was added between theirs (and is already kept by `removingEcho`).
+    private static func overlap(
+        of words: [String], with others: [String]
+    ) -> (range: Range<Int>, words: Set<Int>, matched: Int, hasMeaningChange: Bool) {
         func worth(_ i: Int, _ j: Int) -> Int { words[i] == others[j] ? 2 : -1 }
         var score = Array(repeating: Array(repeating: 0, count: others.count + 1), count: words.count + 1)
         var best = (score: 0, i: 0, j: 0)
@@ -114,18 +159,26 @@ public enum CallTranscript {
         var (i, j) = (best.i, best.j)
         var stands: Set<Int> = []
         var matched = 0
+        var hasMeaningChange = false
         while i > 0, j > 0, score[i][j] > 0 {
             if score[i][j] == score[i - 1][j - 1] + worth(i - 1, j - 1) {
                 (i, j) = (i - 1, j - 1)
-                stands.insert(i)
-                if words[i] == others[j] { matched += 1 }
+                if words[i] == others[j] {
+                    stands.insert(i)
+                    matched += 1
+                } else if isMeaningChangingSubstitution(words[i], others[j]) {
+                    hasMeaningChange = true
+                } else {
+                    stands.insert(i)
+                }
             } else if score[i][j] == score[i - 1][j] - 1 {
                 i -= 1
             } else {
                 j -= 1
+                if isMeaningCarrying(others[j]) { hasMeaningChange = true }
             }
         }
-        return (i..<best.i, stands, matched)
+        return (i..<best.i, stands, matched, hasMeaningChange)
     }
 }
 

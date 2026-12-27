@@ -670,10 +670,20 @@ final class AudioPropertyListener {
     private let queue: DispatchQueue
     private let block: AudioObjectPropertyListenerBlock
 
-    init(_ object: AudioObjectID, _ property: AudioObjectPropertySelector, queue: DispatchQueue, handler: @escaping () -> Void) {
+    init(
+        _ object: AudioObjectID,
+        _ property: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        queue: DispatchQueue,
+        handler: @escaping () -> Void
+    ) {
         self.object = object
         self.queue = queue
-        address = PropertyAddress(property)
+        address = AudioObjectPropertyAddress(
+            mSelector: property,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain
+        )
         block = { _, _ in handler() }
         AudioObjectAddPropertyListenerBlock(object, &address, queue, block)
     }

@@ -3,6 +3,7 @@ import AVFoundation
 import CoreAudio
 import Foundation
 import os
+import Synchronization
 
 /// A call's audio, both sides at once, as 2-channel buffers: left is Me (the microphone), right is everyone else
 /// (what the Mac plays).
@@ -135,15 +136,24 @@ final class MacCallCapture: @unchecked Sendable {
         close()
         state.withLock { $0.settlesBy = ContinuousClock.now + .seconds(10) }
         let opened = try CallAudioDevice(
-            microphone: microphone(), excluding: Self.excludedBundleIDs, queue: ioQueue
+            microphone: microphone(),
+            excluding: Self.excludedBundleIDs,
+            ioQueue: ioQueue,
+            onLayoutMismatch: { [weak self] in
+                guard let self else { return }
+                self.control.async { self.devicesChanged() }
+            }
         ) { [weak self] buffer, start, levels in
             self?.receive(buffer, from: start, levels: levels)
         }
         device = opened
         state.withLock { $0.isRunning = true }
-        deviceListeners = [kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyNominalSampleRate].map { property in
-            AudioPropertyListener(opened.clock.id, property, queue: control) { [weak self] in self?.devicesChanged() }
-        }
+        deviceListeners = [
+            AudioPropertyListener(opened.clock.id, kAudioDevicePropertyDeviceIsAlive, queue: control) { [weak self] in self?.devicesChanged() },
+            AudioPropertyListener(opened.clock.id, kAudioDevicePropertyNominalSampleRate, queue: control) { [weak self] in self?.devicesChanged() },
+            AudioPropertyListener(opened.clock.id, kAudioDevicePropertyStreamConfiguration, scope: kAudioObjectPropertyScopeInput, queue: control) { [weak self] in self?.devicesChanged() },
+            AudioPropertyListener(opened.aggregateID, kAudioDevicePropertyStreamConfiguration, scope: kAudioObjectPropertyScopeInput, queue: control) { [weak self] in self?.devicesChanged() },
+        ]
         if systemListeners.isEmpty {
             systemListeners = [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDevices].map { property in
                 AudioPropertyListener(AudioHardwareSystem.shared.id, property, queue: control) { [weak self] in self?.devicesChanged() }
@@ -208,7 +218,8 @@ final class MacCallCapture: @unchecked Sendable {
             return state.end.map { start - $0 } ?? 0
         }
         if gap > Self.gapSeconds {
-            log.info(String(format: "Call capture: %.1f s without audio", gap))
+            let log = self.log
+            control.async { log.info(String(format: "Call capture: %.1f s without audio", gap)) }
             // A clock that jumped must not fill the disk.
             onGap(min(gap, 60))
         }
@@ -216,24 +227,207 @@ final class MacCallCapture: @unchecked Sendable {
     }
 }
 
+/// Preallocated lock-free single-producer / single-consumer ring buffer carrying stereo folded audio from Core Audio's
+/// real-time I/O callback onto `ioQueue` with zero allocations, zero locks, and zero filesystem I/O on the RT thread.
+private final class CallAudioRingBuffer: @unchecked Sendable {
+    private let slotCount: Int
+    private let slotCapacity: Int
+    private let leftStorage: UnsafeMutablePointer<Float>
+    private let rightStorage: UnsafeMutablePointer<Float>
+    private let frameCounts: UnsafeMutablePointer<Int>
+    private let hostTimes: UnsafeMutablePointer<Double>
+    private let hasHostTimes: UnsafeMutablePointer<Bool>
+    private let writeIndex = Atomic<Int>(0)
+    private let readIndex = Atomic<Int>(0)
+    private let layoutMismatch = Atomic<Bool>(false)
+    private let layoutMismatchNotified = Atomic<Bool>(false)
+
+    var hasLayoutMismatch: Bool { layoutMismatch.load(ordering: .acquiring) }
+
+    /// Records a channel-layout mismatch on the real-time thread; returns `true` the first time only.
+    func markLayoutMismatch() -> Bool {
+        !layoutMismatch.exchange(true, ordering: .acquiringAndReleasing)
+    }
+
+    /// Consumes the one-shot notification on `ioQueue` so `devicesChanged()` is scheduled at most once per device.
+    func consumeLayoutMismatchNotification() -> Bool {
+        layoutMismatch.load(ordering: .acquiring) && !layoutMismatchNotified.exchange(true, ordering: .acquiringAndReleasing)
+    }
+
+    init(slotCount: Int = 32, slotCapacity: Int = 4_096) {
+        self.slotCount = slotCount
+        self.slotCapacity = slotCapacity
+        leftStorage = .allocate(capacity: slotCount * slotCapacity)
+        rightStorage = .allocate(capacity: slotCount * slotCapacity)
+        frameCounts = .allocate(capacity: slotCount)
+        hostTimes = .allocate(capacity: slotCount)
+        hasHostTimes = .allocate(capacity: slotCount)
+        leftStorage.initialize(repeating: 0, count: slotCount * slotCapacity)
+        rightStorage.initialize(repeating: 0, count: slotCount * slotCapacity)
+        frameCounts.initialize(repeating: 0, count: slotCount)
+        hostTimes.initialize(repeating: 0, count: slotCount)
+        hasHostTimes.initialize(repeating: false, count: slotCount)
+    }
+
+    deinit {
+        leftStorage.deallocate()
+        rightStorage.deallocate()
+        frameCounts.deallocate()
+        hostTimes.deallocate()
+        hasHostTimes.deallocate()
+    }
+
+    /// Real-time thread: folds `input` directly into preallocated stereo slots (chunking if a cycle exceeds `slotCapacity`).
+    /// Returns `false` if the incoming channel count disagrees with `expectedTotalChannels` (layout changed mid-stream).
+    func pushFromRT(
+        _ input: UnsafePointer<AudioBufferList>,
+        microphoneChannels: Int,
+        expectedTotalChannels: Int,
+        hostSeconds: Double?,
+        sampleRate: Double
+    ) -> Bool {
+        let streams = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
+        var totalChannels = 0
+        var totalFrames = 0
+        for stream in streams {
+            let width = Int(stream.mNumberChannels)
+            totalChannels += width
+            let frames = Int(stream.mDataByteSize) / (MemoryLayout<Float>.size * max(1, width))
+            if frames > totalFrames { totalFrames = frames }
+        }
+        guard totalChannels == expectedTotalChannels else { return false }
+        guard totalFrames > 0 else { return true }
+
+        let micScale = 1 / Float(max(1, microphoneChannels))
+        let othersScale = 1 / Float(max(1, expectedTotalChannels - microphoneChannels))
+
+        var offset = 0
+        while offset < totalFrames {
+            let chunk = min(slotCapacity, totalFrames - offset)
+            let write = writeIndex.load(ordering: .relaxed)
+            let read = readIndex.load(ordering: .acquiring)
+            if write - read >= slotCount {
+                // Consumer fell behind; drop remaining chunk rather than blocking Core Audio's RT thread.
+                break
+            }
+            let slot = write % slotCount
+            let base = slot * slotCapacity
+            let outLeft = leftStorage.advanced(by: base)
+            let outRight = rightStorage.advanced(by: base)
+            for i in 0..<chunk {
+                outLeft[i] = 0
+                outRight[i] = 0
+            }
+
+            var firstChannel = 0
+            for stream in streams {
+                let width = Int(stream.mNumberChannels)
+                defer { firstChannel += width }
+                guard let samples = stream.mData?.assumingMemoryBound(to: Float.self) else { continue }
+                let streamFrames = Int(stream.mDataByteSize) / (MemoryLayout<Float>.size * max(1, width))
+                let available = min(chunk, max(0, streamFrames - offset))
+                guard available > 0 else { continue }
+                for channel in 0..<width {
+                    let isMe = firstChannel + channel < microphoneChannels
+                    let dest = isMe ? outLeft : outRight
+                    let scale = isMe ? micScale : othersScale
+                    for i in 0..<available {
+                        dest[i] += samples[(offset + i) * width + channel] * scale
+                    }
+                }
+            }
+
+            frameCounts[slot] = chunk
+            if let hostSeconds {
+                hostTimes[slot] = hostSeconds + Double(offset) / sampleRate
+                hasHostTimes[slot] = true
+            } else {
+                hasHostTimes[slot] = false
+            }
+            writeIndex.store(write + 1, ordering: .releasing)
+            offset += chunk
+        }
+        return true
+    }
+
+    /// `ioQueue`: drains all queued stereo slots in order, allocating `AVAudioPCMBuffer` and computing levels off the RT thread.
+    func drain(format: AVAudioFormat, into deliver: CallAudioDevice.CycleHandler) {
+        while true {
+            let read = readIndex.load(ordering: .relaxed)
+            let write = writeIndex.load(ordering: .acquiring)
+            guard read < write else { return }
+            let slot = read % slotCount
+            let count = frameCounts[slot]
+            let hostSeconds: Double? = hasHostTimes[slot] ? hostTimes[slot] : nil
+            let base = slot * slotCapacity
+            let srcLeft = leftStorage.advanced(by: base)
+            let srcRight = rightStorage.advanced(by: base)
+
+            if count > 0,
+               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
+               let sides = buffer.floatChannelData {
+                buffer.frameLength = AVAudioFrameCount(count)
+                var mePower: Float = 0
+                var othersPower: Float = 0
+                let dstLeft = sides[0]
+                let dstRight = sides[1]
+                for i in 0..<count {
+                    let l = srcLeft[i]
+                    let r = srcRight[i]
+                    dstLeft[i] = l
+                    dstRight[i] = r
+                    mePower += l * l
+                    othersPower += r * r
+                }
+                mePower /= Float(count)
+                othersPower /= Float(count)
+                readIndex.store(read + 1, ordering: .releasing)
+                func level(_ power: Float) -> Float { max(0, min(1, (10 * log10(max(power, 1e-12)) + 50) / 50)) }
+                deliver(buffer, hostSeconds, (level(mePower), level(othersPower), othersPower > 0))
+            } else {
+                readIndex.store(read + 1, ordering: .releasing)
+            }
+        }
+    }
+}
+
 /// The tap and the microphone in one private aggregate device, running until `stop` or release.
 private final class CallAudioDevice {
-    typealias CycleHandler = (_ buffer: AVAudioPCMBuffer, _ hostSeconds: Double?, _ levels: (me: Float, others: Float, hasOthers: Bool)) -> Void
+    typealias CycleHandler = @Sendable (_ buffer: AVAudioPCMBuffer, _ hostSeconds: Double?, _ levels: (me: Float, others: Float, hasOthers: Bool)) -> Void
 
     let microphone: AudioHardwareDevice?
     /// The microphone, or the output device when there is none.
     let clock: AudioHardwareDevice
+    let aggregateID: AudioObjectID
     let summary: String
     private let clockRate: Double
+    private let expectedMicChannels: Int
+    private let expectedTapChannels: Int
+    private let ioQueue: DispatchQueue
+    private let ring: CallAudioRingBuffer
+    private let format: AVAudioFormat
+    private let onCycle: CycleHandler
+    private var signal: DispatchSourceUserDataAdd?
     private var tap: AudioHardwareTap?
     private var aggregate: AudioHardwareAggregateDevice?
     private var ioProc: AudioDeviceIOProcID?
 
-    /// Whether it still records what it was opened for: a headset can change its sample rate under it.
-    var isUsable: Bool { (try? clock.isAlive) == true && (try? clock.nominalSampleRate) == clockRate }
+    /// Whether it still records what it was opened for: a headset can change its sample rate or channel count under it.
+    var isUsable: Bool {
+        guard (try? clock.isAlive) == true,
+              (try? clock.nominalSampleRate) == clockRate,
+              (try? clock.inputChannels) == expectedMicChannels,
+              let aggregate,
+              (try? aggregate.inputChannels) == expectedMicChannels + expectedTapChannels else { return false }
+        return !ring.hasLayoutMismatch
+    }
 
     init(
-        microphone: AudioHardwareDevice?, excluding bundleIDs: [String], queue: DispatchQueue, onCycle: @escaping CycleHandler
+        microphone: AudioHardwareDevice?,
+        excluding bundleIDs: [String],
+        ioQueue: DispatchQueue,
+        onLayoutMismatch: @escaping @Sendable () -> Void,
+        onCycle: @escaping CycleHandler
     ) throws {
         let system = AudioHardwareSystem.shared
         guard let clock = try microphone ?? system.defaultOutputDevice, clock.id != kAudioObjectUnknown else {
@@ -241,11 +435,14 @@ private final class CallAudioDevice {
         }
         self.microphone = microphone
         self.clock = clock
+        self.ioQueue = ioQueue
+        self.onCycle = onCycle
         clockRate = try clock.nominalSampleRate
 
         var tap: AudioHardwareTap?
         var aggregate: AudioHardwareAggregateDevice?
         var ioProc: AudioDeviceIOProcID?
+        var signal: DispatchSourceUserDataAdd?
         do {
             // By process for those running now, and by bundle ID for any that start later.
             let excluded = try system.processes.filter { process in
@@ -287,22 +484,52 @@ private final class CallAudioDevice {
             // refused, or Me would be recorded as one of the others.
             let microphoneChannels = try clock.inputChannels
             let tapChannels = Int(try newTap.format.mChannelsPerFrame)
+            let expectedTotalChannels = microphoneChannels + tapChannels
             let rate = try newAggregate.nominalSampleRate
             let isFloat = try newAggregate.streams.filter { try $0.direction == .input }.allSatisfy {
                 let format = try $0.virtualFormat
                 return format.mFormatFlags & kAudioFormatFlagIsFloat != 0 && format.mBitsPerChannel == 32
             }
-            guard tapChannels > 0, try newAggregate.inputChannels == microphoneChannels + tapChannels, isFloat,
+            guard tapChannels > 0, try newAggregate.inputChannels == expectedTotalChannels, isFloat,
                   let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 2, interleaved: false) else {
                 throw MacCallCapture.CaptureError.unavailable("read system audio with the microphone")
             }
+            self.aggregateID = newAggregate.id
+            self.expectedMicChannels = microphoneChannels
+            self.expectedTapChannels = tapChannels
+            self.format = format
 
+            let ring = CallAudioRingBuffer(slotCount: 32, slotCapacity: 4_096)
+            self.ring = ring
+
+            let wake = DispatchSource.makeUserDataAddSource(queue: ioQueue)
+            wake.setEventHandler {
+                if ring.consumeLayoutMismatchNotification() {
+                    onLayoutMismatch()
+                }
+                ring.drain(format: format, into: onCycle)
+            }
+            wake.resume()
+            signal = wake
+
+            // Passing nil queue runs the IOProc directly on Core Audio's real-time thread with zero heap allocations,
+            // zero locks, and zero filesystem I/O; `wake.add(data: 1)` signals `ioQueue` lock-free.
             try Self.check(
-                AudioDeviceCreateIOProcIDWithBlock(&ioProc, newAggregate.id, queue) { _, input, time, _, _ in
-                    guard let cycle = Self.fold(input, microphoneChannels: microphoneChannels, format: format) else { return }
+                AudioDeviceCreateIOProcIDWithBlock(&ioProc, newAggregate.id, nil) { _, input, time, _, _ in
                     let hostSeconds = time.pointee.mFlags.contains(.hostTimeValid)
                         ? AVAudioTime.seconds(forHostTime: time.pointee.mHostTime) : nil
-                    onCycle(cycle.buffer, hostSeconds, cycle.levels)
+                    let ok = ring.pushFromRT(
+                        input,
+                        microphoneChannels: microphoneChannels,
+                        expectedTotalChannels: expectedTotalChannels,
+                        hostSeconds: hostSeconds,
+                        sampleRate: rate
+                    )
+                    if !ok {
+                        if ring.markLayoutMismatch() { wake.add(data: 1) }
+                        return
+                    }
+                    wake.add(data: 1)
                 },
                 "read the call's audio"
             )
@@ -312,8 +539,10 @@ private final class CallAudioDevice {
             summary = "\"\(name)\" (\(microphoneChannels) ch) + system audio (\(tapChannels) ch) at \(Int(rate)) Hz"
         } catch {
             Self.dismantle(tap: tap, aggregate: aggregate, ioProc: ioProc)
+            signal?.cancel()
             throw error
         }
+        self.signal = signal
         self.tap = tap
         self.aggregate = aggregate
         self.ioProc = ioProc
@@ -322,8 +551,20 @@ private final class CallAudioDevice {
     deinit { stop() }
 
     func stop() {
+        // Core Audio blocks in AudioDeviceStop/DestroyIOProcID until any active IOProc callback returns,
+        // so after `dismantle` no further writes to `ring` can occur.
         Self.dismantle(tap: tap, aggregate: aggregate, ioProc: ioProc)
         (tap, aggregate, ioProc) = (nil, nil, nil)
+        if let activeSignal = signal {
+            signal = nil
+            let ring = self.ring
+            let format = self.format
+            let onCycle = self.onCycle
+            ioQueue.async {
+                ring.drain(format: format, into: onCycle)
+                activeSignal.cancel()
+            }
+        }
     }
 
     private static func dismantle(tap: AudioHardwareTap?, aggregate: AudioHardwareAggregateDevice?, ioProc: AudioDeviceIOProcID?) {
@@ -340,40 +581,6 @@ private final class CallAudioDevice {
 
     private static func check(_ status: OSStatus, _ what: String) throws {
         guard status == noErr else { throw MacCallCapture.CaptureError.unavailable("\(what) (error \(status))") }
-    }
-
-    /// One I/O cycle as Me and the others: each side's channels averaged into one.
-    private static func fold(
-        _ input: UnsafePointer<AudioBufferList>, microphoneChannels: Int, format: AVAudioFormat
-    ) -> (buffer: AVAudioPCMBuffer, levels: (me: Float, others: Float, hasOthers: Bool))? {
-        let streams = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
-        func frames(_ stream: AudioBuffer) -> Int {
-            Int(stream.mDataByteSize) / (MemoryLayout<Float>.size * max(1, Int(stream.mNumberChannels)))
-        }
-        guard let count = streams.map(frames).max(), count > 0,
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
-              let sides = buffer.floatChannelData else { return nil }
-        buffer.frameLength = AVAudioFrameCount(count)
-        for side in 0..<2 { sides[side].update(repeating: 0, count: count) }
-
-        let channels = streams.reduce(0) { $0 + Int($1.mNumberChannels) }
-        let scales = [1 / Float(max(1, microphoneChannels)), 1 / Float(max(1, channels - microphoneChannels))]
-        var first = 0
-        for stream in streams {
-            let width = Int(stream.mNumberChannels)
-            defer { first += width }
-            guard let samples = stream.mData?.assumingMemoryBound(to: Float.self) else { continue }
-            for channel in 0..<width {
-                let side = first + channel < microphoneChannels ? 0 : 1
-                let (out, scale) = (sides[side], scales[side])
-                for frame in 0..<frames(stream) { out[frame] += samples[frame * width + channel] * scale }
-            }
-        }
-
-        func power(_ side: Int) -> Float { (0..<count).reduce(0) { $0 + sides[side][$1] * sides[side][$1] } / Float(count) }
-        func level(_ power: Float) -> Float { max(0, min(1, (10 * log10(max(power, 1e-12)) + 50) / 50)) }
-        let (me, others) = (power(0), power(1))
-        return (buffer, (level(me), level(others), others > 0))
     }
 }
 
