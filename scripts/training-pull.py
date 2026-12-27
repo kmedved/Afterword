@@ -13,6 +13,7 @@ import calendar
 import contextlib
 import datetime
 import fcntl
+import functools
 import hashlib
 import hmac
 import http
@@ -131,11 +132,24 @@ T3_DATABASE = "~/.t3/userdata/statev2.sqlite"
 SHARED_VOCABULARY = "~/Library/Application Support/Afterword/shared-speech/vocabulary.json"  # the Mac app's mirror
 ENGLISH_WORDS = "/usr/share/dict/web2"
 CONTEXT_THREADS, CONTEXT_THREADS_TTL = 5, 10.0
+CONTEXT_T3_MESSAGES, CONTEXT_T3_SNIPPET_CHARS = 3, 800
 CONTEXT_RECENT, CONTEXT_RECENT_TTL, CONTEXT_TEXT_CHARS = 5, 300.0, 240  # RecentDictationContextStore's limits
 CONTEXT_BODY_MAX = 64 << 10
 CONTEXT_PHRASES, CONTEXT_PHRASES_TTL = 40, 900.0
 CONTEXT_PHRASE_DAYS = 21.0
 CONTEXT_PHRASE_MIN = 3  # in this many dictations: said once or twice, it may be one mishearing
+CONTEXT_PHRASE_ORDINARY = 4  # and in this many when no name is in it ("totally understand")
+CONTEXT_AUTO_TERMS, CONTEXT_AUTO_DAYS, CONTEXT_AUTO_MIN = 60, 30.0, 2
+# What an old dictionary doesn't know, and numbers and dates, are no vocabulary either.
+CONTEXT_AUTO_NOISE = frozenset("""
+paid said laid made went came got done gone seen been kept felt left held told sold sent spent built meant lent
+gonna wanna kinda sorta gotta alright hmm mhm uhh umm yep nope yada testing test
+zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen
+eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand million billion
+first second third fourth fifth sixth seventh eighth ninth tenth th st nd rd seconds
+january february march april may june july august september october november december
+monday tuesday wednesday thursday friday saturday sunday
+""".split())
 # Words that end or begin no phrase worth telling a model about.
 CONTEXT_STOPWORDS = frozenset("""
 a about actually after again ago ahead all almost already also always am an and another any anything are around as ask
@@ -2554,28 +2568,63 @@ def authorize_mac(vault, text, authorized_keys=None, dry_run=False, out=sys.stdo
 
 # ---------------------------------------------------------------------------------------------- hub: what the owner is doing now
 
+LISTEN_NOTE_RE = re.compile(r"\[[^\]]{1,40}\]")  # "[cough]", "[inaudible]"
+TERM_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*(?:'[a-z]+)?")
+AUTO_SUFFIXES = (("", ""), ("s", ""), ("es", ""), ("ies", "y"), ("ed", ""), ("ed", "e"), ("ing", ""), ("ing", "e"),
+                 ("ly", ""), ("er", ""), ("er", "e"), ("est", ""), ("est", "e"), ("ness", ""), ("ment", ""), ("able", ""))
+# The threads the owner sees in the sidebar, not the ones agents start for each other.
+T3_TOP_LEVEL = """COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent'
+        AND COALESCE(json_extract(t.payload_json, '$.lineage.sideChat'), 0) = 0
+        AND COALESCE(json_extract(t.payload_json, '$.lineage.workflowStep'), 0) = 0
+        AND json_type(t.payload_json, '$.delegatedFrom') IS NOT 'object'"""
+# What a T3 message holds besides its words, in the order it is taken out.
+T3_NOISE = [(re.compile(pattern, flags), kept) for pattern, flags, kept in (
+    (r"\s*\[Product workstreams:.*\Z", re.S, ""),  # T3 Code adds this to what the owner typed
+    (r"```.*?```", re.S, " "),
+    (r"\[([^\]]{1,120})\]\((?:https?|file|t3-thread)://[^)]+\)", 0, r"\1"),
+    (r"(?:https?|file|t3-thread)://\S+", 0, " "),
+    (r"\b(?:(?:node|message|run|mcp):[\w:%.-]{8,}|command%3A\S+|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\b", 0, " "),
+    (r"^\s*\|?[\s:|-]{3,}\|?\s*$", re.M, " "),
+    (r"^\s*(?:#{1,6}\s+|>\s*|[-*•]\s+|\d+\.\s+)", re.M, ""),
+    (r"\(\s*\)|`|\*\*|~~|\s*\|\s*", 0, " "),
+)]
+
+
 def one_line(text, limit):
     """`text` on one line, at most `limit` characters; "" for anything else."""
     return " ".join(text.split())[:limit].strip() if isinstance(text, str) else ""
 
 
+def trim_words(text, limit):
+    """`text` in at most `limit` characters, cut between words."""
+    if len(text) <= limit:
+        return text
+    cut = text[:max(0, limit - 1)]
+    if cut.rfind(" ") >= limit // 2:
+        cut = cut[:cut.rfind(" ")]
+    return cut.rstrip(" ,;:-") + "…"
+
+
+def open_t3(path):
+    """T3 Code's database, only ever read (`mode=ro`, at most 250 ms on a lock); None when it isn't there."""
+    path = os.path.abspath(os.path.expanduser(path)) if path else None
+    if not path or not is_file(path):
+        return None
+    try:
+        return sqlite3.connect(f"file:{urllib.parse.quote(path)}?mode=ro", uri=True, timeout=0.25)
+    except sqlite3.Error:
+        return None
+
+
 def t3_threads(path, limit=CONTEXT_THREADS):
     """T3 Code's most recently active top-level threads, newest first: [{"project", "title", "updatedAt"}]. Its database
     is only ever read (`mode=ro`, at most 250 ms on a lock); [] when it isn't there, is locked or has other tables."""
-    path = os.path.abspath(os.path.expanduser(path)) if path else None
-    if not path or not is_file(path):
+    db = open_t3(path)
+    if db is None:
         return []
-    top_level = """COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent'
-        AND COALESCE(json_extract(t.payload_json, '$.lineage.sideChat'), 0) = 0
-        AND COALESCE(json_extract(t.payload_json, '$.lineage.workflowStep'), 0) = 0
-        AND json_type(t.payload_json, '$.delegatedFrom') IS NOT 'object'"""
     # T3 Code's current projection, then the one it kept threads in before (left empty since).
-    queries = [("orchestration_v2_projection_threads", "t.updated_at", f"AND json_valid(t.payload_json) AND {top_level}"),
+    queries = [("orchestration_v2_projection_threads", "t.updated_at", f"AND json_valid(t.payload_json) AND {T3_TOP_LEVEL}"),
                ("projection_threads", "COALESCE(t.latest_user_message_at, t.updated_at)", "")]
-    try:
-        db = sqlite3.connect(f"file:{urllib.parse.quote(path)}?mode=ro", uri=True, timeout=0.25)
-    except sqlite3.Error:
-        return []
     with contextlib.closing(db):
         scan_limit = max(limit * 8, 25)
         for table, active_at, only in queries:
@@ -2604,89 +2653,256 @@ def t3_threads(path, limit=CONTEXT_THREADS):
     return []
 
 
+def clean_t3_message(text):
+    """A T3 message's own words on one line: no code blocks, links' addresses, ids or Markdown."""
+    for pattern, kept in T3_NOISE:
+        text = pattern.sub(kept, text)
+    return " ".join(text.split())
+
+
+def t3_snippet(path, limit=CONTEXT_T3_SNIPPET_CHARS):
+    """What is being said in the T3 Code thread the owner last wrote in: "project — title | User: … | Assistant: …",
+    at most `limit` characters; "" when there is none. Agents write to each other's threads with the role `user` too,
+    and keep most threads busy, so only `createdBy` says which messages, and so which thread, are the owner's."""
+    db = open_t3(path)
+    if db is None:
+        return ""
+    owner = "role = 'user' AND json_extract(payload_json, '$.createdBy') = 'user'"
+    with contextlib.closing(db):
+        try:
+            newest, active = "", None
+            for thread_id, project, title, updated_at in db.execute(f"""SELECT t.thread_id, p.title, t.title, t.updated_at
+                    FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id = t.project_id
+                    WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND json_valid(t.payload_json) AND {T3_TOP_LEVEL}
+                    ORDER BY t.updated_at DESC"""):
+                if updated_at <= newest:
+                    break  # a thread is never older than its messages
+                written = db.execute(f"""SELECT MAX(created_at) FROM orchestration_v2_projection_messages
+                    WHERE thread_id = ? AND updated_at > ? AND {owner}""", (thread_id, newest)).fetchone()[0]
+                if written and written > newest:
+                    newest, active = written, (thread_id, project, title)
+            if active is None:
+                return ""
+
+            def latest(whose, label):
+                rows = db.execute(f"""SELECT created_at, json_extract(payload_json, '$.text')
+                    FROM orchestration_v2_projection_messages WHERE thread_id = ? AND {whose}
+                    ORDER BY created_at DESC LIMIT ?""", (active[0], 2 * CONTEXT_T3_MESSAGES)).fetchall()
+                cleaned = [(at, label, clean_t3_message(text)) for at, text in rows if isinstance(text, str)]
+                return [m for m in cleaned if m[2]]
+
+            said, answers = latest(owner, "User"), latest("role = 'assistant'", "Assistant")
+        except sqlite3.Error:
+            return ""
+    # An agent at work posts many short updates: the owner's newest message always stays.
+    messages = sorted(said[:1] + sorted(said[1:] + answers)[1 - CONTEXT_T3_MESSAGES:])
+    if not messages:
+        return ""
+    parts = [f"{label}: " for _, label, _ in messages]
+    head = trim_words(" — ".join(filter(None, (one_line(active[1], 60), one_line(active[2], 100)))), 120)
+    left = limit - len(head) - sum(3 + len(p) for p in parts)
+    # Shortest first, so what a short message leaves over goes to the long ones.
+    for n, i in enumerate(sorted(range(len(messages)), key=lambda i: len(messages[i][2]))):
+        text = trim_words(messages[i][2], left // (len(messages) - n))
+        parts[i] += text
+        left -= len(text)
+    return " | ".join([head] + parts)
+
+
 def english_words(path=ENGLISH_WORDS):
     return {w.decode("ascii", "ignore").lower() for w in (read_bytes(path) or b"").split()}
 
 
-def domain_phrases(texts, terms=(), english=frozenset(), limit=CONTEXT_PHRASES):
-    """What the owner keeps talking about: phrases of two or three words, and names no dictionary has, that come up in
-    at least CONTEXT_PHRASE_MIN of `texts`, each the most frequent first (names, which an old dictionary finds too many
-    of, get at most half the room); then the personal dictionary's `terms`."""
-    counts, spelled = {}, {}
+def term_clauses(text):
+    """The words of each clause of `text`, without web addresses."""
+    return [TERM_WORD_RE.findall(c) for c in re.split(r"[^\w'\s-]+|\n", re.sub(r"\w+://\S+", " ", text))]
+
+
+def capital_counts(parsed):
+    """How often each word came with a capital and without one, past the first word of a clause: any word can start a
+    sentence with a capital."""
+    capitalized, lowercase = {}, {}
+    for clauses in parsed:
+        for word in (w for words in clauses for w in words[1:]):
+            seen = capitalized if word[0].isupper() else lowercase
+            seen[word.lower()] = seen.get(word.lower(), 0) + 1
+    return capitalized, lowercase
+
+
+def dictionary_word(low, english):
+    if "-" in low:
+        return all(dictionary_word(part, english) for part in low.split("-") if part)
+    return low in CONTEXT_STOPWORDS or low in CONTEXT_AUTO_NOISE or any(
+        low[:len(low) - len(end)] + rest in english for end, rest in AUTO_SUFFIXES if low.endswith(end))
+
+
+def same_term(phrase):
+    """`phrase` however it is spaced, hyphenated or capitalized, one or several: "PBP Stats" is "pbpstats"."""
+    flat = re.sub(r"[\s-]", "", phrase.lower())
+    return flat[:-1] if len(flat) > 2 and flat.endswith("s") else flat
+
+
+def domain_phrases(texts, known=(), english=frozenset(), limit=CONTEXT_PHRASES):
+    """What the owner keeps talking about, in at least CONTEXT_PHRASE_MIN of `texts`: phrases of two or three words (in
+    CONTEXT_PHRASE_ORDINARY when no name is in them), then names, each the most frequent first. Names are what no
+    dictionary has or what mostly has a capital inside a sentence ("Opus"); they get at most half the room. Nothing in
+    `known`, whether alone, inside one of its phrases, or spelled apart or as a plural: the prompt has those already."""
+    known = [one_line(t, 60).lower() for t in known]
+    listed = {same_term(t) for t in known if t}
+    parsed = [term_clauses(text) for text in texts]
+    capitalized, lowercase = capital_counts(parsed)
+    ordinary = CONTEXT_STOPWORDS | CONTEXT_AUTO_NOISE
 
     def is_name(word):
-        if re.search(r"[a-z][A-Z]", word) or (word.isupper() and 2 <= len(word) <= 8):
-            return True
         low = word.lower()
-        return bool(english) and len(low) >= 5 and not any(
-            low[:len(low) - len(end)] + rest in english for end, rest in
-            (("", ""), ("s", ""), ("es", ""), ("ies", "y"), ("ed", ""), ("ed", "e"), ("ing", ""), ("ing", "e"), ("ly", ""))
-            if low.endswith(end))
+        return (re.search(r"[a-z][A-Z]", word) is not None or word.isupper() and 2 <= len(word) <= 8
+                or bool(english) and len(low) >= 5 and not dictionary_word(low, english)
+                or word[0].isupper() and len(low) >= 3
+                and capitalized.get(low, 0) >= max(CONTEXT_AUTO_MIN, lowercase.get(low, 0)))
 
-    for text in texts:
+    counts, spelled, named = {}, {}, set()
+    for clauses in parsed:
         seen = {}
-        for clause in re.split(r"[^\w'\s-]+|\n", text):
-            words = re.findall(r"[A-Za-z][A-Za-z0-9]*(?:'[a-z]+)?", clause)
-            useful = [len(w) > 1 and "'" not in w and w.lower() not in CONTEXT_STOPWORDS for w in words]
+        for words in clauses:
+            useful = [len(w) > 1 and "'" not in w and w.lower() not in ordinary for w in words]
             for i in range(len(words)):
                 for n in (1, 2, 3):
-                    if i + n > len(words) or not all(useful[i:i + n]) or (n == 1 and not is_name(words[i])):
-                        continue
-                    phrase = " ".join(words[i:i + n])
-                    seen.setdefault(phrase.lower(), phrase)
-        for key, phrase in seen.items():
+                    part = words[i:i + n]
+                    if len(part) == n and all(useful[i:i + n]) and (n > 1 or is_name(part[0])):
+                        seen.setdefault(" ".join(part).lower(), part)
+        for key, part in seen.items():
             counts[key] = counts.get(key, 0) + 1
-            spelled.setdefault(key, {}).setdefault(phrase, 0)
-            spelled[key][phrase] += 1
-    ranked = sorted((k for k, n in counts.items() if n >= CONTEXT_PHRASE_MIN), key=lambda k: (-counts[k], -len(k), k))
+            if any(map(is_name, part)):
+                named.add(key)
+            forms = spelled.setdefault(key, {})
+            forms[" ".join(part)] = forms.get(" ".join(part), 0) + 1
+    ranked = sorted((k for k, n in counts.items() if n >= (CONTEXT_PHRASE_MIN if k in named else CONTEXT_PHRASE_ORDINARY)),
+                    key=lambda k: (-counts[k], -len(k), k))
     # A phrase that only ever comes up inside a longer one says nothing more.
     kept = [k for k in ranked if not any(k != o and counts[o] == counts[k] and f" {k} " in f" {o} " for o in ranked)]
-    kept = [k for k in kept if " " in k] + [k for k in kept if " " not in k][:limit // 2]
-    out, taken = [], set()
-    for phrase in [max(spelled[k], key=lambda p: (spelled[k][p], p)) for k in kept] + [one_line(t, 60) for t in terms]:
-        if phrase and phrase.lower() not in taken and len(out) < limit:
-            taken.add(phrase.lower())
-            out.append(phrase)
+    kept = [k for k in kept if " " in k] + [k for k in kept if " " not in k]
+    out, names = [], 0
+    for key in kept:
+        if same_term(key) in listed or any(f" {key} " in f" {t} " for t in known):
+            continue
+        names += " " not in key
+        if len(out) < limit and (" " in key or names <= limit // 2):
+            listed.add(same_term(key))
+            out.append(max(spelled[key], key=lambda p: (spelled[key][p], p)))
     return out
 
 
+def what_was_said(vault, dev, o, outcome):
+    """The owner's edit, else the blind listen, else what they kept of what speech recognition heard. A word only cleanup
+    wrote doesn't count: it may have come from the lists made of this. None for one they undid that nobody listened to."""
+    outcome = outcome or {}
+    if outcome.get("outcome") == "edited" and isinstance(outcome.get("finalText"), str) and outcome["finalText"].strip():
+        return outcome["finalText"]
+    listen = read_json(vault.p("devices", dev, utc_day(o["capturedAt"]), "derived", f"{o['id']}.{LISTEN_SUFFIX}")) or {}
+    if listen.get("generation") in (None, o.get("generation")) and isinstance(listen.get("transcript"), str):
+        return LISTEN_NOTE_RE.sub(" ", listen["transcript"])
+    if outcome.get("outcome") in ("undone", "redictated"):
+        return None
+    if not isinstance(o.get("rawText"), str):
+        return produced(o)
+    heard = {w.lower() for w in TERM_WORD_RE.findall(o["rawText"])}
+    return TERM_WORD_RE.sub(lambda m: m.group() if m.group().lower() in heard else "\n", produced(o))
+
+
+def vault_auto_records(vault, now, dictations):
+    """[(what speech recognition heard, what was said)] for the recent `dictations` and the approved fixtures."""
+    return [(o.get("rawText"), what_was_said(vault, dev, o, outcome)) for dev, o, outcome in dictations
+            if o["capturedAt"] > now - CONTEXT_AUTO_DAYS * DAY and not o.get("calibration")
+            ] + [(f.get("observed"), f.get("expected")) for f in load_fixtures(vault)]
+
+
+def auto_domain_terms(records, manual=(), english=frozenset(), limit=CONTEXT_AUTO_TERMS):
+    """The owner's own vocabulary, from `records` of (heard, said): names, words no dictionary has, phrases of two or
+    three words with one of those in them, and ordinary phrases speech recognition keeps getting wrong ("shot clock").
+    Each comes up in at least CONTEXT_AUTO_MIN records; what is misheard most comes first. Never a `manual` term, however it is spelled."""
+    ordinary, known = CONTEXT_STOPWORDS | CONTEXT_AUTO_NOISE, {same_term(one_line(t, 60)) for t in manual}
+    parsed = [(term_clauses(said), {w.lower() for w in TERM_WORD_RE.findall(heard)} if isinstance(heard, str) else set())
+              for heard, said in records if isinstance(said, str)]
+    capitalized, lowercase = capital_counts(clauses for clauses, _ in parsed)
+
+    @functools.lru_cache(None)
+    def is_term(word):
+        low = word.lower()
+        if low in ordinary or same_term(low) in known or not 3 <= len(low) <= 40 or re.fullmatch(r"[0-9a-f]{8,}", low):
+            return False
+        return (re.search(r"[a-z][A-Z]", word) is not None or word.isupper()
+                or bool(english) and len(low) >= 4 and not dictionary_word(low, english)
+                or word[0].isupper() and capitalized.get(low, 0) >= max(CONTEXT_AUTO_MIN, lowercase.get(low, 0)))
+
+    counts, misheard, named, spelled = {}, {}, set(), {}
+    for clauses, heard in parsed:
+        found = {}
+        for words in clauses:
+            useful = [len(w) > 1 and "'" not in w and w.lower() not in ordinary for w in words]
+            for i in range(len(words)):
+                for n in (1, 2, 3):
+                    part = words[i:i + n]
+                    if len(part) == n and all(useful[i:i + n]) and (n > 1 or is_term(part[0])):
+                        found.setdefault(" ".join(part).lower(), part)
+        for key, part in found.items():
+            counts[key] = counts.get(key, 0) + 1
+            misheard[key] = misheard.get(key, 0) + bool(heard and any(w.lower() not in heard for w in part))
+            if any(map(is_term, part)) or all(w[0].isupper() and w.lower() in capitalized for w in part):
+                named.add(key)
+            forms = spelled.setdefault(key, {})
+            forms[" ".join(part)] = forms.get(" ".join(part), 0) + 1
+    ranked = sorted((k for k, n in counts.items() if n >= CONTEXT_AUTO_MIN
+                     and (k in named or misheard[k] >= CONTEXT_AUTO_MIN)),
+                    key=lambda k: (-misheard[k], -counts[k], -len(k), k))
+    # A phrase that only ever comes up inside a longer one says nothing more.
+    kept = [k for k in ranked if not any(k != o and counts[o] == counts[k] and f" {k} " in f" {o} " for o in ranked)]
+    kept = [k for k in kept if same_term(k) not in known]
+    return [max(spelled[k], key=lambda p: (spelled[k][p], p)) for k in kept[:limit]]
+
+
 class HubContext:
-    """What `GET /v1/context` answers. The recent dictations are in memory only; the phrases are worked out in the
-    background and served as they last were, so a request never waits for the vault."""
+    """What `GET /v1/context` answers. The recent dictations are in memory only; the phrases and auto-learned terms
+    are worked out in the background and served as they last were, so a request never waits for the vault."""
 
     def __init__(self, vault, now=None, t3_database=T3_DATABASE, vocabulary=SHARED_VOCABULARY, words=ENGLISH_WORDS):
         self.vault, self.fixed_now = vault, now
         self.t3_database, self.vocabulary, self.words = t3_database, vocabulary, words
         self.lock = threading.Lock()
-        self.recent = []  # [{"text", "at", "source", "device"}], oldest first
-        self.threads, self.threads_at = [], -math.inf
-        self.phrases, self.phrases_at, self.refreshing = [], -math.inf, False
+        self.recent = []  # [{"text", "at", "source", "device", "id"}], oldest first
+        self.threads, self.thread_snippet, self.threads_at = [], "", -math.inf
+        self.phrases, self.auto_terms, self.phrases_at, self.refreshing = [], [], -math.inf, False
 
     def now(self):
         return time.time() if self.fixed_now is None else self.fixed_now
 
-    def record(self, device, text, source):
-        """Keeps a dictation five minutes. A device's finished text replaces what this hub heard for it moments ago."""
+    def record(self, device, text, source, dictation=None):
+        """Keeps a dictation five minutes. A device's finished text replaces what this hub heard of the same `dictation`
+        (its stream's id), or of the device's latest one when an older build doesn't say which."""
         text, now = one_line(text, CONTEXT_TEXT_CHARS), self.now()
         if not text:
             return
         with self.lock:
             kept = [r for r in self.recent if now - r["at"] < CONTEXT_RECENT_TTL and r["text"] != text]
-            heard = next((r for r in reversed(kept) if (r["device"], r["source"]) == (device, "transcribe")), None)
+            heard = next((r for r in reversed(kept) if (r["device"], r["source"]) == (device, "transcribe")
+                          and dictation in (None, r["id"])), None)
             if source == "dictation" and heard:
                 kept.remove(heard)
-            self.recent = (kept + [{"text": text, "at": now, "source": source, "device": device}])[-CONTEXT_RECENT:]
+            self.recent = (kept + [{"text": text, "at": now, "source": source, "device": device,
+                                    "id": dictation}])[-CONTEXT_RECENT:]
 
     def refresh_phrases(self):
         try:
             now = self.now()
-            texts = [expected_text(o, outcome) or produced(o)
-                     for _, o, outcome in kept_dictations(self.vault, now, now - CONTEXT_PHRASE_DAYS * DAY)
-                     if (outcome or {}).get("outcome") not in ("undone", "redictated")]
+            dictations = kept_dictations(self.vault, now, now - max(CONTEXT_PHRASE_DAYS, CONTEXT_AUTO_DAYS) * DAY)
+            texts = [what_was_said(self.vault, dev, o, outcome) or "" for dev, o, outcome in dictations
+                     if o["capturedAt"] > now - CONTEXT_PHRASE_DAYS * DAY and not o.get("calibration")
+                     and (outcome or {}).get("outcome") not in ("undone", "redictated")]
             terms = (read_json(os.path.expanduser(self.vocabulary)) or {}).get("terms") if self.vocabulary else None
-            phrases = domain_phrases(texts, terms if isinstance(terms, list) else (), english_words(self.words))
+            terms, english = terms if isinstance(terms, list) else (), english_words(self.words)
+            auto_terms = auto_domain_terms(vault_auto_records(self.vault, now, dictations), terms, english)
+            phrases = domain_phrases(texts, [*terms, *auto_terms], english)
             with self.lock:
-                self.phrases = phrases
+                self.phrases, self.auto_terms = phrases, auto_terms
         finally:
             with self.lock:
                 self.phrases_at, self.refreshing = self.now(), False
@@ -2702,13 +2918,14 @@ class HubContext:
         self.refresh_phrases_if_due()
         now = self.now()
         if not 0 <= now - self.threads_at < CONTEXT_THREADS_TTL:
-            threads = t3_threads(self.t3_database)
+            threads, snippet = t3_threads(self.t3_database), t3_snippet(self.t3_database)
             with self.lock:
-                self.threads, self.threads_at = threads, now
+                self.threads, self.thread_snippet, self.threads_at = threads, snippet, now
         with self.lock:
             recent = [{"text": r["text"], "at": r["at"], "source": r["source"]} for r in self.recent
                       if now - r["at"] < CONTEXT_RECENT_TTL]
-            return {"ok": True, "activeT3": self.threads, "recentDictations": recent, "domainPhrases": self.phrases}
+            return {"ok": True, "activeT3": self.threads, "activeT3Snippet": self.thread_snippet,
+                    "recentDictations": recent, "domainPhrases": self.phrases, "autoDomainTerms": self.auto_terms}
 
 
 # ---------------------------------------------------------------------------------------------- hub: iPhones over the tailnet
@@ -2824,7 +3041,7 @@ def provision_mac_endpoint(vault, dev_id, now=None):
         return 0, {"ok": True, "endpoint": endpoint_body(conf["url"], mint_token(vault, dev_id, now), dev_id, now)}
 
 
-def hub_socket_request(sock_path, header, payload=b"", timeout=TRANSCRIBE_TIMEOUT):
+def hub_socket_request(sock_path, header, payload=b"", timeout=TRANSCRIBE_TIMEOUT, downstream=None):
     """Sends one JSON header line + optional binary PCM payload to Afterword-Mac's local `hub-transcribe.sock` and
     reads back one JSON reply line."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -2834,7 +3051,15 @@ def hub_socket_request(sock_path, header, payload=b"", timeout=TRANSCRIBE_TIMEOU
         if payload:
             s.sendall(payload)
         buf = bytearray()
+        deadline = time.monotonic() + timeout
         while len(buf) < (1 << 20):
+            if downstream is not None:
+                # This is one HTTP request per connection and the body has already been read.
+                ready, _, _ = select.select([s, downstream], [], [], max(0, deadline - time.monotonic()))
+                if downstream in ready:
+                    raise ConnectionAbortedError("dictation client disconnected")
+                if not ready:
+                    raise socket.timeout
             chunk = s.recv(65536)
             if not chunk:
                 break
@@ -3396,18 +3621,19 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
             threading.Thread(target=warm_hub_socket, args=(self.server.hub_socket,), daemon=True).start()
 
     def context(self, dev):
-        """What the owner is doing now, or a dictation a device just finished: {"text": "..."}."""
+        """What the owner is doing now, or a dictation a device just finished: {"text": "...", "dictationId": "..."}."""
         if self.command == "GET":
             return 200, self.server.context.answer()
         try:
-            text = json.loads(self.read_body(CONTEXT_BODY_MAX, TRANSCRIBE_TIMEOUT).getvalue().decode("utf-8"))["text"]
-            if not isinstance(text, str):
+            body = json.loads(self.read_body(CONTEXT_BODY_MAX, TRANSCRIBE_TIMEOUT).getvalue().decode("utf-8"))
+            text, dictation = body["text"], body.get("dictationId")
+            if not isinstance(text, str) or not isinstance(dictation, (str, type(None))):
                 raise TypeError
         except PullError as e:
             return e.status, {"ok": False, "error": str(e)}
         except (ValueError, KeyError, TypeError):
             return 400, {"ok": False, "error": "a JSON object with a text is required"}
-        self.server.context.record(dev, text, "dictation")
+        self.server.context.record(dev, text, "dictation", dictation)
         return 200, {"ok": True}
 
     def transcribe(self, dev):
@@ -3477,14 +3703,15 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
             header["locale"] = meta["locale"]
         if cleanup:
             header = stream_socket_header(header, cleanup, self.server.context.answer())
-        return self.relay(dev, header, pcm, STREAM_FINISH_TIMEOUT)
+        return self.relay(dev, header, pcm, STREAM_FINISH_TIMEOUT, stream_id)
 
-    def relay(self, dev, header, pcm, timeout):
+    def relay(self, dev, header, pcm, timeout, dictation=None):
         """One request to the Mac app (Cohere 2B, then cleanup when `header` asks for it) and its own reply."""
         try:
             if not self.server.hub_socket:
                 raise ConnectionRefusedError
-            reply = hub_socket_request(self.server.hub_socket, header, pcm, timeout=timeout)
+            downstream = self.connection if header.get("cleanup") else None
+            reply = hub_socket_request(self.server.hub_socket, header, pcm, timeout=timeout, downstream=downstream)
         except socket.timeout:
             return 504, {"ok": False, "code": "timeout", "error": "hub engine timed out"}
         except OSError:
@@ -3495,7 +3722,7 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
             return 502, {"ok": False, "code": "failed", "error": "invalid hub engine reply"}
         if reply.get("ok") is True:
             if not header.get("cleanup", {}).get("blocksCleanup"):  # a secure field's text
-                self.server.context.record(dev, reply.get("cleanedText") or reply.get("text"), "transcribe")
+                self.server.context.record(dev, reply.get("cleanedText") or reply.get("text"), "transcribe", dictation)
             return 200, reply
         return {"busy": 503, "unavailable": 503, "invalid": 400}.get(str(reply.get("code")), 502), reply
 
@@ -5361,6 +5588,13 @@ class TrainingPullTests(unittest.TestCase):
                     seen.append((hdr, bytes(rest)))
                     if hdr.get("op") == "warm":
                         c.sendall(b'{"ok":true}\n')
+                    elif "wait_for_disconnect" in mode:
+                        started, disconnected = mode["wait_for_disconnect"]
+                        started.set()
+                        c.settimeout(2)
+                        with contextlib.suppress(socket.timeout):
+                            if c.recv(1) == b"":
+                                disconnected.set()
                     else:
                         c.sendall(dump_line(mode["reply"]))
 
@@ -5490,6 +5724,16 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual((hub_context["activeT3"], hub_context["domainPhrases"]), ([], []))
         self.assertEqual([r["text"] for r in context.answer()["recentDictations"]],
                          ["Look at the shot clock.", "The shot clock."])
+        # The phone inserted that, so it posts nothing. A dictation this hub never heard doesn't take its place; the
+        # phone's own text for the stream does.
+        for text, dictation in (("Heard on the phone.", uid(8)), ("The shot clock parser.", "stream-0001")):
+            self.assertEqual(self.call(port, "POST", "/v1/context", json.dumps(
+                {"text": text, "dictationId": dictation}).encode(), token=phone), (200, {"ok": True}))
+            if dictation != "stream-0001":
+                self.assertEqual([r["text"] for r in context.answer()["recentDictations"]],
+                                 ["Look at the shot clock.", "The shot clock.", "Heard on the phone."])
+        self.assertEqual([r["text"] for r in context.answer()["recentDictations"]],
+                         ["Look at the shot clock.", "Heard on the phone.", "The shot clock parser."])
         self.assertEqual([h for h, _ in seen if h.get("op")], [{"v": 1, "op": "warm"}])  # the first chunk woke it
         self.assertEqual(post("finish", self.finish_body({}, tail), seq=2)[0], 409)  # taken: nothing left to finish
 
@@ -5536,6 +5780,18 @@ class TrainingPullTests(unittest.TestCase):
         log = self.http_log.getvalue()
         for text in ("shot clock", "shock walk", "stream-0001", phone):
             self.assertNotIn(text, log)
+
+        # A local winner closes the pending HTTP finish. The Mac socket must close before its reply.
+        started, disconnected = threading.Event(), threading.Event()
+        mode["wait_for_disconnect"] = started, disconnected
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+        headers = self.stream_headers("short-0004", 0, Authorization=f"Bearer {phone}")
+        try:
+            conn.request("POST", "/v1/transcribe/finish", body=self.finish_body({"cleanup": cleanup}, tail), headers=headers)
+            self.assertTrue(started.wait(2))
+        finally:
+            conn.close()
+        self.assertTrue(disconnected.wait(1))
 
     def test_stream_header_fits_the_app(self):
         header, context = {"v": 1, "bytes": 2}, {"domainPhrases": ["shot clock"]}
@@ -5601,27 +5857,137 @@ class TrainingPullTests(unittest.TestCase):
             f.write(b"not a database")
         self.assertEqual(t3_threads(path), [])
 
+    def t3_messages(self, path, *rows):
+        """Adds (thread, role, who wrote it, minute, text) rows to a `t3_database`."""
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS orchestration_v2_projection_messages "
+                       "(thread_id TEXT, role TEXT, created_at TEXT, updated_at TEXT, payload_json TEXT)")
+            db.executemany("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?)", [
+                (thread, role, f"2026-12-26T15:{minute:02}:00Z", f"2026-12-26T15:{minute:02}:00Z",
+                 json.dumps({"createdBy": by, "text": text})) for thread, role, by, minute, text in rows])
+            db.commit()
+
+    def test_context_reads_what_the_owner_is_saying_in_t3(self):
+        self.assertEqual(t3_snippet(None), "")
+        self.assertEqual(t3_snippet(os.path.join(self.tmp.name, "missing.sqlite")), "")
+        path = self.t3_database(("orchestration_v2_projection_threads", "payload_json", [
+            # Agents keep these two busier than the thread the owner is in.
+            ("fleet", "p2", "A lead agents talk to", "2026-12-26T15:59:00Z", None, None, "{}"),
+            ("child", "p2", "A subagent", "2026-12-26T15:58:00Z", None, None, json.dumps({"delegatedFrom": {}})),
+            ("mine", "p1", "Shot Clock Research", "2026-12-26T15:50:00Z", None, None, "{}"),
+            ("old", "p2", "Yesterday", "2026-12-26T15:20:00Z", None, None, "{}")]))
+        self.assertEqual(t3_snippet(path), "")  # a T3 Code without that table
+        self.t3_messages(
+            path, ("fleet", "user", "agent", 59, "Lead to lead"), ("fleet", "user", "user", 10, "Written long ago"),
+            ("child", "user", "user", 58, "In a subagent"), ("old", "user", "user", 20, "Older thread"),
+            ("mine", "user", "user", 30, "An older turn"),
+            ("mine", "user", "user", 35, "Check `pbpstats` and **DARKO** for $NVDA.\n\n[Product workstreams: sibling Leads]"),
+            ("mine", "assistant", "agent", 40, "## Update\nOpened [PR #1470](https://github.com/k/n/pull/1470), see "
+             "[challenge.py](file:///Users/k/challenge.py#L10).\n```python\nprint('code')\n```\n| a | b |\n|---|---|\n"
+             "- `shot_clock` for Oluwaseun Adeyemi, task 0ad3c620-ca23-48cd-82c5-8b82d7392feb"),
+            ("mine", "user", "agent", 45, "[T3 Code: the agent in another thread sent this] Not the owner's words"),
+            ("mine", "user", "user", 50, "Yeah, go ahead."))
+        before = read_bytes(path)
+        self.assertEqual(t3_snippet(path), "nba_darko — Shot Clock Research | User: Check pbpstats and DARKO for $NVDA. | "
+                         "Assistant: Update Opened PR #1470, see challenge.py. a b shot_clock for Oluwaseun Adeyemi, task | "
+                         "User: Yeah, go ahead.")
+        self.assertEqual(read_bytes(path), before)
+        # An agent at work: the owner's newest message stays beside its two newest updates, and the long ones share the room.
+        self.t3_messages(path, *(("mine", "assistant", "agent", 51 + i, f"Step{i} " + "ShotClockParser " * 120) for i in range(4)))
+        snippet = t3_snippet(path)
+        self.assertEqual(re.findall(r"User: Yeah, go ahead\.|Step\d", snippet), ["User: Yeah, go ahead.", "Step2", "Step3"])
+        self.assertTrue(CONTEXT_T3_SNIPPET_CHARS - 40 < len(snippet) <= CONTEXT_T3_SNIPPET_CHARS, len(snippet))
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db:  # a writer holds it: no wait past 250 ms
+            db.execute("BEGIN EXCLUSIVE")
+            started = time.monotonic()
+            self.assertEqual(t3_snippet(path), "")
+            self.assertLess(time.monotonic() - started, 2.0)
+            db.execute("ROLLBACK")
+
     def test_context_domain_phrases(self):
         texts = ["I built a shot clock parser into pbpstats.", "The shot clock data is in DARKO.",
                  "Look at the shot clock. The DARKO numbers in pbpstats are odd.", "Is pbpstats down?", "DARKO again",
                  "Shot Clock Clock.", "Shut clockwork.", "Did you call mom?"]
         english = {"built", "shot", "clock", "parser", "data", "number", "look", "odd", "call"}
-        self.assertEqual(domain_phrases(texts, ["Siobhan", "darko", "shot clock"], english),
-                         ["shot clock", "pbpstats", "DARKO", "Siobhan"])
+        self.assertEqual(domain_phrases(texts, (), english), ["shot clock", "pbpstats", "DARKO"])
+        # Not what the prompt has already: a term, a word of one, or one spelled apart.
+        self.assertEqual(domain_phrases(texts, ["Siobhan", "darko", "Shot Clock Parser", "PBP stat"], english), [])
         self.assertEqual(domain_phrases(["one shot clock"], (), english), [])  # once may be a mishearing
-        many = [f"alpha{c} beta{c}" for c in "abcdefghijklmnopqrstuvwxyz"] * 3
-        self.assertEqual(len(domain_phrases(many, [f"Term {i}" for i in range(99)], english)), CONTEXT_PHRASES)
+        many = [f"alpha{c}{d} beta{c}{d}" for c in "abcdefghijklmnopqrstuvwxyz" for d in "xyz"] * 3
+        self.assertEqual(len(domain_phrases(many, (), english)), CONTEXT_PHRASES)
+
+        # A word the dictionary has is a name when it mostly has a capital inside a sentence. Fillers, months and an
+        # ordinary phrase that came up three times are nothing.
+        english |= {"opus", "granite", "ask", "review", "merge", "quiet", "room", "march", "nice"}
+        texts = ["Ask Opus to review it in March.", "Then Opus can merge, gonna be nice.", "We gave Opus the quiet room.",
+                 "Merge it on granite in March.", "Granite again, gonna review.", "The granite, gonna merge in March.",
+                 "A quiet room.", "In a quiet room."]
+        self.assertEqual(domain_phrases(texts, (), english), ["Opus"])
+        self.assertEqual(domain_phrases(texts + ["That quiet room."], (), english), ["quiet room", "Opus"])
+
+    def test_context_auto_domain_terms(self):
+        english = {"built", "check", "update", "data", "shot", "clock", "parser", "totally", "understand", "proof", "ship",
+                   "explain", "review", "today", "tomorrow", "room", "quiet", "number", "manual", "singleton", "scraper"}
+        records = [("Check the collats proof and real gm scraper.", "Check the Collatz proof and RealGM scraper."),
+                   ("Update collats numbers on real gm.", "Update Collatz numbers on RealGM."),
+                   ("Ship the shockwalk parser for PvP stats.", "Ship the shot clock parser for pbpstats."),
+                   ("Check the shockwalk parser on PvP stats.", "Check the shot clock parser on pbpstats."),
+                   ("Explain the review today. SingletonXyz.",) * 2,
+                   ("Explain ManualTerm tomorrow. Thirty nine seconds.",) * 2,
+                   ("Explain ManualTerm today. Thirty nine seconds.",) * 2,
+                   ("I totally understand in a quiet room.",) * 2, ("I totally understand in a quiet room.",) * 2, (None, None)]
+        # Heard right every time, an ordinary phrase says nothing; heard wrong twice, "shot clock parser" does.
+        self.assertEqual(auto_domain_terms(records, ["manualterm"], english), ["shot clock parser", "pbpstats", "Collatz", "RealGM"])
+        # A dictionary term isn't learned again, whole, in part or spelled apart.
+        self.assertEqual(auto_domain_terms([("PVP stats", "See the PBP Stats.")] * 3, ["pbpstats"], english), [])
+        self.assertNotIn("Check", auto_domain_terms(records * 3, (), english))  # a sentence's first word isn't a name
+        many = [(None, f"ZetaTerm{i}") for i in range(90)] * 2
+        self.assertEqual(len(auto_domain_terms(many, (), english)), CONTEXT_AUTO_TERMS)
+
+    def test_context_auto_records(self):
+        now = round(time.time())  # listen_record checks the window against the wall clock
+        for n, text in ((11, "check collats"), (12, "typed as heard"), (13, "undone text"), (14, "long gone")):
+            self.dictation(n, now - (40 if n == 14 else n - 10) * DAY, extra={"rawText": text, "insertedText": text})
+        self.put("outcomes.jsonl", {"schema": "afterword.training.outcome", "v": 1, "id": uid(13), "capturedAt": now - 3 * DAY,
+                                    "observedAt": now - 3 * DAY + 5, "outcome": "undone"}, now - 3 * DAY)
+        self.pull(now=now)
+        listen_record(self.vault, uid(11), "codex:gpt-6.3-astra",
+                      json.dumps({"transcript": "Check [sigh] Collatz.", "defects": []}), now=now)
+        records = vault_auto_records(self.vault, now, kept_dictations(self.vault, now))
+        self.assertEqual([(heard, said and " ".join(said.split())) for heard, said in records], [
+            ("check collats", "Check Collatz."), ("typed as heard", "typed as heard"), ("undone text", None)])
+
+    def test_context_counts_no_word_that_only_cleanup_wrote(self):
+        # The lists are in cleanup's prompt. What it wrote from them, for dictations nobody has listened to, must not
+        # keep them there; a blind listen and the owner's own edit do count, over what was typed.
+        now = round(time.time())
+        for n in range(1, 5):
+            self.dictation(n, now - n * DAY, extra={"rawText": "ask about the cold lattice proof",
+                                                    "insertedText": "Ask about the Collatz proof"})
+        for n, final in ((5, None), (6, "Ask the Zorblatt parser"), (7, "Try the Zorblatt parser")):
+            self.dictation(n, now - n * DAY, extra={"rawText": "ask the sore blood parser", "insertedText": "Ask the sore blood parser"})
+            if final:
+                self.put("outcomes.jsonl", {"schema": "afterword.training.outcome", "v": 1, "id": uid(n), "capturedAt": now - n * DAY,
+                                            "observedAt": now - n * DAY + 5, "outcome": "edited", "finalText": final}, now - n * DAY)
+        self.pull(now=now)
+        listen_record(self.vault, uid(5), "codex:gpt-6.3-astra",
+                      json.dumps({"transcript": "Ask the Zorblatt parser.", "defects": []}), now=now)
+        context = HubContext(self.vault, now, t3_database=None, vocabulary=None, words="")
+        context.refresh_phrases()
+        self.assertEqual((context.phrases, context.auto_terms), ([], ["Zorblatt parser"]))
 
     def test_context_over_http(self):
         phone, mac = mint_token(self.vault, DEV, NOW), mint_token(self.vault, uid(9), NOW)
-        for i in range(3):
-            self.dictation(i + 1, NOW - DAY * (i + 1), extra={"insertedText": "The shot clock parser works."})
+        for i in range(4):
+            text = "Look, the Shot Clock parser works. Press the microphone button."
+            self.dictation(i + 1, NOW - DAY * (i + 1), extra={"rawText": text, "insertedText": text})
         self.dictation(7, NOW - DAY, extra={"insertedText": "Wrong clock data. Wrong clock data. Wrong clock data."})
         self.pull()
         vocabulary = os.path.join(self.tmp.name, "vocabulary.json")
         write_json(vocabulary, {"terms": ["Siobhan"], "replacements": []})
         path = self.t3_database(("orchestration_v2_projection_threads", "payload_json",
                                  [("a", "p1", "Shot Clock Research", "2026-12-26T15:00:00Z", None, None, "{}")]))
+        self.t3_messages(path, ("a", "user", "user", 0, "Check pbpstats shot clock"))
         context = HubContext(self.vault, NOW, t3_database=path, vocabulary=vocabulary, words="")
         context.refresh_phrases()
         port = self.hub_server(context=context)
@@ -5630,8 +5996,10 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(self.call(port, "POST", "/v1/context", b'{"text":"no"}')[0], 401)
         self.assertEqual(self.call(port, "PUT", "/v1/context", b"{}", token=phone)[0], 405)
         self.assertEqual(self.call(port, "GET", "/v1/context", token=phone), (200, {
-            "ok": True, "recentDictations": [], "domainPhrases": ["shot clock parser", "Siobhan"],
-            "activeT3": [{"project": "nba_darko", "title": "Shot Clock Research", "updatedAt": "2026-12-26T15:00:00Z"}]}))
+            "ok": True, "recentDictations": [], "domainPhrases": ["microphone button"],
+            "activeT3": [{"project": "nba_darko", "title": "Shot Clock Research", "updatedAt": "2026-12-26T15:00:00Z"}],
+            "activeT3Snippet": "nba_darko — Shot Clock Research | User: Check pbpstats shot clock",
+            "autoDomainTerms": ["Shot Clock parser"]}))
 
         def post(text, token):
             return self.call(port, "POST", "/v1/context", json.dumps({"text": text}).encode(), token=token)
@@ -5639,7 +6007,7 @@ class TrainingPullTests(unittest.TestCase):
         def recent():
             return [r["text"] for r in self.call(port, "GET", "/v1/context", token=mac)[1]["recentDictations"]]
         self.assertEqual(post("On the\n phone", phone), (200, {"ok": True}))
-        for bad in (b"", b"[]", b"{}", b'{"text":7}', b"\xff"):
+        for bad in (b"", b"[]", b"{}", b'{"text":7}', b'{"text":"a","dictationId":7}', b"\xff"):
             self.assertEqual(self.call(port, "POST", "/v1/context", bad, token=phone)[0], 400, bad)
         self.assertEqual(self.call(port, "POST", "/v1/context", b" " * (CONTEXT_BODY_MAX + 1), token=phone)[0], 413)
         context.fixed_now = NOW + 100

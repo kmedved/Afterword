@@ -74,6 +74,9 @@ struct AfterwordApp: App {
         WindowGroup("Afterword") {
             WatchRootView(store: store)
                 .task { await store.performLaunchRecovery() }
+                .onOpenURL { url in
+                    Task { await store.handleWatchIncomingURL(url) }
+                }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
                         Task { await store.handleSceneBecameActive() }
@@ -120,6 +123,7 @@ final class AfterwordAppDelegate: NSObject, UIApplicationDelegate {
 final class AfterwordAppDelegate: NSObject, WKApplicationDelegate {
     func applicationDidFinishLaunching() {
         AfterwordStore.shared.startServices()
+        AfterwordWatchShortcuts.updateAppShortcutParameters()
     }
 }
 #else

@@ -17,7 +17,8 @@ import Foundation
 /// - Literal tokens are never touched: a word right next to `@`, `/`, `\`, `+`, `_`, `-`, `.`, `=`,
 ///   `#`, `$`, `~` or a backtick inside an e-mail, URL, path, `snake_case` name or CLI flag
 ///   (`Stacy@example.com`, `/Users/Stacy/config.json`, `Stacy_id`, `--Stacy`) keeps its spelling,
-///   the same token boundary `DictationVocabulary.wordRegex` uses.
+///   the same token boundary `DictationVocabulary.wordRegex` uses. The one exception is a web address's host, where a
+///   label that sounds like a listed term takes its spelling (`webAddresses`).
 /// - Months and weekdays (`"May"`, `"June"`, `"August"`) are capitalized by grammar, never names to
 ///   respell.
 /// - Matching by folded spelling (`"Catherine"` / `"Katherine"` → `"katherine"`) applies anywhere.
@@ -112,6 +113,7 @@ public enum SoundAlikeSpelling {
     ) -> String {
         let lang = language?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard lang.isEmpty || lang.lowercased().hasPrefix("en"), !text.isEmpty else { return text }
+        let text = respellingHosts(terms, in: text, isCommonWord: isCommonWord)
         let (listed, candidates) = prepared.value(for: PreparedKey(terms: terms, lowercase: allowDistinctiveLowercaseTerms)) {
             (Set(terms.map(letters)), terms.compactMap { Term($0, allowDistinctiveLowercase: allowDistinctiveLowercaseTerms) })
         }
@@ -262,15 +264,17 @@ public enum SoundAlikeSpelling {
     /// consonants with vowels dropped, at least two of them) within `max(2, term letters / 3)` letter edits.
     /// `"Quabina"` never matches `"Oluwaseun"`, and `"cancel"` never matches `"Adeyemi"`.
     ///
-    /// The lips make "b", "p" and "v" alike, and recognizers mix them up (`"PvP stats"` for `"pbpstats"`), so they count
-    /// as one consonant here. Never in `apply`, which respells without a model's judgement.
+    /// The lips make "b", "p" and "v" alike, and recognizers mix them up (`"PvP stats"` or `"PPP stats"` for `"pbpstats"`),
+    /// so they count as one consonant here. Never for a word of prose in `apply`, which respells without a model's judgement.
     public static func spokenSpanMatches(_ heard: [String], term: String) -> Bool {
         let joined = letters(heard.joined())
         let target = letters(term)
         guard joined.count >= 3, target.count >= 3 else { return false }
         if folded(joined) == folded(target) { return true }
         let targetSkeleton = consonantSkeleton(target)
-        guard targetSkeleton.count >= 2, consonantSkeleton(joined) == targetSkeleton else { return false }
+        guard targetSkeleton.count >= 2 else { return false }
+        let heardSkeleton = consonantSkeleton(joined)
+        guard heardSkeleton == targetSkeleton || withoutRepeats(heardSkeleton) == withoutRepeats(targetSkeleton) else { return false }
         return editDistance(joined, target, limit: max(2, target.count / 3)) != nil
     }
 
@@ -294,6 +298,66 @@ public enum SoundAlikeSpelling {
     /// written "b".
     private static func consonantSkeleton(_ word: String) -> String {
         String(consonants(Array(word)).filter { !isVowel($0) }.map { "pv".contains($0) ? "b" : $0 })
+    }
+
+    private static func withoutRepeats(_ skeleton: String) -> String {
+        skeleton.reduce(into: "") { if $0.last != $1 { $0.append($1) } }
+    }
+
+    // MARK: - Web addresses
+
+    /// A web address as it is written in a dictation ("https://docs.example.com/a").
+    struct WebAddress {
+        /// "https://", or empty.
+        let prefix: String
+        /// The host's parts, lowercase, and where each is.
+        let labels: [String]
+        let ranges: [Range<String.Index>]
+        /// What follows the host ("/a"), without the sentence's own punctuation.
+        let path: String
+    }
+
+    /// Only everyday endings, none of them a file's ("main.swift", "setup.py" and "Afterword.app" are no addresses).
+    /// Never part of a path or an e-mail address.
+    private static let webAddress = try! NSRegularExpression(
+        pattern: #"(?<![\w@/\\~.+=-])(https?://)?((?:[a-z0-9-]+\.)+(?:com|org|net|edu|gov|io|ai|co|dev|tv))(?![\w@-])(?!\.\w)([:/?#][^\s"'`<>()\[\]]*)?"#,
+        options: .caseInsensitive
+    )
+
+    static func webAddresses(in text: String) -> [WebAddress] {
+        guard text.contains(".") else { return [] }
+        return webAddress.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
+            guard let host = Range(match.range(at: 2), in: text) else { return nil }
+            func group(_ index: Int) -> String { Range(match.range(at: index), in: text).map { String(text[$0]) } ?? "" }
+            let labels = text[host].split(separator: ".")
+            var path = group(3)
+            while let last = path.last, ".,;:?!/".contains(last) { path.removeLast() }
+            return WebAddress(
+                prefix: group(1).lowercased(), labels: labels.map { $0.lowercased() },
+                ranges: labels.map { $0.startIndex..<$0.endIndex }, path: path
+            )
+        }
+    }
+
+    /// `text` with each host label that sounds like exactly one listed word spelled as it: a spoken "tracking dot PPP stats
+    /// dot com" is an address of "pbpstats". Never the last label, an ordinary word, or one of fewer than six letters.
+    private static func respellingHosts(
+        _ terms: [String], in text: String, isCommonWord: (@Sendable (String) -> Bool)?
+    ) -> String {
+        let addresses = webAddresses(in: text)
+        guard !addresses.isEmpty else { return text }
+        let names = Set(terms.map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.count >= minDistinctiveLowercaseLength && $0.allSatisfy(\.isLetter) }.map { $0.lowercased() })
+        var output = text
+        for address in addresses.reversed() {
+            for (label, range) in zip(address.labels, address.ranges).dropLast().reversed() {
+                guard label.count >= minDistinctiveLowercaseLength, label.allSatisfy(\.isLetter), !names.contains(label),
+                      !commonSentenceOpeners.contains(label), isCommonWord?(label) != true else { continue }
+                let matches = names.filter { spokenSpanMatches([label], term: $0) }
+                if matches.count == 1, let name = matches.first { output.replaceSubrange(range, with: name) }
+            }
+        }
+        return output
     }
 
     /// Whether the word at `range` is part of a literal token (e-mail, URL, path, `snake_case`
@@ -530,7 +594,7 @@ public enum SoundAlikeSpelling {
     }
 
     /// Edits (insert, delete, substitute, swap two neighbours) from `a` to `b`, or nil past `limit`.
-    private static func editDistance(_ a: String, _ b: String, limit: Int) -> Int? {
+    static func editDistance(_ a: String, _ b: String, limit: Int) -> Int? {
         let a = Array(a), b = Array(b)
         guard abs(a.count - b.count) <= limit else { return nil }
         var d = [[Int]](repeating: [Int](repeating: 0, count: b.count + 1), count: a.count + 1)

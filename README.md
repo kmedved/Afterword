@@ -2,6 +2,12 @@
 
 Personal self-contained audio recorder, local on-device transcription suite, and system-wide dictation app for Apple Watch, iPhone, and Mac — built with native **Apple Speech (`SpeechTranscriber`)**, native Metal 4 GPU **Cohere Transcribe 2 (2B) & 2.0 Nano**, embedded Apple Neural Engine **NVIDIA Parakeet TDT / Fluid Speech Pro (`FluidAudio`)**, embedded CoreML **Whisper (`WhisperKit`)**, built-in **Background Noise Cleaner (`LocalVQE`)**, built-in **On-Device Speaker Identification (`OfflineDiarizerManager`)**, system-wide **Mac push-to-talk dictation**, and the everyday iPhone **Afterword Keyboard**, with zero external app dependencies.
 
+In personal builds, the iPhone keyboard, iPhone Warm Session, and Automatic Mac dictation can
+stream eligible dictations to the paired M5 Max hub while you speak. At Stop, the hub's Cohere 2B
+races the on-device recognizer. Macs already using Cohere 2B transcribe locally. When a dictation
+qualifies for cloud cleanup, the hub can return the cleaned text in the same response. See
+[docs/TRAINING_CAPTURE.md](docs/TRAINING_CAPTURE.md) for routing and deadlines.
+
 ## Documentation
 
 - [AGENTS.md](AGENTS.md) — Quick-start handoff for fresh coding sessions (where things are, non-negotiable invariants, how to check a change)

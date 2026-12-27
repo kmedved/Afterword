@@ -35,6 +35,17 @@ flowchart LR
     P -->|Per-engine Transcript records| CK
 ```
 
+In personal builds, eligible dictations race the on-device recognizer against the paired M5 Max hub.
+
+```mermaid
+flowchart LR
+    D["Mac push-to-talk / iPhone keyboard and Warm Session"] -->|Full audio| L["On-device recognizer"]
+    D -->|Eligible dictations stream while speaking| H["M5 Max hub · Cohere 2B"]
+    H -->|Optional pipelined cloud cleanup| R["Stop · race the results with a deadline for the hub"]
+    L -->|Local transcript| R
+    R -->|Format and clean up if needed| I["Insert into the target field"]
+```
+
 ### 1. Capture (crash-safe by format)
 
 - **Never rely on close-written index formats (`.m4a` or AAC-in-`.caf`) as the sole in-progress capture file.** Empirical kill testing on macOS confirmed that both `.m4a` and AAC-in-`.caf` lose all audio (`0 packets`) if the process is terminated before `close()`.

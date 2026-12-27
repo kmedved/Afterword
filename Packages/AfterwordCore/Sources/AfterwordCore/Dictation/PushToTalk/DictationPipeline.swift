@@ -198,6 +198,12 @@ public enum DictationPipeline {
         public var recentDictations: [String]
         public var domainPhrases: [String]
         public var activeWorkContext: String?
+        #if !AFTERWORD_DISTRIBUTION
+        public var activeThreadSnippet: String?
+        public var windowContext: String?
+        public var clipboardContext: String?
+        public var autoDomainTerms: [String] = []
+        #endif
         /// Text just before / after the cursor in the target, when readable (never from secure fields).
         public var textBefore: String?
         public var textAfter: String?
@@ -275,11 +281,16 @@ public enum DictationPipeline {
         public var cleanup: DictationCleanupOutcome
         /// Why cleanup `failed` ("http_401", "over_trimmed", "timeout"); never any dictated text.
         public var cleanupReason: String?
+        #if !AFTERWORD_DISTRIBUTION
+        public var skippedShortClean = false
+        #endif
         public var formatMs: Int
         public var cleanupMs: Int
         /// A Select-to-Rewrite that gave no text: nothing goes in, so the spoken instruction never
         /// overwrites the selection.
         public var selectionRewriteFailed: Bool
+        /// True when Select-to-Rewrite Edit Mode succeeded and `insertionText` replaces the selected text.
+        public var isSelectionRewrite: Bool
 
         public init(
             style: DictationStyle,
@@ -290,7 +301,8 @@ public enum DictationPipeline {
             cleanupReason: String? = nil,
             formatMs: Int,
             cleanupMs: Int,
-            selectionRewriteFailed: Bool = false
+            selectionRewriteFailed: Bool = false,
+            isSelectionRewrite: Bool = false
         ) {
             self.style = style
             self.formattedText = formattedText
@@ -301,6 +313,7 @@ public enum DictationPipeline {
             self.formatMs = formatMs
             self.cleanupMs = cleanupMs
             self.selectionRewriteFailed = selectionRewriteFailed
+            self.isSelectionRewrite = isSelectionRewrite
         }
     }
 
@@ -363,39 +376,45 @@ public enum DictationPipeline {
         let rewrites = preferences.editModeApplies(forBundleID: input.appBundleID, isSecureTarget: input.isSecureTarget)
             && isSelectionToRewrite(input.selectedText, length: input.selectionLength)
         let isTooLong = rewrites && isTooLong(input.selectedText, length: input.selectionLength)
-        let effectiveSelectedText = rewrites ? (input.selectedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        let effectiveSelectedText = rewrites ? (input.selectedText ?? "") : nil
+        var request = DictationCleanupRequest(
+            text: formatted,
+            style: style,
+            appBundleID: input.appBundleID,
+            vocabulary: preferences.vocabulary,
+            selectedText: effectiveSelectedText,
+            textBefore: input.isSecureTarget ? nil : input.textBefore,
+            textAfter: input.isSecureTarget ? nil : input.textAfter,
+            customMode: preferences.activeCustomMode,
+            isSecureTarget: input.isSecureTarget,
+            appName: input.appName,
+            windowTitle: input.windowTitle,
+            recentDictations: input.recentDictations,
+            projectSymbols: input.projectSymbols,
+            domainPhrases: input.domainPhrases,
+            activeWorkContext: input.activeWorkContext
+        )
+        #if !AFTERWORD_DISTRIBUTION
+        request.activeThreadSnippet = input.activeThreadSnippet
+        request.windowContext = input.isSecureTarget ? nil : input.windowContext
+        request.clipboardContext = input.isSecureTarget ? nil : input.clipboardContext
+        request.autoDomainTerms = input.autoDomainTerms
+        #endif
         let slot = DictationCleanup(
-            DictationCleanupRequest(
-                text: formatted,
-                style: style,
-                appBundleID: input.appBundleID,
-                vocabulary: preferences.vocabulary,
-                selectedText: effectiveSelectedText,
-                textBefore: input.isSecureTarget ? nil : input.textBefore,
-                textAfter: input.isSecureTarget ? nil : input.textAfter,
-                customMode: preferences.activeCustomMode,
-                isSecureTarget: input.isSecureTarget,
-                appName: input.appName,
-                windowTitle: input.windowTitle,
-                recentDictations: input.recentDictations,
-                projectSymbols: input.projectSymbols,
-                domainPhrases: input.domainPhrases,
-                activeWorkContext: input.activeWorkContext
-            ),
+            request,
             options: resolved.options,
             projectSymbols: input.projectSymbols,
             appliesGuards: input.applyCleanupGuards,
             isCommonWord: input.isWord
         )
         var cleaned = slot.keepingText(.skipped, nil)
-        if let prepared {
+        if let prepared, !rewrites {
             cleaned = prepared.cleaned
-            if cleaned.outcome != .failed { cleaned.reason = nil }
         } else if let cleanup, !isTooLong {
             cleaned = await slot.run(cleanup, deadline: cleanupDeadline)
-            if cleaned.outcome != .failed { cleaned.reason = nil }
-            if cleaned.outcome == .timedOut, Task.isCancelled { cleaned.outcome = .failed }
         }
+        let cleanupFailureReason = cleaned.outcome == .failed ? cleaned.reason : nil
+        if prepared == nil || rewrites, cleaned.outcome == .timedOut, Task.isCancelled { cleaned.outcome = .failed }
 
         let flattens = resolved.flattensNewlines || (cleaned.outcome == .applied
             && preferences.flattensCleanupReply(forBundleID: input.appBundleID, windowTitle: input.windowTitle))
@@ -406,16 +425,20 @@ public enum DictationPipeline {
         let protectedTerms = preferences.vocabulary.cleanedTerms + input.projectSymbols
         let selectionRewriteFailed = effectiveSelectedText != nil && cleaned.outcome != .applied && !isBlank(formatted)
         let insertion: String
+        let isSelectionRewrite: Bool
         if text.isEmpty || selectionRewriteFailed {
             insertion = ""
+            isSelectionRewrite = false
         } else if effectiveSelectedText != nil, let selected = input.selectedText {
             // Select-to-Rewrite replaces the exact selected range directly without extra join spaces, and keeps
             // the spaces and line breaks at its ends (a triple-click selects the paragraph's own) unless the
             // target flattens newlines (terminals / remote viewers must never receive a Return).
-            let before = selected.prefix { $0.isWhitespace }
-            let after = String(selected.reversed().prefix { $0.isWhitespace }.reversed())
-            let rewritten = String(before) + text + after
-            insertion = flattens ? flatteningNewlines(rewritten) : rewritten
+            insertion = DictationEditMode.preserveWhitespace(
+                rewritten: cleaned.text,
+                matching: selected,
+                flattenNewlines: flattens
+            )
+            isSelectionRewrite = !insertion.isEmpty && cleaned.outcome == .applied
         } else {
             insertion = DictationFormatter.insertionText(
                 for: text,
@@ -424,19 +447,28 @@ public enum DictationPipeline {
                 isWord: input.isWord,
                 protectedTerms: protectedTerms
             )
+            isSelectionRewrite = false
         }
 
-        return Output(
+        let output = Output(
             style: style,
             formattedText: formatted,
             cleanedText: cleaned.text,
             insertionText: insertion,
             cleanup: cleaned.outcome,
-            cleanupReason: cleaned.reason,
+            cleanupReason: cleanupFailureReason,
             formatMs: formatMs,
             cleanupMs: cleaned.milliseconds,
-            selectionRewriteFailed: selectionRewriteFailed
+            selectionRewriteFailed: selectionRewriteFailed,
+            isSelectionRewrite: isSelectionRewrite
         )
+        #if !AFTERWORD_DISTRIBUTION
+        var diagnosed = output
+        diagnosed.skippedShortClean = cleaned.reason == "short_clean"
+        return diagnosed
+        #else
+        return output
+        #endif
     }
 
     /// `text` on one line (terminals): what the pipeline does for a flattening profile, also used

@@ -288,7 +288,8 @@ extension AfterwordStore {
 
 // MARK: - Summaries
 
-/// The recording's AI summary for the chosen preset: make one on demand, see when it's out of date, copy it.
+/// The recording's AI summary for the chosen preset, a one-off custom prompt ("Ask about this recording"), and
+/// 1-tap Copy Markdown (title + date + summary + optional speaker-fixed transcript).
 struct RecordingSummaryCard: View {
     let store: AfterwordStore
     let recording: StoredRecording
@@ -297,10 +298,16 @@ struct RecordingSummaryCard: View {
 
     @State private var preset: SummaryPreset = .concise
     @State private var copied = false
+    @State private var copiedMarkdown = false
+    @State private var customPrompt = ""
+    @State private var copiedCustom = false
+    @State private var copiedCustomMarkdown = false
 
     var body: some View {
         let summary = recording.summaries[preset]
         let job = store.summaryJob(for: recording.id, preset: preset)
+        let customJob = store.customSummaryJob(for: recording.id)
+        let customAnswer = store.customSummaryAnswer(for: recording.id)
         let canGenerate = recording.manifest.isLive && !(transcript?.segments.isEmpty ?? true)
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
@@ -316,48 +323,43 @@ struct RecordingSummaryCard: View {
             .labelsHidden()
 
             if let job, job.isRunning {
-                HStack(spacing: 8) {
-                    if let progress = job.progress, progress > 0 {
-                        ProgressView(value: progress).frame(maxWidth: 120)
-                    } else {
-                        ProgressView().controlSize(.small)
-                    }
-                    Text("Summarizing with \(job.providerName)…").font(.callout).foregroundStyle(.secondary)
-                    Spacer(minLength: 8)
-                    Button("Cancel") { store.cancelSummary(recordingID: recording.id, preset: preset) }
-                        .controlSize(.small)
-                }
+                runningRow(
+                    text: "Summarizing with \(job.providerName)…",
+                    progress: job.progress,
+                    cancel: { store.cancelSummary(recordingID: recording.id, preset: preset) }
+                )
             } else if let error = job?.error {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    Text(error).font(.callout).fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
-                    Button("Dismiss") { store.dismissSummaryError(recordingID: recording.id, preset: preset) }
-                        .controlSize(.small)
-                }
-                .padding(10)
-                .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                errorBanner(error) { store.dismissSummaryError(recordingID: recording.id, preset: preset) }
             }
 
             if let summary {
                 let isStale = summary.isStale(in: recording)
                 SummaryText(markdown: summary.text)
-                HStack(spacing: 6) {
-                    Text("\(summary.providerName) · \(summary.generatedAt.formatted(date: .abbreviated, time: .shortened)) · \(AfterwordFormatters.engineDisplayName(for: summary.sourceEngine))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if isStale {
-                        Label("Out of date", systemImage: "exclamationmark.arrow.circlepath")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.orange)
-                            .help("The transcript changed (re-transcribed, renamed or speakers fixed) since this summary was made")
-                    }
-                }
-                HStack(spacing: 8) {
+                summaryMetadataRow(
+                    providerName: summary.providerName,
+                    generatedAt: summary.generatedAt,
+                    sourceEngine: summary.sourceEngine,
+                    isStale: isStale
+                )
+                WrapFlowLayout(spacing: 8, lineSpacing: 6) {
                     Button(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") {
                         store.copyToClipboard(summary.text)
                         copied = true
                     }
+                    .buttonStyle(.bordered)
+
+                    copyMarkdownControl(isCopied: copiedMarkdown) { includeTranscript in
+                        copyMarkdown(
+                            summaryTitle: "\(summary.preset.title) Summary",
+                            summaryText: summary.text,
+                            providerName: summary.providerName,
+                            generatedAt: summary.generatedAt,
+                            sourceEngine: summary.sourceEngine,
+                            includeTranscript: includeTranscript
+                        )
+                        copiedMarkdown = true
+                    }
+
                     if canGenerate {
                         Button("Regenerate", systemImage: "arrow.clockwise") { generate() }
                             .disabled(job?.isRunning == true)
@@ -370,6 +372,11 @@ struct RecordingSummaryCard: View {
                     try? await Task.sleep(for: .seconds(1.5))
                     copied = false
                 }
+                .task(id: copiedMarkdown) {
+                    guard copiedMarkdown else { return }
+                    try? await Task.sleep(for: .seconds(1.5))
+                    copiedMarkdown = false
+                }
             } else if job?.isRunning != true {
                 if canGenerate {
                     Button("Generate \(preset.title) Summary", systemImage: "sparkles") { generate() }
@@ -381,6 +388,13 @@ struct RecordingSummaryCard: View {
                         .foregroundStyle(.secondary)
                 }
             }
+
+            if canGenerate || customAnswer != nil || customJob != nil {
+                Divider()
+                    .padding(.vertical, 2)
+                customPromptSection(canGenerate: canGenerate, job: customJob, answer: customAnswer)
+            }
+
             if store.settings.summaryProvider.isCloud, canGenerate {
                 Text("Sends this transcript's text (never audio) to \(store.settings.summaryProvider.displayName) with your API key.")
                     .font(.caption)
@@ -390,6 +404,217 @@ struct RecordingSummaryCard: View {
         .padding(14)
         .background(cardBackground, in: RoundedRectangle(cornerRadius: 12))
         .animation(.snappy(duration: 0.2), value: job)
+        .animation(.snappy(duration: 0.2), value: customJob)
+    }
+
+    @ViewBuilder
+    private func customPromptSection(
+        canGenerate: Bool,
+        job: SummaryJob?,
+        answer: CustomSummaryAnswer?
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if canGenerate {
+                HStack(spacing: 8) {
+                    #if os(macOS)
+                    TextField("Ask about this recording…", text: $customPrompt)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(askCustom)
+                        .disabled(job?.isRunning == true)
+                    #else
+                    TextField("Ask about this recording…", text: $customPrompt)
+                        .textFieldStyle(.plain)
+                        .submitLabel(.send)
+                        .onSubmit(askCustom)
+                        .disabled(job?.isRunning == true)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+                    #endif
+                    Button("Ask", systemImage: "arrow.up.circle.fill", action: askCustom)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(
+                            job?.isRunning == true
+                            || customPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        )
+                }
+            }
+
+            if let job, job.isRunning {
+                runningRow(
+                    text: "Answering with \(job.providerName)…",
+                    progress: job.progress,
+                    cancel: { store.cancelCustomSummary(recordingID: recording.id) }
+                )
+            } else if let error = job?.error {
+                errorBanner(error) { store.dismissCustomSummaryError(recordingID: recording.id) }
+            }
+
+            if let answer {
+                let isStale = answer.isStale(in: recording)
+                VStack(alignment: .leading, spacing: 6) {
+                    Label(answer.prompt, systemImage: "text.bubble")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    SummaryText(markdown: answer.text)
+                    summaryMetadataRow(
+                        providerName: answer.providerName,
+                        generatedAt: answer.generatedAt,
+                        sourceEngine: answer.sourceEngine,
+                        isStale: isStale
+                    )
+                    WrapFlowLayout(spacing: 8, lineSpacing: 6) {
+                        Button(copiedCustom ? "Copied" : "Copy", systemImage: copiedCustom ? "checkmark" : "doc.on.doc") {
+                            store.copyToClipboard(answer.text)
+                            copiedCustom = true
+                        }
+                        .buttonStyle(.bordered)
+
+                        copyMarkdownControl(isCopied: copiedCustomMarkdown) { includeTranscript in
+                            copyMarkdown(
+                                summaryTitle: "Answer: \(answer.prompt)",
+                                summaryText: answer.text,
+                                providerName: answer.providerName,
+                                generatedAt: answer.generatedAt,
+                                sourceEngine: answer.sourceEngine,
+                                includeTranscript: includeTranscript
+                            )
+                            copiedCustomMarkdown = true
+                        }
+
+                        Button("Clear", systemImage: "xmark") {
+                            store.clearCustomSummary(recordingID: recording.id)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .controlSize(.small)
+                    .task(id: copiedCustom) {
+                        guard copiedCustom else { return }
+                        try? await Task.sleep(for: .seconds(1.5))
+                        copiedCustom = false
+                    }
+                    .task(id: copiedCustomMarkdown) {
+                        guard copiedCustomMarkdown else { return }
+                        try? await Task.sleep(for: .seconds(1.5))
+                        copiedCustomMarkdown = false
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10))
+            }
+        }
+    }
+
+    private func runningRow(text: String, progress: Double?, cancel: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            if let progress, progress > 0 {
+                ProgressView(value: progress).frame(maxWidth: 120)
+            } else {
+                ProgressView().controlSize(.small)
+            }
+            Text(text).font(.callout).foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Button("Cancel", action: cancel)
+                .controlSize(.small)
+        }
+    }
+
+    private func errorBanner(_ error: String, dismiss: @escaping () -> Void) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Text(error).font(.callout).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Button("Dismiss", action: dismiss)
+                .controlSize(.small)
+        }
+        .padding(10)
+        .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func summaryMetadataRow(providerName: String, generatedAt: Date, sourceEngine: String, isStale: Bool) -> some View {
+        HStack(spacing: 6) {
+            Text("\(providerName) · \(generatedAt.formatted(date: .abbreviated, time: .shortened)) · \(AfterwordFormatters.engineDisplayName(for: sourceEngine))")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if isStale {
+                Label("Out of date", systemImage: "exclamationmark.arrow.circlepath")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .help("The transcript changed (re-transcribed, renamed or speakers fixed) since this summary was made")
+            }
+        }
+    }
+
+    /// 1-tap copies Title + Date + Summary + Speaker-fixed Transcript as Markdown; menu also offers Summary Only.
+    private func copyMarkdownControl(isCopied: Bool, perform: @escaping (_ includeTranscript: Bool) -> Void) -> some View {
+        #if os(macOS)
+        HStack(spacing: 3) {
+            Button {
+                perform(true)
+            } label: {
+                copyMarkdownLabel(isCopied: isCopied)
+            }
+            .buttonStyle(.bordered)
+
+            Menu {
+                copyMarkdownOptions(perform)
+            } label: {
+                Image(systemName: "chevron.down")
+            }
+            .menuStyle(.borderedButton)
+            .menuIndicator(.hidden)
+            .accessibilityLabel("Copy Markdown options")
+        }
+        .fixedSize()
+        #else
+        Menu {
+            copyMarkdownOptions(perform)
+        } label: {
+            copyMarkdownLabel(isCopied: isCopied)
+        } primaryAction: {
+            perform(true)
+        }
+        .buttonStyle(.bordered)
+        .fixedSize()
+        #endif
+    }
+
+    private func copyMarkdownLabel(isCopied: Bool) -> some View {
+        Label(isCopied ? "Copied Markdown" : "Copy Markdown", systemImage: isCopied ? "checkmark" : "doc.richtext")
+    }
+
+    @ViewBuilder
+    private func copyMarkdownOptions(_ perform: @escaping (Bool) -> Void) -> some View {
+        Button("Summary + Transcript", systemImage: "doc.text") { perform(true) }
+        Button("Summary Only", systemImage: "text.alignleft") { perform(false) }
+    }
+
+    private func copyMarkdown(
+        summaryTitle: String,
+        summaryText: String,
+        providerName: String,
+        generatedAt: Date,
+        sourceEngine: String,
+        includeTranscript: Bool
+    ) {
+        let sourceTranscript = recording.transcriptsByEngine[sourceEngine]
+        let engineName = AfterwordFormatters.engineDisplayName(for: sourceTranscript?.engine ?? sourceEngine)
+        let meta = "\(providerName) · \(generatedAt.formatted(date: .abbreviated, time: .shortened)) · \(engineName)"
+        let markdown = SummaryMarkdown.format(
+            title: AfterwordFormatters.displayTitle(for: recording.manifest),
+            createdAt: recording.manifest.createdAt,
+            deviceName: AfterwordFormatters.deviceLabel(for: recording.manifest),
+            summaryTitle: summaryTitle,
+            summaryText: summaryText,
+            summaryMeta: meta,
+            transcript: sourceTranscript,
+            engineDisplayName: engineName,
+            includeTranscript: includeTranscript
+        )
+        store.copyToClipboard(markdown)
     }
 
     private var providerMenu: some View {
@@ -426,6 +651,69 @@ struct RecordingSummaryCard: View {
     private func generate() {
         guard let transcript else { return }
         store.generateSummary(recordingID: recording.id, preset: preset, engineID: transcript.engine)
+    }
+
+    private func askCustom() {
+        guard let transcript else { return }
+        let trimmed = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        store.askAboutRecording(recordingID: recording.id, engineID: transcript.engine, prompt: trimmed)
+    }
+}
+
+/// Wraps its children onto as many lines as needed (shared by Mac and iPhone for chips and summary actions).
+struct WrapFlowLayout: Layout {
+    var spacing: CGFloat = 6
+    var lineSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let rows = arrange(maxWidth: proposal.width ?? .infinity, subviews: subviews)
+        let height = rows.reduce(CGFloat(0)) { $0 + $1.height } + lineSpacing * CGFloat(max(0, rows.count - 1))
+        let width = rows.map(\.width).max() ?? 0
+        let proposed = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+        return CGSize(width: proposed ?? width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let rows = arrange(maxWidth: bounds.width, subviews: subviews)
+        var y = bounds.minY
+        for row in rows {
+            var x = bounds.minX
+            for index in row.indices {
+                let natural = subviews[index].sizeThatFits(.unspecified)
+                let size = CGSize(width: min(natural.width, max(0, bounds.width)), height: natural.height)
+                subviews[index].place(
+                    at: CGPoint(x: x, y: y + (row.height - size.height) / 2),
+                    proposal: ProposedViewSize(size)
+                )
+                x += size.width + spacing
+            }
+            y += row.height + lineSpacing
+        }
+    }
+
+    private struct Row {
+        var indices: [Int] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    private func arrange(maxWidth: CGFloat, subviews: Subviews) -> [Row] {
+        var rows: [Row] = []
+        var current = Row()
+        for index in subviews.indices {
+            let size = subviews[index].sizeThatFits(.unspecified)
+            let proposedWidth = current.indices.isEmpty ? size.width : current.width + spacing + size.width
+            if proposedWidth > maxWidth, !current.indices.isEmpty {
+                rows.append(current)
+                current = Row()
+            }
+            current.width = current.indices.isEmpty ? size.width : current.width + spacing + size.width
+            current.height = max(current.height, size.height)
+            current.indices.append(index)
+        }
+        if !current.indices.isEmpty { rows.append(current) }
+        return rows
     }
 }
 
@@ -491,7 +779,51 @@ private struct SummaryText: View {
     }
 }
 
-// MARK: - Speaker fix-ups
+// MARK: - Speaker fix-ups & autocomplete memory
+
+/// 1-tap autocomplete chips of remembered speaker names (`Me` + real names in recency order).
+struct SpeakerAutocompleteChips: View {
+    let suggestions: [String]
+    let onSelect: (String) -> Void
+
+    private var chipTint: Color {
+        #if os(iOS)
+        libraryTint
+        #else
+        .accentColor
+        #endif
+    }
+
+    var body: some View {
+        if !suggestions.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Recent Speakers")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                WrapFlowLayout(spacing: 6, lineSpacing: 6) {
+                    ForEach(suggestions, id: \.self) { suggestion in
+                        Button {
+                            onSelect(suggestion)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: suggestion == Transcript.meSpeakerLabel ? "person.fill" : "person")
+                                    .font(.caption2)
+                                Text(suggestion)
+                                    .font(.callout.weight(.medium))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(chipTint.opacity(0.12), in: Capsule())
+                            .foregroundStyle(chipTint)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Use speaker name \(suggestion)")
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Context-menu items for a speaker pill: rename, merge into another speaker, separate what was merged into it.
 struct SpeakerPillMenuItems: View {
@@ -522,17 +854,23 @@ struct SpeakerPillMenuItems: View {
     }
 }
 
-/// A "Speaker" submenu for one segment: move it to Me or another speaker, or back to who diarization said.
+/// A "Speaker" submenu for one segment: move it to Me, another speaker in this recording, a recently used speaker
+/// from another recording, a custom speaker (with 1-tap chips), or back to who diarization said.
 struct SegmentSpeakerMenu: View {
     let store: AfterwordStore
     let recordingID: UUID
     let transcript: Transcript
     let segment: TranscriptSegment
+    var onChooseOther: (() -> Void)? = nil
 
     var body: some View {
         let current = transcript.speaker(of: segment)
+        let inRecording = SpeakerChoices.all(in: transcript)
+        let existingDisplayNames = Set(inRecording.map { transcript.displaySpeakerName(for: $0) })
+        let recent = store.speakerNameSuggestions(excluding: existingDisplayNames, includeMe: false, limit: 6)
+
         Menu("Speaker", systemImage: "person.crop.circle.badge.questionmark") {
-            ForEach(SpeakerChoices.all(in: transcript), id: \.self) { choice in
+            ForEach(inRecording, id: \.self) { choice in
                 Button {
                     assign(choice)
                 } label: {
@@ -542,6 +880,17 @@ struct SegmentSpeakerMenu: View {
                         Text(transcript.displaySpeakerName(for: choice))
                     }
                 }
+            }
+            if !recent.isEmpty {
+                Section("Recent Speakers") {
+                    ForEach(recent, id: \.self) { name in
+                        Button(name) { assign(name) }
+                    }
+                }
+            }
+            if let onChooseOther {
+                Divider()
+                Button("Other Speaker…", systemImage: "person.badge.plus", action: onChooseOther)
             }
             if transcript.isReassigned(segment) {
                 Divider()

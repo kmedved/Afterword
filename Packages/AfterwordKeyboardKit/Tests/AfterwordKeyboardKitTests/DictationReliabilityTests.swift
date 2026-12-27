@@ -21,6 +21,18 @@ struct DictationDeliveryTests {
 
     init() { bridge = makeBridge(in: folder) }
 
+    @Test("Stop holds the selected engine even after the controller's preferences are gone")
+    func stopSnapshotsEngine() {
+        var controllerPreferences: KeyboardPreferences? = .default
+        controllerPreferences?.automaticEngine = false
+        controllerPreferences?.warmEngine = .appleSpeech
+        let stopped = KeyboardDictationStop { controllerPreferences ?? .default }
+
+        controllerPreferences = nil
+        #expect(stopped.preferences.warmEngine == .appleSpeech)
+        #expect(!stopped.preferences.automaticEngine)
+    }
+
     @Test("A result offered after a field switch stays offered across polls, then pastes exactly once and clears")
     func offerSurvivesPolls() throws {
         let started = UUID()
@@ -1423,40 +1435,106 @@ struct CloudCleanupNoticeTests {
     private let folder = TemporaryFolder()
 
     private func notice(
-        engine: String?, status: String?, provider: DictationCloudProvider? = nil, http: Int? = nil, paused: Bool = false,
+        engine: String?, status: String?, _ failure: CloudFailure? = nil, http: Int? = nil,
         defaults: UserDefaults? = nil, now: Date = Date()
     ) -> KeyboardFallbackNotice? {
-        KeyboardCleanupNotice.notice(
-            engine: engine, status: status, provider: provider, httpStatus: http, isPaused: paused, defaults: defaults, now: now
-        )
+        KeyboardCleanupNotice.notice(engine: engine, status: status, failure: failure, httpStatus: http, defaults: defaults, now: now)
     }
 
-    @Test("A refused key or an empty account says so; a cleanup that worked, or trouble that passes, says nothing")
+    private func refused(_ keys: (DictationCloudProvider, Int)...) -> CloudFailure? {
+        CloudFailure(label: "backed_off_\(keys[0].0.rawValue)", refusals: keys.map { CloudCleanupFailure(provider: $0.0, statusCode: $0.1) })
+    }
+
+    @Test("A refusal that leaves no key to ask says so; a cleanup that worked, or trouble that passes, says nothing")
     func refusals() {
-        #expect(notice(engine: "claude-sonnet-5-5", status: "failed", provider: .anthropic, http: 402)
-            == KeyboardFallbackNotice(title: "Cloud cleanup unavailable", detail: "Anthropic out of credit (HTTP 402) · Check Settings"))
-        #expect(notice(engine: "fast-local", status: "applied", provider: .google, http: 401)?.detail
-            == "Google refused the API key (HTTP 401) · Check Settings")
+        #expect(notice(engine: "claude-sonnet-5-5", status: "failed", refused((.anthropic, 402)), http: 402) == KeyboardFallbackNotice(
+            title: "Anthropic key is out of credit", detail: "Not cleaned up · Add credit and Retry Now"
+        ))
+        #expect(notice(engine: "fast-local", status: "applied", refused((.google, 401)), http: 401) == KeyboardFallbackNotice(
+            title: "Google rejected the API key", detail: "Used Fast Local · Replace the key"
+        ))
+        #expect(notice(engine: "claude-sonnet-5-5", status: "failed", refused((.anthropic, 402), (.anthropic, 401)), http: 401)
+            == KeyboardFallbackNotice(
+                title: "Both Anthropic keys failed · Not cleaned up", detail: "1 out of credit, 1 rejected · Fix one"
+            ))
         // Gemini refused and GPT did the work.
-        #expect(notice(engine: "gpt-6.1-terra", status: "applied", provider: .google, http: 402) == nil)
-        #expect(notice(engine: "fast-local", status: "applied", provider: .google, http: 503) == nil)
+        #expect(notice(engine: "gpt-6.1-terra", status: "applied", http: 402) == nil)
+        // One key refused, the backup only timed out: it's asked next time.
+        #expect(notice(engine: "fast-local", status: "applied", CloudFailure(label: "deadline", provider: .anthropic), http: 402) == nil)
+        #expect(notice(engine: "fast-local", status: "applied", CloudFailure(label: "http_503", provider: .google), http: 503) == nil)
         #expect(notice(engine: "fast-local", status: "applied") == nil)
         #expect(notice(engine: nil, status: "skipped") == nil)
     }
 
-    @Test("A pause that lasts all week is mentioned every ten minutes at most")
+    @Test("A pause that lasts all week is mentioned every ten minutes at most, with why")
     func pauses() throws {
         let suite = "afterword.tests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let shown = notice(engine: "fast-local", status: "applied", paused: true, defaults: defaults, now: now)
-        #expect(shown == KeyboardFallbackNotice(title: "Using Fast Local", detail: "Cloud cleanup paused · Check Settings"))
-        #expect(notice(engine: "fast-local", status: "applied", paused: true, defaults: defaults, now: now.addingTimeInterval(599)) == nil)
-        #expect(notice(engine: "gemini-3.5-flash-lite", status: "skipped", paused: true, defaults: defaults, now: now.addingTimeInterval(601))?.title
-            == "Text not cleaned up")
+        let now = Date(timeIntervalSince1970: 1_800_000_000), spent = refused((.anthropic, 402))
+        #expect(notice(engine: "fast-local", status: "applied", spent, defaults: defaults, now: now)?.title == "Anthropic key is out of credit")
+        #expect(notice(engine: "fast-local", status: "applied", spent, defaults: defaults, now: now.addingTimeInterval(599)) == nil)
+        #expect(notice(engine: "claude-sonnet-5-5", status: "skipped", spent, defaults: defaults, now: now.addingTimeInterval(601))?.detail
+            .hasPrefix("Not cleaned up") == true)
         // A fresh refusal isn't held back by it.
-        #expect(notice(engine: "fast-local", status: "applied", provider: .openai, http: 403, paused: true, defaults: defaults, now: now.addingTimeInterval(602)) != nil)
+        #expect(notice(engine: "fast-local", status: "applied", refused((.openai, 403)), http: 403, defaults: defaults, now: now.addingTimeInterval(602)) != nil)
+    }
+
+    /// The strip's width beside the Dictate key, as the keyboard lays it out.
+    @MainActor
+    private func stripWidth(_ width: CGFloat, _ posture: KeyboardPosture = .phone, inset: CGFloat = 0) -> CGFloat {
+        let model = KeyboardDictationModel()
+        (model.hasFullAccess, model.canDictateInKeyboard) = (true, true)
+        let keyboard = FullKeyboardView(model: model, target: KeyboardTextBuffer())
+        keyboard.orientationOverride = .portrait
+        keyboard.engine.performBatchUpdates {
+            (keyboard.engine.posture, keyboard.engine.windowInset, keyboard.engine.width) = (posture, inset, width)
+        }
+        keyboard.frame = CGRect(x: 0, y: 0, width: width, height: keyboard.preferredHeight)
+        keyboard.layoutIfNeeded()
+        return keyboard.stripView.bounds.width
+    }
+
+    @Test("Every notice and failed edit fits the strip, from the narrowest iPhone to an unfolded Duo")
+    @MainActor
+    func fits() throws {
+        func width(_ text: String, _ size: CGFloat, _ weight: UIFont.Weight) -> CGFloat {
+            (text as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: size, weight: weight)]).width
+        }
+        let statuses = [401, 402, 403]
+        var failures = DictationCloudProvider.allCases.flatMap { provider in
+            statuses.flatMap { first in [refused((provider, first)), refused((provider, first), (provider, first))]
+                + statuses.map { refused((provider, first), (provider, $0)) } }
+        }
+        for status in statuses {
+            failures.append(refused((.openai, status), (.anthropic, status)))
+            failures.append(refused((.google, status), (.openai, status), (.anthropic, status)))
+        }
+        failures.append(refused((.google, 402), (.openai, 401), (.anthropic, 403)))
+        failures.append(refused((.openai, 402), (.anthropic, 403)))
+        // The hub's keys: Retry Now is on the hub.
+        var hubs = refused((.anthropic, 402))
+        hubs?.creditFix = "Add credit, Retry on hub"
+        failures.append(hubs)
+        let strips = [stripWidth(375), stripWidth(402), stripWidth(450, .cover, inset: 8),
+                      stripWidth(801, .unfoldedWide, inset: 75), stripWidth(653, .unfoldedTall, inset: 8)]
+        // What the labels get beside the strip's margins, and a notice's ✕ and gap, at the smallest they shrink to.
+        let narrowest = try #require(strips.min())
+        for failure in failures {
+            for status in ["applied", "failed"] {
+                let shown = try #require(notice(engine: "fast-local", status: status, failure, http: 402))
+                #expect(width(shown.title, 13, .medium) * 0.7 <= narrowest - 24 - 34 - 10, "\(shown.title)")
+                #expect(width(shown.detail, 11.5, .regular) * 0.8 <= narrowest - 24 - 34 - 10, "\(shown.detail)")
+            }
+            let edit = try #require(KeyboardCleanupNotice.editFailed(failure))
+            #expect(width(edit, 13.5, .regular) * 0.8 <= narrowest - 32, "\(edit)")
+        }
+        for label in ["http_400", "http_404", "http_429", "http_529", "deadline", "offline", "network_-1004", "empty", "missing_key"] {
+            let edit = try #require(KeyboardCleanupNotice.editFailed(CloudFailure(label: label, provider: .anthropic)))
+            #expect(width(edit, 13.5, .regular) * 0.8 <= narrowest - 32, "\(edit)")
+        }
+        #expect(KeyboardCleanupNotice.editFailed(nil) == nil)
+        #expect(KeyboardCleanupNotice.editFailed(CloudFailure(label: "deadline", provider: .google)) == "Google was too slow. Not edited")
     }
 
     @Test("A dictation's background comes from the App Group: the field's text, recent dictations, project names")
@@ -1502,7 +1580,7 @@ struct LastDictationTelemetryTests {
             "engineID", "engineLabel", "selectedEngineLabel", "fallbackReason", "stopToFieldMs",
             "audioSeconds", "result", "retried", "droppedChunks", "microphoneName", "at",
             "captureIncomplete", "zeroSeconds", "missingSeconds",
-            "cleanupEngine", "cleanupStatus", "cleanupReason",
+            "cleanupEngine", "cleanupStatus", "cleanupReason", "cloudFailure",
         ]))
         let permissions = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
         #expect(permissions == 0o600)
@@ -1512,10 +1590,10 @@ struct LastDictationTelemetryTests {
     @Test("What became of cleanup, in one plain line", arguments: [
         ("gemini-3.5-flash-lite", "applied", nil, "Cleaned up with Gemini 3.5 Flash-Lite"),
         ("fast-local", "applied", nil, "Cleaned up with Fast Local"),
-        ("claude-sonnet-5-5", "failed", "http_402", "Not cleaned up: billing/credits (HTTP 402)"),
-        ("gemini-3.5-flash-lite", "skipped", "backed_off_google", "Not cleaned up: cloud cleanup paused"),
-        ("gemini-3.5-flash-lite", "timedOut", "deadline", "Not cleaned up: too slow"),
-        ("gemini-3.5-flash-lite", "failed", "clause_dropped", "Not cleaned up: clause dropped"),
+        ("claude-sonnet-5-5", "failed", "http_402", "Not cleaned up · Anthropic key is out of credit (HTTP 402)"),
+        ("gemini-3.5-flash-lite", "skipped", "backed_off_google", "Not cleaned up · Google refused the API key"),
+        ("gemini-3.5-flash-lite", "timedOut", "deadline", "Not cleaned up · Google was too slow"),
+        ("gemini-3.5-flash-lite", "failed", "clause_dropped", "Not cleaned up · clause dropped"),
         ("gemini-3.5-flash-lite", "skipped", "short_clean", "Too short to need cleanup"),
         (nil, nil, nil, nil),
     ] as [(String?, String?, String?, String?)])
@@ -1524,6 +1602,11 @@ struct LastDictationTelemetryTests {
             engineID: "cohere-nano", engineLabel: "Cohere Nano", cleanupEngine: engine, cleanupStatus: status, cleanupReason: reason
         )
         #expect(entry.cleanupSummary == summary)
+        if engine == "fast-local" {
+            var fellBack = entry
+            fellBack.cloudFailure = CloudFailure(label: "backed_off_google", refusals: [.init(provider: .google, statusCode: 401)])
+            #expect(fellBack.cleanupSummary == "Cleaned up with Fast Local · Google rejected the API key (HTTP 401)")
+        }
         #expect(KeyboardLastDictationTelemetry.record(entry, bridge: bridge))
         #expect(KeyboardLastDictationTelemetry.read(bridge: bridge)?.cleanupSummary == summary)
         // One written before these fields still reads.

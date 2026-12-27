@@ -8,10 +8,17 @@ public struct KeyboardCleanupBackground: Equatable, Sendable {
     /// The field's text on each side of the cursor as the dictation started.
     public var textBefore: String?
     public var textAfter: String?
+    /// Non-empty when Select-to-Rewrite Edit Mode is active on selected text.
+    public var selectedText: String?
     public var recentDictations: [String] = []
     public var projectSymbols: [String] = []
     public var domainPhrases: [String] = []
     public var activeWorkContext: String?
+    #if !AFTERWORD_DISTRIBUTION
+    public var activeThreadSnippet: String?
+    public var autoDomainTerms: [String] = []
+    public var ignoredTerms: [String] = []
+    #endif
 
     public init() {}
 
@@ -25,10 +32,13 @@ public struct KeyboardCleanupBackground: Equatable, Sendable {
         background.projectSymbols = SharedProjectSymbols.load(bridge: bridge).symbols
         var others: [RecentDictation] = []
         #if !AFTERWORD_DISTRIBUTION
-        if let hub = HubContextClient.shared.snapshot(now: now) {
+        background.ignoredTerms = AutoDomainTermBlocklist.shared.terms
+        if let hub = HubContextClient.shared.snapshot(now: now)?.ignoring(background.ignoredTerms) {
             others = hub.recentDictations
             background.domainPhrases = hub.domainPhrases
             background.activeWorkContext = hub.activeWorkContext
+            background.activeThreadSnippet = hub.activeT3Snippet
+            background.autoDomainTerms = hub.autoDomainTerms
         }
         #endif
         if let bridge {
@@ -39,12 +49,17 @@ public struct KeyboardCleanupBackground: Equatable, Sendable {
 
     /// The cleanup request for `text`. iOS doesn't tell a keyboard which app it types into.
     public func request(text: String, style: DictationStyle, vocabulary: DictationVocabulary) -> DictationCleanupRequest {
-        DictationCleanupRequest(
+        var request = DictationCleanupRequest(
             text: text, style: style, appBundleID: nil, vocabulary: vocabulary,
-            textBefore: textBefore, textAfter: textAfter,
+            selectedText: selectedText, textBefore: textBefore, textAfter: textAfter,
             recentDictations: recentDictations, projectSymbols: projectSymbols,
             domainPhrases: domainPhrases, activeWorkContext: activeWorkContext
         )
+        #if !AFTERWORD_DISTRIBUTION
+        request.activeThreadSnippet = activeThreadSnippet
+        request.autoDomainTerms = autoDomainTerms
+        #endif
+        return request
     }
 
     #if !AFTERWORD_DISTRIBUTION
@@ -59,7 +74,7 @@ public struct KeyboardCleanupBackground: Equatable, Sendable {
     public func hubMetadata(
         style: DictationStyle, preferences: KeyboardPreferences, isSearchOrURLField: Bool = false, deadline: Duration
     ) -> HubFinishMetadata {
-        guard Self.cleansUpInCloud(preferences) else { return HubFinishMetadata() }
+        guard selectedText == nil, Self.cleansUpInCloud(preferences) else { return HubFinishMetadata() }
         var request = HubCleanupRequest()
         request.wantsCleanup = true
         request.style = style
@@ -70,6 +85,7 @@ public struct KeyboardCleanupBackground: Equatable, Sendable {
         request.isSearchOrURLField = isSearchOrURLField
         request.projectSymbols = projectSymbols
         request.recentDictations = recentDictations
+        request.ignoredTerms = ignoredTerms
         request.cleanupTier = preferences.effectiveHostCleanupTier
         request.cloudModel = preferences.hostCloudModel
         request.useCloudInAutomatic = preferences.hostUsesCloudInAutomatic

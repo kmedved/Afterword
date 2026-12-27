@@ -582,11 +582,11 @@ reply.
 | `POST /v1/diagnostics` | `keyboard.log`, `keyboard.prev.log`, `afterword.log`, `afterword.prev.log`, `last-dictation.json` (timings and engines, never text), flat | `{"ok","files"}` |
 | `POST /v1/transcribe` | raw 16 kHz mono little-endian Int16 PCM (`X-Afterword-Sample-Rate: 16000`, optional `X-Afterword-Locale`, optional `X-Afterword-Encoding: deflate`); never written to disk | `{"ok","text","engine","asrMs","audioMs"}` from the hub's Cohere 2.0 (2B) via same-UID `shared-speech/hub-transcribe.sock` (or `503` `busy`/`unavailable`) |
 | `POST /v1/transcribe/chunk` | the next piece of a dictation still being spoken: the same PCM, with `X-Afterword-Stream-ID` (`[A-Za-z0-9_-]{8,64}`) and `X-Afterword-Seq` (0, 1, 2, …) | `{"ok","nextSeq"}`; `409` `out-of-order` drops the stream, `503` `busy` when the hub holds too many |
-| `POST /v1/transcribe/finish` | `application/vnd.afterword.finish`: a 4-byte big-endian length, that much JSON (`{"locale","cleanup":{…}}`, at most 64 KiB), then the last PCM. `X-Afterword-Seq` is the number of chunks sent, 0 for a dictation too short to have sent one | what `/v1/transcribe` answers, plus `formattedText`, `cleanedText` and `cleanupStatus`, `cleanupEngine`, `cleanupMs`, `cleanupReason`, `cleanupProvider`, `cleanupHTTPStatus`, `cleanupPaused` when `cleanup` asked for it |
+| `POST /v1/transcribe/finish` | `application/vnd.afterword.finish`: a 4-byte big-endian length, that much JSON (`{"locale","cleanup":{…}}`, at most 64 KiB), then the last PCM. `X-Afterword-Seq` is the number of chunks sent, 0 for a dictation too short to have sent one | what `/v1/transcribe` answers, plus `formattedText`, `cleanedText` and `cleanupStatus`, `cleanupEngine`, `cleanupMs`, `cleanupReason`, `cleanupProvider`, `cleanupHTTPStatus`, `cleanupPaused`, `cleanupFailure` (why, for the device to show) when `cleanup` asked for it |
 | `POST /v1/transcribe/abort` | `X-Afterword-Stream-ID` (or `{"streamId"}`) | `{"ok"}` |
 | `GET /v1/ping` | — | `{"ok","hub","deviceID"}` (also sends a best-effort warm nudge to `hub-transcribe.sock`) |
-| `GET /v1/context` | — | `{"ok","activeT3":[{"project","title","updatedAt"}],"recentDictations":[{"text","at","source"}],"domainPhrases":[…]}` (below) |
-| `POST /v1/context` | `{"text"}`: a dictation this device just finished | `{"ok"}` |
+| `GET /v1/context` | — | `{"ok","activeT3":[{"project","title","updatedAt"}],"activeT3Snippet","recentDictations":[{"text","at","source"}],"domainPhrases":[…],"autoDomainTerms":[…]}` (below) |
+| `POST /v1/context` | `{"text","dictationId"}`: a dictation this device just finished, and its stream's id (a new one when nothing was streamed) | `{"ok"}` |
 
 Connected Macs receive their own `hub.json` token over their existing restricted SSH key (`training-pull.py serve http-endpoint`).
 
@@ -602,7 +602,11 @@ Connected Macs receive their own `hub.json` token over their existing restricted
 - **On `409`, `503`, a network that falls 8 s behind, or no hub**, the upload ends and the local model has the dictation at once. A device waits for a hub only if it answered when last asked. Verbatim, a dictation with an engine chosen by name, and Edit Mode's cleanup stay on the device.
 - **The listener holds streams in memory only:** 8 at once, 10 MiB each and 24 MiB together, dropped after 30 s without a chunk or 330 s in all. It needs both `install-listener` run again and the hub's Mac app updated; until then a chunk gets `404` and the local model has the dictation.
 
-**What the owner is doing now (`/v1/context`, DEC-101)** is background for cleanup's prompt ([DECISIONS.md §31](DECISIONS.md)). Devices fetch it as a dictation starts, keep it in memory and never wait for it, and post each finished dictation that didn't go into a secure field or a denied app. `activeT3` is T3 Code's five most recently active top-level threads, read from `~/.t3/userdata/statev2.sqlite` strictly read-only (`mode=ro`, at most 250 ms on a lock; empty when it can't be read). `recentDictations` holds five dictations for five minutes, 240 characters each, in memory only; a device's finished text replaces what the hub heard for it. `domainPhrases` is up to 40 phrases and names that come up in at least three of the last 21 days' kept dictations (undone and re-dictated ones left out), then the personal dictionary, worked out in the background every 15 minutes at most. After pulling a new `scripts/training-pull.py`, run `install-listener` again: the listener runs the copy in `TrainingVault/bin/`.
+**What the owner is doing now (`/v1/context`, DEC-101)** is background for cleanup's prompt ([DECISIONS.md §31](DECISIONS.md)). Devices fetch it as a dictation starts, keep it in memory and never wait for it, and post each finished dictation that didn't go into a secure field or a denied app. `activeT3` is T3 Code's five most recently active top-level threads, read from `~/.t3/userdata/statev2.sqlite` strictly read-only (`mode=ro`, at most 250 ms on a lock; empty when it can't be read). `recentDictations` holds five dictations for five minutes, 240 characters each, in memory only; a device's finished text replaces what the hub heard under the same `dictationId`, and a device doesn't post text the hub's answer already had. `domainPhrases` is up to 40 phrases and names that come up in at least three of the last 21 days' dictations (undone and re-dictated ones left out; four for a phrase with no name in it), worked out in the background every 15 minutes at most. It leaves out whatever the personal dictionary or `autoDomainTerms` already says, however it is spaced, capitalized or pluralized.
+
+`activeT3Snippet` is what is being said in the thread the owner last wrote in, at most 800 characters: their newest message and the two newest others, without code blocks, link addresses, ids or Markdown. Agents write to each other's threads with the role `user` too and keep most threads busy, so only messages with `createdBy = 'user'` count as the owner's, and they pick the thread. `autoDomainTerms` is up to 60 names, words no dictionary has and phrases speech recognition keeps mishearing, each in at least two of the last 30 days' dictations, most misheard first. Both lists come from what was really said: the owner's edit, else the blind listen, else the words speech recognition heard and the owner kept (and, for `autoDomainTerms`, the approved fixtures). A word only cleanup wrote doesn't count, since it may have come from these lists. `autoDomainTerms` never repeats the personal dictionary either. **Learned from your dictations** in each app's dictionary settings lists them; one ignored there is left out of cleanup on that device.
+
+After pulling a new `scripts/training-pull.py`, run `install-listener` again: the listener runs the copy in `TrainingVault/bin/`.
 
 Every request carries `Authorization: Bearer <token>`. An upload holds `device.json`,
 `tombstones.jsonl`, every day folder still holding audio (not yet collected), and every day whose
@@ -623,10 +627,8 @@ anything deleted (the ledger refuses purged ids, and a `generation` going backwa
   answered yet (with the hub out of reach that can be hours), or while one the other process sent in
   the last 10 minutes is still out, except by Forget, Delete Everything and Send to Hub Now. The
   same goes for diagnostics.
-- **Cellular is fine** (about 2–10 MB a day: the day's keystrokes and dictation audio);
-  **Low Data Mode waits** until it's off or the phone is on Wi-Fi
-  (`allowsConstrainedNetworkAccess = false`). An upload gives up after 6 hours; the next trigger
-  sends again.
+- Uploads use Wi-Fi or cellular, including in Low Data Mode (about 2–10 MB a day for the day's
+  keystrokes and dictation audio). An upload gives up after 6 hours, and the next trigger sends again.
 - **Receipt-gated:** the phone deletes a clip only when the hub's receipt for this exact device and
   generation lists it, the same rule as the home pull. Expired records are swept before every
   snapshot and never leave.
@@ -638,10 +640,10 @@ the latest copy of each file, for **7 days**; Delete Everything on the hub (from
 
 ### Warm Session clips
 
-The app's Warm Session (and Whisper Mode) used to delete its WAV as soon as it was transcribed.
-In a personal build, when capture is on and the dictation didn't start in a search or URL field,
-the app moves it to `.warm/<job id>.wav` with a draft record before it publishes the text. The
-keyboard that started the job keeps it (`source: "ios-warm-session"`, through `appendDictation`,
+Whisper Mode is retired. When capture is on in a personal build, the app moves eligible Warm
+Session audio to `.warm/<job id>.wav` with a draft record before publishing the text. Dictations
+that start in a search or URL field are excluded. The keyboard that started the job keeps it
+(`source: "ios-warm-session"`, through `appendDictation`,
 so the WAV is moved again, never copied) only when the text went in by itself, into the field it
 started in, which still passes `KeyboardCapturePolicy`, and the tray wasn't tapped; it then tracks
 the outcome like any keyboard dictation. Otherwise the clip is dropped at once, and anything left
@@ -837,18 +839,17 @@ for it. The process below needs no labelling from him.
   each clip to 16 kHz with `AVAudioConverter` (`MacDictationAudioFile.read16kMono`); another
   resampler can shift Nano's output slightly.
 
-**Hourly, by itself (CBT-69, DEC-56):** blind listening. An audio-capable model hears each flagged
-clip (fallback, undone or re-dictated, a gap, noisy, captured short, engines disagree) — or all
-unheard clips when `--all` is passed (owner-approved to remove selection bias) — captured in
-the last 7 days that nobody has heard yet, before it sees any engine's text, the owner's edits or
-what he remembers. Unflagged clips are tagged `"selection": "unflagged"` and scored in a separate
-table from flagged clips. The owner chose this knowing the clips go to the model's provider; the
-transcripts still stay in the vault and expire with their clip.
+**Hourly, by itself (CBT-69, DEC-56).** The hub's scheduled blind listening runs with `--all`.
+An audio-capable model hears all eligible unheard clips from the last 7 days before it sees
+any engine's text, the owner's edits or what he remembers. A manual run without `--all` listens
+only to flagged clips (fallback, undone or re-dictated, a gap, noisy, captured short, engines
+disagree). Unflagged clips are tagged `"selection": "unflagged"` and scored separately. Listening
+transcripts stay in the vault and expire with their clip.
 
 ```bash
 # On the hub, once: run `listen-auto` hourly and at login (LaunchAgent com.kmedved.afterword.training-listen,
 # log TrainingVault/logs/listen.log: one line per run, counts and the listener used, never the words)
-python3 scripts/training-pull.py install-listen-agent [--all] [--interval 3600] [--codex ~/.local/bin/codex]
+python3 scripts/training-pull.py install-listen-agent --all [--interval 3600] [--codex ~/.local/bin/codex]
 # The off switch: no clip is sent any more (what was heard stays, and expires with its clip)
 python3 "$HOME/Library/Application Support/Afterword/TrainingVault/bin/training-pull.py" uninstall-listen-agent
 # By hand: what would go now, or send it now

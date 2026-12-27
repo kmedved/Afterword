@@ -101,7 +101,7 @@ verify_no_luxtts() {
 # Distribution.xcconfig must not carry any of its code. Checks every Mach-O in the bundle.
 verify_no_training_capture() {
   local app_path="$1" binary hits=0
-  local markers='afterword\.training\.|afterword\.keyboard\.training|mac\.training|training-nightly|TrainingStore|TrainingNightly|TrainingAttributor|KeyboardTrainingHooks|TypingTrainingFilter|DictationOutcomeTracker|MacTrainingHub|afterword-training|TrainingHubUploader|PhoneTrainingCapture|training-upload|ios-warm-session|collectorName|hubHost'
+  local markers='afterword\.training\.|afterword\.keyboard\.training|mac\.training|training-nightly|TrainingStore|TrainingNightly|TrainingAttributor|KeyboardTrainingHooks|TypingTrainingFilter|DictationOutcomeTracker|MacTrainingHub|afterword-training|TrainingHubUploader|PhoneTrainingCapture|training-upload|ios-warm-session|collectorName|hubHost|hubReadyMs'
   while IFS= read -r binary; do
     [[ "$(file -b "$binary")" == *Mach-O* ]] || continue
     # Not `strings | grep -q`: under pipefail, grep's early exit fails `strings` and hides the match.
@@ -166,7 +166,8 @@ if [[ "$CHANNEL" == "ios" ]]; then
   [[ -f "$APP_PATH/PlugIns/Afterword-Keyboard.appex/PrivacyInfo.xcprivacy" ]] || { echo "[FAIL] Missing Keyboard PrivacyInfo.xcprivacy" >&2; exit 1; }
   WATCH_APP="$(find "$APP_PATH" -maxdepth 2 -name 'Afterword-Watch.app' -type d | head -1)"
   [[ -n "$WATCH_APP" && -f "$WATCH_APP/PrivacyInfo.xcprivacy" ]] || { echo "[FAIL] Missing Watch PrivacyInfo.xcprivacy" >&2; exit 1; }
-  echo "[OK] All 4 archived iOS/Watch/Extension bundles carry PrivacyInfo.xcprivacy"
+  [[ -f "$WATCH_APP/PlugIns/Afterword-WatchWidgets.appex/PrivacyInfo.xcprivacy" ]] || { echo "[FAIL] Missing WatchWidgets PrivacyInfo.xcprivacy" >&2; exit 1; }
+  echo "[OK] All 5 archived iOS/Watch/Extension bundles carry PrivacyInfo.xcprivacy"
   verify_no_luxtts "$APP_PATH"
   verify_no_training_capture "$APP_PATH"
   verify_production_entitlements "Afterword-iPhone" "$APP_PATH"

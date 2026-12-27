@@ -63,6 +63,11 @@ public enum HubTranscriptionRaceResult<LocalValue: Sendable>: Sendable {
 /// - If local is still running past `hubDeadline` (e.g. cold compile or long clip), keeps racing
 ///   until whichever finishes first; if local fails, lets hub finish within `rescueDeadline`.
 public enum HubTranscriptionRacer {
+    /// An empty local result leaves the hub a chance to rescue the dictation.
+    public static func requireSpeech(in text: String, orThrow error: any Error) throws {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw error }
+    }
+
     private enum Event<LocalValue: Sendable>: Sendable {
         case hub(HubTranscriptionAttempt)
         case localSuccess(LocalValue)
@@ -153,13 +158,11 @@ public final class HubTranscriptionClient: @unchecked Sendable {
     /// shares it, never copies it) and sends it only with room for it beside the local recognizer
     /// racing it (`keyboardHasRoomToUpload`); longer or tighter goes straight to local.
     public static let keyboardMaxSeconds = 300
-    public static let keyboardMaxPCMBytes = keyboardMaxSeconds * sampleRate * 2
     /// Room a keyboard keeps free beyond the upload and the local recognizer (8 MiB).
     public static let keyboardUploadMargin = 8 * 1_048_576
     /// Pre-insertion hard deadlines. The phone's covers a cellular Tailnet round trip (519 ms median,
     /// 653 ms p90 away from home Wi-Fi, where 500 ms missed 14 of 17 dictations); a longer clip
     /// takes longer to upload, so `phoneDeadline(audioSeconds:)` adds to it, up to `maxPhoneDeadline`.
-    public static let defaultPhoneDeadline: Duration = .milliseconds(1_000)
     public static let maxPhoneDeadline: Duration = .milliseconds(2_000)
     public static let defaultMacDeadline: Duration = .milliseconds(350)
     /// The Mac's deadline when the hub also cleans up: its answer then replaces a cleanup this device would wait for.

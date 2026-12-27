@@ -183,14 +183,20 @@ struct MacCleanupBackground: Sendable {
     var recentDictations: [String]
     var domainPhrases: [String] = []
     var activeWorkContext: String?
+    #if AFTERWORD_OWNER_BUILD
+    var activeThreadSnippet: String?
+    var autoDomainTerms: [String] = []
+    #endif
 
     static func now(_ recents: RecentDictationContextStore) -> MacCleanupBackground {
         #if AFTERWORD_OWNER_BUILD
-        let hub = HubContextClient.shared.snapshot()
+        let hub = HubContextClient.shared.snapshot()?.ignoring(AutoDomainTermBlocklist.shared.terms)
         return MacCleanupBackground(
             recentDictations: recents.recent(with: hub?.recentDictations ?? []),
             domainPhrases: hub?.domainPhrases ?? [],
-            activeWorkContext: hub?.activeWorkContext
+            activeWorkContext: hub?.activeWorkContext,
+            activeThreadSnippet: hub?.activeT3Snippet,
+            autoDomainTerms: hub?.autoDomainTerms ?? []
         )
         #else
         return MacCleanupBackground(recentDictations: recents.recent())
@@ -215,7 +221,8 @@ enum MacDictationCleanupFactory {
         hasConfiguredCloudKey: Bool = false,
         failures: CloudCleanupFailureStore = CloudCleanupFailureStore(defaults: nil),
         log: AppLog? = nil,
-        onCloudOutcome: (@Sendable (DictationCloudProvider, Result<Void, any Error>) -> Void)? = nil
+        onCloudOutcome: (@Sendable (CloudTextModel, Result<Void, any Error>) -> Void)? = nil,
+        onLocalFallback: (@Sendable () -> Void)? = nil
     ) -> Resolution {
         guard !isSecure else { return Resolution() }
         var tier = preferences.resolvedCleanupTier(
@@ -235,6 +242,12 @@ enum MacDictationCleanupFactory {
         }
 
         let timeout = Duration.milliseconds(preferences.cloudCleanup.effectiveTimeoutMs)
+        // Multi-sentence Edit Mode rewrites generate more output tokens than short dictations.
+        let editTimeout = editModeApplies ? max(timeout, .milliseconds(4_000)) : timeout
+        var llmConfig = preferences.cloudCleanup
+        if editModeApplies {
+            llmConfig.timeoutMs = max(llmConfig.effectiveTimeoutMs, 4_000)
+        }
         let foundationModels = FoundationModelsCleanupStage(
             includeSurroundingContext: preferences.cloudCleanup.sendSurroundingContext,
             locale: preferences.locale
@@ -249,32 +262,34 @@ enum MacDictationCleanupFactory {
             )
         case .automatic, .foundationModels:
             guard AppleFoundationModels.unavailable() == nil else { return Resolution() }
-            return Resolution(stage: foundationModels, deadline: max(timeout, .milliseconds(2_000)))
+            return Resolution(stage: foundationModels, deadline: max(editTimeout, .milliseconds(2_000)))
         case .localLLM:
-            return Resolution(stage: LocalLLMCleanupStage(config: preferences.cloudCleanup), deadline: timeout)
+            return Resolution(stage: LocalLLMCleanupStage(config: llmConfig), deadline: editTimeout)
         case .anthropicCloud:
-            let denied = preferences.deniedCloudBundleIDs
-            guard !DictationPrivacyDenyList.isDenied(bundleID: targetBundleID, extraDenied: denied) else { return Resolution() }
+            guard !DictationPrivacyDenyList.isDenied(bundleID: targetBundleID) else { return Resolution() }
             let isAutomatic = preferences.requestedCleanupTier(forBundleID: targetBundleID) == .automatic
             let cloud = CloudFailoverCleanupStage(
-                config: preferences.cloudCleanup,
+                config: llmConfig,
                 isAutomatic: isAutomatic,
-                extraDeniedBundleIDs: denied,
-                apiKeyProvider: { provider in
+                extraDeniedBundleIDs: [],
+                apiKeys: { provider in
                     // From memory; then re-read in the background so a key removed outside Afterword
                     // stops being used (CBT-92).
                     defer { MacKeychainKeyCache.shared.refresh(provider) }
-                    return MacKeychainKeyCache.shared.key(for: provider)
+                    return MacKeychainKeyCache.shared.keys(for: provider)
                 },
                 failures: failures,
                 warn: { log?.warning($0) },
-                onModelOutcome: { model, outcome in onCloudOutcome?(model.provider, outcome) }
+                onModelOutcome: onCloudOutcome
             )
             // Automatic goes on to the next keyed provider when one has no key or is backed off, or on-device
             // when no cloud provider is usable.
             return Resolution(
-                stage: isAutomatic ? AutomaticCleanupStage(cloud: cloud, local: { foundationModels }) : cloud,
-                deadline: timeout,
+                stage: isAutomatic ? AutomaticCleanupStage(cloud: cloud, local: {
+                    onLocalFallback?()
+                    return foundationModels
+                }) : cloud,
+                deadline: editTimeout,
                 usesCloud: true
             )
         }

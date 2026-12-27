@@ -17,7 +17,6 @@ struct MacDictationSettingsView: View {
     @State private var newTerm = ""
     @State private var newReplacementFrom = ""
     @State private var newReplacementTo = ""
-    @State private var apiKeyInput = ""
     @State private var newModeName = ""
     @State private var newModePrompt = ""
     @State private var showsAppStyles = false
@@ -73,7 +72,7 @@ struct MacDictationSettingsView: View {
         .onAppear {
             controller.refreshPermissions()
             controller.refreshDiagnosticsSummary()
-            controller.refreshCloudCleanupFailure()
+            controller.refreshCloudKeyFailures()
             if !preferences.customModes.isEmpty { showsCustomModes = true }
         }
         // Coming back from System Settings after granting a permission.
@@ -611,14 +610,11 @@ struct MacDictationSettingsView: View {
             if preferences.cleanupTier == .anthropicCloud
                 || (preferences.cleanupTier == .automatic && preferences.cloudCleanup.useCloudInAutomatic) {
                 let selectedProvider = preferences.cloudCleanup.model.provider
-                let hasKey = controller.hasSelectedCloudAPIKey
+                let keys = controller.cloudKeys[selectedProvider] ?? []
                 Picker("Cloud Model", selection: $controller.preferences.cloudCleanup.model) {
                     ForEach(CloudTextModel.forCleanup) { model in
                         Text(model.displayName).tag(model)
                     }
-                }
-                .onChange(of: preferences.cloudCleanup.model.provider) { _, _ in
-                    apiKeyInput = ""
                 }
                 if let missingWarning = controller.missingCloudKeyWarning {
                     warning(missingWarning)
@@ -633,40 +629,21 @@ struct MacDictationSettingsView: View {
                 }
                 if let failureWarning = controller.cloudCleanupFailureWarning {
                     warning(failureWarning)
-                    HStack(spacing: 8) {
-                        Button("Retry \(selectedProvider.shortName) Now") {
-                            controller.retryCloudCleanupNow()
-                        }
-                        .controlSize(.small)
-                        if let configuredFallback = DictationCloudProvider.preferredReconciliationOrder.first(where: {
-                            $0 != selectedProvider && controller.configuredCloudProviders.contains($0)
-                        }) {
-                            Button("Switch to \(configuredFallback.defaultModel.displayName)") {
-                                controller.preferences.cloudCleanup.model = configuredFallback.defaultModel
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-                }
-                HStack(spacing: 8) {
-                    SecureField(
-                        hasKey ? "\(selectedProvider.displayName) key saved in Keychain (enter to replace)" : selectedProvider.keyPlaceholder,
-                        text: $apiKeyInput
-                    )
-                    .textFieldStyle(.roundedBorder)
-                    Button("Save") {
-                        controller.saveCloudAPIKey(apiKeyInput, for: selectedProvider)
-                        apiKeyInput = ""
-                    }
-                    .controlSize(.small)
-                    .disabled(apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    if hasKey {
-                        Button("Clear", role: .destructive) {
-                            controller.clearCloudAPIKey(for: selectedProvider)
+                    if let configuredFallback = DictationCloudProvider.preferredReconciliationOrder.first(where: {
+                        $0 != selectedProvider && controller.configuredCloudProviders.contains($0)
+                    }) {
+                        Button("Switch to \(configuredFallback.defaultModel.displayName)") {
+                            controller.preferences.cloudCleanup.model = configuredFallback.defaultModel
                         }
                         .controlSize(.small)
                     }
                 }
+                CloudKeyList(
+                    provider: selectedProvider, keys: keys, failures: controller.cloudKeyFailures,
+                    edit: { await controller.editCloudAPIKeys($0, for: selectedProvider) },
+                    retry: { controller.retryCloudAPIKeys([$0]) }
+                )
+                .id(selectedProvider)
                 Toggle(
                     "Sync API keys via iCloud Keychain",
                     isOn: Binding(
@@ -679,7 +656,7 @@ struct MacDictationSettingsView: View {
                     isOn: $controller.preferences.cloudCleanup.sendSurroundingContext
                 )
                 if preferences.cleanupTier == .anthropicCloud {
-                    Text("Always uses the selected model, never another provider. Choose Automatic to go on to the next one, or on-device, when it can't be used.").caption()
+                    Text("Always uses the selected model, with your backup key when the first is refused, and never another provider. Choose Automatic to go on to the next one, or on-device, when it can't be used.").caption()
                 }
                 Text("The provider gets the dictation's text and up to 80 words from your personal dictionary, plus the active custom mode's instructions and the selected text in Edit Mode. With context on, it also gets the app and window names, up to 1,000 characters on each side of the cursor, your dictations of the last 5 minutes and names from pinned projects. Never audio. Keys stay in Keychain. Password managers and secure fields are blocked.").caption()
             }
@@ -901,6 +878,10 @@ struct MacDictationSettingsView: View {
                 }
                 .padding(.vertical, 2)
             }
+
+            #if AFTERWORD_OWNER_BUILD
+            MacAutoDomainTermsRow(manualTerms: preferences.vocabulary.cleanedTerms)
+            #endif
         } header: {
             Text("Personal Dictionary")
         } footer: {
@@ -1105,6 +1086,9 @@ struct MacDictationSettingsView: View {
 
                 Divider()
 
+                #if AFTERWORD_OWNER_BUILD
+                RecentDictationsView(defaults: .standard)
+                #endif
                 VStack(alignment: .leading, spacing: 6) {
                     Toggle(
                         "Record Local Diagnostics (7 Days)",
@@ -1454,4 +1438,60 @@ struct MacDictationAppInfo {
         return result
     }
 }
+
+#if AFTERWORD_OWNER_BUILD
+/// The terms the hub learned from the owner's dictations, each with a button to ignore it on this Mac.
+private struct MacAutoDomainTermsRow: View {
+    let manualTerms: [String]
+
+    @State private var learned: [String] = []
+    @State private var ignored = AutoDomainTermBlocklist.shared.terms
+
+    private var terms: [String] {
+        let known = Set((ignored + manualTerms).map { $0.lowercased() })
+        return learned.filter { !known.contains($0.lowercased()) }
+    }
+
+    var body: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 8) {
+                if terms.isEmpty {
+                    Text("Names and terms you use in several dictations appear here once this Mac reaches your hub.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    MacFlowLayout(spacing: 6) {
+                        ForEach(terms, id: \.self) { term in
+                            MacDictationTermChip(term: term) {
+                                AutoDomainTermBlocklist.shared.ignore(term)
+                                ignored = AutoDomainTermBlocklist.shared.terms
+                            }
+                        }
+                    }
+                }
+                if !ignored.isEmpty {
+                    Menu("\(ignored.count) ignored") {
+                        ForEach(ignored, id: \.self) { term in
+                            Button("Use “\(term)” Again") {
+                                AutoDomainTermBlocklist.shared.restore(term)
+                                ignored = AutoDomainTermBlocklist.shared.terms
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+            }
+            .padding(.top, 6)
+        } label: {
+            LabeledContent("Learned from your dictations", value: terms.isEmpty ? "" : "\(terms.count)")
+        }
+        .task {
+            let vault = MacTrainingCapture.shared.vault
+            let endpoint = await Task.detached { vault.localStore().hubEndpoint() }.value
+            learned = await HubContextClient.shared.fetch(endpoint: endpoint)?.autoDomainTerms ?? []
+        }
+    }
+}
+#endif
 #endif

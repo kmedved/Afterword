@@ -22,6 +22,7 @@ final class TypingReplayBenchTests: XCTestCase {
             let typed: String
             let taps: [[Double]]
             let space: [Double]
+            let spaceDown: [Double]?
             let live: String
             let label: String?
             let labelKind: String
@@ -78,6 +79,7 @@ final class TypingReplayBenchTests: XCTestCase {
         /// The word meant was among the strip's suggestions as the last letter went in.
         var offered = false
         var missClass: String?
+        var reverted = false
         var micros: Double = 0
     }
 
@@ -174,7 +176,18 @@ final class TypingReplayBenchTests: XCTestCase {
                 if Self.layoutMatches(engine.layout, recorded: word.keys) { layoutChecks.matched += 1 }
                 var result = WordResult()
                 let started = CFAbsoluteTimeGetCurrent()
-                for tap in word.taps {
+                let cases = Array(word.typed)
+                for (index, tap) in word.taps.enumerated() {
+                    // Shift as you had it: a capital you typed (AAG, a name) goes in as one, and
+                    // a capital the keyboard would add but you turned off stays off.
+                    if index < cases.count, cases[index].isUppercase != engine.shift.isUppercase,
+                       let shift = engine.layout.key(.shift)?.frame {
+                        touch += 1
+                        clock += 0.12
+                        let point = CGPoint(x: shift.midX, y: shift.midY)
+                        keyboard.plane.began(id: touch, sample: KeyTouchSample(point: point, timestamp: clock))
+                        keyboard.plane.ended(id: touch, sample: KeyTouchSample(point: point, timestamp: clock + 0.05))
+                    }
                     touch += 1
                     clock += 0.16
                     let point = CGPoint(x: tap[0], y: tap[1])
@@ -189,8 +202,13 @@ final class TypingReplayBenchTests: XCTestCase {
                     : Self.lastWords(buffer.text, count: 1)
                 touch += 1
                 clock += 0.16
+                // The space touch as it went: down where it landed, a slide to where it lifted.
                 let space = CGPoint(x: word.space[0], y: word.space[1])
-                keyboard.plane.began(id: touch, sample: KeyTouchSample(point: space, timestamp: clock))
+                let down = word.spaceDown.map { CGPoint(x: $0[0], y: $0[1]) } ?? space
+                keyboard.plane.began(id: touch, sample: KeyTouchSample(point: down, timestamp: clock))
+                if down != space {
+                    keyboard.plane.moved(id: touch, sample: KeyTouchSample(point: space, timestamp: clock + 0.03))
+                }
                 keyboard.plane.ended(id: touch, sample: KeyTouchSample(point: space, timestamp: clock + 0.05))
                 result.micros = (CFAbsoluteTimeGetCurrent() - started) * 1_000_000
                 RunLoop.main.run(until: Date().addingTimeInterval(typingLM == nil ? 0.002 : 0.02))
@@ -216,6 +234,11 @@ final class TypingReplayBenchTests: XCTestCase {
                             typed: letters, label: want, taps: word.taps, layout: engine.layout,
                             typedKnown: engine.autocorrect.knowsAsTyped(letters), labelKnown: engine.autocorrect.knowsAsTyped(want),
                             offered: result.offered)
+                    }
+                    // You took back a correction of a word you typed right, as on the phone: the
+                    // keyboard learns to keep it for the words that follow.
+                    if result.outcome == .undone {
+                        result.reverted = engine.undoCorrectionFromPull()
                     }
                     let typedLetters = Array(typed.lowercased()), wanted = Array(label.lowercased())
                     if typedLetters.count == wanted.count, typedLetters.count == word.taps.count {
@@ -325,6 +348,7 @@ final class TypingReplayBenchTests: XCTestCase {
                     "holdout": paired(holdout.sorted()), "all": paired(scoredIndices),
                 ],
                 "changedPreviousWord": rows.filter(\.changedBefore).count,
+                "revertedUndone": rows.filter(\.reverted).count,
             ])
         }
         let main = results[0]

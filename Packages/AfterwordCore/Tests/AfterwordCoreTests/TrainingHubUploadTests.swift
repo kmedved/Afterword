@@ -332,7 +332,6 @@ struct TrainingHubUploadTests {
 
     @Test("The phone waits 1 s plus 15 ms per second of audio for the hub, never more than 2 s (CBT-108)")
     func phoneDeadlineScalesWithClip() {
-        #expect(HubTranscriptionClient.defaultPhoneDeadline == .milliseconds(1_000))
         #expect(HubTranscriptionClient.maxPhoneDeadline == .milliseconds(2_000))
         #expect(HubTranscriptionClient.defaultMacDeadline == .milliseconds(350))
         let expected: [(Double, Int)] = [
@@ -399,12 +398,12 @@ struct TrainingHubUploadTests {
     @Test("Keyboard hub uploads go up to 300 s, only with room for the PCM beside the local recognizer")
     func keyboardHubUploadBudget() {
         let mb = 1_048_576
-        #expect(HubTranscriptionClient.keyboardMaxPCMBytes == 9_600_000)
-        #expect(HubTranscriptionClient.keyboardMaxPCMBytes <= HubTranscriptionClient.maxPCMBytes)
-        #expect(HubTranscriptionClient.pcmBytes(audioSeconds: 300) == HubTranscriptionClient.keyboardMaxPCMBytes)
+        let pcmBytes = HubTranscriptionClient.pcmBytes(audioSeconds: 300)
+        #expect(pcmBytes == 9_600_000)
+        #expect(pcmBytes <= HubTranscriptionClient.maxPCMBytes)
         // Five minutes: its PCM, Cohere Nano's one window and the margin.
         let nano = CohereNanoKeyboardPolicy.transcribeHeadroom(audioSeconds: 300)
-        let needed = 9_600_000 + nano + 8 * mb
+        let needed = pcmBytes + nano + 8 * mb
         #expect(HubTranscriptionClient.keyboardHasRoomToUpload(audioSeconds: 300, available: needed, localHeadroom: nano))
         #expect(!HubTranscriptionClient.keyboardHasRoomToUpload(audioSeconds: 300, available: needed - 1, localHeadroom: nano))
         #expect(HubTranscriptionClient.keyboardHasRoomToUpload(audioSeconds: 300, available: 0, localHeadroom: nano))
@@ -443,10 +442,17 @@ struct TrainingHubUploadTests {
         #expect(trReply.contains(#""text":"socket works""#))
     }
 
-    static func sendUnixRequest(to url: URL, header: String, payload: Data) throws -> String {
+    static func sendUnixRequest(
+        to url: URL, header: String, payload: Data, afterSend: (Int32) -> Void = { _ in }
+    ) throws -> String {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        #expect(fd >= 0)
+        try #require(fd >= 0)
         defer { Darwin.close(fd) }
+        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        let timeoutSize = socklen_t(MemoryLayout<timeval>.size)
+        let receiveTimeoutSet = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, timeoutSize)
+        let sendTimeoutSet = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, timeoutSize)
+        try #require(receiveTimeoutSet == 0 && sendTimeoutSet == 0)
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(url.path.utf8)
@@ -472,6 +478,7 @@ struct TrainingHubUploadTests {
                 off += n
             }
         }
+        afterSend(fd)
         var out = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
         while true {

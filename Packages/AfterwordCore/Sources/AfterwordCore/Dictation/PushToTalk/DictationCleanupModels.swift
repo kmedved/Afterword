@@ -104,7 +104,7 @@ public enum DictationCloudProvider: String, Codable, CaseIterable, Sendable, Ide
         switch self {
         case .google: .gemini35FlashLite
         case .anthropic: .sonnet55
-        case .openai: .gpt61Terra
+        case .openai: .gpt62Sol
         }
     }
 
@@ -355,6 +355,16 @@ public enum DictationCleanupGuard {
         "my", "your", "our", "we", "me", "us", "by", "way",
     ]
 
+    /// With `fillerWords`, the small words a cleanup may add or change for grammar's sake.
+    private static let functionWords: Set<String> = [
+        "as", "with", "from", "about", "into", "onto", "over", "up", "down", "out", "off", "if", "then", "than", "when",
+        "while", "where", "because", "since", "am", "been", "being", "have", "has", "had", "do", "does", "did", "will",
+        "would", "can", "could", "should", "might", "must", "not", "there", "here", "their", "they", "them", "he", "she",
+        "him", "her", "his", "these", "those", "what", "which", "who", "how", "why", "all", "any", "some", "both", "also",
+        "too", "very", "let", "s",
+    ]
+    private static let numberUnits: Set<String> = ["hundred", "thousand", "million", "billion", "percent", "dollar", "dollars", "cents"]
+
     private static let correctionCues: [String] = [
         "actually", "sorry", "wait no", "no wait", "i mean",
         "scratch that", "make that", "or rather",
@@ -379,30 +389,28 @@ public enum DictationCleanupGuard {
         "dont", "doesnt", "didnt", "wont", "cant", "isnt", "arent", "wasnt", "werent",
         "shouldnt", "wouldnt", "couldnt", "havent", "hasnt", "hadnt", "aint", "mustnt",
     ]
-    private static let softNegations: Set<String> = ["no", "none", "non", "unable", "impossible"]
+    private static let softNegations: Set<String> = ["none", "unable", "impossible"]
+    private static let hesitations: Set<String> = ["um", "umm", "uh", "uhh", "er", "erm", "ah", "ahh"]
 
     private static func isStrongNegation(_ token: String) -> Bool {
         strongNegations.contains(token) || (token.count >= 4 && token.hasSuffix("n't"))
     }
 
-    private static func isAnyNegation(_ token: String) -> Bool {
-        isStrongNegation(token) || softNegations.contains(token)
-    }
-
-    /// Counts distinct (non-stuttered) strong negations: a repeated negation within a short
-    /// hesitation/restart window ("I can't, I can't come", "I don't, um, I don't think so") counts once.
-    private static func distinctStrongNegationCount(_ tokens: [String]) -> Int {
+    /// An adjacent repeated phrase counts once ("I don't, um, I don't think so").
+    /// Separate clauses keep both negations ("Don't merge and don't deploy").
+    private static func distinctStrongNegationCount(_ words: [String]) -> Int {
+        let tokens = words.filter { !hesitations.contains($0) }
         var count = 0
-        var lastIndex: Int?
-        var lastToken: String?
-        for (idx, tok) in tokens.enumerated() where isStrongNegation(tok) {
-            if let prev = lastIndex, let prevTok = lastToken, tok == prevTok, idx - prev <= 4 {
-                lastIndex = idx
-                continue
+        for (index, token) in tokens.enumerated() where isStrongNegation(token) {
+            let repeats = (1...4).contains { length in
+                (0..<length).contains { offset in
+                    let second = index - offset
+                    let first = second - length
+                    guard first >= 0, second + length <= tokens.count else { return false }
+                    return tokens[first..<second].elementsEqual(tokens[second..<(second + length)])
+                }
             }
-            count += 1
-            lastIndex = idx
-            lastToken = tok
+            if !repeats { count += 1 }
         }
         return count
     }
@@ -421,10 +429,12 @@ public enum DictationCleanupGuard {
     ) -> Verdict {
         let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .reject("empty") }
-        if isEditMode { return .ok }
+        if isEditMode {
+            return DictationEditMode.validate(selectedText: original, instruction: "", candidate: trimmed)
+        }
 
         let lower = trimmed.lowercased().replacingOccurrences(of: "’", with: "'")
-        if trimmed.contains("```") {
+        if trimmed.contains("```") || leaksBackground(trimmed, original: original) {
             return .reject("preamble_or_refusal")
         }
         if let prefix = badPrefixes.first(where: { lower.hasPrefix($0) }),
@@ -496,17 +506,12 @@ public enum DictationCleanupGuard {
             // Never silently flip sentence polarity when the speaker did not self-correct
             // (counted so a multi-clause dictation can't drop a second negation, while a stuttered
             // repeat like "I can't I can't come" collapses to one).
-            let origStrongNegCount = distinctStrongNegationCount(origWords)
-            let origAnyNegCount = origWords.filter(isAnyNegation).count
-            let candStrongNegCount = distinctStrongNegationCount(candWords)
-            let candAnyNegCount = candWords.filter(isAnyNegation).count
-            if origStrongNegCount > candAnyNegCount {
+            let originalNegations = distinctStrongNegationCount(origWords) + softNegationCount(original, comparedWith: trimmed)
+            let candidateNegations = distinctStrongNegationCount(candWords) + softNegationCount(trimmed, comparedWith: original)
+            if originalNegations > candidateNegations {
                 return .reject("negation_dropped")
             }
-            if candAnyNegCount == 0, hasSubstantiveSoftNegation(original: original, origWords: origWords) {
-                return .reject("negation_dropped")
-            }
-            if candStrongNegCount > origAnyNegCount {
+            if candidateNegations > originalNegations {
                 return .reject("negation_added")
             }
 
@@ -540,12 +545,10 @@ public enum DictationCleanupGuard {
                 }
             }
             let origPaths = literalPaths(original)
-            if !origPaths.isEmpty {
-                let candLower = trimmed.lowercased()
-                for path in origPaths where !candLower.contains(path) {
-                    return .reject("path_changed")
-                }
+            if !origPaths.isEmpty, !origPaths.isSubset(of: literalPaths(trimmed)) {
+                return .reject("path_changed")
             }
+            if !keepsWebAddresses(original, trimmed, terms: glossaryTerms + topicPhrases) { return .reject("url_changed") }
 
             // Guard against clause dropping / accidental summarization on non-trivial utterances.
             if origContent.count >= 6 {
@@ -583,7 +586,71 @@ public enum DictationCleanupGuard {
             }
         }
 
+        // Last, so that a changed path or a dropped clause is reported as that.
+        if origContent.count >= 6, addsUnspokenWord(origWords: origWords, candWords: candWords) { return .reject("not_said") }
         return .ok
+    }
+
+    /// The prompt's own background tags, in a reply to a text that has none.
+    static func leaksBackground(_ candidate: String, original: String) -> Bool {
+        func hasTag(_ text: String) -> Bool {
+            text.range(of: "</?(\\w+_)?context>|</?recent_dictations>", options: [.regularExpression, .caseInsensitive]) != nil
+        }
+        return hasTag(candidate) && !hasTag(original)
+    }
+
+    /// Whether the reply says more than the dictation: a content word that wasn't said and sounds like nothing around it,
+    /// with no heard word it could stand for or joined on with "or" ("a Mac Air build" → "a Mac or PC build"). One word
+    /// for another ("cash" → "cache") is a repair, which the share of the dictation it keeps judges.
+    private static func addsUnspokenWord(origWords: [String], candWords: [String]) -> Bool {
+        let said = withDigits(origWords)
+        let hasNumber = said.contains { $0.contains(where: \.isNumber) }
+        let unspoken = Set(candWords.filter { word in
+            guard word.count >= 2, !isFunctionWord(word), !tokenMatches(word, in: said) else { return false }
+            return !hasNumber || !(word.contains(where: \.isNumber) || numberWords[word] != nil || numberUnits.contains(word))
+        })
+        guard !unspoken.isEmpty else { return false }
+
+        let bounds = [(-1, -1)] + tokenLCSAnchors(origWords: origWords, candWords: candWords) + [(origWords.count, candWords.count)]
+        for (start, end) in zip(bounds, bounds.dropFirst()) {
+            let reply = (start.1 + 1)..<end.1
+            guard reply.contains(where: { unspoken.contains(candWords[$0]) }) else { continue }
+            let heard = (start.0 + 1)..<end.0
+            func spans(_ words: [String], _ range: Range<Int>) -> [(words: [String], range: Range<Int>)] {
+                range.flatMap { first in
+                    (1...3).filter { first + $0 <= range.upperBound }.map { (Array(words[first..<(first + $0)]), first..<(first + $0)) }
+                }
+            }
+            // The words on each side too: "clockwork" lines up with "clock" and leaves "work" by itself. With one of
+            // those only a near match counts, or a long word they share would cover for the new one.
+            let heardSpans = spans(origWords, max(0, start.0)..<min(origWords.count, end.0 + 1))
+            let replySpans = spans(candWords, max(0, start.1)..<min(candWords.count, end.1 + 1))
+            let added = reply.filter { index in
+                unspoken.contains(candWords[index]) && !replySpans.contains { said in
+                    said.range.contains(index) && heardSpans.contains {
+                        reply.contains(said.range) && heard.contains($0.range)
+                            ? SoundAlikeSpelling.spokenSpanMatches($0.words, phrase: said.words)
+                            : SoundAlikeSpelling.spokenSpanMatches($0.words, term: said.words.joined())
+                    }
+                }
+            }.map { candWords[$0] }
+            guard !added.isEmpty else { continue }
+            let replaced = origWords[heard].filter { !isFunctionWord($0) }
+            if added.count > replaced.count { return true }
+            let joiners: Set<String> = ["or", "and", "plus"]
+            guard candWords[reply].contains(where: joiners.contains),
+                  !origWords[heard].contains(where: joiners.contains) else { continue }
+            // "eggs flower" → "eggs, and flour" is still a repair.
+            if added.contains(where: { word in
+                !replaced.contains { SoundAlikeSpelling.editDistance(word, $0, limit: max(word.count, $0.count) / 2) != nil }
+            }) { return true }
+        }
+        return false
+    }
+
+    private static func isFunctionWord(_ word: String) -> Bool {
+        let stem = String(word.prefix { $0 != "'" })
+        return word.hasSuffix("n't") || fillerWords.contains(stem) || functionWords.contains(stem)
     }
 
     /// "make it 4", "make it Friday".
@@ -594,31 +661,40 @@ public enum DictationCleanupGuard {
         }
     }
 
-    /// Catches dropped soft negations ("No rush." -> "Rush.", "There is no bug." -> "There is a bug.",
-    /// "None of them worked." -> "All of them worked.") without tripping on mid-sentence comma restarts
-    /// like "Tuesday, no, Wednesday."
-    private static func hasSubstantiveSoftNegation(original: String, origWords: [String]) -> Bool {
-        if origWords.contains(where: { $0 == "none" || $0 == "unable" || $0 == "impossible" }) {
-            return true
-        }
-        guard origWords.contains("no") else { return false }
-        let rawTokens = original.split(whereSeparator: \.isWhitespace).map(String.init)
-        for (idx, raw) in rawTokens.enumerated() {
-            let lower = raw.lowercased()
-            let core = lower.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-            guard core == "no" else { continue }
-            let precededByComma = idx > 0 && rawTokens[idx - 1].hasSuffix(",")
-            let followedByComma = lower.hasSuffix(",")
-            if idx == 0, !followedByComma || rawTokens.count == 1 { return true }
-            if !precededByComma, !followedByComma, idx + 1 < rawTokens.count {
-                let nextCore = rawTokens[idx + 1].lowercased().trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-                if !nextCore.isEmpty, !fillerWords.contains(nextCore) { return true }
-            }
-        }
-        return false
+    /// Counts "no rush", "no bug" and similar negations while allowing a comma-delimited restart
+    /// like "Tuesday, no, Wednesday." After a comma alone, "no rush" could be either, so it counts only when `other`
+    /// says it too: a cleanup that adds the comma to "No problem no rush" changes nothing.
+    private static func softNegationCount(_ text: String, comparedWith other: String) -> Int {
+        let tokens = negationTokens(text)
+        var count = tokens.filter { softNegations.contains($0.word) }.count
+        // An opening "no" keeps its polarity when punctuated or when repeated for emphasis.
+        let leadingNos = tokens.prefix { $0.word == "no" }.count
+        if leadingNos > 0 { count += 1 }
+        let said = negatedWords(tokens[leadingNos...])
+        guard !said.isEmpty else { return count }
+        let elsewhere = Set(negatedWords(negationTokens(other)[...]).map(\.word))
+        return count + said.count { !$0.afterComma || elsewhere.contains($0.word) }
     }
 
-    private static func cliFlags(_ text: String) -> Set<String> {
+    /// The words of `text` without hesitations ("um no" opens with "no"), and whether a comma follows each.
+    private static func negationTokens(_ text: String) -> [(word: String, comma: Bool)] {
+        text.lowercased().split(whereSeparator: \.isWhitespace).compactMap { raw in
+            let word = raw.trimmingCharacters(in: .alphanumerics.inverted)
+            return word.isEmpty || hesitations.contains(word) ? nil : (word, raw.hasSuffix(","))
+        }
+    }
+
+    /// What each "no" in `tokens` negates ("rush" in "no rush"), and whether a comma comes before it.
+    private static func negatedWords(_ tokens: ArraySlice<(word: String, comma: Bool)>) -> [(word: String, afterComma: Bool)] {
+        tokens.indices.compactMap { index in
+            guard tokens[index].word == "no", !tokens[index].comma, index + 1 < tokens.endIndex else { return nil }
+            let next = tokens[index + 1].word
+            guard !fillerWords.contains(next) else { return nil }
+            return (next, index > tokens.startIndex && tokens[index - 1].comma)
+        }
+    }
+
+    static func cliFlags(_ text: String) -> Set<String> {
         let trailingPunct = CharacterSet(charactersIn: ".,;:?!)]}\"'`")
         let leadingWrap = CharacterSet(charactersIn: "([{\"'`")
         var flags = Set<String>()
@@ -628,23 +704,22 @@ public enum DictationCleanupGuard {
                 tok.removeFirst()
             }
             guard tok.hasPrefix("-") else { continue }
-            let lower = tok.lowercased()
-            if lower.hasPrefix("--") {
-                let rest = lower.dropFirst(2)
+            if tok.hasPrefix("--") {
+                let rest = tok.dropFirst(2)
                 if let first = rest.first, first.isLetter,
                    rest.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "=" || $0 == "." || $0 == "/" }) {
-                    flags.insert(lower)
+                    flags.insert(tok)
                 }
-            } else if (2...4).contains(lower.count), lower.dropFirst().allSatisfy(\.isLetter) {
-                flags.insert(lower)
+            } else if (2...4).contains(tok.count), tok.dropFirst().allSatisfy(\.isLetter) {
+                flags.insert(tok)
             }
         }
         return flags
     }
 
-    private static func literalPaths(_ text: String) -> Set<String> {
-        let trailingPunct = CharacterSet(charactersIn: ".,;:?!)]}\"'`")
-        let leadingWrap = CharacterSet(charactersIn: "([{\"'`")
+    static func literalPaths(_ text: String) -> Set<String> {
+        let trailingPunct = CharacterSet(charactersIn: ".,;:?!)]}\"'`”’")
+        let leadingWrap = CharacterSet(charactersIn: "([{\"'`“‘")
         var paths = Set<String>()
         for raw in text.split(whereSeparator: \.isWhitespace) {
             var tok = String(raw)
@@ -655,14 +730,30 @@ public enum DictationCleanupGuard {
                 tok.removeFirst()
             }
             guard tok.count >= 3, tok.contains("/"), !tok.contains("://") else { continue }
-            let lower = tok.lowercased()
-            let slashCount = lower.filter { $0 == "/" }.count
-            let hasPathPrefix = lower.hasPrefix("/") || lower.hasPrefix("./") || lower.hasPrefix("../") || lower.hasPrefix("~/")
+            let slashCount = tok.filter { $0 == "/" }.count
+            let hasPathPrefix = tok.hasPrefix("/") || tok.hasPrefix("./") || tok.hasPrefix("../") || tok.hasPrefix("~/")
             if hasPathPrefix || slashCount >= 2 {
-                paths.insert(lower)
+                paths.insert(tok)
             }
         }
         return paths
+    }
+
+    /// Every web address is still there, letter for letter but for its case. A label of its host may have become the
+    /// dictionary term it sounds like ("docs.pbpstat.com" → "docs.pbpstats.com").
+    private static func keepsWebAddresses(_ original: String, _ candidate: String, terms: [String]) -> Bool {
+        let said = SoundAlikeSpelling.webAddresses(in: original)
+        guard !said.isEmpty else { return true }
+        let kept = SoundAlikeSpelling.webAddresses(in: candidate)
+        let names = Set(terms.map { $0.lowercased() })
+        return said.allSatisfy { address in
+            kept.contains { other in
+                other.prefix == address.prefix && other.path == address.path && other.labels.count == address.labels.count
+                    && zip(address.labels, other.labels).allSatisfy {
+                        $0 == $1 || names.contains($1) && SoundAlikeSpelling.spokenSpanMatches([$0], term: $1)
+                    }
+            }
+        }
     }
 
     /// A dictation can itself start like a refusal or a preamble ("I can't make it tonight", "Here's the plan").
@@ -746,7 +837,7 @@ public enum DictationCleanupGuard {
             return (0, 0)
         }
 
-        let anchors = tokenLCSAnchors(origWords: origWords, candWords: candWords)
+        let anchors = tokenLCSAnchors(origWords: origWords, candWords: candWords, terms: creditableGlossaryTokens)
         var credited = Set<String>()
         var compressionDelta = 0
         let maxSpan = 3
@@ -782,7 +873,7 @@ public enum DictationCleanupGuard {
                         let span = Array(origGap[start..<(start + length)])
                         // A span is spoken words only; never a number, and never crosses into another glossary token.
                         guard span.allSatisfy({ $0.allSatisfy(\.isLetter) }) else { break }
-                        if SoundAlikeSpelling.spokenSpanMatches(span, phrase: term) {
+                        if soundsLike(span, term) {
                             matched = start..<(start + length)
                             break search
                         }
@@ -802,6 +893,18 @@ public enum DictationCleanupGuard {
         return (credited.count, compressionDelta)
     }
 
+    /// A one-word term heard as several words may have lost or gained an ending ("air tables" for "Airtable").
+    private static func soundsLike(_ heard: [String], _ term: [String]) -> Bool {
+        if SoundAlikeSpelling.spokenSpanMatches(heard, phrase: term) { return true }
+        guard heard.count > 1, term.count == 1 else { return false }
+        func stems(_ word: String) -> [String] {
+            [word] + ["ing", "s"].filter { word.hasSuffix($0) && word.count >= $0.count + 4 }.map { String(word.dropLast($0.count)) }
+        }
+        return stems(heard.joined()).contains { said in
+            stems(term[0]).contains { SoundAlikeSpelling.spokenSpanMatches([said], term: $0) }
+        }
+    }
+
     private static func tokensAlign(_ orig: String, _ cand: String) -> Bool {
         if orig == cand { return true }
         if let mapped = numberWords[orig], mapped == cand { return true }
@@ -810,14 +913,20 @@ public enum DictationCleanupGuard {
         return false
     }
 
-    private static func tokenLCSAnchors(origWords: [String], candWords: [String]) -> [(Int, Int)] {
+    /// `terms`: dictionary words. One heard as two ("base camp" for "Basecamp") takes both, so its first half is no anchor.
+    private static func tokenLCSAnchors(origWords: [String], candWords: [String], terms: Set<String> = []) -> [(Int, Int)] {
         let m = origWords.count
         let n = candWords.count
         guard m > 0, n > 0 else { return [] }
+        func aligns(_ i: Int, _ j: Int) -> Bool {
+            guard tokensAlign(origWords[i], candWords[j]) else { return false }
+            guard origWords[i] != candWords[j], i + 1 < m, terms.contains(candWords[j]) else { return true }
+            return !soundsLike([origWords[i], origWords[i + 1]], [candWords[j]])
+        }
         var dp = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1)
         for i in stride(from: m - 1, through: 0, by: -1) {
             for j in stride(from: n - 1, through: 0, by: -1) {
-                if tokensAlign(origWords[i], candWords[j]) {
+                if aligns(i, j) {
                     dp[i][j] = dp[i + 1][j + 1] + 1
                 } else {
                     dp[i][j] = max(dp[i + 1][j], dp[i][j + 1])
@@ -827,7 +936,7 @@ public enum DictationCleanupGuard {
         var anchors: [(Int, Int)] = []
         var i = 0, j = 0
         while i < m, j < n {
-            if tokensAlign(origWords[i], candWords[j]) {
+            if aligns(i, j) {
                 anchors.append((i, j))
                 i += 1
                 j += 1
@@ -902,6 +1011,7 @@ public enum DictationCleanupPromptBuilder {
     static let smallModelSurroundingCharacters = 120
     static let maxProjectSymbols = 80
     static let maxDomainPhrases = 40
+    static let maxThreadCharacters = 800
 
     /// `includeSurroundingContext`: also give the model `request`'s read-only background. It goes in the user prompt,
     /// so the system prompt stays the same from one dictation to the next. `isSmallModel`: only a few words around the
@@ -923,15 +1033,23 @@ public enum DictationCleanupPromptBuilder {
            !selected.isEmpty,
            !request.isSecureTarget {
             var system = """
-            You are a precise text editor rewriting selected text according to a user's spoken instruction.
-            Apply the instruction faithfully and return ONLY the rewritten replacement text with no preamble, no quotes, no markdown fences, and no commentary.
+            You are a precise text editor rewriting selected text inside <selected_text> according to the user's spoken instruction inside <spoken_instruction>.
+            Handle single-sentence, multi-sentence, and multi-paragraph selections cleanly:
+            1. Tone shifts (e.g. firmer, more casual, friendlier, more direct, more polished): adjust voice and phrasing across the whole selection while keeping every fact, detail, and intent intact.
+            2. Structure commands (e.g. concise bullet points using "- ", numbered lists, tightening or condensing by a requested amount): reorganize or condense cleanly across sentences and paragraphs, honoring any requested count or format.
+            3. Targeted edits (e.g. changing a date, time, or name, or adding a detail): apply only the requested edits and leave every untouched sentence, clause, and paragraph verbatim.
+            4. Exact preservation: preserve formatting, paragraph breaks, inline code spans (`...`), fenced code blocks, file paths, CLI flags, URLs, numbers, dates, and proper names verbatim unless <spoken_instruction> explicitly asks to change or omit them.
+            \(includeSurroundingContext ? (isSmallModel ? editSmallModelContextRule : editContextRule) + "\n" : "")\
+            Return ONLY the final replacement text. Never include any preamble (such as "Sure, here's the rewritten text:"), commentary, explanations, surrounding quotation marks unless present in <selected_text>, or markdown code fences unless <selected_text> already uses them or <spoken_instruction> explicitly asks for one. Never echo <spoken_instruction> or any read-only background.
             """
             if let modePrompt = request.customMode?.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
                !modePrompt.isEmpty {
                 system += "\nAdditional style guidance: \(modePrompt)"
             }
-            system += glossaryBlock
-            let user = """
+            if !terms.isEmpty {
+                system += "\nPersonal vocabulary (preferred spellings for names, products, and technical terms referenced in <spoken_instruction> or <selected_text>; use them to fix misheard spellings in <spoken_instruction>, never invent unmentioned terms, and never alter unrelated identifiers, filenames, or paths): " + terms.prefix(80).joined(separator: ", ") + "."
+            }
+            var user = """
             <selected_text>
             \(selected)
             </selected_text>
@@ -939,6 +1057,12 @@ public enum DictationCleanupPromptBuilder {
             \(request.text)
             </spoken_instruction>
             """
+            if includeSurroundingContext, !request.isSecureTarget {
+                let blocks = contextBlocks(for: request, isSmallModel: isSmallModel)
+                if !blocks.isEmpty {
+                    user = "READ-ONLY background (never copy, repeat, echo, or answer any of it):\n" + blocks.joined(separator: "\n") + "\n\n" + user
+                }
+            }
             return BuiltPrompt(systemPrompt: system, userPrompt: user, isEditMode: true)
         }
 
@@ -992,11 +1116,22 @@ public enum DictationCleanupPromptBuilder {
 
     // MARK: Background
 
+    #if AFTERWORD_DISTRIBUTION
+    private static let clipboardMention = ""
+    #else
+    private static let clipboardMention = ", <clipboard_context>"
+    #endif
     private static let contextRule = """
-    4. Background: <context>, <surrounding_context> and <recent_dictations> before the transcript, like the personal vocabulary, project identifiers and domain phrases, are READ-ONLY topic hints. Use them only to tell which name, technical term or phrase a misheard part of <transcript> stands for, when it sounds alike and fits the topic (including a single term heard as multiple words, a split acronym, or a garbled compound word). NEVER copy, repeat, answer, summarize or splice words or numbers from them into the output. NEVER replace a number or time spoken in <transcript> with one from them. Leave clean, fluent prose untouched.
+    4. Background: <context>, <surrounding_context>\(clipboardMention) and <recent_dictations> before the transcript, like the personal vocabulary, project identifiers and domain phrases, are READ-ONLY topic hints. Use them only to tell which name, technical term or phrase a misheard part of <transcript> stands for, when it sounds alike and fits the topic (including a single term heard as multiple words, a split acronym, or a garbled compound word). NEVER copy, repeat, answer, summarize or splice words or numbers from them into the output. NEVER replace a number or time spoken in <transcript> with one from them. A real English word can be misheard too: where it makes no sense for this topic and a term from the background or the personal vocabulary sounds like it, use that term ("colonel panic" in a coding thread is "kernel panic"). Otherwise leave clean, fluent prose untouched.
     """
     private static let smallModelContextRule = """
     4. Background: <surrounding_context> is READ-ONLY text around the cursor. Use it only to resolve sound-alike words in <transcript>. NEVER copy words or numbers from it into the output, and leave clean, fluent prose untouched.
+    """
+    private static let editContextRule = """
+    5. Background: <context>, <surrounding_context>\(clipboardMention) and <recent_dictations> before <selected_text> are READ-ONLY reference (app/window context, neighboring text, project identifiers, domain phrases). Use them only to match tone/conventions and resolve misheard names or technical terms in <spoken_instruction>. NEVER copy, repeat, echo, or splice words or sentences from them into the replacement text.
+    """
+    private static let editSmallModelContextRule = """
+    5. Background: <context> and <surrounding_context> are READ-ONLY app, project, and neighboring text hints. Use them only to match the surrounding flow and resolve misheard words in <spoken_instruction>. NEVER copy them into the replacement.
     """
 
     private static func contextBlocks(for request: DictationCleanupRequest, isSmallModel: Bool) -> [String] {
@@ -1012,25 +1147,43 @@ public enum DictationCleanupPromptBuilder {
         let after = background(request.textAfter ?? "").prefix(limit)
         let surrounding = before.isEmpty && after.isEmpty ? nil
             : block("surrounding_context", ["before: \(before)", "after: \(after)"])
-        guard !isSmallModel else { return [surrounding].compactMap(\.self) }
-        let context = block("context", [
+        if isSmallModel {
+            let editContext = request.selectedText == nil ? nil : block("context", [
+                line("app", request.appName, limit: 40),
+                line("window", request.windowTitle, limit: 80),
+                line("project identifiers", relevantSymbols(request).prefix(8).joined(separator: ", "), limit: 200),
+            ].compactMap(\.self))
+            return [editContext, surrounding].compactMap(\.self)
+        }
+        var topic = [
             line("app", request.appName, limit: 80),
             line("window", request.windowTitle, limit: 160),
             line("active work", request.activeWorkContext, limit: 400),
-            line("project identifiers", relevantSymbols(request).joined(separator: ", "), limit: 5_000),
-            line("domain phrases", request.domainPhrases.prefix(maxDomainPhrases).joined(separator: ", "), limit: 2_000),
-        ].compactMap(\.self))
+        ]
+        var phrases = Array(request.domainPhrases.prefix(maxDomainPhrases))
+        var clipboard: String?
+        #if !AFTERWORD_DISTRIBUTION
+        topic.append(line("active thread", request.activeThreadSnippet, limit: maxThreadCharacters))
+        topic.append(line("on screen", request.windowContext, limit: WindowTextContextCollector.maxCharacters))
+        clipboard = block("clipboard_context", [line("copied", request.clipboardContext, limit: ClipboardSecretFilter.maxCharacters)]
+            .compactMap(\.self))
+        var known = Set((phrases + request.vocabulary.cleanedTerms).map { $0.lowercased() })
+        phrases += request.autoDomainTerms.filter { known.insert($0.lowercased()).inserted }
+        #endif
+        topic.append(line("project identifiers", relevantSymbols(request).joined(separator: ", "), limit: 5_000))
+        topic.append(line("domain phrases", phrases.joined(separator: ", "), limit: 3_000))
+        let context = block("context", topic.compactMap(\.self))
         let recent = block("recent_dictations", request.recentDictations.suffix(RecentDictationContextStore.maxEntries).compactMap {
             let text = background($0).replacingOccurrences(of: "\n", with: " ").prefix(RecentDictationContextStore.maxCharacters)
             return text.isEmpty ? nil : "- \(text)"
         })
-        return [context, surrounding, recent].compactMap(\.self)
+        return [context, surrounding, clipboard, recent].compactMap(\.self)
     }
 
     /// `text` trimmed, without this prompt's own tags: a field that shows one must not end a block early.
     private static func background(_ text: String) -> String {
         text.replacingOccurrences(
-            of: "</?(transcript|context|surrounding_context|recent_dictations)>", with: "",
+            of: "</?(transcript|(\\w+_)?context|recent_dictations|selected_text|spoken_instruction|rewritten)>", with: "",
             options: [.regularExpression, .caseInsensitive]
         ).trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -1039,11 +1192,15 @@ public enum DictationCleanupPromptBuilder {
     /// dictations first, then the rest in their own order.
     static func relevantSymbols(_ request: DictationCleanupRequest) -> [String] {
         guard request.projectSymbols.count > maxProjectSymbols else { return request.projectSymbols }
-        let topic = [request.text, request.windowTitle ?? "", request.activeWorkContext ?? ""] + request.recentDictations
+        var topic = [request.text, request.selectedText ?? "", request.windowTitle ?? "", request.activeWorkContext ?? ""] + request.recentDictations
+        #if !AFTERWORD_DISTRIBUTION
+        topic += [request.activeThreadSnippet, request.windowContext, request.clipboardContext].compactMap(\.self)
+        #endif
         let words = Set(topic.joined(separator: " ").lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count > 3 })
         var related: [String] = [], rest: [String] = []
         for symbol in request.projectSymbols {
-            let isRelated = ProjectVocabularyScanner.spokenWords(of: symbol)?.contains { words.contains($0.lowercased()) } == true
+            // Speech says its words; a selection, a thread, the screen or the clipboard have it as it's written.
+            let isRelated = words.contains(symbol.lowercased()) || ProjectVocabularyScanner.spokenWords(of: symbol)?.contains { words.contains($0.lowercased()) } == true
             if isRelated { related.append(symbol) } else { rest.append(symbol) }
         }
         return Array((related + rest).prefix(maxProjectSymbols))

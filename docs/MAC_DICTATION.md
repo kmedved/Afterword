@@ -14,8 +14,8 @@ Hex, and Superwhisper; the iPhone half is `Afterword-Keyboard`
   *Personal-build exceptions* (compiled out of every distributed build,
   [TRAINING_CAPTURE.md](TRAINING_CAPTURE.md)): with Settings › Dictation › Training on, as it is by
   default, push-to-talk dictations are kept in the local `TrainingVault` for the chosen window
-  (default 21 days) and then deleted; and a Mac without Cohere 2B also sends each dictation to the
-  owner's hub, which transcribes it in memory.
+  (default 21 days) and then deleted. A Mac using an engine other than Cohere 2B streams eligible Automatic
+  dictations to the paired hub, which transcribes them in memory.
 - **No silent engine fallback.** An explicitly chosen engine whose model isn't installed is an
   error in the HUD, never a different engine. The dictation model store never downloads and never
   deletes; Settings → Transcription manages models, and Remove unloads dictation's copy first.
@@ -40,7 +40,8 @@ Hex, and Superwhisper; the iPhone half is `Afterword-Keyboard`
   `MacKeychainKeyCache`'s own queue and kept in memory. A Keychain prompt (an item another tool
   created, a locked keychain) waits there, never on the main thread: push-to-talk, the T3 mic
   socket and the menu bar keep working, and until the prompt is answered dictations use the local
-  cleanup fallback.
+  cleanup fallback. iCloud Keychain's keys never prompt: they have a queue of their own and are read
+  again as each dictation starts, so a key replaced on another device is used at once (CBT-136).
 
 ## Pipeline
 
@@ -48,16 +49,22 @@ Hex, and Superwhisper; the iPhone half is `Afterword-Keyboard`
 Right Option down ─► PushToTalkMachine ─► startCapture
                                            ├─ MacDictationAudioCapture.start(sink:)   (first: mic → 16 kHz mono Float32, in memory)
                                            ├─ MacDictationTranscriber.beginSession()  (dedicated warm engine; sink buffers until it attaches)
-                                           └─ MacTextInserter.currentTarget()          (key-down target: app, element, text around the cursor)
+                                           ├─ MacTextInserter.currentTarget()          (key-down target: app, element, text around the cursor)
+                                           └─ HubStreamingSession                     (stream eligible dictations as 16 kHz PCM while you speak in personal builds)
    …speaking… full windows are decoded as they fill (DictationWindowSession); a separate live preview feeds the HUD only.
 Right Option up ───► finishCapture
                       ├─ adaptive tail (0–250 ms), mic stops (unless Keep Warm)
-                      ├─ session.finish()          (decode the open window; join windows)
-                      ├─ DictationPipeline.process  (per-app profile → DictationFormatter → cleanup tier (Fast Local / FM / Local LLM / BYOK cloud) → newline flattening → insertionText)
+                      ├─ session.finish() races hub finish  (join the local decode windows while the hub receives the last PCM and optional cleanup request)
+                      ├─ DictationPipeline.process           (use the hub's prepared text or apply the per-app formatter and remaining cleanup, then flatten newlines as required)
                       ├─ focus re-check             (same app + same AX element as at release, not secure)
                       └─ MacTextInserter.insert     (verified AX insertion, else pasteboard → ⌘V → restore)
                     ─► history (text only) + DictationStageTimings + rolling p50/p95
 ```
+
+The hub wait is up to 350 ms for transcription alone and 1.2 s when the hub can also run cloud
+cleanup. The local recognizer has the whole clip and takes over when the stream fails or the
+hub misses its deadline. Verbatim and explicitly selected engines stay on-device, and Edit Mode
+cleanup runs on the Mac. See [TRAINING_CAPTURE.md](TRAINING_CAPTURE.md) for the full routing rules.
 
 All stage times are `ProcessInfo.systemUptime` in `DictationStageTimings` (key-down, key-up,
 capture end, ASR start/end, format end, cleanup end, insert end), stored on each history entry and
@@ -192,8 +199,10 @@ with minimal thinking, or the next provider with a key (OpenAI, then Claude) whe
 or refuses. A cloud provider gets the dictation's text and up to 80 personal dictionary words, plus
 the active custom mode's instructions and, in Edit Mode, the selection. Unless "Send context" is off
 it also gets the app and window names, 1,000 characters on each side of the cursor, the last five
-minutes' dictations, up to 80 project identifiers and, in personal builds, the hub's phrases and
-active T3 Code threads. Never audio. Offline, without a working key, or when the provider is down,
+minutes' dictations, up to 80 project identifiers and, in personal builds, the hub's phrases, learned
+terms, active T3 Code threads and the newest messages of the one the owner last wrote in; up to 600
+characters on screen around a field that holds fewer than 200 itself; and up to 400 characters copied
+in the last five minutes, unless they look like a password, key or code. Never audio. Offline, without a working key, or when the provider is down,
 Automatic uses Apple Foundation Models when available and otherwise keeps the local formatter's
 text. Password managers, secure fields and search fields are left alone, and a terminal's text goes
 on one line after cleanup. Saved choices take precedence.

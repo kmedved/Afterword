@@ -414,7 +414,13 @@ extension FullKeyboardView {
         translation.applied = applied
         let settings = translation.settings
         var detail: String?
-        if settings.showPinyin {
+        // The iPhone translated because the provider takes no key: why, every ten minutes at most.
+        let accountProblem = applied.engine.isOnDevice ? translation.translator?.accountProblem(settings: settings) : nil
+        let saysWhy = accountProblem != nil && CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults)
+            .isNoticeDue("translation.accountProblemNotice.v1", isFresh: false)
+        if saysWhy {
+            detail = accountProblem?.shortMessage
+        } else if settings.showPinyin {
             detail = TranslationText.pinyin(applied.translation)
         } else if tipEligible, !KeyboardTranslationState.holdHintShown, !settings.showReadBack {
             detail = String(localized: "Tip: hold 中 to speak English")
@@ -427,7 +433,7 @@ extension FullKeyboardView {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.translationResultDuration, execute: work)
         refreshStrip()
         onTextEdit?()
-        if settings.showReadBack, let translator = translation.translator {
+        if settings.showReadBack, !saysWhy, let translator = translation.translator {
             Task { @MainActor [weak self] in
                 let english = await translator.readBack(applied.translation, settings: settings)
                 guard let self, let english, self.translation.applied == applied else { return }
@@ -451,7 +457,7 @@ extension FullKeyboardView {
                 action: .none
             )
         case .failed(let cloud, let onDevice):
-            var (detail, action) = Self.failureDetail(cloud: cloud, onDevice: onDevice)
+            var (detail, action) = failureDetail(cloud: cloud, onDevice: onDevice)
             if action == .retry { action = retry }
             showTranslationNotice(
                 KeyboardStripNotice(
@@ -465,20 +471,30 @@ extension FullKeyboardView {
         }
     }
 
-    /// The notice's second line and its button, from why each engine failed.
-    static func failureDetail(cloud: String?, onDevice: String?) -> (String, KeyboardTranslationState.NoticeAction) {
+    private func failureDetail(cloud: String?, onDevice: String?) -> (String, KeyboardTranslationState.NoticeAction) {
+        let settings = translation.settings
+        return Self.failureDetail(
+            cloud: cloud, onDevice: onDevice, provider: settings.model.provider,
+            accountProblem: translation.translator?.accountProblem(settings: settings)
+        )
+    }
+
+    /// The notice's second line and its button, from why each engine failed. `accountProblem`: why `provider` takes none
+    /// of its keys, once it has refused them all.
+    static func failureDetail(
+        cloud: String?, onDevice: String?, provider: DictationCloudProvider, accountProblem: CloudFailure? = nil
+    ) -> (String, KeyboardTranslationState.NoticeAction) {
         let noKey = cloud?.hasPrefix("missing_key") == true
         let offline = cloud == "offline"
         let onDeviceOff = onDevice == nil || onDevice == "off" || onDevice == "apple_intelligence_off"
             || onDevice == "device_not_eligible" || onDevice == "requires_ios26" || onDevice == "no_framework"
         if cloud == "no_translator" { return (String(localized: "Translation isn't available here"), .none) }
-        if noKey, onDeviceOff { return (String(localized: "Add an API key in Afterword › Keyboard › Translation"), .openApp) }
+        let failure = CloudFailure(label: cloud, provider: provider)
+        if noKey { return (failure?.message ?? "", .openApp) }
         if offline, onDeviceOff { return (String(localized: "No connection, and on-device translation is off"), .retry) }
         if offline { return (String(localized: "No connection, and on-device translation didn't answer"), .retry) }
-        if cloud?.hasPrefix("http_401") == true || cloud?.hasPrefix("http_403") == true {
-            return (String(localized: "The API key was refused: check it in Afterword"), .openApp)
-        }
-        return (String(localized: "The translator didn't answer in time"), .retry)
+        if let failure, failure.isAccountProblem { return ((accountProblem ?? failure).shortMessage, .openApp) }
+        return (failure?.message ?? String(localized: "\(provider.companyName)'s reply wasn't a translation"), .retry)
     }
 
     // MARK: - Undo
@@ -690,7 +706,7 @@ extension FullKeyboardView {
             case .tooLong:
                 self.translation.previewRow?.message = String(localized: "Too long to translate at once")
             case .failed(let cloud, let onDevice):
-                self.translation.previewRow?.message = String(localized: "Couldn't translate · ") + Self.failureDetail(cloud: cloud, onDevice: onDevice).0
+                self.translation.previewRow?.message = String(localized: "Couldn't translate · ") + self.failureDetail(cloud: cloud, onDevice: onDevice).0
             }
         }
     }

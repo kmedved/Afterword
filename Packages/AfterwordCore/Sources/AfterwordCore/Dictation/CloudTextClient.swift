@@ -15,8 +15,8 @@ public enum CloudTextError: Error, LocalizedError, Equatable, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .missingAPIKey: "No API key configured in Keychain for the selected cloud model."
-        case .backedOff(let provider): "\(provider.displayName) cleanup is paused after an account/quota failure."
+        case .missingAPIKey: "No API key is saved for the selected cloud model."
+        case .backedOff(let provider): "\(provider.companyName) refused every API key saved for it."
         case .deniedApp: "Cloud cleanup is disabled for this app."
         case .secureTarget: "Cloud cleanup is disabled in secure fields."
         case .httpError(let code, let body): "The cloud model returned HTTP \(code): \(body.prefix(160))"
@@ -68,9 +68,13 @@ public struct CloudTextClient: Sendable {
         prompt: DictationCleanupPromptBuilder.BuiltPrompt, apiKey: String, config: DictationCloudCleanupConfig
     ) async throws -> String {
         // Thinking counts as output on some models: at least 1,024, so it never uses up the limit before the text.
-        try await reply(
+        // Multi-sentence Edit Mode rewrites get extra room so long selections don't truncate mid-rewrite.
+        let maxTokens = prompt.isEditMode
+            ? max(1_536, min(4_096, prompt.userPrompt.count * 2))
+            : max(1_024, min(2_048, prompt.userPrompt.count * 2))
+        return try await reply(
             system: prompt.systemPrompt, user: prompt.userPrompt, model: config.model, apiKey: apiKey,
-            maxTokens: max(1_024, min(2_048, prompt.userPrompt.count * 2)),
+            maxTokens: maxTokens,
             timeout: TimeInterval(config.effectiveTimeoutMs) / 1_000
         )
     }
@@ -270,7 +274,7 @@ public enum CloudTextModel: String, Codable, Sendable, Identifiable {
     case gpt62Sol = "gpt-6.2-sol"
 
     /// In menu order.
-    public static let forCleanup: [CloudTextModel] = [.gemini35FlashLite, .sonnet55, .haiku55, .gemini4Hydrogen, .gpt61Terra, .opus55]
+    public static let forCleanup: [CloudTextModel] = [.gemini35FlashLite, .sonnet55, .haiku55, .gemini4Hydrogen, .gpt62Sol, .gpt61Terra, .opus55]
     public static let forTranslation: [CloudTextModel] = [.sonnet55, .haiku55, .gpt62Sol, .gemini35FlashLite, .gpt61Terra]
 
     /// A saved choice, if it is one of `models`.
@@ -317,7 +321,7 @@ public enum CloudTextModel: String, Codable, Sendable, Identifiable {
     }
 
     /// How much each model thinks, in its provider's own fields: the least it accepts (Sol rejects "none"), or for
-    /// Claude the setting measured fastest and most accurate.
+    /// Claude the setting measured fastest and most accurate. Sol also names the service tier it was measured on.
     var thinking: [String: Any] {
         switch self {
         case .gemini35FlashLite: ["thinkingConfig": ["thinkingLevel": "MINIMAL"]]
@@ -326,7 +330,7 @@ public enum CloudTextModel: String, Codable, Sendable, Identifiable {
         case .haiku55: ["thinking": ["type": "disabled"]]
         case .opus55: ["output_config": ["effort": "low"]]
         case .gpt61Terra: ["reasoning": ["effort": "none"]]
-        case .gpt62Sol: ["reasoning": ["effort": "low"]]
+        case .gpt62Sol: ["reasoning": ["effort": "low"], "service_tier": "default"]
         }
     }
 }

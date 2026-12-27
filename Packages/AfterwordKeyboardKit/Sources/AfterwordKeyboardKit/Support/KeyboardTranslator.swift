@@ -11,6 +11,12 @@ public protocol KeyboardTranslating: AnyObject {
     func translate(_ text: String, settings: KeyboardTranslationSettings) async -> TranslationOutcome
     /// The Chinese that went in, back in English (Settings' optional read-back), or nil.
     func readBack(_ chinese: String, settings: KeyboardTranslationSettings) async -> String?
+    /// Why the chosen cloud model's provider takes none of its keys. Nil while it takes one, or without any.
+    func accountProblem(settings: KeyboardTranslationSettings) -> CloudFailure?
+}
+
+extension KeyboardTranslating {
+    public func accountProblem(settings: KeyboardTranslationSettings) -> CloudFailure? { nil }
 }
 
 /// The 中 key's translator (DEC-19): the BYOK cloud model from Afterword's shared Keychain (the
@@ -26,7 +32,8 @@ public final class KeyboardTranslator: KeyboardTranslating {
     static let onDeviceMinimumBytes: UInt64 = 48 * 1024 * 1024
 
     private let client: CloudTextClient
-    private let loadKey: @MainActor (DictationCloudProvider) -> String?
+    private let loadKeys: @MainActor (DictationCloudProvider) -> [CloudAPIKey]
+    private let failures: CloudCleanupFailureStore
     /// Where its waits register: `TranslationPipeline.abortAll` (the keyboard hiding) ends them.
     private let registry: DictationCleanupDeadlineGate.Registry
     /// Diagnostics: engine, outcome and milliseconds, never text.
@@ -34,11 +41,13 @@ public final class KeyboardTranslator: KeyboardTranslating {
 
     public init(
         client: CloudTextClient = CloudTextClient(),
-        loadKey: @escaping @MainActor (DictationCloudProvider) -> String? = ProviderKeyStore.loadAPIKey(for:),
+        loadKeys: @escaping @MainActor (DictationCloudProvider) -> [CloudAPIKey] = ProviderKeyStore.keys(for:),
+        failures: CloudCleanupFailureStore = CloudCleanupFailureStore(defaults: KeyboardKitStorage.defaults),
         registry: DictationCleanupDeadlineGate.Registry = TranslationPipeline.registry
     ) {
         self.client = client
-        self.loadKey = loadKey
+        self.loadKeys = loadKeys
+        self.failures = failures
         self.registry = registry
     }
 
@@ -69,15 +78,20 @@ public final class KeyboardTranslator: KeyboardTranslating {
         return nil
     }
 
+    public func accountProblem(settings: KeyboardTranslationSettings) -> CloudFailure? {
+        CloudFailure(label: nil, refusals: CloudCleanupFailure.refusals(of: loadKeys(settings.model.provider), in: failures.active()))
+    }
+
     private func cloudAttempt(_ settings: KeyboardTranslationSettings) -> TranslationAttempt {
         let model = settings.model
-        guard let key = loadKey(model.provider) else {
-            return .unavailable("missing_key_\(model.provider.rawValue)")
-        }
-        let client = client
+        let keys = loadKeys(model.provider)
+        guard !keys.isEmpty else { return .unavailable("missing_key_\(model.provider.rawValue)") }
+        let (client, failures) = (client, failures)
         let timeout = TimeInterval(Self.cloudDeadline.components.seconds)
         return TranslationAttempt(run: { prompt in
-            try await client.translate(prompt: prompt, model: model, apiKey: key, timeoutSeconds: timeout)
+            try await failures.rotate(through: keys, asksPaused: true) { key in
+                try await client.translate(prompt: prompt, model: model, apiKey: key.value, timeoutSeconds: timeout)
+            }
         }, deadline: Self.cloudDeadline)
     }
 

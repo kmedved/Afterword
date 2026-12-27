@@ -624,7 +624,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// returns what another device chose that `local` doesn't have yet (nil: in step).
     func exchangeCloudSettings(_ local: DictationCloudSettings) -> (pending: DictationCloudSettings?, hasLocalChanges: Bool) {
         var ledger = state.cloudSettings ?? DictationCloudSettingsLedger()
-        let isEdited = ledger.reconcileLocal(local)
+        let isEdited = ledger.reconcileForSync(local)
         if ledger != state.cloudSettings {
             state.cloudSettings = ledger
             if isEdited { state.dirtyCloudSettings = true }
@@ -1645,7 +1645,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             }
             if let settings = DictationCloudSettings(record: saved) {
                 // Edited again while this save was on its way: the newer edit still has to go.
-                if state.cloudSettings?.current?.modifiedAt == settings.modifiedAt { state.dirtyCloudSettings = false }
+                if state.cloudSettings?.acknowledgesCurrentEdit(settings) == true { state.dirtyCloudSettings = false }
                 log.info("CloudKit saved the shared cleanup settings")
                 continue
             }

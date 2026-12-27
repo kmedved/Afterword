@@ -1,46 +1,48 @@
 import AfterwordCore
 import Foundation
 
-/// The strip's notice when a dictation went in without the cloud cleanup it should have had: the provider refused the
-/// key or the account just now, or every keyed provider is still paused after refusing.
+/// The strip's notice when a dictation went in without the cloud cleanup it should have had because no key is left to ask:
+/// the last one was refused just now, or they are all still paused. It says why, what became of the text, and what to do.
 public enum KeyboardCleanupNotice {
-    /// A pause lasts a week, so its notice comes back this often at most. A fresh refusal always shows.
-    public static let pausedInterval: TimeInterval = 10 * 60
-    static let shownKey = "dictation.cloudCleanupPausedNotice.v1"
+    /// Longer than this, a line is cut short on an unfolded Duo, whose strip has half the keyboard.
+    private static let lineLimit = 44
 
     /// Nil when nothing needs saying: a cloud model cleaned it up (whichever one), no cloud cleanup was due, or the
-    /// problem passes by itself (offline, a slow network, no key saved).
+    /// problem passes by itself (offline, a slow network, no key saved, a backup key to ask next time).
     ///
-    /// `engine`: what the text was cleaned up with, `status` how that went, `provider` and `httpStatus` the cloud
-    /// provider that refused.
+    /// `engine`: what the text was cleaned up with, `status` how that went, `failure` why it wasn't the cloud, and
+    /// `httpStatus` what a provider answered this time: a refusal just now always shows, a pause every ten minutes.
     public static func notice(
         engine: String?,
         status: String?,
-        provider: DictationCloudProvider?,
+        failure: CloudFailure?,
         httpStatus: Int?,
-        isPaused: Bool,
         defaults: UserDefaults?,
         now: Date = Date()
     ) -> KeyboardFallbackNotice? {
         let applied = status == DictationCleanupOutcome.applied.rawValue
         if applied, engine.flatMap(CloudTextModel.init(rawValue:)) != nil { return nil }
-        if let httpStatus, CloudCleanupFailure.isAuthOrBillingStatus(httpStatus) {
-            let name = provider?.companyName ?? "The provider"
-            let why = switch httpStatus {
-            case 401: "\(name) refused the API key"
-            case 402: "\(name) out of credit"
-            default: "\(name) refused access"
-            }
-            return KeyboardFallbackNotice(title: "Cloud cleanup unavailable", detail: "\(why) (HTTP \(httpStatus)) · Check Settings")
+        guard let failure, failure.isAccountProblem else { return nil }
+        let isFresh = httpStatus.map(CloudCleanupFailure.isAuthOrBillingStatus) == true
+        guard CloudCleanupFailureStore(defaults: defaults).isNoticeDue(isFresh: isFresh, now: now) else { return nil }
+        let result = !applied ? "Not cleaned up" : engine == "fast-local" ? "Used Fast Local" : "Done on device"
+        guard let breakdown = failure.breakdown else {
+            return KeyboardFallbackNotice(title: failure.headline, detail: joined(result, failure.cleanupFix))
         }
-        guard isPaused else { return nil }
-        let shown = Date(timeIntervalSince1970: defaults?.double(forKey: shownKey) ?? 0)
-        // A clock set back doesn't silence it.
-        guard !(0..<pausedInterval).contains(now.timeIntervalSince(shown)) else { return nil }
-        defaults?.set(now.timeIntervalSince1970, forKey: shownKey)
-        return KeyboardFallbackNotice(
-            title: applied && engine == "fast-local" ? "Using Fast Local" : "Text not cleaned up",
-            detail: "Cloud cleanup paused · Check Settings"
-        )
+        // The keys failed for different reasons: those take the second line, with whose they were if there's room.
+        let why = breakdown.count <= lineLimit ? breakdown : failure.reasons
+        return KeyboardFallbackNotice(title: "\(failure.headline) · \(result)", detail: joined(why, "Fix one"))
+    }
+
+    /// Why an edit's rewrite got nothing from the cloud, and that nothing changed. Nil leaves the caller's own words.
+    public static func editFailed(_ failure: CloudFailure?) -> String? {
+        guard let failure else { return nil }
+        let whole = "\(failure.headline). Not edited"
+        return whole.count <= lineLimit ? whole : "\(failure.shortHeadline). Not edited"
+    }
+
+    private static func joined(_ first: String, _ fix: String?) -> String {
+        let both = [first, fix].compactMap(\.self).joined(separator: " · ")
+        return both.count <= lineLimit ? both : first
     }
 }

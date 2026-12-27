@@ -113,7 +113,7 @@ for line in sys.stdin:
     if m and current is not None:
         current[m.group(1)] = m.group(2)
 apps = {t: v for t, v in targets.items() if t.startswith("Afterword-")}
-required = {"Afterword-Mac", "Afterword-iPhone", "Afterword-Watch", "Afterword-Share", "Afterword-Keyboard"}
+required = {"Afterword-Mac", "Afterword-iPhone", "Afterword-Watch", "Afterword-WatchWidgets", "Afterword-Share", "Afterword-Keyboard"}
 if not required <= apps.keys():
     sys.exit(f"xcodebuild -showBuildSettings is missing targets {sorted(required - apps.keys())}")
 for target, settings in sorted(apps.items()):
@@ -145,7 +145,8 @@ check_hygiene() {
 
 # The stores and the nightly analysis live in AfterwordCore. The `afterword` CLI links all of it:
 # build it both ways and check the Training Capture code is in the personal build only.
-TRAINING_MARKERS='afterword\.training\.|TrainingStore|TrainingNightly|TrainingAttributor|TrainingCandidates|TrainingHubUploader|training-upload|ios-warm-session|collectorName|hubHost'
+# Streaming requests build the /v1 prefix separately, so match their stored path suffix too.
+TRAINING_MARKERS='afterword\.training\.|TrainingStore|TrainingNightly|TrainingAttributor|TrainingCandidates|TrainingHubUploader|training-upload|ios-warm-session|collectorName|hubHost|/v1/context|transcribe/(chunk|finish|abort)|HubStreamingSession|HubCleanupPipeline|HubContext|clipboard_context|autoDomainTerms'
 check_core() {
   local mode="$1" scratch="$DERIVED_DATA/Core-$1" cli found; shift
   run_logged "$LOGS/core-$mode-build.log" swift build --package-path "$CORE" --scratch-path "$scratch" "$@"
@@ -197,6 +198,7 @@ check_iphone() {
   watch="$(find "$phone" -maxdepth 2 -name 'Afterword-Watch.app' -type d | head -1)"
   [[ -n "$watch" ]] || fail "Afterword-iPhone.app does not embed Afterword-Watch.app"
   require_in_bundle "$watch" PrivacyInfo.xcprivacy
+  require_in_bundle "$watch/PlugIns/Afterword-WatchWidgets.appex" PrivacyInfo.xcprivacy
   require_in_bundle "$phone/PlugIns/Afterword-Share.appex" PrivacyInfo.xcprivacy
   require_in_bundle "$phone/PlugIns/Afterword-Keyboard.appex" PrivacyInfo.xcprivacy
   leftover="$(find "$phone" -name 'FluidAudio_LuxTtsG2pResources.bundle' 2>/dev/null || true)"

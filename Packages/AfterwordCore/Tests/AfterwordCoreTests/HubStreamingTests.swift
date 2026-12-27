@@ -1,5 +1,8 @@
 #if !AFTERWORD_DISTRIBUTION
 import AVFoundation
+#if os(macOS)
+import Darwin
+#endif
 import Foundation
 import Synchronization
 import Testing
@@ -167,6 +170,7 @@ struct HubStreamingTests {
         #expect(finish.seq == chunks.count && hub.sent("finish").count == 1 && hub.sent("abort").isEmpty)
         let (sentMetadata, tail) = try split(finish.body)
         #expect(sentMetadata == metadata)
+        #expect(session.stopTailBytes == tail.count)
         #expect(chunks.reduce(Data()) { $0 + $1.body } + tail == audio)
         for sent in hub.sent {
             #expect(sent.headers["X-Afterword-Stream-ID"] == session.streamID && sent.headers["X-Afterword-Sample-Rate"] == "16000")
@@ -310,6 +314,7 @@ struct HubStreamingTests {
     private func pipeline(
         recents: RecentDictationContextStore = RecentDictationContextStore(),
         failures: CloudCleanupFailureStore? = nil,
+        apiKeys: @escaping @Sendable (DictationCloudProvider) -> [CloudAPIKey] = { [CloudAPIKey("key", for: $0)] },
         asked: Asked = Asked(),
         reply: @escaping @Sendable (_ provider: String) async throws -> (Int, String)
     ) -> HubCleanupPipeline {
@@ -317,7 +322,7 @@ struct HubStreamingTests {
             projectSymbols: { ["ShotClockParser"] },
             recentDictations: recents,
             failures: failures ?? failureStore(),
-            apiKeyProvider: { _ in "key" },
+            apiKeys: apiKeys,
             client: CloudTextClient { request in
                 let provider = request.url!.host!.contains("google") ? "google" : request.url!.host!.contains("openai") ? "openai" : "anthropic"
                 asked.append(provider, String(decoding: request.httpBody ?? Data(), as: UTF8.self))
@@ -370,12 +375,17 @@ struct HubStreamingTests {
         wanted.appName = "T3 Code"
         wanted.windowTitle = "Research"
         wanted.textBefore = "Earlier text"
+        wanted.windowContext = "Visible ShotClock window text"
+        wanted.clipboardContext = "PR #1470"
+        wanted.ignoredTerms = ["ignoredterm"]
         wanted.projectSymbols = ["DeviceSymbol"]
         wanted.recentDictations = ["Said on the phone."]
         wanted.hubContext = HubContextSnapshot(
             activeT3: [.init(project: "nba_darko", title: "Shot Clock")],
+            activeT3Snippet: "nba_darko — Shot Clock | User: Check Collatz",
             recentDictations: [RecentDictation(text: "Said on the laptop."), RecentDictation(text: "Said on the phone.")],
-            domainPhrases: ["shot clock"]
+            domainPhrases: ["shot clock", "IgnoredTerm"],
+            autoDomainTerms: ["Collatz", "IgnoredTerm", "pbpstats"]
         )
         let cleaned = try #require(await hub.run("i built a shock walk parser into PvP stats", for: wanted))
         #expect(cleaned.status == .applied && cleaned.finalText == "I built a shot clock parser into pbpstats.")
@@ -383,9 +393,12 @@ struct HubStreamingTests {
         #expect(cleaned.engine == "gemini-3.5-flash-lite" && cleaned.provider == .google && cleaned.httpStatus == nil && !cleaned.isPaused)
         let prompt = try #require(asked.bodies.first)
         for part in ["T3 Code", "Research", "Earlier text", "DeviceSymbol", "ShotClockParser", "Said on the hub.", "Said on the laptop.",
-                     "Active T3 threads: nba_darko", "domain phrases: shot clock"] {
+                     "Active T3 threads: nba_darko", "active thread: nba_darko — Shot Clock | User: Check Collatz",
+                     "on screen: Visible ShotClock window text", "copied: PR #1470",
+                     "domain phrases: shot clock, Collatz"] {
             #expect(prompt.contains(part), "\(part)")
         }
+        #expect(!prompt.contains("IgnoredTerm"))
         #expect(prompt.components(separatedBy: "Said on the phone.").count == 2) // once
         #expect(recents.recent().last == "I built a shot clock parser into pbpstats.")
     }
@@ -397,15 +410,18 @@ struct HubStreamingTests {
         let first = pipeline(failures: failures, asked: automatic) { $0 == "google" ? (401, "{}") : (200, good) }
         let cleaned = try #require(await first.run("fix the shock walk", for: request()))
         #expect(automatic.providers == ["google", "openai"])
-        #expect(cleaned.finalText == "Fix the shot clock." && cleaned.engine == "gpt-6.1-terra")
+        #expect(cleaned.finalText == "Fix the shot clock." && cleaned.engine == "gpt-6.2-sol")
         #expect(cleaned.provider == .google && cleaned.httpStatus == 401 && !cleaned.isPaused)
-        #expect(failures.isBackedOff(provider: .google))
+        #expect(failures.isBackedOff(CloudAPIKey("key", for: .google)))
 
         // By name: Gemini is paused, and nobody else is asked.
         let named = Asked()
         let paused = try #require(await pipeline(failures: failures, asked: named) { _ in (200, good) }
             .run("fix the shock walk", for: request(tier: .anthropicCloud)))
         #expect(named.providers.isEmpty && paused.status == .failed && paused.isPaused && paused.finalText == nil)
+        // Why it's paused goes back to the device.
+        #expect(paused.failure?.message == "Google rejected the API key" && cleaned.failure == nil)
+        #expect(try JSONDecoder().decode(HubPipelinedCleanup.self, from: JSONEncoder().encode(paused)) == paused)
         #expect(paused.formattedText == "Fix the shock walk." && paused.engine == "gemini-3.5-flash-lite")
         // Refused just now: the same.
         let refused = try #require(await pipeline(asked: named) { _ in (403, "{}") }
@@ -416,6 +432,32 @@ struct HubStreamingTests {
         unknown.cloudModel = nil
         #expect(await pipeline(asked: named) { _ in (200, good) }.run("fix the shock walk", for: unknown) == nil)
         #expect(named.providers == ["anthropic"])
+    }
+
+    @Test("A key replaced on another device is asked on the next dictation, without waiting out the old one's backoff")
+    func replacedKeyIsUsedAtOnce() async throws {
+        let failures = failureStore(), good = gemini("Fix the shot clock.")
+        // As `MacKeychainKeyCache` holds them: this hub's own key, from its login keychain.
+        let slots = Mutex(ProviderKeyStore.Slots(local: [0: "AIza-dead"]))
+        let asked = Asked(), refuses = Mutex(true)
+        let hub = pipeline(failures: failures, apiKeys: { provider in
+            provider == .google ? slots.withLock { $0.keys(for: provider) } : []
+        }, asked: asked) { _ in refuses.withLock { $0 } ? (402, "{}") : (200, good) }
+
+        let refused = try #require(await hub.run("fix the shock walk", for: request()))
+        #expect(refused.finalText == nil && refused.httpStatus == 402 && refused.isPaused)
+        // The hub keeps its own record of refused keys, so that's where Retry Now has to be tapped.
+        #expect(refused.failure?.cleanupFix == "Add credit, Retry on hub")
+        refuses.withLock { $0 = false }
+        #expect(await hub.run("fix the shock walk", for: request())?.isPaused == true)
+        #expect(asked.providers == ["google"])
+
+        // iCloud Keychain brings the iPhone's replacement; the old key is still paused, and still in the login keychain.
+        slots.withLock { $0.synced = [0: "AIza-new"] }
+        let cleaned = try #require(await hub.run("fix the shock walk", for: request()))
+        #expect(cleaned.finalText == "Fix the shot clock." && !cleaned.isPaused && cleaned.httpStatus == nil)
+        #expect(asked.providers == ["google", "google"])
+        #expect(failures.isBackedOff(CloudAPIKey("AIza-dead", for: .google)))
     }
 
     @Test("No model for a verbatim, secure or password manager's text, or one whose cleanup stays on the device")
@@ -502,7 +544,10 @@ struct HubStreamingTests {
         wanted.textBefore = String(repeating: "é", count: 20_000) // well past the 4 KiB header this once took
         let wantedJSON = String(decoding: try JSONEncoder().encode(wanted), as: UTF8.self)
         async let first = ask(wantedJSON)
-        while decodes.withLock({ $0.done }) == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        for _ in 0..<400 where decodes.withLock({ $0.done }) == 0 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(decodes.withLock { $0.done } == 1, "First socket request never decoded")
         let plain = try await ask(nil)
         #expect(Set(plain.keys) == ["ok", "text", "engine", "asrMs", "audioMs"])
         let cleaned = try await first
@@ -512,6 +557,40 @@ struct HubStreamingTests {
 
         // An unreadable `cleanup` costs nothing but the cleanup.
         #expect(try await ask("7")["text"] as? String == "fix the shock walk")
+    }
+
+    @Test("A disconnected relay cancels an in-flight hub cleanup")
+    func disconnectCancelsCleanup() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hub-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let socket = dir.appendingPathComponent("hub.sock")
+        let started = DispatchSemaphore(value: 0)
+        let cancelled = Mutex(false)
+        let server = HubTranscribeSocketServer(
+            socketURL: socket,
+            onTranscribe: { _, _ in .ok(text: "check the shot clock", engine: "cohere-2.0", asrMs: 12, audioMs: 100) },
+            onCleanup: { _, _ in
+                started.signal()
+                do {
+                    try await Task.sleep(for: .seconds(30))
+                } catch {
+                    cancelled.withLock { $0 = Task.isCancelled }
+                }
+                return nil
+            }
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let header = #"{"v":1,"sampleRate":16000,"bytes":3200,"cleanup":{"wantsCleanup":true}}"#
+        _ = try await Task.detached {
+            try TrainingHubUploadTests.sendUnixRequest(to: socket, header: header, payload: Data(count: 3_200)) { fd in
+                #expect(started.wait(timeout: .now() + 2) == .success)
+                shutdown(fd, SHUT_RDWR)
+            }
+        }.value
+        for _ in 0..<100 where !cancelled.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(cancelled.withLock { $0 })
     }
 
     @Test("A provider that stalls is given up in time, and the reply has the raw and formatted text")
@@ -530,6 +609,28 @@ struct HubStreamingTests {
     #endif
 
     // MARK: Racing
+
+    @Test("An empty local transcript keeps waiting for the hub past the local deadline")
+    func emptyLocalLetsHubRescue() async throws {
+        struct NoSpeech: Error {}
+        let result = try await HubTranscriptionRacer.race(
+            hubDeadline: .milliseconds(10),
+            hub: {
+                try? await Task.sleep(for: .milliseconds(40))
+                return .hit(text: "Recover this speech.", engine: "cohere-2.0", asrMs: 20, totalMs: 40)
+            },
+            local: {
+                let text = " \n"
+                try HubTranscriptionRacer.requireSpeech(in: text, orThrow: NoSpeech())
+                return text
+            }
+        )
+        guard case .hub(let text, _, _, _, _) = result else {
+            Issue.record("The empty local result won instead of the hub")
+            return
+        }
+        #expect(text == "Recover this speech.")
+    }
 
     @Test("Deadlines leave room for the hub's cleanup, and the hub's cleanup room for its raw text")
     func pipelinedDeadlines() {
@@ -564,6 +665,109 @@ struct HubStreamingTests {
         )
         guard case .local("local", .miss(.httpError, _, 409)) = lost else { Issue.record("Expected the local text"); return }
         #expect(started.duration(to: .now) < .seconds(2)) // not the deadline
+    }
+
+    private func fallbackCloud(asked: Asked, corrected: String, isMac: Bool) -> CloudFailoverCleanupStage {
+        let reply = gemini(corrected)
+        return CloudFailoverCleanupStage(
+            config: DictationCloudCleanupConfig(),
+            isAutomatic: true,
+            extraDeniedBundleIDs: isMac ? [] : nil,
+            apiKeys: { $0 == .google ? [CloudAPIKey("key", for: .google)] : [] },
+            failures: failureStore(),
+            client: CloudTextClient { request in
+                asked.append("google", String(decoding: request.httpBody ?? Data(), as: UTF8.self))
+                return (Data(reply.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+        )
+    }
+
+    @Test("A Mac push-to-talk release after a refused chunk produces one local insertion payload and one cloud request")
+    func macReleaseWithBrokenStream() async throws {
+        var machine = PushToTalkMachine()
+        let press = machine.handle(.hotkeyDown(at: 10))
+        #expect(press == [.startCapture])
+        let hub = StubHub { sent in
+            sent.step == "chunk" ? (409, #"{"ok":false,"code":"out-of-order"}"#, 0) : (200, #"{"ok":true}"#, 0)
+        }
+        let stream = HubStreamingSession(endpoint: hub.endpoint, client: hub.client)
+        stream.appendInt16(Data(count: 6_000), sampleRate: 16_000)
+        try await hub.wait(for: "chunk")
+        let releases = machine.handle(.hotkeyUp(at: 11)) + machine.handle(.hotkeyUp(at: 11.1))
+        let raw = "fix the shock walk parser before the next release"
+        let corrected = "Fix the shot clock parser before the next release."
+        var preferences = MacDictationPreferences()
+        preferences.vocabulary = DictationVocabulary(terms: ["shot clock"])
+        let metadata = HubFinishMetadata(cleanup: request())
+        let asked = Asked()
+        var payloads: [String] = []
+        for effect in releases where effect == .finishCapture {
+            let result = try await HubTranscriptionRacer.race(
+                hubDeadline: HubTranscriptionClient.macPipelinedDeadline,
+                hub: { await stream.finish(metadata: metadata) },
+                local: { raw }
+            )
+            guard case .local(let text, .miss(.httpError, _, 409)) = result else {
+                Issue.record("Expected local text after the hub refused audio")
+                return
+            }
+            let output = await DictationPipeline.process(
+                .init(
+                    rawText: text, appBundleID: "com.apple.TextEdit", textBefore: nil, textAfter: nil,
+                    preferences: preferences, applyCleanupGuards: true
+                ),
+                cleanup: fallbackCloud(asked: asked, corrected: corrected, isMac: true),
+                cleanupDeadline: .seconds(2)
+            )
+            #expect(output.cleanup == .applied)
+            payloads.append(output.insertionText)
+        }
+        #expect(payloads == [corrected])
+        #expect(asked.providers == ["google"])
+        #expect(hub.sent("finish").isEmpty)
+    }
+
+    @Test("A warm-session stream refused at Stop makes one cloud request and gives one keyboard the insertion claim")
+    func warmSessionDeliveryWithBrokenStream() async throws {
+        let hub = StubHub { sent in
+            sent.step == "finish" ? (503, #"{"ok":false,"code":"busy"}"#, 0) : (200, #"{"ok":true}"#, 0)
+        }
+        let stream = HubStreamingSession(endpoint: hub.endpoint, client: hub.client)
+        stream.appendInt16(Data(count: 6_000), sampleRate: 16_000)
+        try await hub.wait(for: "chunk")
+        let raw = "fix the shock walk parser before the next release"
+        let corrected = "Fix the shot clock parser before the next release."
+        let metadata = HubFinishMetadata(cleanup: request())
+        let result = try await HubTranscriptionRacer.race(
+            hubDeadline: HubTranscriptionClient.phonePipelinedDeadline(audioSeconds: 1),
+            hub: { await stream.finish(metadata: metadata) },
+            local: { raw }
+        )
+        guard case .local(let text, .miss(.busy, _, 503)) = result else {
+            Issue.record("Expected local text after the hub was busy at Stop")
+            return
+        }
+        let vocabulary = DictationVocabulary(terms: ["shot clock"])
+        let formatted = DictationFormatter.format(text, style: .clean, vocabulary: vocabulary)
+        let cleanup = DictationCleanup(.init(text: formatted, style: .clean, appBundleID: nil, vocabulary: vocabulary))
+        let asked = Asked()
+        let cleaned = await cleanup.run(fallbackCloud(asked: asked, corrected: corrected, isMac: false), deadline: .seconds(2))
+        #expect(cleaned.outcome == .applied)
+        #expect(asked.providers == ["google"])
+        #expect(hub.sent("finish").count == 1)
+
+        let folder = TemporaryFolder()
+        let phone = KeyboardBridge(directory: folder.url)
+        let keyboards = [KeyboardBridge(directory: folder.url), KeyboardBridge(directory: folder.url)]
+        let delivery = KeyboardResult(jobID: UUID().uuidString, text: cleaned.text, style: .clean, document: UUID())
+        try #require(phone.publishResult(delivery))
+        // Both readers saw the offer before either tried to claim it for insertion.
+        let pending = try keyboards.map { try #require($0.pendingResult()) }
+        let insertions = zip(keyboards, pending).compactMap { reader, offer in
+            reader.claimResult(offer.id) ? offer.text : nil
+        }
+        #expect(insertions == [corrected])
+        #expect(phone.pendingResult() == nil)
     }
 }
 #endif

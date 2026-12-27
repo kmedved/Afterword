@@ -249,6 +249,7 @@ struct CloudTranslationTests {
         #expect(((sonnet["messages"] as? [[String: Any]])?.first?["content"] as? String) == prompt.user)
         let sol = try await body(.gpt62Sol)
         #expect((sol["reasoning"] as? [String: Any])?["effort"] as? String == "low")
+        #expect(sol["service_tier"] as? String == "default")
         #expect(sol["input"] as? String == prompt.user)
         #expect(sol["instructions"] as? String == prompt.system)
         let gemini = try await body(.gemini35FlashLite)

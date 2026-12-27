@@ -363,7 +363,7 @@ Following real-world iPhone keyboard reports (missed spaces between words, uncau
    - **Privacy contract:** `KeyboardDiagnosticCapture` (iPhone App Group `Library/Application Support/Diagnostics/`) and `MacDictationDiagnosticCapture` (`~/Library/Application Support/Afterword/Diagnostics/`) are **OFF by default**, **auto-expire after 7 days**, exclude all files from iCloud/Time Machine backups (`isExcludedFromBackup = true`), never sync, never touch `AppLog` / `os.Logger` / CloudKit, and strictly block capture in secure, password, OTP, credit-card, address, email, URL, search, and `DictationPrivacyDenyList` fields/apps.
    - When opted in, captures rotating typing JSONL (touches, layout geometry, `word_decision` with taps/readings/neural diagnostics), dictation JSONL (selected vs actual engine, fallback reason, `<|clean|>`/`<|verbatim|>`, 20 ms `vDSP` peak/RMS/p90/noise-floor dBFS, raw/formatted/cleaned text, cleanup status, delivery), and an optional 30-file / 48 MB FIFO WAV ring, with one-tap Export/Reveal, Delete All, and `scripts/pull-diagnostics.sh` (into gitignored `.diagnostics/`).
 
-3. **Cohere Nano `<|clean|>` prompt fix & messy / quiet / muffled / whispered audio benchmark (`scripts/bench-messy-audio.py` at `e34bfcc`):**
+3. **Cohere Nano `<|clean|>` prompt fix & messy / quiet / muffled / whispered audio benchmark ([`scripts/bench-messy-audio.py` at `e34bfcc`](https://github.com/kmedved/Afterword/blob/e34bfcc/scripts/bench-messy-audio.py)):**
    - **Bug fix (`CohereNanoRuntime.swift`, `KeyboardCohereNano.swift`, `KeyboardLocalDictation.swift`):** iPhone `CohereNanoRuntime` previously hardcoded token `221` (`<|verbatim|>`), causing whispered breaths and hesitations to transcribe literally (`"um"`, `"uh"`). Now uses `222` (`<|clean|>`) for all non-verbatim dictation styles and `221` only for `.verbatim`, matching Mac `CohereMetalEngine`.
    - **Controlled messy/whispered benchmark (24 `fixtures-v1` base clips × 7 degradations + 16 `noisy-babble-5db` + 12 `say -v Whisper` clips raw & `-18 dB` + 6 silence/room-tone clips, run through real `Afterword-Mac --verify-asr-bench`):**
 
@@ -380,7 +380,7 @@ Following real-world iPhone keyboard reports (missed spaces between words, uncau
 
    - **Decisions from data:**
      - **Do NOT ship software PCM gain normalization:** Cohere's per-bin `(mel - mean) / std` frontend is completely volume-invariant down to `-40 dB` (`1.14%` 2B / `1.42%` Nano flat across `0` to `-40 dB` and muffled audio), and active-RMS normalization + soft limiting slightly regressed raw Whisper across every neural engine (failing the `>= 10%` relative improvement bar). Keep WebKit `autoGainControl: false, noiseSuppression: false` and PCM untouched.
-     - **Why whispering fails:** Volume is not the culprit — unvoiced whisper acoustics (no vocal-cord harmonics) + Apple Speech fallback (`32.7–57.5%` WER on whisper, `22.1%` on babble) cause the severe substitutions. Cohere 2B remains #1 across every single messy/whispered condition (`1.14%` quiet/muffled, `4.30–4.84%` noisy, `5.88–8.50%` whisper, `0/6` silence hallucinations); on iPhone, Cohere Nano (`<|clean|>`) beats Apple Speech by 2–4× on noisy/muffled/whispered speech, while Parakeet v3 is also strong on raw whisper (`7.84%`). Real user whisper clips can now be captured locally via Settings › Keyboard › Diagnostics or replayed directly with `scripts/bench-messy-audio.py`.
+     - **Why whispering fails:** Volume is not the culprit — unvoiced whisper acoustics (no vocal-cord harmonics) + Apple Speech fallback (`32.7–57.5%` WER on whisper, `22.1%` on babble) cause the severe substitutions. Cohere 2B remains #1 across every single messy/whispered condition (`1.14%` quiet/muffled, `4.30–4.84%` noisy, `5.88–8.50%` whisper, `0/6` silence hallucinations); on iPhone, Cohere Nano (`<|clean|>`) beats Apple Speech by 2–4× on noisy/muffled/whispered speech, while Parakeet v3 is also strong on raw whisper (`7.84%`). This benchmark replayed those clips with [`scripts/bench-messy-audio.py` at `e34bfcc`](https://github.com/kmedved/Afterword/blob/e34bfcc/scripts/bench-messy-audio.py).
 
 4. **Out-of-the-box defaults polish (2026-12-10):**
    - **Fast Local (`CleanupTaggerV3.1`) default cleanup tier:** both `MacDictationPreferences.cleanupTier` and `KeyboardPreferences.hostCleanupTier` / `PhoneDictationCleanup.tier` now default to `.localTagger` (chat/mail/notes only, zero network, `~3 ms` Mac / `~21 ms` 8 GB+ iPhone, seamless `.rulesOnly` fallback until downloaded or in code/terminal/literal fields), with automatic unmetered Wi-Fi download once per launch on both Mac (`ensureMacDefaultModels`) and iPhone (`ensureKeyboardModel`).
@@ -557,7 +557,7 @@ Where an earlier section names another default, this one holds.
 ## 30. All-Clip Blind Listening, 7-Day Cloud Cleanup Failover, and Rejected Proposals (2026-12-25)
 
 - **All-clip blind listening (`--all`) and dual scoring:** Owner approved blind listening for all eligible phone and Mac dictation clips (not just flagged ones) to remove selection bias. Unflagged clips carry `selection: "unflagged"` and are pooled in a separate table from flagged clips. The 195-clip census (`141` iPhone + `54` Mac PTT; `118` paired iPhone Nano clips, `3,746` words) confirmed Cohere 2B beats Nano by `+0.77 pp` on wrong/extra words (`Sub+Ins`: `6.09%` vs `6.86%`, 95% CI `[+0.13, +1.51]`; 2B wins `27`, Nano wins `11`, ties `80`, and `59/77` ties on unflagged clips) and that raw verbatim WER misleads against Parakeet (`11.16%` vs `15.03%`) solely because clean-mode Cohere omits spoken fillers (`Sub+Ins`: Cohere 2B `6.09%`, Nano `6.86%` vs Parakeet `8.30%`). `TrainingAudibleScore` and `TrainingReportBuilder` now report Verbatim WER, Wrong+Extra (`Sub+Ins`), and No-filler WER side by side.
-- **Automatic cloud cleanup 7-day backoff + Gemini→Sonnet failover (three providers since section 31):** On an auth, billing, or out-of-tokens/quota exhaustion error (HTTP `401`/`402`/`403`, including Google/OpenAI quota-exhausted `429` bodies normalized to `402` while transient per-minute bursts stay `429`), `CloudCleanupFailureStore` records a per-provider 7-day backoff. In `Automatic` mode (when the primary provider has a saved key), `CloudFailoverCleanupStage` backs off the primary provider for 7 days and switches to `claude-sonnet-5-5` (or `gemini-3.5-flash-lite` if Anthropic was primary) in the meantime, falling back to `Fast Local` (iPhone) or Apple Foundation Models (Mac) if both are unavailable. Manual named cloud models preserve Invariant 5 (never silently swap models; skip backed-off network calls immediately).
+- **Automatic cloud cleanup 7-day backoff + Gemini→Sonnet failover (three providers since section 31):** On an auth, billing, or out-of-tokens/quota exhaustion error (HTTP `401`/`402`/`403`, including Google/OpenAI quota-exhausted `429` bodies normalized to `402` while transient per-minute bursts stay `429`), `CloudCleanupFailureStore` records a per-provider 7-day backoff (per key since section 34). In `Automatic` mode (when the primary provider has a saved key), `CloudFailoverCleanupStage` backs off the primary provider for 7 days and switches to `claude-sonnet-5-5` (or `gemini-3.5-flash-lite` if Anthropic was primary) in the meantime, falling back to `Fast Local` (iPhone) or Apple Foundation Models (Mac) if both are unavailable. Manual named cloud models preserve Invariant 5 (never silently swap models; skip backed-off network calls immediately).
 - **Confidence & race instrumentation (DEC-93 kept):** `TrainingDictationRecord` logs `appBuild`, Cohere Nano greedy `localMinLogProb`/`localMeanLogProb`/`localTokenCount`, and `localReadyMs`/`hubReadyMs` without changing live hub-race behavior. `DictationCleanupGuard` also rejects silent negation drops/additions (`negation_dropped`/`negation_added`) when the speaker did not self-correct.
 - **Rejected / skipped by owner:**
   - **Selective dark-library backfill (`DEC-33`):** Skipped — the 111.5 h of imported recordings are training/evaluation audio only, not a personal archive to index in the app.
@@ -577,7 +577,7 @@ Where an earlier section names another default, this one holds.
 - **The hub's `GET`/`POST /v1/context`** ([TRAINING_CAPTURE.md](TRAINING_CAPTURE.md)) is fetched in the background as a dictation starts; Stop reads whatever is in memory and never waits.
 - **Only everyday acknowledgements skip the model** ("yes", "sounds good", "got it"); any other short text goes through it, and the "was it said?" check now covers one-word dictations too.
 - **The guard lets phonetic repairs through:** b, p and v count as one consonant, and a phrase may match across word breaks ("shock walk" → "shot clock"), only when checking a model's reply, never in `SoundAlikeSpelling.apply`. Negation, numbers, profanity, refusals and the 70% clause floor are unchanged.
-- **Three providers in Automatic:** the selected model, then Gemini 3.5 Flash-Lite, GPT-6.1 Terra, Claude Sonnet 5.5, passing over any without a key or in its 7-day backoff, then on-device. This replaces section 30's rule that a missing key for the selected provider never spends another provider's.
+- **Three providers in Automatic:** the selected model, then Gemini 3.5 Flash-Lite, GPT-6.1 Terra (GPT-6.2 Sol since section 35), Claude Sonnet 5.5, passing over any without a key or in its 7-day backoff, then on-device. This replaces section 30's rule that a missing key for the selected provider never spends another provider's.
 - **One set of cleanup settings on every device:** `DictationCloudSettings` (`dictation-cloud-settings`, `Library` zone) syncs the tier, model, Automatic's cloud switch and the context switch; the latest edit wins. A device where nobody has edited them since this shipped uploads nothing and takes on what another one chose. New keys sync through iCloud Keychain by default.
 - **The keyboard says when cloud cleanup is out:** a refused key or empty account (401, 402, 403) at once, a running backoff every 10 minutes at most; Settings › Last dictation shows what cleanup did.
 
@@ -636,6 +636,95 @@ Until now a device uploaded the whole clip at Stop, waited for the hub's text, a
 - **The one-shot `/v1/transcribe` stays** for apps not updated yet.
 
 [TRAINING_CAPTURE.md](TRAINING_CAPTURE.md) has the endpoints, deadlines and limits.
+
+---
+
+## 34. Several API Keys per Provider, Each With Its Own Backoff (CBT-136, 2026-12-26)
+
+- **Keys:** a provider has up to five, asked in order. The first stays under the Keychain account a single key always had (`anthropic-api-key`), so saved keys and older builds keep working; backups are items of their own (`anthropic-api-key-2` and so on). One list in one item was rejected: an older build would send the whole list as the key, and two devices' edits would overwrite each other.
+- **Rotation (`CloudCleanupFailureStore.rotate`):** a key refused with HTTP 401, 402 or 403 (exhausted quotas are normalized to 402, section 30) rests for 7 days and the next one is asked in the same call. Only when a provider has none left does Automatic go on to the next provider. A model chosen by name uses its own provider's keys and no other's (Invariant 5). A rate limit (429), an outage or no connection doesn't rotate. Translation and summaries rotate too, but ask a resting key last instead of never.
+- **The backoff belongs to the key, not the provider.** It is kept by provider and the first 16 hex digits of the key's SHA-256, so a different key is never held back by the old one's failure. This replaces section 30's per-provider backoff; what an older build saved is dropped, and each key is asked once more.
+- **A key replaced on one device reaches the others on their next dictation.** `MacKeychainKeyCache` used to look for synced keys only for providers it had none for, so the hub kept a dead key. It now re-reads iCloud Keychain's keys as every dictation starts (one query of the Data Protection Keychain: about 2 ms, never a prompt, and not held up by one). A synced key wins over the same place's key in the login keychain.
+- **Warnings** (Settings' banner, the keyboard's notice) wait until no key is left to ask. A single resting key only has its own badge in Settings, with Retry Now.
+
+---
+
+## 35. Automatic's OpenAI Model Is GPT-6.2 Sol (CBT-135 / CBT-136, 2026-12-26)
+
+- **The change.** Where Automatic goes on to OpenAI, on the devices and on the hub, it asks `gpt-6.2-sol` (`service_tier: "default"`, reasoning effort `low`) instead of `gpt-6.1-terra`. Gemini 3.5 Flash-Lite stays first and Claude Sonnet 5.5 last. Terra chosen by name stays Terra (Invariant 5).
+- **Why.** On the 205 cleanup pairs, through the OpenAI API at `dd46d9c`, the strict scores are close to a tie, but only Sol repaired the mishearings `hm_01` and `hm_02`, and it is faster than Terra:
+
+| Model | Strict score | Full reply p50 / p95 | Cost per 1,000 dictations |
+|---|---:|---:|---:|
+| `gpt-6.2-sol` | 199/205 | 587 / 876 ms | $1.55 |
+| `gpt-6.1-terra` | 197/205 | 786 / 1,048 ms | $0.78 |
+| `gpt-6-luna` | 198/205 | 372 / 710 ms | $0.08 |
+
+- **The cost** is twice Terra's, paid only while Gemini has no key left to ask. Luna is the fastest and cheapest by far, but missed both `hm` pairs.
+
+---
+
+## 36. T3 Messages, the Screen, the Clipboard and Learned Terms as Cleanup Context (CBT-128 / DEC-101, 2026-12-26)
+
+A first dictation into an empty composer gave cleanup nothing to go on: thread titles, but not the names in the thread. All of this is personal builds only, more read-only background in section 31's one call, and none of it is waited for at Stop.
+
+- **The T3 thread is the one the owner last wrote in**, not the most recently active one: agents had written two in three of that week's messages with the role `user`, and the threads at the top were mostly ones the owner hadn't written in for an hour, or ever. The hub finds it in about 3 ms (5.5 GB database) by going through threads newest first and stopping at the first one older than the owner's newest message.
+- **The screen is read up from the field.** With fewer than 200 characters around the cursor, the Mac reads the window's Accessibility tree backwards from the field, so an empty composer gets the newest messages above it. It has 25 ms in all, while the owner speaks, and every call to the app may take only what is left. Reading from the top of the pane instead took 7 times as long in a test window with a 200-message chat and returned the messages furthest from the composer.
+- **The clipboard counts for five minutes after a copy.** The pasteboard doesn't say when that was, so the Mac looks at its change count every 5 seconds and leaves out its own pastes. A copy from another device is left out: it would have to come over the network first.
+- **Learned terms come from what was really said**, mostly blind listens, not from what the speech model wrote. An ordinary phrase counts only when it was misheard at least twice ("shot clock"); counting every frequent phrase filled the list with "totally understand" and "quiet room".
+- **Ignoring a term** removes it from the hub's phrases too, on that device. The personal dictionary is never changed.
+
+---
+
+## 37. Older Claude Settings Move to Automatic, and a Stricter Cleanup Guard (CBT-124 / CBT-134, 2026-12-26)
+
+An audit of 241 real dictations found the iPhone still on "Claude by name" from before DEC-101, its key out of credit: 68 dictations went in without cleanup, because a model chosen by name never falls back (Invariant 5).
+
+- **A Claude choice older than the settings sync becomes Automatic with Gemini 3.5 Flash-Lite, once** (personal builds). "Older" means no device has edited these settings since they began to sync, or the iPhone's preferences were written before DEC-101 added Automatic's cloud switch; the keyboard sees the second by itself, before the app next runs. It doesn't look for a saved refusal, which section 34 drops. A choice made since, and one of another provider's model, stays. It is the same ledger edit as the "Send context" default: on its own, that edit would have sent the iPhone's Claude choice to every Mac.
+- **The guard refuses added words in longer dictations** (six content words or more): a content word nobody said that sounds like nothing around it, with no heard word it could stand for, or joined on with "or" ("Mac Air" → "Mac or PC"). One word for another ("cash" → "cache") stays the 70% floor's business. On 594 saved cloud replies no verdict changed; of the owner's 70 applied cleanups two are now refused, both of them wrong.
+- **"No" is compared, not only counted.** "um no we should wait" opens with "no", and after a comma "no rush" counts when the other text says it too, so adding the comma isn't adding or dropping a negation.
+- **A name heard as two words earns credit for both** ("base camp" for "Basecamp", "air tables" for "Airtable").
+- **A web address keeps every letter, except a host label that sounds like a dictionary term** ("tracking.pppstats.com" with "pbpstats" in the dictionary). `SoundAlikeSpelling` makes that repair itself, so the prompt still tells the model to leave addresses alone. Only everyday endings count (`.com`, `.org`, …), never one a file can have.
+- **The prompt says a real English word can be misheard too**, only with background to judge by.
+- **GPT-6.2 Sol can be chosen for cleanup**, and Settings' Switch button offers it for OpenAI, as Automatic does (section 35).
+- **A cloud failure says which provider, why, and what became of the text (CBT-140)**, never "Check Settings" or "paused" alone: "Anthropic key is out of credit" over "Not cleaned up · Add credit and Retry Now". `CloudFailure` words it once, for the keyboard, the Mac's overlay and menu, translation, summaries, titles, Settings and the diagnostics, which alone keep the HTTP status. A paused key gives the reason it was refused for, and the hub sends its own with the text (`cleanupFailure`). When notices show is as before (section 30's rule, which the Mac's overlay now follows too), except that an automatic title no longer fails silently when its provider takes no key.
+
+---
+
+## 38. Keyboard: Undone Was Mostly the Bench; Three Precision Fixes Tried and Dropped (CBT-121 / DEC-99, 2026-12-26)
+
+The owner approved a pass to cut Undone (1.6 per 100 words held out in §32) and Wrong fix (2.2). Every autocorrection on the earlier half was clustered first, with nothing from the held-out half looked at.
+
+**Most of the 1.6 was the replay, not the keyboard.** Three gaps in what the bench replayed caused it:
+- **Space slides:** a thumb that lands low on the bottom row and slides onto the bar is read as space when it lifts (`rowTwoSlideToSpace`). The bench replayed only where the space touch lifted, as a tap, so it typed the letter: "all" became "alln". That accounted for 9 of 17 Undone and 3 of 22 Wrong fixes on the earlier half.
+- **Shift:** capitals typed with Shift ("AAG", "NBA", "IP") went in lowercase, so autocorrect changed acronyms the phone's all-caps rule leaves alone.
+- **Reverts:** when the owner took back a correction, the phone learned to keep that word. The bench never replayed that.
+
+The bench now replays all three: the space touch from where it went down, Shift as typed, and a revert (the pull-down undo path) right after a correction of a word typed right. The revert only teaches the keyboard for later words, so nothing leaks backward. Fidelity against the phone rose from 97.4% to 98.7% of committed words.
+
+**The faithful baseline** (`dd46d9c`'s keyboard; 3,091 scored words through Dec 26, 38M model loaded; per 100 words):
+
+| | Tap error | Missed | Wrong fix | Undone |
+|---|---|---|---|---|
+| Earlier half (1,545 words) | 6.2% | 3.7 | 1.2 | 0.3 |
+| Held out (1,546 words, 5,530 taps) | 7.2% | 4.5 | 1.9 | 0.3 |
+
+Undone is already under 0.5. What's left on the earlier half:
+- **Undone (3 real):**
+  - a six-letter name split into three two-letter words;
+  - "xhigh" with its first letter dropped;
+  - "agy" made into another word.
+- **Wrong fix (19):** roughly half are rewrites or labels that don't line up. The real ones:
+  - domain tokens turned into common words: "frc", "gpt";
+  - near-ties where the second reading was meant: it/to, watched/watcher, apply/Apple, she's/sues;
+  - a few others, each different.
+
+**Tried and dropped** (none changed the held-out half for the better):
+- **A realistic precision test for the two deliberate-word guards.** These are the "unknown capitalised word is a name" rule and the "dropping a precise first letter" rule. Their `TypingDecoder.areCentered` test needs a tap within 0.01 pt of a key's centre, which only test taps ever meet. Using `arePrecise` instead: at 0.25 of a pitch nothing changed; at 0.35, 1 word was worse on each half.
+- **No three-to-six-word splits under 8 letters:** 1 earlier-half word better (the name), none held out.
+- **Breaking near-ties with the 38M model** (second reading within 1–2 nats, the model preferring it by 1–2 nats): 1 earlier-half word worse at the looser setting, nothing otherwise.
+
+**Kept:** the three replay fixes, and a count of how many reverts the bench replayed. The `areCentered` guards stay as Hex has them: the realistic version doesn't help on the owner's taps.
 
 ---
 

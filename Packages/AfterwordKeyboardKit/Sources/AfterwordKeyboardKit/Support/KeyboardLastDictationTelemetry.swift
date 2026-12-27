@@ -46,6 +46,8 @@ public struct KeyboardLastDictation: Codable, Equatable, Sendable {
     public var cleanupEngine: String?
     public var cleanupStatus: String?
     public var cleanupReason: String?
+    /// Why no cloud model cleaned it up, when one was asked for (even when the iPhone then did).
+    public var cloudFailure: CloudFailure?
     public var at: TimeInterval
 
     public init(
@@ -62,6 +64,7 @@ public struct KeyboardLastDictation: Codable, Equatable, Sendable {
         cleanupEngine: String? = nil,
         cleanupStatus: String? = nil,
         cleanupReason: String? = nil,
+        cloudFailure: CloudFailure? = nil,
         at: TimeInterval = Date().timeIntervalSince1970
     ) {
         self.engineID = engineID
@@ -77,6 +80,7 @@ public struct KeyboardLastDictation: Codable, Equatable, Sendable {
         self.cleanupEngine = cleanupEngine
         self.cleanupStatus = cleanupStatus
         self.cleanupReason = cleanupReason
+        self.cloudFailure = cloudFailure
         self.at = at
     }
 
@@ -103,35 +107,32 @@ public struct KeyboardLastDictation: Codable, Equatable, Sendable {
         return parts.joined(separator: " · ")
     }
 
-    /// What became of cleanup, in one line: "Cleaned up with Gemini 3.5 Flash-Lite", "Not cleaned up: too slow". Nil
-    /// when no cleanup was chosen.
+    /// What became of cleanup, in one line: "Cleaned up with Gemini 3.5 Flash-Lite", "Not cleaned up · Anthropic key is
+    /// out of credit (HTTP 402)". Nil when no cleanup was chosen.
     public var cleanupSummary: String? {
         guard let cleanupStatus else { return nil }
+        let model = cleanupEngine.flatMap(CloudTextModel.init(rawValue:))
+        // One written before `cloudFailure` has only the reason.
+        let failure = cloudFailure ?? model.flatMap { CloudFailure(label: cleanupReason, provider: $0.provider) }
         switch cleanupStatus {
         case "applied":
             let name = switch cleanupEngine {
             case "fast-local": "Fast Local"
             case "apple-fm": "Apple Foundation Models"
-            case let engine?: CloudTextModel(rawValue: engine)?.shortName ?? engine
+            case let engine?: model?.shortName ?? engine
             case nil: "the on-device rules"
             }
-            return "Cleaned up with \(name)"
+            return ["Cleaned up with \(name)", model == nil ? failure?.diagnostic : nil].compactMap(\.self).joined(separator: " · ")
         case "skipped" where cleanupReason == "short_clean": return "Too short to need cleanup"
         case "skipped" where cleanupReason == "search_or_url_field" || cleanupReason == "verbatim": return "Kept as said"
-        default: return "Not cleaned up: \(Self.describe(cleanup: cleanupReason))"
+        default: return "Not cleaned up · \(failure?.diagnostic ?? Self.describe(cleanup: cleanupReason))"
         }
     }
 
     private static func describe(cleanup reason: String?) -> String {
         guard let reason else { return "cleanup unavailable" }
-        if let status = Int(reason.dropFirst("http_".count)), reason.hasPrefix("http_") {
-            return "\(CloudCleanupFailure.detail(ofStatus: status)) (HTTP \(status))"
-        }
-        if reason.hasPrefix("missing_key") { return "no API key" }
-        if reason.hasPrefix("backed_off") { return "cloud cleanup paused" }
         switch reason {
         case "deadline", "timeout": return "too slow"
-        case "offline": return "offline"
         case "hidden": return "the keyboard closed first"
         case "loading": return "Fast Local still loading"
         case "not_installed": return "Fast Local not downloaded"

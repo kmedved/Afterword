@@ -15,11 +15,14 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
     public var reason: String?
     public var provider: DictationCloudProvider?
     public var httpStatus: Int?
-    /// Every provider with a key on the hub is in its 7-day backoff.
+    /// Every key on the hub that could have been asked is in its 7-day backoff.
     public var isPaused: Bool
+    /// Why no cloud model cleaned it up, with the hub's own keys.
+    public var failure: CloudFailure?
     /// The hub's cloud provider was unavailable (timeout, network error, 401/402/403/429/5xx, backoff),
     /// so Automatic may fall back to on-device cleanup; a guard rejection or refusal keeps the formatter's text.
     public var fallbackToLocal: Bool
+    public var context: RecentDictationDiagnostic.Context?
 
     public init(
         formattedText: String? = nil,
@@ -31,7 +34,9 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
         provider: DictationCloudProvider? = nil,
         httpStatus: Int? = nil,
         isPaused: Bool = false,
-        fallbackToLocal: Bool? = nil
+        failure: CloudFailure? = nil,
+        fallbackToLocal: Bool? = nil,
+        context: RecentDictationDiagnostic.Context? = nil
     ) {
         self.formattedText = formattedText
         self.cleanedText = cleanedText
@@ -42,7 +47,9 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
         self.provider = provider
         self.httpStatus = httpStatus
         self.isPaused = isPaused
+        self.failure = failure
         self.fallbackToLocal = fallbackToLocal ?? (status == .timedOut || isPaused)
+        self.context = context
     }
 
     /// The text to use as it is: a model cleaned it up, or it needed none ("Sounds good."). Nil otherwise.
@@ -84,7 +91,9 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
         case provider = "cleanupProvider"
         case httpStatus = "cleanupHTTPStatus"
         case isPaused = "cleanupPaused"
+        case failure = "cleanupFailure"
         case fallbackToLocal = "cleanupFallbackToLocal"
+        case context = "cleanupContext"
     }
 
     /// Throws without a `cleanupStatus` (a reply with only the raw text).
@@ -100,10 +109,16 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
         reply.read(.provider, into: &provider)
         reply.read(.httpStatus, into: &httpStatus)
         reply.read(.isPaused, into: &isPaused)
+        reply.read(.failure, into: &failure)
+        reply.read(.context, into: &context)
         if reply.contains(.fallbackToLocal) {
             reply.read(.fallbackToLocal, into: &fallbackToLocal)
         } else {
             fallbackToLocal = status == .timedOut || isPaused
+        }
+        // A hub that doesn't send it yet.
+        if failure == nil, finalText == nil {
+            failure = CloudFailure(label: reason, provider: provider ?? engine.flatMap(CloudTextModel.init(rawValue:))?.provider)
         }
     }
 }
@@ -119,6 +134,10 @@ public struct HubCleanupRequest: Codable, Equatable, Sendable {
     public var windowTitle: String?
     public var textBefore: String?
     public var textAfter: String?
+    public var windowContext: String?
+    public var clipboardContext: String?
+    /// Terms of the hub's the owner ignores on the device (`AutoDomainTermBlocklist`).
+    public var ignoredTerms: [String] = []
     public var vocabulary = DictationVocabulary()
     public var projectSymbols: [String] = []
     /// The device's recent dictations, newest last.
@@ -190,6 +209,9 @@ extension HubCleanupRequest {
         saved.read(.windowTitle, into: &windowTitle)
         saved.read(.textBefore, into: &textBefore)
         saved.read(.textAfter, into: &textAfter)
+        saved.read(.windowContext, into: &windowContext)
+        saved.read(.clipboardContext, into: &clipboardContext)
+        saved.read(.ignoredTerms, into: &ignoredTerms)
         saved.read(.vocabulary, into: &vocabulary)
         saved.read(.projectSymbols, into: &projectSymbols)
         saved.read(.recentDictations, into: &recentDictations)
@@ -250,17 +272,17 @@ public struct HubCleanupPipeline: Sendable {
     private let projectSymbols: @Sendable () async -> [String]
     private let recentDictations: RecentDictationContextStore
     private let failures: CloudCleanupFailureStore
-    private let apiKeyProvider: @Sendable (DictationCloudProvider) -> String?
+    private let apiKeys: @Sendable (DictationCloudProvider) -> [CloudAPIKey]
     private let isCommonEnglishWord: (@Sendable (String) -> Bool)?
     private let client: CloudTextClient
     private let warn: (@Sendable (String) -> Void)?
 
-    /// `projectSymbols`, `recentDictations` and `failures` are the hub's own. `apiKeyProvider` must never prompt.
+    /// `projectSymbols`, `recentDictations` and `failures` are the hub's own. `apiKeys` must never prompt.
     public init(
         projectSymbols: @escaping @Sendable () async -> [String] = { [] },
         recentDictations: RecentDictationContextStore,
         failures: CloudCleanupFailureStore,
-        apiKeyProvider: @escaping @Sendable (DictationCloudProvider) -> String?,
+        apiKeys: @escaping @Sendable (DictationCloudProvider) -> [CloudAPIKey],
         isCommonEnglishWord: (@Sendable (String) -> Bool)? = nil,
         client: CloudTextClient = CloudTextClient(),
         warn: (@Sendable (String) -> Void)? = nil
@@ -268,7 +290,7 @@ public struct HubCleanupPipeline: Sendable {
         self.projectSymbols = projectSymbols
         self.recentDictations = recentDictations
         self.failures = failures
-        self.apiKeyProvider = apiKeyProvider
+        self.apiKeys = apiKeys
         self.isCommonEnglishWord = isCommonEnglishWord
         self.client = client
         self.warn = warn
@@ -276,9 +298,9 @@ public struct HubCleanupPipeline: Sendable {
 
     /// Opens the connection to the provider the next cleanup will ask, while the owner is still speaking.
     public func prewarm(primary: CloudTextModel, isAutomatic: Bool) {
-        let model = CloudCleanupFailover.prewarmModel(primary: primary, isAutomatic: isAutomatic, failures: failures) {
-            apiKeyProvider($0)?.isEmpty == false
-        }
+        let model = CloudCleanupFailover.prewarmModel(
+            primary: primary, isAutomatic: isAutomatic, failures: failures, apiKeys: apiKeys
+        )
         if let model { CloudTextClient.openConnection(for: model) }
     }
 
@@ -300,24 +322,30 @@ public struct HubCleanupPipeline: Sendable {
             text, style: request.style, vocabulary: request.vocabulary, options: request.options,
             projectSymbols: symbols, isCommonWord: isCommonWord
         )
-        let elsewhere = recentDictations.recent(with: request.hubContext?.recentDictations ?? [])
+        let hub = request.hubContext?.ignoring(request.ignoredTerms)
+        let elsewhere = recentDictations.recent(with: hub?.recentDictations ?? [])
         let recents = elsewhere.filter { !request.recentDictations.contains($0) } + request.recentDictations
+        var asking = DictationCleanupRequest(
+            text: formatted,
+            style: request.style,
+            appBundleID: request.appBundleID,
+            vocabulary: request.vocabulary,
+            textBefore: request.textBefore,
+            textAfter: request.textAfter,
+            customMode: request.customMode,
+            appName: request.appName,
+            windowTitle: request.windowTitle,
+            recentDictations: Array(recents.suffix(RecentDictationContextStore.maxEntries)),
+            projectSymbols: symbols,
+            domainPhrases: hub?.domainPhrases ?? [],
+            activeWorkContext: hub?.activeWorkContext
+        )
+        asking.activeThreadSnippet = hub?.activeT3Snippet
+        asking.windowContext = request.windowContext
+        asking.clipboardContext = request.clipboardContext
+        asking.autoDomainTerms = hub?.autoDomainTerms ?? []
         let cleanup = DictationCleanup(
-            DictationCleanupRequest(
-                text: formatted,
-                style: request.style,
-                appBundleID: request.appBundleID,
-                vocabulary: request.vocabulary,
-                textBefore: request.textBefore,
-                textAfter: request.textAfter,
-                customMode: request.customMode,
-                appName: request.appName,
-                windowTitle: request.windowTitle,
-                recentDictations: Array(recents.suffix(RecentDictationContextStore.maxEntries)),
-                projectSymbols: symbols,
-                domainPhrases: request.hubContext?.domainPhrases ?? [],
-                activeWorkContext: request.hubContext?.activeWorkContext
-            ),
+            asking,
             options: request.options,
             projectSymbols: symbols,
             isSearchOrURLField: request.isSearchOrURLField,
@@ -335,7 +363,7 @@ public struct HubCleanupPipeline: Sendable {
             isAutomatic: isAutomatic,
             // Checked above; the iPhone can't name the app.
             extraDeniedBundleIDs: nil,
-            apiKeyProvider: apiKeyProvider,
+            apiKeys: apiKeys,
             failures: failures,
             client: client,
             warn: warn,
@@ -351,6 +379,7 @@ public struct HubCleanupPipeline: Sendable {
             }
         )
         let result = await cleanup.run(stage, deadline: deadline - started.duration(to: .now))
+        guard !Task.isCancelled else { return nil }
         recentDictations.record(result.text, isSecureTarget: false, appBundleID: request.appBundleID)
 
         // A line break typed into a terminal would run a command.
@@ -359,10 +388,11 @@ public struct HubCleanupPipeline: Sendable {
         ))
         let isFinal = result.outcome == .applied || result.outcome == .skipped
         let heard = asked.withLock { $0 }
-        let keyed = (isAutomatic ? CloudCleanupFailover.orderedModels(primary: model) : [model])
-            .filter { apiKeyProvider($0.provider)?.isEmpty == false }
-        let isPaused = result.outcome != .skipped && !keyed.isEmpty
-            && keyed.allSatisfy { failures.isBackedOff(provider: $0.provider) }
+        var failure = isFinal ? nil : CloudCleanupFailover.failure(
+            label: result.reason, primary: model, isAutomatic: isAutomatic, failures: failures, apiKeys: apiKeys
+        )
+        failure?.creditFix = "Add credit, Retry on hub"
+        let isPaused = failure?.isAccountProblem == true
         let fallbackToLocal = result.outcome == .timedOut
             || isPaused
             || result.error.map(AutomaticCleanupStage.isUnavailable) == true
@@ -376,7 +406,11 @@ public struct HubCleanupPipeline: Sendable {
             provider: heard.provider,
             httpStatus: heard.httpStatus,
             isPaused: isPaused,
-            fallbackToLocal: fallbackToLocal
+            failure: failure,
+            fallbackToLocal: fallbackToLocal,
+            context: result.outcome == .skipped ? .init() : .init(
+                cleanup.request, includesSurroundingContext: request.sendSurroundingContext
+            )
         )
     }
 }

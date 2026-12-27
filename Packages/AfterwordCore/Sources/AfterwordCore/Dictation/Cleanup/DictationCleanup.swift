@@ -25,6 +25,16 @@ public struct DictationCleanupRequest: Sendable, Equatable {
     public var domainPhrases: [String]
     /// What the speaker is working on, from the hub ("Active T3 threads: nba_darko — Shot Clock Research").
     public var activeWorkContext: String?
+    #if !AFTERWORD_DISTRIBUTION
+    /// The newest messages of the T3 Code thread the speaker last wrote in, from the hub.
+    public var activeThreadSnippet: String?
+    /// Text on screen around a field that holds little itself (`WindowTextContextCollector`).
+    public var windowContext: String?
+    /// What the speaker copied in the last few minutes (`ClipboardRecencyTracker`).
+    public var clipboardContext: String?
+    /// The speaker's own vocabulary as the hub learned it from their dictations, without the terms they ignored.
+    public var autoDomainTerms: [String] = []
+    #endif
 
     public init(
         text: String,
@@ -169,19 +179,38 @@ public struct DictationCleanup: Sendable {
     }
 
     /// `reply` with the dictionary's spellings and the style restored, or the formatter's text when the guard
-    /// rejects it. A Select-to-Rewrite goes in as written.
+    /// rejects it. A Select-to-Rewrite strips accidental meta-preambles/fences and validates Edit Mode safety
+    /// guardrails without forcing dictation style/dictionary overrides.
     public func checked(_ reply: String, milliseconds: Int) -> DictationCleanupResult {
+        if let selected = request.selectedText {
+            let sanitized = DictationEditMode.sanitize(reply, selectedText: selected, instruction: request.text)
+            guard !sanitized.isEmpty else { return keepingText(.failed, "empty", milliseconds: milliseconds) }
+            if appliesGuards {
+                let verdict = DictationEditMode.validate(
+                    selectedText: selected,
+                    instruction: request.text,
+                    candidate: sanitized
+                )
+                guard verdict.accepted else {
+                    return keepingText(.failed, verdict.reason ?? "rejected", milliseconds: milliseconds)
+                }
+            }
+            return DictationCleanupResult(text: sanitized, outcome: .applied, milliseconds: milliseconds)
+        }
         let reply = Self.withoutWrappers(reply)
         guard !reply.isEmpty else { return keepingText(.failed, "empty", milliseconds: milliseconds) }
         var result = DictationCleanupResult(text: reply, outcome: .applied, milliseconds: milliseconds)
-        guard request.selectedText == nil else { return result }
         if appliesGuards {
+            var topicPhrases = request.domainPhrases + request.projectSymbols
+            #if !AFTERWORD_DISTRIBUTION
+            topicPhrases += request.autoDomainTerms
+            #endif
             let verdict = DictationCleanupGuard.accepts(
                 original: request.text,
                 candidate: reply,
                 style: request.style,
                 glossaryTerms: request.vocabulary.cleanedTerms,
-                topicPhrases: request.domainPhrases + request.projectSymbols,
+                topicPhrases: topicPhrases,
                 isCommonWord: isCommonWord
             )
             guard verdict.accepted else {
