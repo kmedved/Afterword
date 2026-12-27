@@ -897,9 +897,31 @@ struct CleanupContextTests {
 
         // Never swap unrelated emails, different domains, or unlisted targets; never mask dropped clauses.
         #expect(verdict("Use alice@gmail.com.", "Use kmedvedovsky@gmail.com.", topics: [email]).reason == "email_changed")
+        #expect(verdict("Use alice at gmail dot com.", "Use kmedvedovsky@gmail.com.", topics: [email]).reason == "email_changed")
         #expect(verdict("Use jmedvedovsky@gmail.com.", "Use kmedvedovsky@gmail.com.", topics: [email]).reason == "email_changed")
         #expect(verdict("Use medvinovsky@yahoo.com.", "Use kmedvedovsky@gmail.com.", topics: [email]).reason == "email_changed")
         #expect(verdict("Use medvinovsky@gmail.com.", "Use kmedvedovsky@gmail.com.").reason == "email_changed")
+        #expect(!verdict("Use jsmith2@example.com.", "Use jsmith1@example.com.", terms: ["jsmith1@example.com"]).accepted)
+        #expect(verdict("Use jsmith+beta@example.com.", "Use jsmith+alpha@example.com.", terms: ["jsmith+alpha@example.com"]).reason == "email_changed")
+        #expect(SoundAlikeSpelling.apply(["jsmith1@example.com"], to: "Use jsmith2@example.com.") == "Use jsmith2@example.com.")
+        #expect(verdict(
+            "Email stacy@gmail.com and stacey@gmail.com.",
+            "Email stacey@gmail.com and stacey@gmail.com.",
+            terms: ["stacy@gmail.com", "stacey@gmail.com"]
+        ).reason == "email_changed")
+        // Never touch emails embedded in URLs, paths, or inline code literals.
+        for embedded in [
+            "https://example.com/#medvinovsky@gmail.com",
+            "medvinovsky@gmail.com/archive/data",
+            "`medvinovsky@gmail.com`",
+        ] {
+            #expect(SoundAlikeSpelling.apply([email], to: embedded) == embedded)
+        }
+        // Collapsed spoken "dot" must never inflate retention enough to hide a dropped clause.
+        #expect(verdict(
+            "Email Alice at gmail dot com and cancel payroll",
+            "Email alice@gmail.com."
+        ).reason == "clause_dropped")
         #expect(verdict(
             "Ask Fable 5.2 X high via medvinovsky at gmail dot com and cancel tomorrow's design review meeting.",
             "Ask Fable 5.2 xhigh via kmedvedovsky@gmail.com.",

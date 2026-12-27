@@ -307,24 +307,37 @@ public enum SoundAlikeSpelling {
     /// Whether one to three spoken words (`["kmedvinovsky"]`, `["medvinovsky"]`, `["k", "med", "vinovsky"]`)
     /// are a phonetically close hearing of a known email address's local part (`"kmedvedovsky"`).
     ///
-    /// Handles exact/folded/consonant-skeleton matches via `spokenSpanMatches`, plus longer personal handles
-    /// (`>= 6` letters) within `max(2, length / 4)` letter edits and `max(1, skeleton / 3)` consonant-skeleton
-    /// edits (covering `d↔n` mishearings and a dropped leading initial letter such as `medvinovsky` -> `kmedvedovsky`,
-    /// while refusing a different leading initial like `jmedvedovsky` or unrelated names like `alice`).
+    /// Preserves non-letter discriminators (digits and `+` subaddress tags) so `jsmith2` never matches `jsmith1`
+    /// and `jsmith+2` never matches `jsmith+1`. Handles exact/folded/consonant-skeleton matches via
+    /// `spokenSpanMatches`, plus longer personal handles (`>= 6` letters) within `max(2, length / 4)` letter edits
+    /// and `max(1, skeleton / 3)` consonant-skeleton edits (covering `d↔n` mishearings and a dropped leading initial
+    /// letter such as `medvinovsky` -> `kmedvedovsky`, while refusing a different leading initial like `jmedvedovsky`
+    /// or unrelated names like `alice`).
     public static func emailLocalPartMatches(_ heard: [String], target: String) -> Bool {
-        if spokenSpanMatches(heard, term: target) { return true }
-        let joined = letters(heard.joined())
-        let expected = letters(target)
-        guard expected.count >= 6, joined.count >= 5 else { return false }
-        guard editDistance(joined, expected, limit: max(2, expected.count / 4)) != nil else { return false }
+        let rawHeard = heard.joined().lowercased()
+        let rawTarget = target.lowercased()
+        // Digits and +tags identify distinct mailboxes (jsmith2 vs jsmith1, a+1 vs a+2): never fold them away.
+        let heardDigits = rawHeard.filter(\.isNumber)
+        let targetDigits = rawTarget.filter(\.isNumber)
+        guard heardDigits == targetDigits else { return false }
+        let heardPlus = rawHeard.firstIndex(of: "+").map { String(rawHeard[$0...]) }
+        let targetPlus = rawTarget.firstIndex(of: "+").map { String(rawTarget[$0...]) }
+        guard heardPlus == targetPlus else { return false }
+
+        let joined = letters(rawHeard)
+        let expected = letters(rawTarget)
+        guard expected.count >= 3, joined.count >= 3 else { return false }
         let heardSkeleton = consonantSkeleton(joined)
         let expectedSkeleton = consonantSkeleton(expected)
-        guard heardSkeleton.count >= 4, expectedSkeleton.count >= 4 else { return false }
-        guard heardSkeleton.last == expectedSkeleton.last else { return false }
         let startsMatch = heardSkeleton.first == expectedSkeleton.first
             || (expectedSkeleton.count >= 5
                 && heardSkeleton.first == expectedSkeleton[expectedSkeleton.index(after: expectedSkeleton.startIndex)])
         guard startsMatch else { return false }
+        if spokenSpanMatches(heard, term: target) { return true }
+        guard expected.count >= 6, joined.count >= 5 else { return false }
+        guard editDistance(joined, expected, limit: max(2, expected.count / 4)) != nil else { return false }
+        guard heardSkeleton.count >= 4, expectedSkeleton.count >= 4 else { return false }
+        guard heardSkeleton.last == expectedSkeleton.last else { return false }
         return editDistance(heardSkeleton, expectedSkeleton, limit: max(1, expectedSkeleton.count / 3)) != nil
     }
 
@@ -339,7 +352,7 @@ public enum SoundAlikeSpelling {
     }
 
     private static let emailAddress = try! NSRegularExpression(
-        pattern: #"(?<![\w/:@\\~.+=-])([A-Za-z0-9][A-Za-z0-9._%+-]{0,63})@((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})(?![\w@-])(?!\.\w)"#,
+        pattern: #"(?<![\w/:@\\~.+=\-#?`])([A-Za-z0-9][A-Za-z0-9._%+-]{0,63})@((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})(?![\w@/`-])(?!\.\w)"#,
         options: .caseInsensitive
     )
 
@@ -349,6 +362,13 @@ public enum SoundAlikeSpelling {
             guard let fullRange = Range(match.range, in: text),
                   let localRange = Range(match.range(at: 1), in: text),
                   let domainRange = Range(match.range(at: 2), in: text) else { return nil }
+            // Never match an email embedded inside a URL, filesystem path, or backticked code literal.
+            let tokenStart = text[..<fullRange.lowerBound].lastIndex(where: \.isWhitespace).map { text.index(after: $0) } ?? text.startIndex
+            let tokenEnd = text[fullRange.upperBound...].firstIndex(where: \.isWhitespace) ?? text.endIndex
+            let token = text[tokenStart..<tokenEnd]
+            if token.contains("://") || token.contains("/") || token.contains("\\") || token.contains("`") {
+                return nil
+            }
             return EmailAddress(
                 local: String(text[localRange]),
                 domain: String(text[domainRange]),

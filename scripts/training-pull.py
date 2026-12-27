@@ -773,7 +773,7 @@ def pull_locked(vault, dev, now, rec, refresh=None):
         dev.copy_to(receipt_path, PHONE_DIR + "/collected.json")
         if hasattr(dev, "copy_file_from") and getattr(dev, "group", None):
             with contextlib.suppress(Exception):
-                pull_learned_words(dev, dev_dir, stage)
+                pull_learned_words(dev, dev_dir)
         if getattr(dev, "provisions_endpoint", False):
             endpoint = provision_endpoint(vault, dev, src, dev_id, now)
             if endpoint is not None:
@@ -803,6 +803,8 @@ def purge_device(vault, dev_dir, dev_id, gen_now, tombs, now):
             kinds.setdefault(rid, kind)
     for _, _, day in list_days(dev_dir):  # audio copied by a pull cut short before its record
         remove_files_for(day, tomb_ids)
+    if alls or any(g < gen_now for g in gens.values()):
+        remove_path(os.path.join(dev_dir, LEARNED_WORDS_FILE))
     for rid in tomb_ids:
         kinds.setdefault(rid, "dictation")  # a later stale copy must be refused even if it never got here
     for rid, kind in sorted(kinds.items()):
@@ -2743,12 +2745,19 @@ def t3_snippet(path, limit=CONTEXT_T3_SNIPPET_CHARS):
 
 
 def extract_emails(text):
-    """Distinct lowercased email addresses in `text` (preserving order), skipping noreply addresses."""
+    """Distinct lowercased email addresses in `text` (preserving order), skipping URIs/credentials and noreply."""
     if not isinstance(text, str) or "@" not in text:
         return []
+    # Strip URI spans (e.g., postgres://user:pass@db.example.com, https://x/#a@b.com) so credentials never leak.
+    scrubbed = re.sub(r"\w+://\S+", " ", text)
     seen, out = set(), []
-    for match in EMAIL_RE.findall(text):
-        email = match.lower()
+    for match in EMAIL_RE.finditer(scrubbed):
+        start, end = match.start(), match.end()
+        if start > 0 and scrubbed[start - 1] in ":/\\`#?":
+            continue
+        if end < len(scrubbed) and scrubbed[end] in "/\\`":
+            continue
+        email = match.group(0).lower()
         if NOREPLY_EMAIL_RE.search(email) or email in seen:
             continue
         seen.add(email)
@@ -2789,15 +2798,20 @@ def extract_learned_words(raw_plist):
     return out
 
 
-def pull_learned_words(dev, dev_dir, stage):
-    """Copies only `keyboard.learnedWords` out of a phone's App Group plist into `devices/<id>/learned-words.json`."""
-    plist_tmp = os.path.join(stage, "group-prefs.plist")
-    if not dev.copy_file_from(f"Library/Preferences/{dev.group}.plist", plist_tmp):
-        return []
-    words = extract_learned_words(read_bytes(plist_tmp))
+def pull_learned_words(dev, dev_dir):
+    """Copies only `keyboard.learnedWords` out of a phone's App Group plist into `devices/<id>/learned-words.json`,
+    using an ephemeral OS temp dir outside the vault so the full plist never touches vault staging. Clears the
+    vault file if the plist was read and no longer holds any learned words."""
+    target = os.path.join(dev_dir, LEARNED_WORDS_FILE)
+    with tempfile.TemporaryDirectory(prefix="afterword-learned-") as tmp:
+        plist_tmp = os.path.join(tmp, "group-prefs.plist")
+        if not dev.copy_file_from(f"Library/Preferences/{dev.group}.plist", plist_tmp):
+            return []
+        words = extract_learned_words(read_bytes(plist_tmp))
     if words:
-        write_json(os.path.join(dev_dir, LEARNED_WORDS_FILE),
-                   {"schema": "afterword.training.learnedWords", "v": 1, "words": words})
+        write_json(target, {"schema": "afterword.training.learnedWords", "v": 1, "words": words})
+    else:
+        remove_path(target)
     return words
 
 
@@ -2884,7 +2898,10 @@ def t3_owner_messages(path, limit=CONTEXT_T3_SCAN_MESSAGES):
     for (text,) in rows:
         if not isinstance(text, str):
             continue
-        cleaned = clean_t3_message(T3_BOILERPLATE_RE.sub(" ", text))
+        scrubbed = T3_BOILERPLATE_RE.sub(" ", text)
+        # Preserve line boundaries so Markdown headings stay clause-initial (never fake mid-sentence proper nouns).
+        lines = [clean_t3_message(line) for line in scrubbed.splitlines()]
+        cleaned = "\n".join(line for line in lines if line)
         if cleaned:
             out.append(cleaned)
     return out
@@ -2999,8 +3016,17 @@ def what_was_said(vault, dev, o, outcome):
         return produced(o)
     if not isinstance(o.get("rawText"), str):
         return produced(o)
-    heard = {w.lower() for w in TERM_WORD_RE.findall(o["rawText"])}
-    return TERM_WORD_RE.sub(lambda m: m.group() if m.group().lower() in heard else "\n", produced(o))
+    raw = o["rawText"]
+    heard = {w.lower() for w in TERM_WORD_RE.findall(raw)}
+    heard_alnum = {t.lower() for t in re.findall(r"[A-Za-z0-9]+", raw)}
+    text = produced(o)
+    if "@" in text:
+        # For unconfirmed outcomes, never let cleanup invent email tags/digits absent from raw recognition.
+        def keep_email(m):
+            tokens = re.findall(r"[A-Za-z0-9]+", m.group(0))
+            return m.group(0) if tokens and all(t.lower() in heard_alnum for t in tokens) else "\n"
+        text = EMAIL_RE.sub(keep_email, text)
+    return TERM_WORD_RE.sub(lambda m: m.group() if m.group().lower() in heard else "\n", text)
 
 
 def vault_auto_records(vault, now, dictations):
@@ -3079,6 +3105,7 @@ def auto_domain_terms(records, manual=(), english=frozenset(), limit=CONTEXT_AUT
 
     # 3. Recurring terms from owner workspace messages (e.g., T3 messages: "xhigh", "Fable", "T3 Tabs").
     extra_parsed = [term_clauses(t) for t in extra_texts if isinstance(t, str)]
+    extra_cap, extra_low = capital_counts(extra_parsed)
     extra_word_counts = {}
     extra_spelled = {}
     for clauses in extra_parsed:
@@ -3090,7 +3117,10 @@ def auto_domain_terms(records, manual=(), english=frozenset(), limit=CONTEXT_AUT
                         or same_term(low) in known or re.fullmatch(r"[0-9a-f]{8,}", low) or T3_ID_RE.match(low)):
                     continue
                 if bool(english) and dictionary_word(low, english):
-                    continue
+                    # Preserve genuinely mid-sentence capitalized proper nouns (e.g. "Fable", "Opus", "Neon"),
+                    # while heading-initial English words stay excluded because `t3_owner_messages` keeps line breaks.
+                    if not (w[0].isupper() and extra_cap.get(low, 0) >= max(CONTEXT_T3_TERM_MIN, 3 * extra_low.get(low, 0))):
+                        continue
                 seen_msg.setdefault(low, w)
         for low, w in seen_msg.items():
             extra_word_counts[low] = extra_word_counts.get(low, 0) + 1
@@ -3098,7 +3128,7 @@ def auto_domain_terms(records, manual=(), english=frozenset(), limit=CONTEXT_AUT
             forms[w] = forms.get(w, 0) + 1
     t3_terms = [max(extra_spelled[k], key=lambda p: (extra_spelled[k][p], p))
                 for k in sorted((k for k, n in extra_word_counts.items() if n >= CONTEXT_T3_TERM_MIN),
-                                key=lambda k: (-extra_word_counts[k], -len(k), k))]
+                                key=lambda k: (bool(english) and dictionary_word(k, english), -extra_word_counts[k], -len(k), k))]
 
     # 4. Pulled phone keyboard.learnedWords: filter out ordinary English words and uncorroborated long typos.
     vault_words_lower = {w.lower() for clauses, _ in parsed for words in clauses for w in words}
@@ -6273,8 +6303,8 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual((context.phrases, context.auto_terms), ([], ["Zorblatt parser"]))
 
     def test_context_auto_seeds_emails_t3_terms_learned_words_and_kept_unchanged_repairs(self):
-        # 1. Email tokenization preserves complete email addresses and never splits them into "gmail com".
-        self.assertEqual(extract_emails("Use Kmedvedovsky@gmail.com and noreply@github.com, or bibigon@gmail.com."),
+        # 1. Email tokenization preserves complete email addresses, strips URI credentials, and never splits into "gmail com".
+        self.assertEqual(extract_emails("Use Kmedvedovsky@gmail.com, postgres://user:sampleword@db.example.com, noreply@github.com, or bibigon@gmail.com."),
                          ["kmedvedovsky@gmail.com", "bibigon@gmail.com"])
         self.assertEqual(term_clauses("Use kmedvedovsky@gmail.com path"), [["Use", "path"]])
 
@@ -6300,29 +6330,34 @@ class TrainingPullTests(unittest.TestCase):
         })
         self.assertEqual(extract_learned_words(plist_bytes), ["xhigh", "thenautocror", "power", "rapm"])
 
-        # 4. Kept unchanged cleanup repairs (outcome == "unchanged") survive what_was_said so xhigh is learned.
+        # 4. Kept unchanged cleanup repairs (outcome == "unchanged") survive what_was_said so xhigh is learned,
+        # while unconfirmed outcomes (outcome == None) cannot invent email subaddress tags like jsmith+2@gmail.com.
         now = round(time.time())
         for n, raw in ((1, "Record Opus 5.6 X High as default."), (2, "Use Opus 5.6 XI going forward.")):
             self.dictation(n, now - n * DAY, extra={"rawText": raw, "insertedText": "Use Opus 5.6 xhigh."})
             self.put("outcomes.jsonl", {"schema": "afterword.training.outcome", "v": 1, "id": uid(n), "capturedAt": now - n * DAY,
                                         "observedAt": now - n * DAY + 5, "outcome": "unchanged"}, now - n * DAY)
+        for n in (3, 4):
+            self.dictation(n, now - n * DAY, extra={"rawText": "jsmith at gmail dot com",
+                                                    "insertedText": "jsmith+2@gmail.com"})
         self.pull(now=now)
         write_json(self.vault.p("devices", DEV, LEARNED_WORDS_FILE),
                    {"schema": "afterword.training.learnedWords", "v": 1, "words": ["xhigh", "thenautocror", "power", "rapm"]})
 
-        # 5. T3 statev2.sqlite owner messages contribute recurring non-English terms and emails.
+        # 5. T3 statev2.sqlite owner messages contribute recurring non-English terms, mid-sentence capitalized proper
+        # nouns ("Fable" even when "fable" is in the dictionary), and emails, while skipping heading-initial English words.
         t3_path = self.t3_database(("orchestration_v2_projection_threads", "payload_json",
                                     [("t1", "p1", "Afterword", "2026-12-27T15:00:00Z", None, None, "{}")]))
         self.t3_messages(
             t3_path,
-            ("t1", "user", "user", 10, "Ask Fable 5.2 xhigh with rapm metrics."),
-            ("t1", "user", "user", 20, "Run Fable 5.2 xhigh on team@example.com."),
-            ("t1", "user", "user", 30, "Check Fable xhigh and team@example.com again."),
+            ("t1", "user", "user", 10, "## Review\nAsk Fable 5.2 xhigh with rapm metrics."),
+            ("t1", "user", "user", 20, "## Review\nRun Fable 5.2 xhigh on team@example.com."),
+            ("t1", "user", "user", 30, "## Review\nCheck Fable xhigh and team@example.com again."),
             ("t1", "user", "agent", 40, "AgentSpamToken AgentSpamToken AgentSpamToken"),
         )
         words_path = os.path.join(self.tmp.name, "words")
         with open(words_path, "w") as f:
-            f.write("\n".join(["use", "ask", "run", "check", "with", "again", "default", "power", "record", "going", "forward", "metrics", "review"]) + "\n")
+            f.write("\n".join(["use", "ask", "run", "check", "with", "again", "default", "power", "record", "going", "forward", "metrics", "review", "fable"]) + "\n")
 
         context = HubContext(self.vault, now, t3_database=t3_path, vocabulary=None, words=words_path,
                              t3_settings=settings_path, git_config=gitconfig_path)
@@ -6333,10 +6368,27 @@ class TrainingPullTests(unittest.TestCase):
         self.assertIn("xhigh", terms)
         self.assertIn("rapm", terms)
         self.assertIn("Fable", terms)
-        # Ordinary English words, long uncorroborated keyboard typos, and agent-sent tokens are excluded.
+        # Ordinary English words, heading-initial words, unconfirmed email tags, long typos, and agent tokens are excluded.
         self.assertNotIn("power", terms)
+        self.assertNotIn("Review", terms)
+        self.assertNotIn("jsmith+2@gmail.com", terms)
         self.assertNotIn("thenautocror", terms)
         self.assertNotIn("AgentSpamToken", terms)
+
+        # 6. Deleting learnedWords on the phone clears devices/<id>/learned-words.json; generation bumps purge it too.
+        class FakePlistDev:
+            group = "group.com.kmedved.afterword"
+            def __init__(self, payload): self.payload = payload
+            def copy_file_from(self, rel, dest):
+                with open(dest, "wb") as fh: fh.write(self.payload)
+                return True
+        dev_dir = self.vault.p("devices", DEV)
+        self.assertTrue(os.path.exists(os.path.join(dev_dir, LEARNED_WORDS_FILE)))
+        pull_learned_words(FakePlistDev(plistlib.dumps({})), dev_dir)
+        self.assertFalse(os.path.exists(os.path.join(dev_dir, LEARNED_WORDS_FILE)))
+        write_json(os.path.join(dev_dir, LEARNED_WORDS_FILE), {"schema": "afterword.training.learnedWords", "v": 1, "words": ["xhigh"]})
+        purge_device(self.vault, dev_dir, DEV, 2, [{"all": True, "at": now}], now)
+        self.assertFalse(os.path.exists(os.path.join(dev_dir, LEARNED_WORDS_FILE)))
 
     def test_context_over_http(self):
         phone, mac = mint_token(self.vault, DEV, NOW), mint_token(self.vault, uid(9), NOW)

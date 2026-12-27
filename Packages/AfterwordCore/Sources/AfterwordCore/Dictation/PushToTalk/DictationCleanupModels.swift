@@ -580,16 +580,15 @@ public enum DictationCleanupGuard {
                     kept += credit.creditedOrigTokens
                     glossaryCompressionDelta = credit.compressionDelta
                 }
-                // Spoken "dot" right between a formatted email's domain labels ("gmail dot com" -> "gmail.com") is punctuation.
-                if unmatchedOrig.contains("dot"), spokenEmailDotCollapsed(origWords: origWords, candidate: trimmed) {
-                    kept += 1
-                    glossaryCompressionDelta += 1
-                }
-                let retention = Double(kept) / Double(origContent.count)
+                // Spoken "dot" right between a formatted email's domain labels ("gmail dot com" -> "gmail.com") is
+                // collapsed punctuation: remove it from the denominator rather than adding credit to `kept`.
+                let collapsedPunctuation = (unmatchedOrig.contains("dot") && spokenEmailDotCollapsed(origWords: origWords, candidate: trimmed)) ? 1 : 0
+                let retentionDenom = max(1, origContent.count - collapsedPunctuation)
+                let retention = Double(kept) / Double(retentionDenom)
                 if retention < 0.70 {
                     return .reject("clause_dropped")
                 }
-                let effectiveOrigCount = max(1, origContent.count - glossaryCompressionDelta)
+                let effectiveOrigCount = max(1, origContent.count - glossaryCompressionDelta - collapsedPunctuation)
                 let minWords = max(3, Int(floor(Double(effectiveOrigCount) * 0.55)))
                 if candWords.count < minWords {
                     return .reject("over_trimmed")
@@ -788,26 +787,67 @@ public enum DictationCleanupGuard {
         }
     }
 
-    /// Every email address already in `original` survives in `candidate`, either identically (case-insensitive)
-    /// or repaired on the same domain to a known email term in `terms` whose local part matches phonetically
-    /// (`kmedvinovsky@gmail.com` or `medvinovsky@gmail.com` -> `kmedvedovsky@gmail.com`). Swapping one email
-    /// for an unrelated one (`alice@gmail.com` -> `kmedvedovsky@gmail.com`) is rejected.
+    /// Validates email addresses across `original` and `candidate`:
+    /// 1. Every email already written in `original` survives 1-to-1 in `candidate` — exact (case-insensitive)
+    ///    whenever it is already a listed email or unchanged, or repaired on the same domain to a unique listed email
+    ///    term whose local part matches via `emailLocalPartMatches` (two listed recipients never collapse into one).
+    /// 2. Every newly formatted email in `candidate` (e.g. from spoken `"kmedvinovsky at gmail dot com"`) must match
+    ///    both its domain labels and a spoken local-part span in `original` (so `"Use alice at gmail dot com"` can
+    ///    never silently turn into `kmedvedovsky@gmail.com`).
     private static func keepsEmailAddresses(_ original: String, _ candidate: String, terms: [String]) -> Bool {
         let said = SoundAlikeSpelling.emailAddresses(in: original)
-        guard !said.isEmpty else { return true }
         let kept = SoundAlikeSpelling.emailAddresses(in: candidate)
-        let knownEmails = Set(terms.compactMap(SoundAlikeSpelling.parseEmailTerm).map { "\($0.local)@\($0.domain)" })
-        return said.allSatisfy { address in
-            let origNorm = address.normalized
-            let origDomain = address.domain.lowercased()
-            let origLocal = address.local.lowercased()
-            return kept.contains { other in
-                if other.normalized == origNorm { return true }
-                guard other.domain.lowercased() == origDomain,
-                      knownEmails.contains(other.normalized) else { return false }
-                return SoundAlikeSpelling.emailLocalPartMatches([origLocal], target: other.local.lowercased())
+        guard !said.isEmpty || !kept.isEmpty else { return true }
+        let knownList = terms.compactMap(SoundAlikeSpelling.parseEmailTerm)
+        let knownSet = Set(knownList.map { "\($0.local)@\($0.domain)" })
+
+        // 1. Match every email already in `original` 1-to-1 against `kept`.
+        var remaining = kept
+        var unmatchedSaid: [SoundAlikeSpelling.EmailAddress] = []
+        // Exact matches first, so an unchanged listed address is never stolen by a phonetic repair.
+        for address in said {
+            if let idx = remaining.firstIndex(where: { $0.normalized == address.normalized }) {
+                remaining.remove(at: idx)
+            } else {
+                unmatchedSaid.append(address)
             }
         }
+        for address in unmatchedSaid {
+            // An email already explicitly listed in personal vocabulary/context must never be rewritten into another.
+            guard !knownSet.contains(address.normalized) else { return false }
+            let origDomain = address.domain.lowercased()
+            let origLocal = address.local.lowercased()
+            let uniqueTargets = Set(knownList.filter {
+                $0.domain == origDomain && SoundAlikeSpelling.emailLocalPartMatches([origLocal], target: $0.local)
+            }.map { "\($0.local)@\($0.domain)" })
+            guard uniqueTargets.count == 1, let onlyTarget = uniqueTargets.first,
+                  let idx = remaining.firstIndex(where: { $0.normalized == onlyTarget }) else {
+                return false
+            }
+            remaining.remove(at: idx)
+        }
+
+        // 2. Any email newly formatted in `candidate` must be backed by spoken domain labels + spoken local part.
+        if !remaining.isEmpty {
+            let origWords = normalizedTokens(original)
+            let origWordSet = withDigits(origWords)
+            let spans = (1...3).flatMap { length in
+                origWords.count < length ? [] : (0...(origWords.count - length)).map { Array(origWords[$0..<($0 + length)]) }
+            }
+            for added in remaining {
+                let domainLabels = added.domain.lowercased().split(separator: ".").map(String.init)
+                guard domainLabels.allSatisfy({ tokenMatches($0, in: origWordSet) }) else { return false }
+                let targetLocal = added.local.lowercased()
+                let localParts = normalizedTokens(targetLocal)
+                let exactSpoken = !localParts.isEmpty && localParts.allSatisfy { origWordSet.contains($0) }
+                let phoneticKnown = knownSet.contains(added.normalized)
+                    && spans.contains { SoundAlikeSpelling.emailLocalPartMatches($0, target: targetLocal) }
+                let phoneticGeneral = spans.contains { SoundAlikeSpelling.spokenSpanMatches($0, term: targetLocal) }
+                    && SoundAlikeSpelling.emailLocalPartMatches([targetLocal], target: targetLocal)
+                guard exactSpoken || phoneticKnown || phoneticGeneral else { return false }
+            }
+        }
+        return true
     }
 
     private static func spokenEmailDotCollapsed(origWords: [String], candidate: String) -> Bool {
