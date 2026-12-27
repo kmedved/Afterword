@@ -129,10 +129,14 @@ HUB_TRANSCRIBE_SOCKET = os.path.expanduser("~/Library/Application Support/Afterw
 # What the owner is doing now, for cleanup's prompt on every device (DEC-101, `HubContext`): active T3 Code threads, the
 # last few minutes' dictations (memory only) and recurring phrases from the vault.
 T3_DATABASE = "~/.t3/userdata/statev2.sqlite"
+T3_SETTINGS = "~/.t3/userdata/settings.json"
+GIT_CONFIG = "~/.gitconfig"
+LEARNED_WORDS_FILE = "learned-words.json"
 SHARED_VOCABULARY = "~/Library/Application Support/Afterword/shared-speech/vocabulary.json"  # the Mac app's mirror
 ENGLISH_WORDS = "/usr/share/dict/web2"
 CONTEXT_THREADS, CONTEXT_THREADS_TTL = 5, 10.0
 CONTEXT_T3_MESSAGES, CONTEXT_T3_SNIPPET_CHARS = 3, 800
+CONTEXT_T3_SCAN_MESSAGES, CONTEXT_T3_TERM_MIN = 500, 3
 CONTEXT_RECENT, CONTEXT_RECENT_TTL, CONTEXT_TEXT_CHARS = 5, 300.0, 240  # RecentDictationContextStore's limits
 CONTEXT_BODY_MAX = 64 << 10
 CONTEXT_PHRASES, CONTEXT_PHRASES_TTL = 40, 900.0
@@ -144,6 +148,7 @@ CONTEXT_AUTO_TERMS, CONTEXT_AUTO_DAYS, CONTEXT_AUTO_MIN = 60, 30.0, 2
 CONTEXT_AUTO_NOISE = frozenset("""
 paid said laid made went came got done gone seen been kept felt left held told sold sent spent built meant lent
 gonna wanna kinda sorta gotta alright hmm mhm uhh umm yep nope yada testing test
+offline online verified screenshot screenshots callback callbacks
 zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen
 eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand million billion
 first second third fourth fifth sixth seventh eighth ninth tenth th st nd rd seconds
@@ -660,6 +665,12 @@ class Devicectl:
                 return False
         raise PullError(f"devicectl copy from failed: {(r.stderr or r.stdout).strip()[-600:]}")
 
+    def copy_file_from(self, rel, dest):
+        """Best-effort single-file copy from the phone's App Group container. Returns True iff copied."""
+        r = self._run(["device", "copy", "from", *self._domain(), "--source", rel, "--destination", dest,
+                       "--timeout", "30", "--quiet"], 60)
+        return r.returncode == 0 and is_file(dest)
+
     def copy_to(self, src, rel):
         r = self._run(["device", "copy", "to", *self._domain(), "--source", src, "--destination", rel,
                        "--timeout", "120", "--quiet"], 180)
@@ -760,6 +771,9 @@ def pull_locked(vault, dev, now, rec, refresh=None):
             receipt_path = os.path.join(dev_dir, "collected.json")
             write_json(receipt_path, receipt)
         dev.copy_to(receipt_path, PHONE_DIR + "/collected.json")
+        if hasattr(dev, "copy_file_from") and getattr(dev, "group", None):
+            with contextlib.suppress(Exception):
+                pull_learned_words(dev, dev_dir, stage)
         if getattr(dev, "provisions_endpoint", False):
             endpoint = provision_endpoint(vault, dev, src, dev_id, now)
             if endpoint is not None:
@@ -2308,6 +2322,12 @@ class Upload:
         os.rename(self.folder, dest)  # .handoff and .staging are both in the vault: one file system
         return True
 
+    def copy_file_from(self, rel, dest):
+        """Best-effort single-file copy from the phone's App Group container. Returns True iff copied."""
+        r = self._run(["device", "copy", "from", *self._domain(), "--source", rel, "--destination", dest,
+                       "--timeout", "30", "--quiet"], 60)
+        return r.returncode == 0 and is_file(dest)
+
     def copy_to(self, src, rel):
         self.receipt = read_bytes(src)  # answered on the same connection; the device saves it
 
@@ -2569,9 +2589,22 @@ def authorize_mac(vault, text, authorized_keys=None, dry_run=False, out=sys.stdo
 # ---------------------------------------------------------------------------------------------- hub: what the owner is doing now
 
 LISTEN_NOTE_RE = re.compile(r"\[[^\]]{1,40}\]")  # "[cough]", "[inaudible]"
+EMAIL_RE = re.compile(r"(?<![\w.+-])[A-Za-z0-9][A-Za-z0-9._%+-]{0,63}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?![\w@-])(?!\.\w)")
+NOREPLY_EMAIL_RE = re.compile(r"(?:^no-?reply@|@users\.noreply\.github\.com$)", re.I)
 TERM_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*(?:'[a-z]+)?")
-AUTO_SUFFIXES = (("", ""), ("s", ""), ("es", ""), ("ies", "y"), ("ed", ""), ("ed", "e"), ("ing", ""), ("ing", "e"),
+AUTO_SUFFIXES = (("", ""), ("s", ""), ("es", ""), ("ies", "y"), ("ied", "y"), ("ier", "y"), ("iest", "y"),
+                 ("ed", ""), ("ed", "e"), ("ing", ""), ("ing", "e"),
                  ("ly", ""), ("er", ""), ("er", "e"), ("est", ""), ("est", "e"), ("ness", ""), ("ment", ""), ("able", ""))
+T3_BOILERPLATE_RE = re.compile(
+    r"\[T3 Tabs browser:[^\]]*\]\s*(?:Mac:[^\n]*\n?)?|"
+    r"\[Product PM role[^\]]*\].*?\Z|"
+    r"\[Tab group:[^\]]*\]|"
+    r"\bAnswered on the Hub:\s*",
+    re.S,
+)
+T3_ID_RE = re.compile(r"^(?:cbt|dec|ws|pr)-?\d+", re.I)
+T3_INTERNAL_NOISE = frozenset({"status", "dec", "cbt", "prs", "diff", "info", "url", "urls", "leads", "lead", "pm", "pms",
+                               "etc", "png", "jpg", "jpeg", "pdf", "csv", "txt", "zip", "log", "tmp", "app", "apps"})
 # The threads the owner sees in the sidebar, not the ones agents start for each other.
 T3_TOP_LEVEL = """COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent'
         AND COALESCE(json_extract(t.payload_json, '$.lineage.sideChat'), 0) = 0
@@ -2709,13 +2742,162 @@ def t3_snippet(path, limit=CONTEXT_T3_SNIPPET_CHARS):
     return " | ".join([head] + parts)
 
 
+def extract_emails(text):
+    """Distinct lowercased email addresses in `text` (preserving order), skipping noreply addresses."""
+    if not isinstance(text, str) or "@" not in text:
+        return []
+    seen, out = set(), []
+    for match in EMAIL_RE.findall(text):
+        email = match.lower()
+        if NOREPLY_EMAIL_RE.search(email) or email in seen:
+            continue
+        seen.add(email)
+        out.append(email)
+    return out
+
+
+def extract_learned_words(raw_plist):
+    """Extracts the `keyboard.learnedWords` string list from a binary/XML App Group plist, ignoring every other key."""
+    if not raw_plist:
+        return []
+    try:
+        plist = plistlib.loads(raw_plist)
+    except Exception:
+        return []
+    value = plist.get("keyboard.learnedWords") if isinstance(plist, dict) else None
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = json.loads(value.decode("utf-8"))
+        except Exception:
+            return []
+    elif isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except Exception:
+            return []
+    if not isinstance(value, list):
+        return []
+    seen, out = set(), []
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        word = item.strip()
+        if not word or word.lower() in seen:
+            continue
+        seen.add(word.lower())
+        out.append(word)
+    return out
+
+
+def pull_learned_words(dev, dev_dir, stage):
+    """Copies only `keyboard.learnedWords` out of a phone's App Group plist into `devices/<id>/learned-words.json`."""
+    plist_tmp = os.path.join(stage, "group-prefs.plist")
+    if not dev.copy_file_from(f"Library/Preferences/{dev.group}.plist", plist_tmp):
+        return []
+    words = extract_learned_words(read_bytes(plist_tmp))
+    if words:
+        write_json(os.path.join(dev_dir, LEARNED_WORDS_FILE),
+                   {"schema": "afterword.training.learnedWords", "v": 1, "words": words})
+    return words
+
+
+def vault_learned_words(vault):
+    """Deduplicated `keyboard.learnedWords` across devices in `vault` (`devices/*/learned-words.json`)."""
+    seen, out = set(), []
+    for _, dev_dir in vault.devices():
+        obj = read_json(os.path.join(dev_dir, LEARNED_WORDS_FILE))
+        words = obj.get("words") if isinstance(obj, dict) else None
+        if not isinstance(words, list):
+            continue
+        for w in words:
+            if isinstance(w, str) and w.strip() and w.strip().lower() not in seen:
+                seen.add(w.strip().lower())
+                out.append(w.strip())
+    return out
+
+
+def t3_settings_emails(path=T3_SETTINGS):
+    """Owner email addresses from `~/.t3/userdata/settings.json` `providerInstances.*.displayName` only (never secrets)."""
+    if not path:
+        return []
+    obj = read_json(os.path.abspath(os.path.expanduser(path)))
+    instances = obj.get("providerInstances") if isinstance(obj, dict) else None
+    if not isinstance(instances, dict):
+        return []
+    seen, out = set(), []
+    for _, entry in sorted(instances.items()):
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("displayName")
+        for email in extract_emails(name):
+            if email not in seen:
+                seen.add(email)
+                out.append(email)
+    return out
+
+
+def gitconfig_emails(path=GIT_CONFIG):
+    """Owner `user.email` from `~/.gitconfig` (read-only)."""
+    if not path:
+        return []
+    raw = read_bytes(os.path.abspath(os.path.expanduser(path)))
+    if not raw:
+        return []
+    in_user, seen, out = False, set(), []
+    for line in raw.decode("utf-8", "ignore").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if stripped.startswith("["):
+            in_user = stripped.lower().startswith("[user]")
+            continue
+        if in_user and stripped.lower().startswith("email"):
+            _, sep, val = stripped.partition("=")
+            if sep:
+                for email in extract_emails(val):
+                    if email not in seen:
+                        seen.add(email)
+                        out.append(email)
+    return out
+
+
+def t3_owner_messages(path, limit=CONTEXT_T3_SCAN_MESSAGES):
+    """Recent owner-authored T3 messages (`createdBy='user'`), cleaned of boilerplate/code, read-only with 250 ms timeout."""
+    db = open_t3(path)
+    if db is None:
+        return []
+    with contextlib.closing(db):
+        try:
+            rows = db.execute(f"""SELECT json_extract(m.payload_json, '$.text')
+                FROM orchestration_v2_projection_messages m
+                JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id
+                WHERE m.role = 'user'
+                  AND json_extract(m.payload_json, '$.createdBy') = 'user'
+                  AND t.deleted_at IS NULL
+                  AND json_valid(t.payload_json)
+                  AND {T3_TOP_LEVEL}
+                ORDER BY m.created_at DESC
+                LIMIT ?""", (limit,)).fetchall()
+        except sqlite3.Error:
+            return []
+    out = []
+    for (text,) in rows:
+        if not isinstance(text, str):
+            continue
+        cleaned = clean_t3_message(T3_BOILERPLATE_RE.sub(" ", text))
+        if cleaned:
+            out.append(cleaned)
+    return out
+
+
 def english_words(path=ENGLISH_WORDS):
     return {w.decode("ascii", "ignore").lower() for w in (read_bytes(path) or b"").split()}
 
 
 def term_clauses(text):
-    """The words of each clause of `text`, without web addresses."""
-    return [TERM_WORD_RE.findall(c) for c in re.split(r"[^\w'\s-]+|\n", re.sub(r"\w+://\S+", " ", text))]
+    """The words of each clause of `text`, without web or email addresses (emails are harvested intact separately)."""
+    stripped = EMAIL_RE.sub(" ", re.sub(r"\w+://\S+", " ", text))
+    return [TERM_WORD_RE.findall(c) for c in re.split(r"[^\w'\s-]+|\n", stripped)]
 
 
 def capital_counts(parsed):
@@ -2732,8 +2914,17 @@ def capital_counts(parsed):
 def dictionary_word(low, english):
     if "-" in low:
         return all(dictionary_word(part, english) for part in low.split("-") if part)
-    return low in CONTEXT_STOPWORDS or low in CONTEXT_AUTO_NOISE or any(
-        low[:len(low) - len(end)] + rest in english for end, rest in AUTO_SUFFIXES if low.endswith(end))
+    if low in CONTEXT_STOPWORDS or low in CONTEXT_AUTO_NOISE:
+        return True
+    if any(low[:len(low) - len(end)] + rest in english for end, rest in AUTO_SUFFIXES if low.endswith(end)):
+        return True
+    # Doubled final consonant before -ed/-ing/-er/-est ("dropped" -> "drop", "running" -> "run").
+    for end in ("ed", "ing", "er", "est"):
+        if low.endswith(end) and len(low) >= len(end) + 3:
+            stem = low[:-len(end)]
+            if len(stem) >= 3 and stem[-1] == stem[-2] and stem[:-1] in english:
+                return True
+    return False
 
 
 def same_term(phrase):
@@ -2793,8 +2984,9 @@ def domain_phrases(texts, known=(), english=frozenset(), limit=CONTEXT_PHRASES):
 
 
 def what_was_said(vault, dev, o, outcome):
-    """The owner's edit, else the blind listen, else what they kept of what speech recognition heard. A word only cleanup
-    wrote doesn't count: it may have come from the lists made of this. None for one they undid that nobody listened to."""
+    """The owner's edit, else the blind listen, else what they explicitly kept unchanged (`outcome == 'unchanged'`),
+    else what was heard by speech recognition when outcome is unknown. Unconfirmed cleanup words (outcome None) don't
+    count so prompts can't self-reinforce without feedback; None for one they undid that nobody listened to."""
     outcome = outcome or {}
     if outcome.get("outcome") == "edited" and isinstance(outcome.get("finalText"), str) and outcome["finalText"].strip():
         return outcome["finalText"]
@@ -2803,6 +2995,8 @@ def what_was_said(vault, dev, o, outcome):
         return LISTEN_NOTE_RE.sub(" ", listen["transcript"])
     if outcome.get("outcome") in ("undone", "redictated"):
         return None
+    if outcome.get("outcome") == "unchanged":
+        return produced(o)
     if not isinstance(o.get("rawText"), str):
         return produced(o)
     heard = {w.lower() for w in TERM_WORD_RE.findall(o["rawText"])}
@@ -2816,11 +3010,36 @@ def vault_auto_records(vault, now, dictations):
             ] + [(f.get("observed"), f.get("expected")) for f in load_fixtures(vault)]
 
 
-def auto_domain_terms(records, manual=(), english=frozenset(), limit=CONTEXT_AUTO_TERMS):
-    """The owner's own vocabulary, from `records` of (heard, said): names, words no dictionary has, phrases of two or
-    three words with one of those in them, and ordinary phrases speech recognition keeps getting wrong ("shot clock").
-    Each comes up in at least CONTEXT_AUTO_MIN records; what is misheard most comes first. Never a `manual` term, however it is spelled."""
+def auto_domain_terms(records, manual=(), english=frozenset(), limit=CONTEXT_AUTO_TERMS,
+                      seed_emails=(), extra_texts=(), learned_words=()):
+    """The owner's own vocabulary, from `records` of (heard, said), authoritative personal email seeds (`seed_emails`),
+    recent owner workspace messages (`extra_texts`), and pulled keyboard learned words (`learned_words`).
+    Complete email addresses are preserved intact and pinned first; misheard dictation terms come next, followed by
+    recurring workspace/learned terms. Never repeats a `manual` term, however it is spelled."""
     ordinary, known = CONTEXT_STOPWORDS | CONTEXT_AUTO_NOISE, {same_term(one_line(t, 60)) for t in manual}
+
+    # 1. Complete email addresses: pinned seeds first, plus any email repeated >= CONTEXT_AUTO_MIN across records/extra_texts.
+    email_counts, pinned_emails = {}, []
+    for email in seed_emails:
+        for e in extract_emails(email):
+            if same_term(e) not in known and e not in pinned_emails:
+                pinned_emails.append(e)
+    for _, said in records:
+        if isinstance(said, str):
+            for e in extract_emails(said):
+                email_counts[e] = email_counts.get(e, 0) + 1
+    for text in extra_texts:
+        if isinstance(text, str):
+            for e in extract_emails(text):
+                email_counts[e] = email_counts.get(e, 0) + 1
+    repeated_emails = sorted((e for e, n in email_counts.items()
+                              if n >= CONTEXT_AUTO_MIN and same_term(e) not in known and e not in pinned_emails),
+                             key=lambda e: (-email_counts[e], e))
+    all_emails = pinned_emails + repeated_emails
+    for e in all_emails:
+        known.add(same_term(e))
+
+    # 2. Dictation & fixture terms (original high-precision scoring).
     parsed = [(term_clauses(said), {w.lower() for w in TERM_WORD_RE.findall(heard)} if isinstance(heard, str) else set())
               for heard, said in records if isinstance(said, str)]
     capitalized, lowercase = capital_counts(clauses for clauses, _ in parsed)
@@ -2854,19 +3073,84 @@ def auto_domain_terms(records, manual=(), english=frozenset(), limit=CONTEXT_AUT
     ranked = sorted((k for k, n in counts.items() if n >= CONTEXT_AUTO_MIN
                      and (k in named or misheard[k] >= CONTEXT_AUTO_MIN)),
                     key=lambda k: (-misheard[k], -counts[k], -len(k), k))
-    # A phrase that only ever comes up inside a longer one says nothing more.
     kept = [k for k in ranked if not any(k != o and counts[o] == counts[k] and f" {k} " in f" {o} " for o in ranked)]
-    kept = [k for k in kept if same_term(k) not in known]
-    return [max(spelled[k], key=lambda p: (spelled[k][p], p)) for k in kept[:limit]]
+    vault_misheard = [max(spelled[k], key=lambda p: (spelled[k][p], p)) for k in kept if misheard[k] > 0 and same_term(k) not in known]
+    vault_other = [max(spelled[k], key=lambda p: (spelled[k][p], p)) for k in kept if misheard[k] == 0 and same_term(k) not in known]
+
+    # 3. Recurring terms from owner workspace messages (e.g., T3 messages: "xhigh", "Fable", "T3 Tabs").
+    extra_parsed = [term_clauses(t) for t in extra_texts if isinstance(t, str)]
+    extra_word_counts = {}
+    extra_spelled = {}
+    for clauses in extra_parsed:
+        seen_msg = {}
+        for words in clauses:
+            for w in words:
+                low = w.lower()
+                if (not 3 <= len(low) <= 40 or "'" in w or low in ordinary or low in T3_INTERNAL_NOISE
+                        or same_term(low) in known or re.fullmatch(r"[0-9a-f]{8,}", low) or T3_ID_RE.match(low)):
+                    continue
+                if bool(english) and dictionary_word(low, english):
+                    continue
+                seen_msg.setdefault(low, w)
+        for low, w in seen_msg.items():
+            extra_word_counts[low] = extra_word_counts.get(low, 0) + 1
+            forms = extra_spelled.setdefault(low, {})
+            forms[w] = forms.get(w, 0) + 1
+    t3_terms = [max(extra_spelled[k], key=lambda p: (extra_spelled[k][p], p))
+                for k in sorted((k for k, n in extra_word_counts.items() if n >= CONTEXT_T3_TERM_MIN),
+                                key=lambda k: (-extra_word_counts[k], -len(k), k))]
+
+    # 4. Pulled phone keyboard.learnedWords: filter out ordinary English words and uncorroborated long typos.
+    vault_words_lower = {w.lower() for clauses, _ in parsed for words in clauses for w in words}
+    corroborated_learned, other_learned = [], []
+    for raw in learned_words:
+        if not isinstance(raw, str):
+            continue
+        w = raw.strip()
+        low = w.lower()
+        if (not 3 <= len(low) <= 24 or not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]*", w)
+                or low in ordinary or same_term(low) in known):
+            continue
+        if english and dictionary_word(low, english):
+            continue
+        is_corroborated = low in extra_word_counts or low in vault_words_lower
+        if is_corroborated:
+            corroborated_learned.append(w)
+        elif len(low) <= 8:
+            other_learned.append(w)
+
+    # Combine with priority: pinned/repeated emails -> misheard vault terms -> corroborated learned -> top T3 terms ->
+    # spoken vault terms -> remaining T3 terms -> short uncorroborated learned words.
+    out, emitted = [], set(known)
+    for term in all_emails:
+        if len(out) < limit:
+            out.append(term)
+    for bucket in (vault_misheard, corroborated_learned, t3_terms[:15], vault_other, t3_terms[15:], other_learned):
+        for term in bucket:
+            if len(out) >= limit:
+                break
+            key = same_term(term)
+            if key not in emitted:
+                emitted.add(key)
+                out.append(term)
+    return out[:limit]
+
+
+_UNSET = object()
 
 
 class HubContext:
     """What `GET /v1/context` answers. The recent dictations are in memory only; the phrases and auto-learned terms
     are worked out in the background and served as they last were, so a request never waits for the vault."""
 
-    def __init__(self, vault, now=None, t3_database=T3_DATABASE, vocabulary=SHARED_VOCABULARY, words=ENGLISH_WORDS):
+    def __init__(self, vault, now=None, t3_database=T3_DATABASE, vocabulary=SHARED_VOCABULARY, words=ENGLISH_WORDS,
+                 t3_settings=_UNSET, git_config=_UNSET, learned_words=_UNSET):
         self.vault, self.fixed_now = vault, now
         self.t3_database, self.vocabulary, self.words = t3_database, vocabulary, words
+        use_local_seeds = t3_database == T3_DATABASE
+        self.t3_settings = (T3_SETTINGS if use_local_seeds else None) if t3_settings is _UNSET else t3_settings
+        self.git_config = (GIT_CONFIG if use_local_seeds else None) if git_config is _UNSET else git_config
+        self.learned_words = None if learned_words is _UNSET else learned_words
         self.lock = threading.Lock()
         self.recent = []  # [{"text", "at", "source", "device", "id"}], oldest first
         self.threads, self.thread_snippet, self.threads_at = [], "", -math.inf
@@ -2899,7 +3183,13 @@ class HubContext:
                      and (outcome or {}).get("outcome") not in ("undone", "redictated")]
             terms = (read_json(os.path.expanduser(self.vocabulary)) or {}).get("terms") if self.vocabulary else None
             terms, english = terms if isinstance(terms, list) else (), english_words(self.words)
-            auto_terms = auto_domain_terms(vault_auto_records(self.vault, now, dictations), terms, english)
+            seed_emails = [*t3_settings_emails(self.t3_settings), *gitconfig_emails(self.git_config)]
+            extra_texts = t3_owner_messages(self.t3_database) if self.t3_database else []
+            learned = vault_learned_words(self.vault) if self.learned_words is None else list(self.learned_words)
+            auto_terms = auto_domain_terms(
+                vault_auto_records(self.vault, now, dictations), terms, english,
+                seed_emails=seed_emails, extra_texts=extra_texts, learned_words=learned,
+            )
             phrases = domain_phrases(texts, [*terms, *auto_terms], english)
             with self.lock:
                 self.phrases, self.auto_terms = phrases, auto_terms
@@ -4156,6 +4446,12 @@ class FakeDevice:
             return False
         shutil.copytree(src, dest)
         return True
+
+    def copy_file_from(self, rel, dest):
+        """Best-effort single-file copy from the phone's App Group container. Returns True iff copied."""
+        r = self._run(["device", "copy", "from", *self._domain(), "--source", rel, "--destination", dest,
+                       "--timeout", "30", "--quiet"], 60)
+        return r.returncode == 0 and is_file(dest)
 
     def copy_to(self, src, rel):
         shutil.copyfile(src, os.path.join(self.phone, rel))
@@ -5975,6 +6271,72 @@ class TrainingPullTests(unittest.TestCase):
         context = HubContext(self.vault, now, t3_database=None, vocabulary=None, words="")
         context.refresh_phrases()
         self.assertEqual((context.phrases, context.auto_terms), ([], ["Zorblatt parser"]))
+
+    def test_context_auto_seeds_emails_t3_terms_learned_words_and_kept_unchanged_repairs(self):
+        # 1. Email tokenization preserves complete email addresses and never splits them into "gmail com".
+        self.assertEqual(extract_emails("Use Kmedvedovsky@gmail.com and noreply@github.com, or bibigon@gmail.com."),
+                         ["kmedvedovsky@gmail.com", "bibigon@gmail.com"])
+        self.assertEqual(term_clauses("Use kmedvedovsky@gmail.com path"), [["Use", "path"]])
+
+        # 2. T3 settings.json (displayName only, ignoring secrets) + ~/.gitconfig user.email.
+        settings_path = os.path.join(self.tmp.name, "t3-settings.json")
+        write_json(settings_path, {
+            "providerInstances": {
+                "claudeAgent": {"displayName": "Direct Claude (kmedvedovsky@gmail.com)", "config": {"apiKey": "secret@leak.example"}},
+                "bg": {"displayName": "bibigon@gmail.com"},
+            }
+        })
+        self.assertEqual(t3_settings_emails(settings_path), ["bibigon@gmail.com", "kmedvedovsky@gmail.com"])
+
+        gitconfig_path = os.path.join(self.tmp.name, "gitconfig")
+        with open(gitconfig_path, "w") as f:
+            f.write("[core]\n\teditor = vim\n[user]\n\tname = Owner\n\temail = owner@example.com\n[alias]\n\tco = checkout\n")
+        self.assertEqual(gitconfig_emails(gitconfig_path), ["owner@example.com"])
+
+        # 3. Pulled Duo keyboard.learnedWords plist extraction ignores every other plist key.
+        plist_bytes = plistlib.dumps({
+            "keyboard.learnedWords": json.dumps(["xhigh", "thenautocror", "power", "rapm"]).encode("utf-8"),
+            "unrelated.secret": "never-read",
+        })
+        self.assertEqual(extract_learned_words(plist_bytes), ["xhigh", "thenautocror", "power", "rapm"])
+
+        # 4. Kept unchanged cleanup repairs (outcome == "unchanged") survive what_was_said so xhigh is learned.
+        now = round(time.time())
+        for n, raw in ((1, "Record Opus 5.6 X High as default."), (2, "Use Opus 5.6 XI going forward.")):
+            self.dictation(n, now - n * DAY, extra={"rawText": raw, "insertedText": "Use Opus 5.6 xhigh."})
+            self.put("outcomes.jsonl", {"schema": "afterword.training.outcome", "v": 1, "id": uid(n), "capturedAt": now - n * DAY,
+                                        "observedAt": now - n * DAY + 5, "outcome": "unchanged"}, now - n * DAY)
+        self.pull(now=now)
+        write_json(self.vault.p("devices", DEV, LEARNED_WORDS_FILE),
+                   {"schema": "afterword.training.learnedWords", "v": 1, "words": ["xhigh", "thenautocror", "power", "rapm"]})
+
+        # 5. T3 statev2.sqlite owner messages contribute recurring non-English terms and emails.
+        t3_path = self.t3_database(("orchestration_v2_projection_threads", "payload_json",
+                                    [("t1", "p1", "Afterword", "2026-12-27T15:00:00Z", None, None, "{}")]))
+        self.t3_messages(
+            t3_path,
+            ("t1", "user", "user", 10, "Ask Fable 5.2 xhigh with rapm metrics."),
+            ("t1", "user", "user", 20, "Run Fable 5.2 xhigh on team@example.com."),
+            ("t1", "user", "user", 30, "Check Fable xhigh and team@example.com again."),
+            ("t1", "user", "agent", 40, "AgentSpamToken AgentSpamToken AgentSpamToken"),
+        )
+        words_path = os.path.join(self.tmp.name, "words")
+        with open(words_path, "w") as f:
+            f.write("\n".join(["use", "ask", "run", "check", "with", "again", "default", "power", "record", "going", "forward", "metrics", "review"]) + "\n")
+
+        context = HubContext(self.vault, now, t3_database=t3_path, vocabulary=None, words=words_path,
+                             t3_settings=settings_path, git_config=gitconfig_path)
+        context.refresh_phrases()
+        terms = context.auto_terms
+        # Pinned seed emails come first, followed by repeated T3 emails and kept/T3/corroborated terms.
+        self.assertEqual(terms[:4], ["bibigon@gmail.com", "kmedvedovsky@gmail.com", "owner@example.com", "team@example.com"])
+        self.assertIn("xhigh", terms)
+        self.assertIn("rapm", terms)
+        self.assertIn("Fable", terms)
+        # Ordinary English words, long uncorroborated keyboard typos, and agent-sent tokens are excluded.
+        self.assertNotIn("power", terms)
+        self.assertNotIn("thenautocror", terms)
+        self.assertNotIn("AgentSpamToken", terms)
 
     def test_context_over_http(self):
         phone, mac = mint_token(self.vault, DEV, NOW), mint_token(self.vault, uid(9), NOW)

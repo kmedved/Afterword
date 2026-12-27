@@ -113,7 +113,7 @@ public enum SoundAlikeSpelling {
     ) -> String {
         let lang = language?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard lang.isEmpty || lang.lowercased().hasPrefix("en"), !text.isEmpty else { return text }
-        let text = respellingHosts(terms, in: text, isCommonWord: isCommonWord)
+        let text = respellingEmails(terms, in: respellingHosts(terms, in: text, isCommonWord: isCommonWord), isCommonWord: isCommonWord)
         let (listed, candidates) = prepared.value(for: PreparedKey(terms: terms, lowercase: allowDistinctiveLowercaseTerms)) {
             (Set(terms.map(letters)), terms.compactMap { Term($0, allowDistinctiveLowercase: allowDistinctiveLowercaseTerms) })
         }
@@ -302,6 +302,101 @@ public enum SoundAlikeSpelling {
 
     private static func withoutRepeats(_ skeleton: String) -> String {
         skeleton.reduce(into: "") { if $0.last != $1 { $0.append($1) } }
+    }
+
+    /// Whether one to three spoken words (`["kmedvinovsky"]`, `["medvinovsky"]`, `["k", "med", "vinovsky"]`)
+    /// are a phonetically close hearing of a known email address's local part (`"kmedvedovsky"`).
+    ///
+    /// Handles exact/folded/consonant-skeleton matches via `spokenSpanMatches`, plus longer personal handles
+    /// (`>= 6` letters) within `max(2, length / 4)` letter edits and `max(1, skeleton / 3)` consonant-skeleton
+    /// edits (covering `d↔n` mishearings and a dropped leading initial letter such as `medvinovsky` -> `kmedvedovsky`,
+    /// while refusing a different leading initial like `jmedvedovsky` or unrelated names like `alice`).
+    public static func emailLocalPartMatches(_ heard: [String], target: String) -> Bool {
+        if spokenSpanMatches(heard, term: target) { return true }
+        let joined = letters(heard.joined())
+        let expected = letters(target)
+        guard expected.count >= 6, joined.count >= 5 else { return false }
+        guard editDistance(joined, expected, limit: max(2, expected.count / 4)) != nil else { return false }
+        let heardSkeleton = consonantSkeleton(joined)
+        let expectedSkeleton = consonantSkeleton(expected)
+        guard heardSkeleton.count >= 4, expectedSkeleton.count >= 4 else { return false }
+        guard heardSkeleton.last == expectedSkeleton.last else { return false }
+        let startsMatch = heardSkeleton.first == expectedSkeleton.first
+            || (expectedSkeleton.count >= 5
+                && heardSkeleton.first == expectedSkeleton[expectedSkeleton.index(after: expectedSkeleton.startIndex)])
+        guard startsMatch else { return false }
+        return editDistance(heardSkeleton, expectedSkeleton, limit: max(1, expectedSkeleton.count / 3)) != nil
+    }
+
+    // MARK: - Email addresses
+
+    /// An email address written in a dictation (`kmedvedovsky@gmail.com`).
+    public struct EmailAddress: Equatable, Sendable {
+        public let local: String
+        public let domain: String
+        public let fullRange: Range<String.Index>
+        public var normalized: String { "\(local.lowercased())@\(domain.lowercased())" }
+    }
+
+    private static let emailAddress = try! NSRegularExpression(
+        pattern: #"(?<![\w/:@\\~.+=-])([A-Za-z0-9][A-Za-z0-9._%+-]{0,63})@((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})(?![\w@-])(?!\.\w)"#,
+        options: .caseInsensitive
+    )
+
+    public static func emailAddresses(in text: String) -> [EmailAddress] {
+        guard text.contains("@") else { return [] }
+        return emailAddress.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
+            guard let fullRange = Range(match.range, in: text),
+                  let localRange = Range(match.range(at: 1), in: text),
+                  let domainRange = Range(match.range(at: 2), in: text) else { return nil }
+            return EmailAddress(
+                local: String(text[localRange]),
+                domain: String(text[domainRange]),
+                fullRange: fullRange
+            )
+        }
+    }
+
+    /// Parses `term` when the whole trimmed string is a single email address.
+    public static func parseEmailTerm(_ term: String) -> (local: String, domain: String, exact: String)? {
+        let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.contains("@"),
+              let found = emailAddresses(in: trimmed).first,
+              found.fullRange == trimmed.startIndex..<trimmed.endIndex else { return nil }
+        return (found.local.lowercased(), found.domain.lowercased(), trimmed)
+    }
+
+    /// `text` with each misheard email address replaced when `terms` includes a unique email on the same domain
+    /// whose local part matches via `emailLocalPartMatches` (`kmedvinovsky@gmail.com` or `medvinovsky@gmail.com`
+    /// -> `kmedvedovsky@gmail.com`). Never fires unless `terms` explicitly lists an email address, and never
+    /// alters common English local parts (`support@gmail.com`) or already-listed emails.
+    private static func respellingEmails(
+        _ terms: [String], in text: String, isCommonWord: (@Sendable (String) -> Bool)?
+    ) -> String {
+        guard text.contains("@") else { return text }
+        let knownEmails = terms.compactMap(parseEmailTerm)
+        guard !knownEmails.isEmpty else { return text }
+        let addresses = emailAddresses(in: text)
+        guard !addresses.isEmpty else { return text }
+        let listed = Set(knownEmails.map { "\($0.local)@\($0.domain)" })
+        var output = text
+        for address in addresses.reversed() {
+            let normalized = address.normalized
+            let heardLocal = address.local.lowercased()
+            guard !listed.contains(normalized),
+                  heardLocal.count >= 5,
+                  !commonSentenceOpeners.contains(heardLocal),
+                  isCommonWord?(heardLocal) != true else { continue }
+            let domain = address.domain.lowercased()
+            let matches = knownEmails.filter {
+                $0.domain == domain && emailLocalPartMatches([heardLocal], target: $0.local)
+            }
+            let uniqueTargets = Set(matches.map { "\($0.local)@\($0.domain)" })
+            if uniqueTargets.count == 1, let match = matches.first {
+                output.replaceSubrange(address.fullRange, with: match.exact)
+            }
+        }
+        return output
     }
 
     // MARK: - Web addresses
