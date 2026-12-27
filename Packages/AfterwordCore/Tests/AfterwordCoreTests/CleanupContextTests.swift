@@ -866,5 +866,67 @@ struct CleanupContextTests {
         #expect(verdict(heard, "Check the Collatz proof and the RealGM scraper before we merge tonight.", topics: ["Collatz", "RealGM"]) == .ok)
         #expect(!verdict(heard, "Check the Collatz proof.", topics: ["Collatz", "RealGM"]).accepted)
     }
+
+    @Test("Known email addresses repair misheard local parts (d↔n, dropped leading letter) safely on long and short clips")
+    func emailRepairAndGuard() {
+        let email = "kmedvedovsky@gmail.com"
+        // SoundAlikeSpelling email local-part matching and deterministic respelling.
+        #expect(SoundAlikeSpelling.emailLocalPartMatches(["kmedvinovsky"], target: "kmedvedovsky"))
+        #expect(SoundAlikeSpelling.emailLocalPartMatches(["medvinovsky"], target: "kmedvedovsky"))
+        #expect(SoundAlikeSpelling.emailLocalPartMatches(["k", "med", "vinovsky"], target: "kmedvedovsky"))
+        #expect(!SoundAlikeSpelling.emailLocalPartMatches(["jmedvedovsky"], target: "kmedvedovsky"))
+        #expect(!SoundAlikeSpelling.emailLocalPartMatches(["alice"], target: "kmedvedovsky"))
+        #expect(SoundAlikeSpelling.apply([email], to: "Use kmedvinovsky@gmail.com now.") == "Use kmedvedovsky@gmail.com now.")
+        #expect(SoundAlikeSpelling.apply([email], to: "Use medvinovsky@gmail.com now.") == "Use kmedvedovsky@gmail.com now.")
+        #expect(SoundAlikeSpelling.apply([email], to: "Use alice@gmail.com now.") == "Use alice@gmail.com now.")
+        #expect(SoundAlikeSpelling.apply([email], to: "Use jmedvedovsky@gmail.com now.") == "Use jmedvedovsky@gmail.com now.")
+        #expect(SoundAlikeSpelling.apply([email], to: "Use medvinovsky@yahoo.com now.") == "Use medvinovsky@yahoo.com now.")
+
+        // Exact clip 2241B809 (2026-12-27) plus short and dropped-k cases.
+        let clipHeard = "Ask a Fable 5.2 X high sub agent. Make sure to use the Kmedvinovsky at gmail dot com path to weigh in on the design."
+        let clipMeant = "Ask a Fable 5.2 xhigh subagent. Make sure to use the kmedvedovsky@gmail.com path to weigh in on the design."
+        #expect(verdict(clipHeard, clipMeant, topics: [email, "xhigh"]) == .ok)
+        #expect(verdict(
+            "Ask Fable 5.2 X high sub agent via medvinovsky at gmail dot com.",
+            "Ask Fable 5.2 xhigh subagent via kmedvedovsky@gmail.com.",
+            topics: [email, "xhigh"]
+        ) == .ok)
+        #expect(verdict("Use medvinovsky@gmail.com.", "Use kmedvedovsky@gmail.com.", topics: [email]) == .ok)
+        #expect(verdict("Use kmedvinovsky@gmail.com.", "Use kmedvedovsky@gmail.com.", terms: [email]) == .ok)
+        #expect(verdict("Use medvinovsky at gmail dot com.", "Use kmedvedovsky@gmail.com.", topics: [email]) == .ok)
+
+        // Never swap unrelated emails, different domains, or unlisted targets; never mask dropped clauses.
+        #expect(verdict("Use alice@gmail.com.", "Use kmedvedovsky@gmail.com.", topics: [email]).reason == "email_changed")
+        #expect(verdict("Use alice at gmail dot com.", "Use kmedvedovsky@gmail.com.", topics: [email]).reason == "email_changed")
+        #expect(verdict("Use jmedvedovsky@gmail.com.", "Use kmedvedovsky@gmail.com.", topics: [email]).reason == "email_changed")
+        #expect(verdict("Use medvinovsky@yahoo.com.", "Use kmedvedovsky@gmail.com.", topics: [email]).reason == "email_changed")
+        #expect(verdict("Use medvinovsky@gmail.com.", "Use kmedvedovsky@gmail.com.").reason == "email_changed")
+        #expect(!verdict("Use jsmith2@example.com.", "Use jsmith1@example.com.", terms: ["jsmith1@example.com"]).accepted)
+        #expect(verdict("Use jsmith+beta@example.com.", "Use jsmith+alpha@example.com.", terms: ["jsmith+alpha@example.com"]).reason == "email_changed")
+        #expect(SoundAlikeSpelling.apply(["jsmith1@example.com"], to: "Use jsmith2@example.com.") == "Use jsmith2@example.com.")
+        #expect(verdict(
+            "Email stacy@gmail.com and stacey@gmail.com.",
+            "Email stacey@gmail.com and stacey@gmail.com.",
+            terms: ["stacy@gmail.com", "stacey@gmail.com"]
+        ).reason == "email_changed")
+        // Never touch emails embedded in URLs, paths, or inline code literals.
+        for embedded in [
+            "https://example.com/#medvinovsky@gmail.com",
+            "medvinovsky@gmail.com/archive/data",
+            "`medvinovsky@gmail.com`",
+        ] {
+            #expect(SoundAlikeSpelling.apply([email], to: embedded) == embedded)
+        }
+        // Collapsed spoken "dot" must never inflate retention enough to hide a dropped clause.
+        #expect(verdict(
+            "Email Alice at gmail dot com and cancel payroll",
+            "Email alice@gmail.com."
+        ).reason == "clause_dropped")
+        #expect(verdict(
+            "Ask Fable 5.2 X high via medvinovsky at gmail dot com and cancel tomorrow's design review meeting.",
+            "Ask Fable 5.2 xhigh via kmedvedovsky@gmail.com.",
+            topics: [email, "xhigh"]
+        ).reason == "clause_dropped")
+    }
     #endif
 }

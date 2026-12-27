@@ -477,10 +477,12 @@ public enum DictationCleanupGuard {
         let origContent = uniqueContentTokens(origWords)
         let candExpanded = withDigits(candWords)
 
+        let knownEmailLocals = matchingEmailLocals(in: glossaryTerms + topicPhrases, candidate: trimmed)
+
         // A short dictation's cleanup has to say what was said: "Paris is the capital city." doesn't clean up
         // "What is the capital of France?". A word also counts when it sounds like what was said (a homophone, or
         // a misheard name spelled right), and so do neighbouring words that together sound like something said
-        // ("shot clock" for "shock walk").
+        // ("shot clock" for "shock walk"), or a known email address local part repaired from a misheard handle.
         if !origWords.isEmpty, origContent.count < 6 {
             let said = withDigits(origWords)
             let reply = uniqueContentTokens(candWords).filter { !fillerWords.contains(String($0.prefix { $0 != "'" })) }
@@ -488,7 +490,9 @@ public enum DictationCleanupGuard {
                 origWords.count < length ? [] : (0...(origWords.count - length)).map { Array(origWords[$0..<($0 + length)]) }
             }
             var spoken = Set(reply.filter { word in
-                tokenMatches(word, in: said) || spans.contains { SoundAlikeSpelling.spokenSpanMatches($0, term: word) }
+                tokenMatches(word, in: said)
+                    || spans.contains { SoundAlikeSpelling.spokenSpanMatches($0, term: word) }
+                    || (knownEmailLocals.contains(word) && spans.contains { SoundAlikeSpelling.emailLocalPartMatches($0, target: word) })
             })
             for (first, second) in zip(candWords, candWords.dropFirst())
             where reply.contains(first) && reply.contains(second) && !spoken.contains(first) && !spoken.contains(second)
@@ -549,6 +553,7 @@ public enum DictationCleanupGuard {
                 return .reject("path_changed")
             }
             if !keepsWebAddresses(original, trimmed, terms: glossaryTerms + topicPhrases) { return .reject("url_changed") }
+            if !keepsEmailAddresses(original, trimmed, terms: glossaryTerms + topicPhrases) { return .reject("email_changed") }
 
             // Guard against clause dropping / accidental summarization on non-trivial utterances.
             if origContent.count >= 6 {
@@ -569,16 +574,21 @@ public enum DictationCleanupGuard {
                         unmatchedOrigContent: unmatchedOrig,
                         glossaryTerms: glossaryTerms,
                         topicPhrases: topicPhrases,
+                        knownEmailLocals: knownEmailLocals,
                         isCommonWord: isCommonWord
                     )
                     kept += credit.creditedOrigTokens
                     glossaryCompressionDelta = credit.compressionDelta
                 }
-                let retention = Double(kept) / Double(origContent.count)
+                // Spoken "dot" right between a formatted email's domain labels ("gmail dot com" -> "gmail.com") is
+                // collapsed punctuation: remove it from the denominator rather than adding credit to `kept`.
+                let collapsedPunctuation = (unmatchedOrig.contains("dot") && spokenEmailDotCollapsed(origWords: origWords, candidate: trimmed)) ? 1 : 0
+                let retentionDenom = max(1, origContent.count - collapsedPunctuation)
+                let retention = Double(kept) / Double(retentionDenom)
                 if retention < 0.70 {
                     return .reject("clause_dropped")
                 }
-                let effectiveOrigCount = max(1, origContent.count - glossaryCompressionDelta)
+                let effectiveOrigCount = max(1, origContent.count - glossaryCompressionDelta - collapsedPunctuation)
                 let minWords = max(3, Int(floor(Double(effectiveOrigCount) * 0.55)))
                 if candWords.count < minWords {
                     return .reject("over_trimmed")
@@ -587,8 +597,27 @@ public enum DictationCleanupGuard {
         }
 
         // Last, so that a changed path or a dropped clause is reported as that.
-        if origContent.count >= 6, addsUnspokenWord(origWords: origWords, candWords: candWords) { return .reject("not_said") }
+        if origContent.count >= 6, addsUnspokenWord(origWords: origWords, candWords: candWords, knownEmailLocals: knownEmailLocals) { return .reject("not_said") }
         return .ok
+    }
+
+    /// Lowercased local parts of known email terms (`glossaryTerms + topicPhrases`) whose complete address
+    /// actually appears in `candidate`. Never credits an email that wasn't listed or wasn't written whole.
+    private static func matchingEmailLocals(in terms: [String], candidate: String) -> Set<String> {
+        guard candidate.contains("@") else { return [] }
+        let candidateEmails = Set(SoundAlikeSpelling.emailAddresses(in: candidate).map(\.normalized))
+        guard !candidateEmails.isEmpty else { return [] }
+        var locals = Set<String>()
+        for term in terms {
+            if let parsed = SoundAlikeSpelling.parseEmailTerm(term),
+               candidateEmails.contains("\(parsed.local)@\(parsed.domain)") {
+                for tok in normalizedTokens(parsed.local) where tok.count >= 3 {
+                    locals.insert(tok)
+                }
+                locals.insert(parsed.local)
+            }
+        }
+        return locals
     }
 
     /// The prompt's own background tags, in a reply to a text that has none.
@@ -602,7 +631,7 @@ public enum DictationCleanupGuard {
     /// Whether the reply says more than the dictation: a content word that wasn't said and sounds like nothing around it,
     /// with no heard word it could stand for or joined on with "or" ("a Mac Air build" → "a Mac or PC build"). One word
     /// for another ("cash" → "cache") is a repair, which the share of the dictation it keeps judges.
-    private static func addsUnspokenWord(origWords: [String], candWords: [String]) -> Bool {
+    private static func addsUnspokenWord(origWords: [String], candWords: [String], knownEmailLocals: Set<String> = []) -> Bool {
         let said = withDigits(origWords)
         let hasNumber = said.contains { $0.contains(where: \.isNumber) }
         let unspoken = Set(candWords.filter { word in
@@ -628,9 +657,11 @@ public enum DictationCleanupGuard {
             let added = reply.filter { index in
                 unspoken.contains(candWords[index]) && !replySpans.contains { said in
                     said.range.contains(index) && heardSpans.contains {
-                        reply.contains(said.range) && heard.contains($0.range)
+                        (reply.contains(said.range) && heard.contains($0.range)
                             ? SoundAlikeSpelling.spokenSpanMatches($0.words, phrase: said.words)
-                            : SoundAlikeSpelling.spokenSpanMatches($0.words, term: said.words.joined())
+                            : SoundAlikeSpelling.spokenSpanMatches($0.words, term: said.words.joined()))
+                            || (said.words.count == 1 && knownEmailLocals.contains(said.words[0])
+                                && SoundAlikeSpelling.emailLocalPartMatches($0.words, target: said.words[0]))
                     }
                 }
             }.map { candWords[$0] }
@@ -756,6 +787,85 @@ public enum DictationCleanupGuard {
         }
     }
 
+    /// Validates email addresses across `original` and `candidate`:
+    /// 1. Every email already written in `original` survives 1-to-1 in `candidate` — exact (case-insensitive)
+    ///    whenever it is already a listed email or unchanged, or repaired on the same domain to a unique listed email
+    ///    term whose local part matches via `emailLocalPartMatches` (two listed recipients never collapse into one).
+    /// 2. Every newly formatted email in `candidate` (e.g. from spoken `"kmedvinovsky at gmail dot com"`) must match
+    ///    both its domain labels and a spoken local-part span in `original` (so `"Use alice at gmail dot com"` can
+    ///    never silently turn into `kmedvedovsky@gmail.com`).
+    private static func keepsEmailAddresses(_ original: String, _ candidate: String, terms: [String]) -> Bool {
+        let said = SoundAlikeSpelling.emailAddresses(in: original)
+        let kept = SoundAlikeSpelling.emailAddresses(in: candidate)
+        guard !said.isEmpty || !kept.isEmpty else { return true }
+        let knownList = terms.compactMap(SoundAlikeSpelling.parseEmailTerm)
+        let knownSet = Set(knownList.map { "\($0.local)@\($0.domain)" })
+
+        // 1. Match every email already in `original` 1-to-1 against `kept`.
+        var remaining = kept
+        var unmatchedSaid: [SoundAlikeSpelling.EmailAddress] = []
+        // Exact matches first, so an unchanged listed address is never stolen by a phonetic repair.
+        for address in said {
+            if let idx = remaining.firstIndex(where: { $0.normalized == address.normalized }) {
+                remaining.remove(at: idx)
+            } else {
+                unmatchedSaid.append(address)
+            }
+        }
+        for address in unmatchedSaid {
+            // An email already explicitly listed in personal vocabulary/context must never be rewritten into another.
+            guard !knownSet.contains(address.normalized) else { return false }
+            let origDomain = address.domain.lowercased()
+            let origLocal = address.local.lowercased()
+            let uniqueTargets = Set(knownList.filter {
+                $0.domain == origDomain && SoundAlikeSpelling.emailLocalPartMatches([origLocal], target: $0.local)
+            }.map { "\($0.local)@\($0.domain)" })
+            guard uniqueTargets.count == 1, let onlyTarget = uniqueTargets.first,
+                  let idx = remaining.firstIndex(where: { $0.normalized == onlyTarget }) else {
+                return false
+            }
+            remaining.remove(at: idx)
+        }
+
+        // 2. Any email newly formatted in `candidate` must be backed by spoken domain labels + spoken local part.
+        if !remaining.isEmpty {
+            let origWords = normalizedTokens(original)
+            let origWordSet = withDigits(origWords)
+            let spans = (1...3).flatMap { length in
+                origWords.count < length ? [] : (0...(origWords.count - length)).map { Array(origWords[$0..<($0 + length)]) }
+            }
+            for added in remaining {
+                let domainLabels = added.domain.lowercased().split(separator: ".").map(String.init)
+                guard domainLabels.allSatisfy({ tokenMatches($0, in: origWordSet) }) else { return false }
+                let targetLocal = added.local.lowercased()
+                let localParts = normalizedTokens(targetLocal)
+                let exactSpoken = !localParts.isEmpty && localParts.allSatisfy { origWordSet.contains($0) }
+                let phoneticKnown = knownSet.contains(added.normalized)
+                    && spans.contains { SoundAlikeSpelling.emailLocalPartMatches($0, target: targetLocal) }
+                let phoneticGeneral = spans.contains { SoundAlikeSpelling.spokenSpanMatches($0, term: targetLocal) }
+                    && SoundAlikeSpelling.emailLocalPartMatches([targetLocal], target: targetLocal)
+                guard exactSpoken || phoneticKnown || phoneticGeneral else { return false }
+            }
+        }
+        return true
+    }
+
+    private static func spokenEmailDotCollapsed(origWords: [String], candidate: String) -> Bool {
+        let domains = SoundAlikeSpelling.emailAddresses(in: candidate).map {
+            $0.domain.lowercased().split(separator: ".").map(String.init)
+        }
+        guard !domains.isEmpty, origWords.count >= 3 else { return false }
+        for i in 1..<(origWords.count - 1) where origWords[i] == "dot" {
+            let before = origWords[i - 1], after = origWords[i + 1]
+            if domains.contains(where: { labels in
+                zip(labels, labels.dropFirst()).contains { $0 == before && $1 == after }
+            }) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// A dictation can itself start like a refusal or a preamble ("I can't make it tonight", "Here's the plan").
     /// Its cleanup is kept when the dictation starts the same way and what follows is still what was said, so
     /// neither "I can't help with that request." nor "Here's the cleaned text: …" goes in its place.
@@ -820,17 +930,19 @@ public enum DictationCleanupGuard {
         unmatchedOrigContent: Set<String>,
         glossaryTerms: [String],
         topicPhrases: [String],
+        knownEmailLocals: Set<String> = [],
         isCommonWord: (@Sendable (String) -> Bool)?
     ) -> (creditedOrigTokens: Int, compressionDelta: Int) {
         let allGlossaryTokens = Set(glossaryTerms.flatMap { normalizedTokens($0) })
         let topics = topicPhrases.map(normalizedTokens)
         let phrases = Set((glossaryTerms.map(normalizedTokens) + topics).filter { (2...4).contains($0.count) })
-        let creditableGlossaryTokens = allGlossaryTokens.union(topics.filter { $0.count == 1 }.joined()).filter { token in
-            token.count >= 3
-                && !fillerWords.contains(token)
-                && !SoundAlikeSpelling.commonSentenceOpeners.contains(token)
-                && isCommonWord?(token) != true
-        }
+        let creditableGlossaryTokens = allGlossaryTokens.union(topics.filter { $0.count == 1 }.joined())
+            .union(knownEmailLocals).filter { token in
+                token.count >= 3
+                    && !fillerWords.contains(token)
+                    && !SoundAlikeSpelling.commonSentenceOpeners.contains(token)
+                    && isCommonWord?(token) != true
+            }
         guard !creditableGlossaryTokens.isEmpty || !phrases.isEmpty,
               origWords.count <= 250,
               candWords.count <= 250 else {
@@ -873,7 +985,9 @@ public enum DictationCleanupGuard {
                         let span = Array(origGap[start..<(start + length)])
                         // A span is spoken words only; never a number, and never crosses into another glossary token.
                         guard span.allSatisfy({ $0.allSatisfy(\.isLetter) }) else { break }
-                        if soundsLike(span, term) {
+                        if soundsLike(span, term)
+                            || (term.count == 1 && knownEmailLocals.contains(term[0])
+                                && SoundAlikeSpelling.emailLocalPartMatches(span, target: term[0])) {
                             matched = start..<(start + length)
                             break search
                         }
@@ -1026,7 +1140,7 @@ public enum DictationCleanupPromptBuilder {
         if terms.isEmpty {
             glossaryBlock = ""
         } else {
-            glossaryBlock = "\nPersonal vocabulary (preferred spellings, and topics the speaker talks about: use a term where <transcript> misspells it or has words that sound like it and don't fit, including one term heard as several words or several as one; never add a term that wasn't spoken, and never substitute one into a different identifier, filename, or path): " + terms.prefix(80).joined(separator: ", ") + "."
+            glossaryBlock = "\nPersonal vocabulary (preferred spellings for names, email addresses, technical terms, and topics the speaker talks about: use a term where <transcript> misspells it or has words that sound like it and don't fit, including one term heard as several words or several as one; never add a term that wasn't spoken, and never substitute one into a different identifier, filename, or path): " + terms.prefix(80).joined(separator: ", ") + "."
         }
 
         if let selected = request.selectedText?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1122,7 +1236,7 @@ public enum DictationCleanupPromptBuilder {
     private static let clipboardMention = ", <clipboard_context>"
     #endif
     private static let contextRule = """
-    4. Background: <context>, <surrounding_context>\(clipboardMention) and <recent_dictations> before the transcript, like the personal vocabulary, project identifiers and domain phrases, are READ-ONLY topic hints. Use them only to tell which name, technical term or phrase a misheard part of <transcript> stands for, when it sounds alike and fits the topic (including a single term heard as multiple words, a split acronym, or a garbled compound word). NEVER copy, repeat, answer, summarize or splice words or numbers from them into the output. NEVER replace a number or time spoken in <transcript> with one from them. A real English word can be misheard too: where it makes no sense for this topic and a term from the background or the personal vocabulary sounds like it, use that term ("colonel panic" in a coding thread is "kernel panic"). Otherwise leave clean, fluent prose untouched.
+    4. Background: <context>, <surrounding_context>\(clipboardMention) and <recent_dictations> before the transcript, like the personal vocabulary, project identifiers and domain phrases, are READ-ONLY topic hints. Use them only to tell which name, email address, technical term or phrase a misheard part of <transcript> stands for, when it sounds alike and fits the topic (including a single term heard as multiple words, a split acronym, or a garbled compound word). NEVER copy, repeat, answer, summarize or splice words or numbers from them into the output. NEVER replace a number or time spoken in <transcript> with one from them. A real English word can be misheard too: where it makes no sense for this topic and a term from the background or the personal vocabulary sounds like it, use that term ("colonel panic" in a coding thread is "kernel panic"). Otherwise leave clean, fluent prose untouched.
     """
     private static let smallModelContextRule = """
     4. Background: <surrounding_context> is READ-ONLY text around the cursor. Use it only to resolve sound-alike words in <transcript>. NEVER copy words or numbers from it into the output, and leave clean, fluent prose untouched.
