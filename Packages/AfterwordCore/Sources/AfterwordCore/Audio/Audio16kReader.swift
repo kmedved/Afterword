@@ -15,13 +15,21 @@ public final class Audio16kReader {
     private let output: AVAudioPCMBuffer
     private var isAtEnd = false
 
-    public init(_ url: URL, chunkFrames: Int = 16_384) throws {
+    /// Reads the mix of every channel, or only `channel` (0 is the left).
+    public init(_ url: URL, chunkFrames: Int = 16_384, channel: Int? = nil) throws {
         file = try AVAudioFile(forReading: url)
         let source = file.processingFormat // always deinterleaved Float
+        if let channel, channel >= source.channelCount {
+            throw TranscriptionError.unreadableAudio(reason: "This audio has no channel \(channel + 1).")
+        }
         let target = AVAudioFormat(standardFormatWithSampleRate: Double(Self.sampleRate), channels: 1)!
         let isTarget = source.sampleRate == target.sampleRate && source.channelCount == 1
         converter = isTarget ? nil : AVAudioConverter(from: source, to: target)
-        converter?.downmix = true
+        if let channel {
+            converter?.channelMap = [NSNumber(value: channel)]
+        } else {
+            converter?.downmix = true
+        }
         guard isTarget || converter != nil,
               let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: isTarget ? AVAudioFrameCount(chunkFrames) : 16_384),
               let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: AVAudioFrameCount(chunkFrames)) else {

@@ -16,6 +16,15 @@ struct CapturedClip: Sendable {
     let draftDirectoryURL: URL
 }
 
+/// A call to record (Mac only): the app it is in, nil when none was detected, and the microphone that app uses.
+struct CallCaptureRequest: Sendable, Equatable {
+    var source: CallSource?
+    var microphoneUID: String?
+
+    /// "Zoom call", or "call".
+    var label: String { source.map { "\($0.name) call" } ?? "call" }
+}
+
 /// App-scoped crash-safe audio capture service.
 ///
 /// Capture format & backend priority:
@@ -29,6 +38,8 @@ struct CapturedClip: Sendable {
 ///   1. `AVAudioRecorder` -> ADTS `.aac` (24 kHz / 48 kbps mono AAC)
 ///   2. `AVAudioEngine` input tap -> ADTS `.aac` via `AVAudioFile`
 ///   3. `AVAudioRecorder` -> constant-bitrate `.caf` (16 kHz mono 16-bit LPCM)
+///   - A call: `MacCallCapture` (system-audio tap + microphone) -> ADTS `.aac` via `AVAudioFile` (24 kHz / 96 kbps
+///     stereo, left = Me, right = Others), and nothing in its place: a microphone alone would miss the others.
 ///
 /// A health monitor checks throughout capture that audio keeps reaching the file. A backend that never
 /// delivers audio is replaced in place (foreground only); once audio exists, a stall finalizes the playable
@@ -42,6 +53,12 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         case avAudioRecorderADTS
         case avAudioRecorderCBRCAF
         case avAudioEngineADTS
+        #if os(macOS)
+        case callTapADTS
+        #endif
+
+        /// Writes through `EngineAudioWriter`, which counts its frames exactly; a recorder is judged by file size.
+        var usesEngineWriter: Bool { self != .avAudioRecorderADTS && self != .avAudioRecorderCBRCAF }
     }
 
     fileprivate struct DraftMetadata: Codable, Sendable {
@@ -51,12 +68,17 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         let localeIdentifier: String?
         let continuationOf: UUID?
         var backend: String
+        /// For a call, so one recovered after a crash is still a call.
+        var audioLayout: RecordingAudioLayout?
+        var callApp: String?
     }
 
     private(set) var isRecording = false
     private(set) var activeRecordingID: UUID?
     private(set) var activeBackend: CaptureBackend?
     private(set) var startedAt: Date?
+    /// The call being recorded; nil while recording anything else.
+    private(set) var activeCall: CallCaptureRequest?
     private(set) var lastInterruptedRecordingID: UUID?
     private(set) var lastError: String?
     /// True while a recording is starting, stopping, or switching backends; Record/Stop controls should be
@@ -105,10 +127,12 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
     var livePCMObserver: (@Sendable ([Float]) -> Void)?
     /// Held on the draft from its first moment until it is saved, so no copy of the app recovers it meanwhile.
     private var draftLock: ExclusiveFileLock?
+    private var callCapture: MacCallCapture?
     #endif
 
     private var effectivePreferredBackends: [CaptureBackend] {
         #if os(macOS)
+        if activeCall != nil { return [.callTapADTS] }
         if livePCMObserver != nil {
             return [.avAudioEngineADTS, .avAudioRecorderADTS, .avAudioRecorderCBRCAF]
         }
@@ -175,7 +199,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         return recovered
     }
 
-    func startRecording(continuationOf: UUID? = nil) async -> Bool {
+    func startRecording(continuationOf: UUID? = nil, call: CallCaptureRequest? = nil) async -> Bool {
         // `isStarting` is set before the permission prompt suspends, so a second tap can't start a parallel draft.
         guard !isRecording, !isStarting, !isStopping, !isSwitchingBackend else { return false }
         isStarting = true
@@ -189,6 +213,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
             return false
         }
         guard !isRecording, !isStopping else { return false }
+        activeCall = call
 
         let id = UUID()
         let directory = draftsDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
@@ -208,7 +233,9 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
                 audioFilename: Self.filename(for: firstBackend),
                 localeIdentifier: Locale.current.identifier,
                 continuationOf: continuationOf,
-                backend: firstBackend.rawValue
+                backend: firstBackend.rawValue,
+                audioLayout: call == nil ? nil : .stereoMeOthers,
+                callApp: call?.source?.bundleID
             )
             try writeDraftMetadata(metadata, in: directory)
 
@@ -218,7 +245,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
             try activateAudioSessionForRecording()
 
             triedBackends = []
-            let started = try startNextAvailableBackend(in: directory)
+            let started = try await startNextAvailableBackend(in: directory)
             if started.filename != metadata.audioFilename || started.backend.rawValue != metadata.backend {
                 metadata.audioFilename = started.filename
                 metadata.backend = started.backend.rawValue
@@ -268,10 +295,8 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         clearActiveCapture()
 
         do {
-            // The engine writer's own frame count is exact; recorder backends are judged by file size.
-            let knownWrittenFrames = savedMetadata?.backend == CaptureBackend.avAudioEngineADTS.rawValue
-                ? writerMetrics?.writtenFrames
-                : nil
+            let backend = savedMetadata.flatMap { CaptureBackend(rawValue: $0.backend) }
+            let knownWrittenFrames = backend?.usesEngineWriter == true ? writerMetrics?.writtenFrames : nil
             guard let clip = try await finalizeDraftOffMain(
                 in: directory,
                 id: id,
@@ -403,13 +428,10 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
     // MARK: - Private Capture Backends
 
     private static func filename(for backend: CaptureBackend) -> String {
-        switch backend {
-        case .avAudioRecorderADTS, .avAudioEngineADTS: return AudioCaptureConfiguration.adtsAACFilename
-        case .avAudioRecorderCBRCAF: return AudioCaptureConfiguration.constantBitrateCAFFilename
-        }
+        backend == .avAudioRecorderCBRCAF ? AudioCaptureConfiguration.constantBitrateCAFFilename : AudioCaptureConfiguration.adtsAACFilename
     }
 
-    private func startNextAvailableBackend(in directory: URL) throws -> (backend: CaptureBackend, filename: String) {
+    private func startNextAvailableBackend(in directory: URL) async throws -> (backend: CaptureBackend, filename: String) {
         let candidates = effectivePreferredBackends.filter { !triedBackends.contains($0) }
         var lastBackendError: Error = CaptureServiceError.noAudioInputAvailable
 
@@ -424,6 +446,9 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
                 case .avAudioRecorderADTS: try startAVAudioRecorder(url, settings: format.avAudioRecorderAACSettings())
                 case .avAudioRecorderCBRCAF: try startAVAudioRecorder(url, settings: format.avAudioRecorderConstantBitrateCAFSettings())
                 case .avAudioEngineADTS: try startAVAudioEngineADTS(url)
+                #if os(macOS)
+                case .callTapADTS: try await startCallCapture(url)
+                #endif
                 }
                 return (backend, filename)
             } catch {
@@ -490,6 +515,50 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         #endif
     }
 
+    #if os(macOS)
+    private func startCallCapture(_ url: URL) async throws {
+        let file = try AudioCaptureConfiguration.callStereo.makeADTSFile(at: url)
+        let writer = EngineAudioWriter(file: file, livePCMObserver: livePCMObserver, log: log)
+        let capture = MacCallCapture(
+            microphoneUID: activeCall?.microphoneUID,
+            log: log,
+            onBuffer: { writer.enqueue(buffer: $0) },
+            onGap: { writer.appendSilence(seconds: $0) },
+            onFailure: { [weak self] reason in
+                Task { @MainActor [weak self] in
+                    // Not when it is already being saved, or another recording has started since.
+                    guard let self, callCapture?.hasFailed == true else { return }
+                    await saveInterrupted(
+                        "Call capture can't go on; finalizing captured audio: \(reason)",
+                        telling: "Recording the call stopped: \(reason) What was captured has been saved."
+                    )
+                }
+            }
+        )
+        do {
+            try await capture.start()
+        } catch {
+            writer.closeSynchronously()
+            try? fileManager.removeItem(at: url)
+            throw error
+        }
+        callCapture = capture
+        engineWriter = writer
+    }
+
+    /// The call app moved to another microphone: record from that one too.
+    func followCallMicrophone(uid: String?) {
+        guard activeCall != nil, activeCall?.microphoneUID != uid else { return }
+        activeCall?.microphoneUID = uid
+        callCapture?.follow(microphoneUID: uid)
+    }
+
+    /// Each side's level now, and whether the others were ever heard; nil unless a call is being recorded.
+    func currentCallLevels() -> MacCallCapture.Levels? {
+        callCapture?.levels
+    }
+    #endif
+
     /// Stops whichever backend is running and waits until its file is fully flushed and closed. Shared state
     /// is cleared before any suspension, so nothing else can pick up a half-torn-down backend. Returns the closed
     /// engine writer's final metrics (nil for recorder backends).
@@ -505,12 +574,19 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
             audioEngine.inputNode.removeTap(onBus: 0)
             audioEngine.stop()
         }
+        #if os(macOS)
+        let callCapture = self.callCapture
+        self.callCapture = nil
+        #endif
         if let writer = engineWriter {
             self.engineWriter = nil
             let log = self.log
             let previous = writerCloseTask
             writerCloseTask = Task {
                 _ = await previous?.value
+                #if os(macOS)
+                await callCapture?.stop()
+                #endif
                 let metrics = await writer.close()
                 if metrics.writeErrorCount > 0 || metrics.droppedFrames > 0 {
                     log.warning(
@@ -549,8 +625,15 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
                 guard let self, self.isCurrentCapture(recordingID: recordingID, directory: directory, backend: backend) else {
                     return
                 }
+                #if os(macOS)
+                // Changing microphones: audio comes back in a moment, or `onFailure` says it won't.
+                if self.callCapture?.isSettling == true { continue }
+                let isCallRunning = self.callCapture?.isRunning ?? false
+                #else
+                let isCallRunning = false
+                #endif
                 let sample = self.currentHealthSample()
-                let alive = self.recorder?.isRecording ?? (self.audioEngine?.isRunning ?? false)
+                let alive = self.recorder?.isRecording ?? self.audioEngine?.isRunning ?? isCallRunning
                 dropWindows = sample.droppedFrames > previous.droppedFrames ? dropWindows + 1 : 0
                 let decision = CaptureHealthPolicy.decide(
                     previous: previous,
@@ -620,7 +703,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         if let activeDraftAudioURL { try? fileManager.removeItem(at: activeDraftAudioURL) }
 
         do {
-            let fallback = try startNextAvailableBackend(in: directory)
+            let fallback = try await startNextAvailableBackend(in: directory)
             if var updated = activeDraftMetadata {
                 updated.audioFilename = fallback.filename
                 updated.backend = fallback.backend.rawValue
@@ -632,9 +715,12 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
             armCaptureWatchdog(recordingID: recordingID, directory: directory, backend: fallback.backend)
         } catch {
             log.error("All capture backends stalled or failed for \(recordingID): \(error.localizedDescription)")
+            let wasCall = activeCall != nil
             await cleanupFailedStart(directory: directory)
             clearActiveCapture()
-            lastError = "No microphone audio was received. Check microphone permissions or connected audio devices and try again."
+            lastError = wasCall
+                ? "The call wasn't recorded: no audio arrived. Check the connected audio devices and try again."
+                : "No microphone audio was received. Check microphone permissions or connected audio devices and try again."
         }
     }
 
@@ -769,7 +855,9 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
             audioSHA256: digest,
             localeIdentifier: metadata?.localeIdentifier ?? Locale.current.identifier,
             endReason: reason,
-            continuationOf: metadata?.continuationOf
+            continuationOf: metadata?.continuationOf,
+            audioLayout: metadata?.audioLayout,
+            callApp: metadata?.callApp
         )
 
         return CapturedClip(manifest: manifest, audioURL: audioURL, draftDirectoryURL: directory)
@@ -793,6 +881,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         let wasRecording = isRecording
         isRecording = false
         activeRecordingID = nil
+        activeCall = nil
         activeBackend = nil
         activeDraftDirectory = nil
         activeDraftMetadata = nil
@@ -811,6 +900,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         endExtendedRuntimeSession()
         #endif
         triedBackends = []
+        activeCall = nil
         try? fileManager.removeItem(at: directory)
     }
 
@@ -1030,15 +1120,16 @@ private final class EngineAudioWriter: @unchecked Sendable {
         var capturedFrames: Int64 = 0
         var writtenFrames: Int64 = 0
         var droppedFrames: Int64 = 0
-        var queuedBuffers: Int = 0
+        var queuedFrames: Int64 = 0
         var normalizedLevel: Float = 0
         var writeErrorCount: Int = 0
         var lastWriteError: String?
     }
 
-    /// Upper bound on buffers waiting for the disk (~64 × 4096 frames ≈ 5 s at 48 kHz). Beyond it new audio is
-    /// dropped and counted instead of growing memory without limit; the health monitor then sees no progress.
-    private static let maxQueuedBuffers = 64
+    /// Upper bound on audio waiting for the disk (≈ 5 s at 48 kHz, whatever the size of its buffers: a call's are ten
+    /// times smaller than an engine tap's). Beyond it new audio is dropped and counted instead of growing memory
+    /// without limit; the health monitor then sees no progress.
+    private static let maxQueuedFrames: Int64 = 64 * 4_800
 
     private let queue = DispatchQueue(label: "com.kmedved.afterword.capture.writer", qos: .userInitiated)
     private let targetFormat: AVAudioFormat
@@ -1080,23 +1171,50 @@ private final class EngineAudioWriter: @unchecked Sendable {
         let accepted: Bool = metricsLock.withLock { state in
             state.capturedFrames += frameLength
             state.normalizedLevel = level
-            guard state.queuedBuffers < Self.maxQueuedBuffers else {
+            guard state.queuedFrames < Self.maxQueuedFrames else {
                 state.droppedFrames += frameLength
                 return false
             }
-            state.queuedBuffers += 1
+            state.queuedFrames += frameLength
             return true
         }
         guard accepted else { return }
 
         guard let copied = Self.copyPCMBuffer(buffer) else {
-            metricsLock.withLock { $0.queuedBuffers -= 1 }
+            metricsLock.withLock { $0.queuedFrames -= frameLength }
             return
         }
         let transfer = SendablePCMBuffer(buffer: copied)
         queue.async { [self] in
             writeBufferOnQueue(transfer.buffer)
-            metricsLock.withLock { $0.queuedBuffers -= 1 }
+            metricsLock.withLock { $0.queuedFrames -= frameLength }
+        }
+    }
+
+    /// Fills a gap in what was captured (a call changing microphones), so times in the recording stay the call's own.
+    func appendSilence(seconds: Double) {
+        queue.async { [self] in
+            guard !isClosed, let file, let silence = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 4_096) else { return }
+            // What the converter still holds was said before the gap.
+            if let held = converter {
+                drain(held, into: file)
+                converter = nil
+            }
+            for channel in 0..<Int(targetFormat.channelCount) {
+                silence.floatChannelData?[channel].update(repeating: 0, count: Int(silence.frameCapacity))
+            }
+            var remaining = Int(seconds * targetFormat.sampleRate)
+            while remaining > 0 {
+                silence.frameLength = AVAudioFrameCount(min(remaining, Int(silence.frameCapacity)))
+                remaining -= Int(silence.frameLength)
+                do {
+                    try write(silence, to: file)
+                } catch {
+                    recordWriteError("AVAudioFile write error: \(error.localizedDescription)")
+                    return
+                }
+            }
+            livePCMObserver?([Float](repeating: 0, count: Int(seconds * 16_000)))
         }
     }
 

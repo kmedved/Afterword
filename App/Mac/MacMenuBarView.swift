@@ -3,14 +3,15 @@ import AfterwordCore
 import AppKit
 import SwiftUI
 
-/// The menu bar item: a view of its own, so only it is redrawn when a recording starts or stops.
+/// The menu bar item: a view of its own, so only it is redrawn when a recording or a call starts or stops.
 struct MacMenuBarLabel: View {
-    let capture: AudioCaptureService
+    let store: AfterwordStore
 
     var body: some View {
+        let hasCall = store.calls?.available != nil
         Label(
-            capture.isRecording ? "Recording" : "Afterword",
-            systemImage: capture.isRecording ? "record.circle.fill" : "waveform"
+            store.capture.isRecording ? "Recording" : hasCall ? "Afterword, call not being recorded" : "Afterword",
+            systemImage: store.capture.isRecording ? "record.circle.fill" : hasCall ? "phone.badge.waveform" : "waveform"
         )
     }
 }
@@ -74,7 +75,7 @@ struct MacMenuBarView: View {
             VStack(spacing: 10) {
                 HStack(spacing: 8) {
                     MacRecordingDot()
-                    Text("Recording")
+                    Text(store.capture.activeCall.map { "Recording \($0.label)" } ?? "Recording")
                         .font(.callout.weight(.medium))
                     Spacer()
                     RecordingClock(capture: store.capture) { elapsed in
@@ -83,8 +84,12 @@ struct MacMenuBarView: View {
                             .contentTransition(.numericText())
                     }
                 }
-                RecordingLevel(capture: store.capture) { MacLevelMeter(level: $0) }
-                    .frame(height: 6)
+                if store.capture.activeCall != nil {
+                    MacCallLevels(capture: store.capture)
+                } else {
+                    RecordingLevel(capture: store.capture) { MacLevelMeter(level: $0) }
+                        .frame(height: 6)
+                }
                 Button {
                     Task { await store.stopRecording() }
                 } label: {
@@ -107,6 +112,7 @@ struct MacMenuBarView: View {
         } else {
             MacRecordButton(store: store)
                 .help("Start recording on this Mac")
+            if let calls = store.calls { MacRecordCallButton(store: store, calls: calls) }
         }
     }
 
@@ -118,6 +124,12 @@ struct MacMenuBarView: View {
     private var captureNotices: some View {
         if let error = store.capture.lastError {
             notice(error, symbol: "exclamationmark.triangle.fill", tint: .red, dismiss: store.capture.clearLastError)
+        }
+        if store.calls?.othersAreSilent == true {
+            notice(AfterwordStore.othersAreSilentMessage, symbol: "speaker.slash.fill", tint: .orange, dismiss: nil) {
+                Button("Settings…", action: MacDictationPermissions.openSystemAudioSettings)
+                    .controlSize(.small)
+            }
         }
         if store.capture.lastInterruptedRecordingID != nil, !store.capture.isRecording {
             notice("Last recording was interrupted.", symbol: "waveform.badge.exclamationmark", tint: .orange) {
@@ -133,7 +145,7 @@ struct MacMenuBarView: View {
     }
 
     private func notice(
-        _ message: String, symbol: String, tint: Color, dismiss: @escaping () -> Void,
+        _ message: String, symbol: String, tint: Color, dismiss: (() -> Void)?,
         @ViewBuilder action: () -> some View = { EmptyView() }
     ) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -144,9 +156,11 @@ struct MacMenuBarView: View {
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
             action()
-            Button("Dismiss", systemImage: "xmark", action: dismiss)
-                .labelStyle(.iconOnly)
-                .buttonStyle(.borderless)
+            if let dismiss {
+                Button("Dismiss", systemImage: "xmark", action: dismiss)
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+            }
         }
         .padding(8)
         .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))

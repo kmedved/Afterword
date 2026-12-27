@@ -328,9 +328,9 @@ public enum LibraryGrouping {
 
 public enum LibraryOriginDescription {
     /// "Voice Memos, via MacWhisper · Apple Watch", "Just Press Record · also in MacWhisper",
-    /// "Afterword · Apple Watch", "Just Press Record · device unknown".
+    /// "Afterword · Apple Watch", "Zoom call · Mac", "Just Press Record · device unknown".
     public static func line(for manifest: RecordingManifest) -> String {
-        var head = manifest.originApp.displayName
+        var head = manifest.callLabel ?? manifest.originApp.displayName
         if let via = manifest.origin?.via, via != manifest.originApp {
             head += ", via \(via.displayName)"
         }

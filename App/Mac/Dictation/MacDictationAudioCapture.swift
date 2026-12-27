@@ -631,7 +631,7 @@ final class MacDictationAudioCapture: @unchecked Sendable {
 
 // MARK: - CoreAudio
 
-private extension AudioHardwareDevice {
+extension AudioHardwareDevice {
     var hasInput: Bool { (try? streams.contains { try $0.direction == .input }) ?? false }
 
     var isBluetooth: Bool {
@@ -664,7 +664,7 @@ private extension AudioHardwareDevice {
 }
 
 /// Calls `handler` on `queue` when a property of a CoreAudio object changes, until released.
-private final class AudioPropertyListener {
+final class AudioPropertyListener {
     private let object: AudioObjectID
     private var address: AudioObjectPropertyAddress
     private let queue: DispatchQueue

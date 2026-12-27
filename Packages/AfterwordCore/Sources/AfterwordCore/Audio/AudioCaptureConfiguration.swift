@@ -20,6 +20,9 @@ public struct AudioCaptureConfiguration: Sendable, Equatable, Hashable {
     public var channelCount = 1
 
     public static let voiceDefault = AudioCaptureConfiguration()
+    /// A call on a Mac (`RecordingAudioLayout.stereoMeOthers`): the same crash-safe ADTS AAC with two channels, each at
+    /// `voiceDefault`'s bit rate. About 43 MB an hour.
+    public static let callStereo = AudioCaptureConfiguration(bitRateBps: 96_000, channelCount: 2)
 
     #if canImport(AVFoundation)
     public func avAudioRecorderAACSettings() -> [String: Any] {

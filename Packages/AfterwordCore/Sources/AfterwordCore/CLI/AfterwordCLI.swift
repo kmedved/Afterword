@@ -710,6 +710,7 @@ public enum AfterwordCLI {
         if let title = recording.manifest.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             return title
         }
+        if let call = recording.manifest.callLabel { return call }
         let device = recording.manifest.captureDevice
         return device == .unknown ? "Imported Recording" : "\(device.displayName) Recording"
     }

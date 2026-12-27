@@ -104,6 +104,10 @@
 		AF0000000000000000000284 /* MacDictationTranscriber.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000044 /* MacDictationTranscriber.swift */; };
 		AF0000000000000000000285 /* MacHotkeyMonitor.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000045 /* MacHotkeyMonitor.swift */; };
 		AF0000000000000000000286 /* MacTextInserter.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000046 /* MacTextInserter.swift */; };
+		AF00000000000000000A0011 /* MacCallCapture.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000A0001 /* MacCallCapture.swift */; };
+		AF00000000000000000A0012 /* MacCallMonitor.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000A0002 /* MacCallMonitor.swift */; };
+		AF00000000000000000A0013 /* MacCallRecorder.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000A0003 /* MacCallRecorder.swift */; };
+		AF00000000000000000A0014 /* MacCallViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000A0004 /* MacCallViews.swift */; };
 		AF0000000000000000000287 /* MacDictationPermissions.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000047 /* MacDictationPermissions.swift */; };
 		AF0000000000000000000288 /* MacGlobalShortcut.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000048 /* MacGlobalShortcut.swift */; };
 		AF0000000000000000000289 /* MacVocabularyBooster.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000049 /* MacVocabularyBooster.swift */; };
@@ -247,6 +251,10 @@
 		AF0000000000000000000044 /* MacDictationTranscriber.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacDictationTranscriber.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000045 /* MacHotkeyMonitor.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacHotkeyMonitor.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000046 /* MacTextInserter.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacTextInserter.swift"; sourceTree = "<group>"; };
+		AF00000000000000000A0001 /* MacCallCapture.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacCallCapture.swift"; sourceTree = "<group>"; };
+		AF00000000000000000A0002 /* MacCallMonitor.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacCallMonitor.swift"; sourceTree = "<group>"; };
+		AF00000000000000000A0003 /* MacCallRecorder.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacCallRecorder.swift"; sourceTree = "<group>"; };
+		AF00000000000000000A0004 /* MacCallViews.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacCallViews.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000047 /* MacDictationPermissions.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacDictationPermissions.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000048 /* MacGlobalShortcut.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacGlobalShortcut.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000049 /* MacVocabularyBooster.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacVocabularyBooster.swift"; sourceTree = "<group>"; };
@@ -451,9 +459,21 @@
 				AF0000000000000000000012 /* MacMenuBarView.swift */,
 				AF0000000000000000000F10 /* MacEngineVerifier.swift */,
 				AF0000000000000000000013 /* MacSettingsView.swift */,
+				AF00000000000000000A0020 /* Calls */,
 				AF000000000000000000080D /* Dictation */,
 			);
 			path = Mac;
+			sourceTree = "<group>";
+		};
+		AF00000000000000000A0020 /* Calls */ = {
+			isa = PBXGroup;
+			children = (
+				AF00000000000000000A0001 /* MacCallCapture.swift */,
+				AF00000000000000000A0002 /* MacCallMonitor.swift */,
+				AF00000000000000000A0003 /* MacCallRecorder.swift */,
+				AF00000000000000000A0004 /* MacCallViews.swift */,
+			);
+			path = Calls;
 			sourceTree = "<group>";
 		};
 		AF000000000000000000080D /* Dictation */ = {
@@ -946,6 +966,10 @@
 				AF0000000000000000000284 /* MacDictationTranscriber.swift in Sources */,
 				AF0000000000000000000285 /* MacHotkeyMonitor.swift in Sources */,
 				AF0000000000000000000286 /* MacTextInserter.swift in Sources */,
+				AF00000000000000000A0011 /* MacCallCapture.swift in Sources */,
+				AF00000000000000000A0012 /* MacCallMonitor.swift in Sources */,
+				AF00000000000000000A0013 /* MacCallRecorder.swift in Sources */,
+				AF00000000000000000A0014 /* MacCallViews.swift in Sources */,
 				AF0000000000000000000287 /* MacDictationPermissions.swift in Sources */,
 				AF0000000000000000000288 /* MacGlobalShortcut.swift in Sources */,
 				AF0000000000000000000289 /* MacVocabularyBooster.swift in Sources */,

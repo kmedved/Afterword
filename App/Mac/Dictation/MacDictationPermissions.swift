@@ -54,7 +54,7 @@ enum MacDictationPermissions {
 
     // The Privacy & Security pane (`com.apple.settings.PrivacySecurity.extension`) still declares
     // `com.apple.preference.security` as its legacy identifier and the `Privacy_Accessibility`,
-    // `Privacy_ListenEvent`, and `Privacy_Microphone` anchors (checked on macOS 26/27 in its
+    // `Privacy_ListenEvent`, `Privacy_Microphone`, and `Privacy_AudioCapture` anchors (checked on macOS 26/27 in its
     // Info.plist and TCCServiceList.plist), so the long-standing URL form opens the right list.
     private static let privacyPaneURL = "x-apple.systempreferences:com.apple.preference.security"
 
@@ -68,6 +68,11 @@ enum MacDictationPermissions {
 
     static func openMicrophoneSettings() {
         openPrivacyAnchor("Privacy_Microphone")
+    }
+
+    /// Screen & System Audio Recording, where hearing a call's other side is allowed.
+    static func openSystemAudioSettings() {
+        openPrivacyAnchor("Privacy_AudioCapture")
     }
 
     private static func openPrivacyAnchor(_ anchor: String) {

@@ -101,6 +101,8 @@ final class AfterwordStore {
     private(set) var dictation: MacDictationController?
     /// Opt-in live transcription while recording on Mac (leaves v1's `.aac` archive untouched).
     private(set) var liveRecordingTranscriber: MacLiveRecordingTranscriber?
+    /// Notices calls on this Mac and records them.
+    private(set) var calls: MacCallRecorder?
     #endif
 
     private var didStart = false
@@ -224,6 +226,9 @@ final class AfterwordStore {
             self?.syncWatchComplicationSnapshot()
         }
         capture.onRecordingEnded = { [weak self] in self?.syncWatchComplicationSnapshot() }
+        #else
+        capture.onRecordingStarted = { [weak self] in self?.calls?.recordingStarted() }
+        capture.onRecordingEnded = { [weak self] in self?.calls?.recordingEnded() }
         #endif
         #if !os(watchOS)
         // Never release the shared audio session out from under an active recording.
@@ -393,6 +398,11 @@ final class AfterwordStore {
         )
         liveRecordingTranscriber = liveTranscriber
 
+        let calls = MacCallRecorder(store: self)
+        self.calls = calls
+        // Two copies would both offer, and both record, the same call.
+        if ownsLibrary { calls.start() }
+
         // Push-to-talk runs from launch (Login Item, library window closed), never from a window's task.
         // Demo runs never install a global hotkey or touch the real dictation history.
         if !Self.isDemoMode {
@@ -494,6 +504,7 @@ final class AfterwordStore {
         transcription?.openQueue(at: transcriptionQueueURL)
         // What this Mac's pinned projects hold now, for the other Macs.
         dictation?.rescanPinnedProjects()
+        calls?.start()
         Task { await performLaunchRecovery() }
     }
     #endif
@@ -891,8 +902,9 @@ final class AfterwordStore {
     }
     #endif
 
+    /// Records the microphone, or with `call` both sides of a call (`MacCallRecorder`).
     @discardableResult
-    func startRecording(continuationOf: UUID? = nil) async -> Bool {
+    func startRecording(continuationOf: UUID? = nil, call: CallCaptureRequest? = nil) async -> Bool {
         #if !os(watchOS)
         // Stop playback before switching iOS audio session to `.record` so playback never disrupts capture,
         // and invalidate any playback request still waiting on a download.
@@ -916,7 +928,7 @@ final class AfterwordStore {
             capture.livePCMObserver = nil
         }
         #endif
-        let started = await capture.startRecording(continuationOf: continuationOf)
+        let started = await capture.startRecording(continuationOf: continuationOf, call: call)
         #if os(macOS)
         if !started {
             capture.livePCMObserver = nil
@@ -932,6 +944,13 @@ final class AfterwordStore {
 
     func startFollowUpAfterInterruption() async {
         let previous = capture.lastInterruptedRecordingID
+        #if os(macOS)
+        // An interrupted call goes on as a call.
+        if let calls, liveRecordings.first(where: { $0.id == previous })?.manifest.isCall == true {
+            await calls.record(calls.available, continuationOf: previous)
+            return
+        }
+        #endif
         await startRecording(continuationOf: previous)
     }
 
@@ -956,7 +975,8 @@ final class AfterwordStore {
             capture.livePCMObserver = nil
             if let transcript = await liveRecordingTranscriber?.finishAndBuildTranscript(recordingID: clip.manifest.id) {
                 do {
-                    let isFirstTranscript = try await repository.saveTranscript(transcript)
+                    // The hub may already have transcribed a call from its two channels. This is only its preview.
+                    let isFirstTranscript = try await repository.saveTranscript(transcript, rejectLowerQualityModel: clip.manifest.isCall)
                     await cloudSync?.recordTranscriptCreated(recordingID: clip.manifest.id, engineID: transcript.engine)
                     if isFirstTranscript { maybeAutoTitle(recordingID: clip.manifest.id, engineID: transcript.engine) }
                 } catch {

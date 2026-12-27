@@ -6,6 +6,7 @@ import SwiftUI
 enum MacSettingsTab: Hashable {
     case general
     case dictation
+    case calls
     case transcription
     case syncAndLogs
 }
@@ -33,6 +34,11 @@ struct MacSettingsView: View {
             if let dictation = store.dictation {
                 Tab("Dictation", systemImage: "mic", value: MacSettingsTab.dictation) {
                     MacDictationSettingsView(controller: dictation, transcription: store.transcription, settings: store.settings)
+                }
+            }
+            if let calls = store.calls {
+                Tab("Calls", systemImage: "phone", value: MacSettingsTab.calls) {
+                    MacCallSettings(calls: calls)
                 }
             }
             Tab("Transcription", systemImage: "text.quote", value: MacSettingsTab.transcription) {

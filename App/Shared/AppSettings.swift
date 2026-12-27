@@ -64,6 +64,8 @@ final class AfterwordSettings {
     @ObservationIgnored @StoredSetting("diarizeDuringTranscription") var diarizeDuringTranscription = false
     /// Opt-in live transcription while recording on Mac (parallel 16 kHz tap; `.aac` archive untouched).
     @ObservationIgnored @StoredSetting("mac.liveTranscriptionWhileRecording") var liveTranscriptionWhileRecording = false
+    /// What to do when a call starts on this Mac, per `CallApp`: a `CallRecordingMode`, Ask for one not in here.
+    @ObservationIgnored @StoredSetting("mac.callRecordingModes") var callRecordingModes: [String: String] = [:]
     /// "Show all N models" in model lists (`modelListDefaults`).
     @ObservationIgnored @StoredSetting(showAllModelsKey) var showAllModels = false
     /// Hub only: transcribe bulk-imported history (newest first) when no new recording is waiting. Off by default;

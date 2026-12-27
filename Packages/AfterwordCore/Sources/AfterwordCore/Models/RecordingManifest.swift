@@ -6,9 +6,22 @@ public enum RecordingEndReason: String, Codable, Sendable, Equatable, Hashable {
     case recovered
 }
 
+/// What a recording's channels hold. Kept as written, so saving here never loses a layout a newer build adds.
+public struct RecordingAudioLayout: RawRepresentable, Codable, Sendable, Equatable, Hashable {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    /// A call recorded on a Mac: left is Me (the microphone), right is everyone else (what the Mac played).
+    public static let stereoMeOthers = RecordingAudioLayout(rawValue: "stereo-me-others-v1")
+}
+
 public struct RecordingManifest: Codable, Sendable, Equatable, Hashable, Identifiable {
-    /// v3 adds optional `origin`, `recordedAt`, `tags`, `testing`, and `captureGroupID`. Every v3 field is optional
-    /// and older builds' synthesized decoders ignore unknown keys, so v1/v2 readers still decode v3 manifests.
+    /// v3 adds optional `origin`, `recordedAt`, `tags`, `testing`, and `captureGroupID`, and later `audioLayout` and
+    /// `callApp`. Every v3 field is optional and older builds' synthesized decoders ignore unknown keys, so v1/v2
+    /// readers still decode v3 manifests.
     public static let currentSchemaVersion = 3
 
     public private(set) var schemaVersion: Int
@@ -40,6 +53,11 @@ public struct RecordingManifest: Codable, Sendable, Equatable, Hashable, Identif
     /// v3: shared by simultaneous captures of the same event on different devices (e.g. Watch + iPhone), which
     /// are kept as separate recordings and shown as one paired row.
     public private(set) var captureGroupID: UUID?
+    /// v3: what each channel holds, for a recorded call. Nil for one voice track, mono or not. A build without this
+    /// field mixes the channels and gets a correct transcript without speakers.
+    public private(set) var audioLayout: RecordingAudioLayout?
+    /// v3: the bundle ID of the app the call was in (`CallSource`), when one was detected.
+    public private(set) var callApp: String?
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
@@ -64,7 +82,9 @@ public struct RecordingManifest: Codable, Sendable, Equatable, Hashable, Identif
         tagsModifiedAt: Date? = nil,
         testing: Bool? = nil,
         testingModifiedAt: Date? = nil,
-        captureGroupID: UUID? = nil
+        captureGroupID: UUID? = nil,
+        audioLayout: RecordingAudioLayout? = nil,
+        callApp: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.id = id
@@ -89,6 +109,13 @@ public struct RecordingManifest: Codable, Sendable, Equatable, Hashable, Identif
         self.testing = testing
         self.testingModifiedAt = testingModifiedAt
         self.captureGroupID = captureGroupID
+        self.audioLayout = audioLayout
+        self.callApp = callApp
+    }
+
+    /// A call recorded on a Mac, with Me and the others on a channel each.
+    public var isCall: Bool {
+        audioLayout == .stereoMeOthers
     }
 
     /// The source shown in the library: the origin app, or Afterword for its own captures.
@@ -213,7 +240,7 @@ public struct RecordingManifest: Codable, Sendable, Equatable, Hashable, Identif
     /// - `deletedAt` is sticky (once tombstoned, never resurrects)
     /// - `title`, `trashedAt`, `tags` (one set) and `testing` resolve last-writer-wins via their `*ModifiedAt`
     /// - v3: `origin` identity is write-once and its `alsoIn` / `alternateTitles` lists are unioned;
-    ///   `recordedAt` and `captureGroupID` are write-once (server first)
+    ///   `recordedAt`, `captureGroupID`, `audioLayout` and `callApp` are write-once (server first)
     public static func merge(local: RecordingManifest, server: RecordingManifest) -> RecordingManifest {
         if let serverDeleted = server.deletedAt {
             return server.strippedTombstone(deletedAt: min(local.deletedAt ?? serverDeleted, serverDeleted))
@@ -231,6 +258,8 @@ public struct RecordingManifest: Codable, Sendable, Equatable, Hashable, Identif
         merged.continuationOf = server.continuationOf ?? local.continuationOf
         merged.recordedAt = server.recordedAt ?? local.recordedAt
         merged.captureGroupID = server.captureGroupID ?? local.captureGroupID
+        merged.audioLayout = server.audioLayout ?? local.audioLayout
+        merged.callApp = server.callApp ?? local.callApp
         merged.origin = RecordingOrigin.merge(server.origin, local.origin)
 
         // A present title beats a missing one, then the greater one wins.

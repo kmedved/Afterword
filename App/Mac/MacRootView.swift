@@ -632,7 +632,7 @@ private struct MacRecordingRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: AfterwordFormatters.sfSymbol(for: manifest.captureDevice))
+            Image(systemName: AfterwordFormatters.sfSymbol(for: manifest))
                 .font(.system(size: 15))
                 .foregroundStyle(.secondary)
                 .frame(width: 20, height: 20)
@@ -791,8 +791,12 @@ private struct MacSidebarFooter: View {
                             .font(.system(.body, design: .monospaced).weight(.medium))
                             .contentTransition(.numericText())
                     }
-                    RecordingLevel(capture: store.capture) { MacLevelMeter(level: $0) }
-                        .frame(height: 6)
+                    if store.capture.activeCall != nil {
+                        MacCallLevels(capture: store.capture)
+                    } else {
+                        RecordingLevel(capture: store.capture) { MacLevelMeter(level: $0) }
+                            .frame(height: 6)
+                    }
                     Button {
                         Task { await store.stopRecording() }
                     } label: {
@@ -809,6 +813,9 @@ private struct MacSidebarFooter: View {
                 MacRecordButton(store: store)
                     .keyboardShortcut("r", modifiers: [.command, .shift])
                     .help("Start recording on this Mac (⇧⌘R)")
+                if let calls = store.calls, calls.available != nil {
+                    MacRecordCallButton(store: store, calls: calls)
+                }
             }
 
             HStack(spacing: 6) {
@@ -1641,6 +1648,7 @@ private struct MacTranscriptionBar: View {
         if let model = transcript.model, !model.isEmpty { parts.append(model) }
         parts.append(transcript.localeIdentifier)
         parts.append(transcript.completedAt.formatted(date: .abbreviated, time: .shortened))
+        if recording.manifest.isCall, transcript.audioLayout == nil { parts.append("live preview, without speakers") }
         return parts.joined(separator: " · ")
     }
 }

@@ -9,7 +9,7 @@ public enum SpeakerNameMemory {
         let cleaned = normalized(raw)
         guard !cleaned.isEmpty else { return true }
         let lower = cleaned.lowercased()
-        if lower == "speaker" || lower == "unknown" || lower == "unknown speaker" || lower == "unassigned" {
+        if ["speaker", "unknown", "unknown speaker", "unassigned", Transcript.othersSpeakerLabel.lowercased()].contains(lower) {
             return true
         }
         // Generic numbered diarization labels: "Speaker 1", "Speaker 2", "SPEAKER_00", "Speaker-3", "Speaker1".
