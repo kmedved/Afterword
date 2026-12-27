@@ -1619,7 +1619,9 @@ private struct MacTranscriptionBar: View {
             Button("Transcribe Again, Cleaning Noise First", systemImage: "waveform.badge.minus") {
                 transcribe(defaultID, denoise: true)
             }
-            IdentifySpeakersButton(store: store, recordingID: recording.id, transcript: selectedTranscript)
+            IdentifySpeakersButton(
+                store: store, recordingID: recording.id, transcript: selectedTranscript, isCall: recording.manifest.isCall
+            )
 
             Divider()
 

@@ -89,6 +89,7 @@ final class MacCallRecorder {
             await store.stopRecording()
             return false
         }
+        reconcileActiveCall()
         return true
     }
 
@@ -109,9 +110,21 @@ final class MacCallRecorder {
         await store.trashRecordings(ids: [id])
     }
 
-    /// Recording something else instead: the offer is answered.
+    /// Recording something else instead: the offer is answered. If a manual source-less call recording started while a
+    /// call was already detected (for example during a first-run microphone permission prompt), link it immediately.
     func recordingStarted() {
         prompt = nil
+        reconcileActiveCall()
+    }
+
+    private func reconcileActiveCall() {
+        guard let active = store.capture.activeCall, active.source == nil, joined == nil,
+              let existing = calls.first else { return }
+        joined = existing
+        handled.insert(existing)
+        if let microphone = microphones[existing] {
+            store.capture.followCallMicrophone(uid: microphone)
+        }
     }
 
     /// A recording ended, however it did: a call that began meanwhile can be offered now.
@@ -143,6 +156,7 @@ final class MacCallRecorder {
             }
         }
 
+        reconcileActiveCall()
         guard let active = store.capture.activeCall, let recorded = active.source ?? joined,
               let call = current.first(where: { $0.source == recorded }) else { return }
         // Muted, some apps let go of the microphone: stay on it, they come back to it.

@@ -118,9 +118,9 @@ actor AudioDenoiseService {
     }
 
     /// Removes cleaned WAVs and split calls left behind by a crash/kill mid-transcription (~115 MB per hour of audio).
-    /// Runs once per process at service creation. Only those over a day old: every copy of the Mac app shares this
-    /// folder, and a debug build starting up must not take the files of a job the installed app is running.
-    private static func sweepStaleTemporaryOutputs() {
+    /// Runs at launch and from the hub's hourly maintenance timer. Only removes directories over a day old: every copy
+    /// of the Mac app shares this folder, and a debug build starting up must not take the files of an active job.
+    static func sweepStaleTemporaryOutputs() {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(
             at: fm.temporaryDirectory,

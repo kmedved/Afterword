@@ -1051,7 +1051,9 @@ private struct PhoneRecordingDetail: View {
 
             if let selectedTranscript {
                 Divider()
-                IdentifySpeakersButton(store: store, recordingID: recording.id, transcript: selectedTranscript)
+                IdentifySpeakersButton(
+                    store: store, recordingID: recording.id, transcript: selectedTranscript, isCall: recording.manifest.isCall
+                )
             }
         } label: {
             if compact {
