@@ -8,8 +8,9 @@ public struct CloudFailure: Codable, Equatable, Sendable {
     public let provider: DictationCloudProvider?
     /// Every key that could be asked, in order, once its provider has refused each of them: just now or in the last 7 days.
     public let refusals: [CloudCleanupFailure]
-    /// Where Retry Now asks them again: each device keeps its own record of refused keys.
-    public var retryPlace = "in Afterword"
+    /// What to do about a key out of credit that cleanup passes over. Each device keeps its own record of those, so Retry
+    /// Now has to be tapped where the key was refused.
+    public var creditFix = "Add credit and Retry Now"
 
     /// Nil when `label` isn't a cloud model's failure (a reply the guard turned down, an on-device model's trouble).
     public init?(label: String?, provider: DictationCloudProvider? = nil, refusals: [CloudCleanupFailure] = []) {
@@ -64,14 +65,21 @@ public struct CloudFailure: Codable, Equatable, Sendable {
         guard isAccountProblem else { return passing }
         let providers = refusedProviders, count = refusals.count
         guard breakdown == nil else { return providers.count > 1 ? "All cloud keys failed" : "\(keys(count)) failed" }
-        let status = refusals.first?.statusCode
-        if providers.count > 1 {
-            let names = providers.map(\.companyName).formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
-            return status == 402 ? "\(names) keys are out of credit" : "\(names) \(Self.verb(status)) their API keys"
+        switch (providers.count, refusals.first?.statusCode) {
+        case (2, _): return "\(providers.map(\.companyName).joined(separator: " and ")) keys \(plural)"
+        case (3..., _): return shortHeadline
+        case (_, 402?): return count > 1 ? "\(keys(count)) \(plural)" : "\(company) key is out of credit"
+        case (_, 403?): return count > 1 ? "\(keys(count)) \(plural)" : "\(company) key has no access"
+        case (_, let status):
+            let object = count > 2 ? "all \(count) API keys" : count == 2 ? "both API keys" : "the API key"
+            return "\(company) \(status == 401 ? "rejected" : "refused") \(object)"
         }
-        if status == 402 { return count > 1 ? "\(keys(count)) are out of credit" : "\(company) key is out of credit" }
-        let object = count > 2 ? "all \(count) API keys" : count == 2 ? "both API keys" : "the API key"
-        return "\(company) \(Self.verb(status)) \(object)"
+    }
+
+    /// `headline` where one line has to say what happened as well: "Anthropic keys are out of credit".
+    public var shortHeadline: String {
+        guard refusals.count > 1, breakdown == nil else { return headline }
+        return "\(refusedProviders.count > 1 ? "All cloud" : company) keys \(plural)"
     }
 
     /// Each key's reason, when they differ: "1 out of credit, 1 rejected", or by provider "Google out of credit, OpenAI rejected".
@@ -87,6 +95,13 @@ public struct CloudFailure: Codable, Equatable, Sendable {
         return refusals.map(\.detail).uniqued().map { reason in
             "\(refusals.count { $0.detail == reason }) \(reason)"
         }.joined(separator: ", ")
+    }
+
+    /// `breakdown` without whose key it was: "Out of credit, rejected or no access".
+    public var reasons: String {
+        let words = refusals.map(\.detail).uniqued()
+        let list = [words.dropLast().joined(separator: ", "), words.last ?? ""].filter { !$0.isEmpty }.joined(separator: " or ")
+        return list.prefix(1).uppercased() + list.dropFirst()
     }
 
     /// What to do about it, where there is something: "Add credit or a backup key", "Try again in a minute".
@@ -108,8 +123,7 @@ public struct CloudFailure: Codable, Equatable, Sendable {
     /// What to do about keys cleanup is passing over: it asks a key again after credit was added only once told to.
     public var cleanupFix: String? {
         guard isAccountProblem else { return fix }
-        guard refusals.contains(where: { $0.statusCode == 402 }) else { return fix.map { "\($0) in Afterword" } }
-        return "Add credit, then Retry Now \(retryPlace)"
+        return refusals.contains { $0.statusCode == 402 } ? creditFix : fix
     }
 
     /// Settings' warning while the selected provider takes none of its keys: why, what cleans up meanwhile (`fallback`),
@@ -153,11 +167,13 @@ public struct CloudFailure: Codable, Equatable, Sendable {
 
     private func keys(_ count: Int) -> String { count == 2 ? "Both \(company) keys" : "All \(count) \(company) keys" }
 
-    private static func verb(_ status: Int?) -> String {
-        switch status {
-        case 401?: "rejected"
-        case 403?: "refused access for"
-        default: "refused"
+    /// What's wrong with several keys refused for one reason.
+    private var plural: String {
+        switch refusals.first?.statusCode {
+        case 401?: "were rejected"
+        case 402?: "are out of credit"
+        case 403?: "have no access"
+        default: "were refused"
         }
     }
 
@@ -170,7 +186,7 @@ public struct CloudFailure: Codable, Equatable, Sendable {
         case nil: break
         case 401?: return "\(company) rejected the API key"
         case 402?: return "\(company) key is out of credit"
-        case 403?: return "\(company) refused access for the API key"
+        case 403?: return "\(company) key has no access"
         case 404?: return "\(company) doesn't offer this model"
         case 408?, 504?: return "\(company) was too slow"
         case 429?: return "\(company) is rate limiting this key"

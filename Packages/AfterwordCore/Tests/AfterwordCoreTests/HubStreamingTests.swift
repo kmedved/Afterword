@@ -447,7 +447,7 @@ struct HubStreamingTests {
         let refused = try #require(await hub.run("fix the shock walk", for: request()))
         #expect(refused.finalText == nil && refused.httpStatus == 402 && refused.isPaused)
         // The hub keeps its own record of refused keys, so that's where Retry Now has to be tapped.
-        #expect(refused.failure?.cleanupFix == "Add credit, then Retry Now on the hub")
+        #expect(refused.failure?.cleanupFix == "Add credit, Retry on hub")
         refuses.withLock { $0 = false }
         #expect(await hub.run("fix the shock walk", for: request())?.isPaused == true)
         #expect(asked.providers == ["google"])

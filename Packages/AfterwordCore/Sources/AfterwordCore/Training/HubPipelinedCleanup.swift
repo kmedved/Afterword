@@ -391,7 +391,7 @@ public struct HubCleanupPipeline: Sendable {
         var failure = isFinal ? nil : CloudCleanupFailover.failure(
             label: result.reason, primary: model, isAutomatic: isAutomatic, failures: failures, apiKeys: apiKeys
         )
-        failure?.retryPlace = "on the hub"
+        failure?.creditFix = "Add credit, Retry on hub"
         let isPaused = failure?.isAccountProblem == true
         let fallbackToLocal = result.outcome == .timedOut
             || isPaused

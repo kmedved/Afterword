@@ -133,16 +133,14 @@ struct CloudKeyRotationTests {
     // MARK: Words
 
     @Test("Refused keys: which provider, why, how many, and what to do", arguments: [
-        ([(.anthropic, 402)], "Anthropic key is out of credit", "Add credit, then Retry Now in Afterword"),
-        ([(.google, 401)], "Google rejected the API key", "Replace the key in Afterword"),
-        ([(.openai, 403)], "OpenAI refused access for the API key", "Replace the key in Afterword"),
-        ([(.anthropic, 402), (.anthropic, 402)], "Both Anthropic keys are out of credit", "Add credit, then Retry Now in Afterword"),
-        ([(.google, 401), (.google, 401), (.google, 401)], "Google rejected all 3 API keys", "Replace the keys in Afterword"),
-        ([(.google, 402), (.openai, 402), (.anthropic, 402)], "Google, OpenAI, and Anthropic keys are out of credit",
-         "Add credit, then Retry Now in Afterword"),
-        ([(.google, 401), (.openai, 401)], "Google and OpenAI rejected their API keys", "Replace the keys in Afterword"),
-        ([(.google, 402), (.openai, 401)], "All cloud keys failed: Google out of credit, OpenAI rejected",
-         "Add credit, then Retry Now in Afterword"),
+        ([(.anthropic, 402)], "Anthropic key is out of credit", "Add credit and Retry Now"),
+        ([(.google, 401)], "Google rejected the API key", "Replace the key"),
+        ([(.openai, 403)], "OpenAI key has no access", "Replace the key"),
+        ([(.anthropic, 402), (.anthropic, 402)], "Both Anthropic keys are out of credit", "Add credit and Retry Now"),
+        ([(.google, 401), (.google, 401), (.google, 401)], "Google rejected all 3 API keys", "Replace the keys"),
+        ([(.google, 402), (.openai, 402), (.anthropic, 402)], "All cloud keys are out of credit", "Add credit and Retry Now"),
+        ([(.google, 401), (.openai, 401)], "Google and OpenAI keys were rejected", "Replace the keys"),
+        ([(.google, 402), (.openai, 401)], "All cloud keys failed: Google out of credit, OpenAI rejected", "Add credit and Retry Now"),
     ] as [([(DictationCloudProvider, Int)], String, String)])
     func refusedKeys(refused: [(DictationCloudProvider, Int)], message: String, fix: String) throws {
         let refusals = refused.map { CloudCleanupFailure(provider: $0.0, statusCode: $0.1, recordedAt: day0) }

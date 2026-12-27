@@ -42,7 +42,7 @@ public struct CloudCleanupFailure: Codable, Equatable, Sendable {
         switch statusCode {
         case 401: "rejected"
         case 402: "out of credit"
-        case 403: "refused access"
+        case 403: "no access"
         default: "refused"
         }
     }

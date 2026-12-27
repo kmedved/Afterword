@@ -1448,14 +1448,14 @@ struct CloudCleanupNoticeTests {
     @Test("A refusal that leaves no key to ask says so; a cleanup that worked, or trouble that passes, says nothing")
     func refusals() {
         #expect(notice(engine: "claude-sonnet-5-5", status: "failed", refused((.anthropic, 402)), http: 402) == KeyboardFallbackNotice(
-            title: "Anthropic key is out of credit", detail: "Text not cleaned up · Add credit, then Retry Now in Afterword"
+            title: "Anthropic key is out of credit", detail: "Not cleaned up · Add credit and Retry Now"
         ))
         #expect(notice(engine: "fast-local", status: "applied", refused((.google, 401)), http: 401) == KeyboardFallbackNotice(
-            title: "Google rejected the API key", detail: "Used on-device cleanup · Replace the key in Afterword"
+            title: "Google rejected the API key", detail: "Used Fast Local · Replace the key"
         ))
         #expect(notice(engine: "claude-sonnet-5-5", status: "failed", refused((.anthropic, 402), (.anthropic, 401)), http: 401)
             == KeyboardFallbackNotice(
-                title: "Both Anthropic keys failed · Text not cleaned up", detail: "1 out of credit, 1 rejected · Add credit or a working key"
+                title: "Both Anthropic keys failed · Not cleaned up", detail: "1 out of credit, 1 rejected · Fix one"
             ))
         // Gemini refused and GPT did the work.
         #expect(notice(engine: "gpt-6.1-terra", status: "applied", http: 402) == nil)
@@ -1475,12 +1475,28 @@ struct CloudCleanupNoticeTests {
         #expect(notice(engine: "fast-local", status: "applied", spent, defaults: defaults, now: now)?.title == "Anthropic key is out of credit")
         #expect(notice(engine: "fast-local", status: "applied", spent, defaults: defaults, now: now.addingTimeInterval(599)) == nil)
         #expect(notice(engine: "claude-sonnet-5-5", status: "skipped", spent, defaults: defaults, now: now.addingTimeInterval(601))?.detail
-            .hasPrefix("Text not cleaned up") == true)
+            .hasPrefix("Not cleaned up") == true)
         // A fresh refusal isn't held back by it.
         #expect(notice(engine: "fast-local", status: "applied", refused((.openai, 403)), http: 403, defaults: defaults, now: now.addingTimeInterval(602)) != nil)
     }
 
-    @Test("Every notice fits the strip of the narrowest iPhone, and a failed edit's line does too")
+    /// The strip's width beside the Dictate key, as the keyboard lays it out.
+    @MainActor
+    private func stripWidth(_ width: CGFloat, _ posture: KeyboardPosture = .phone, inset: CGFloat = 0) -> CGFloat {
+        let model = KeyboardDictationModel()
+        (model.hasFullAccess, model.canDictateInKeyboard) = (true, true)
+        let keyboard = FullKeyboardView(model: model, target: KeyboardTextBuffer())
+        keyboard.orientationOverride = .portrait
+        keyboard.engine.performBatchUpdates {
+            (keyboard.engine.posture, keyboard.engine.windowInset, keyboard.engine.width) = (posture, inset, width)
+        }
+        keyboard.frame = CGRect(x: 0, y: 0, width: width, height: keyboard.preferredHeight)
+        keyboard.layoutIfNeeded()
+        return keyboard.stripView.bounds.width
+    }
+
+    @Test("Every notice and failed edit fits the strip, from the narrowest iPhone to an unfolded Duo")
+    @MainActor
     func fits() throws {
         func width(_ text: String, _ size: CGFloat, _ weight: UIFont.Weight) -> CGFloat {
             (text as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: size, weight: weight)]).width
@@ -1495,19 +1511,30 @@ struct CloudCleanupNoticeTests {
             failures.append(refused((.google, status), (.openai, status), (.anthropic, status)))
         }
         failures.append(refused((.google, 402), (.openai, 401), (.anthropic, 403)))
-        // 375 pt less the strip's margins, ✕ and gap (`FullAccessHintView`), at the smallest its labels shrink to.
-        let room: CGFloat = 375 - 24 - 34 - 10
+        failures.append(refused((.openai, 402), (.anthropic, 403)))
+        // The hub's keys: Retry Now is on the hub.
+        var hubs = refused((.anthropic, 402))
+        hubs?.creditFix = "Add credit, Retry on hub"
+        failures.append(hubs)
+        let strips = [stripWidth(375), stripWidth(402), stripWidth(450, .cover, inset: 8),
+                      stripWidth(801, .unfoldedWide, inset: 75), stripWidth(653, .unfoldedTall, inset: 8)]
+        // What the labels get beside the strip's margins, and a notice's ✕ and gap, at the smallest they shrink to.
+        let narrowest = try #require(strips.min())
         for failure in failures {
             for status in ["applied", "failed"] {
                 let shown = try #require(notice(engine: "fast-local", status: status, failure, http: 402))
-                #expect(width(shown.title, 13, .medium) * 0.7 <= room, "\(shown.title)")
-                #expect(width(shown.detail, 11.5, .regular) * 0.8 <= room, "\(shown.detail)")
+                #expect(width(shown.title, 13, .medium) * 0.7 <= narrowest - 24 - 34 - 10, "\(shown.title)")
+                #expect(width(shown.detail, 11.5, .regular) * 0.8 <= narrowest - 24 - 34 - 10, "\(shown.detail)")
             }
             let edit = try #require(KeyboardCleanupNotice.editFailed(failure))
-            #expect(width(edit, 13.5, .regular) * 0.8 <= 375 - 32, "\(edit)")
+            #expect(width(edit, 13.5, .regular) * 0.8 <= narrowest - 32, "\(edit)")
+        }
+        for label in ["http_400", "http_404", "http_429", "http_529", "deadline", "offline", "network_-1004", "empty", "missing_key"] {
+            let edit = try #require(KeyboardCleanupNotice.editFailed(CloudFailure(label: label, provider: .anthropic)))
+            #expect(width(edit, 13.5, .regular) * 0.8 <= narrowest - 32, "\(edit)")
         }
         #expect(KeyboardCleanupNotice.editFailed(nil) == nil)
-        #expect(KeyboardCleanupNotice.editFailed(CloudFailure(label: "deadline", provider: .google)) == "Google was too slow. Selection unchanged")
+        #expect(KeyboardCleanupNotice.editFailed(CloudFailure(label: "deadline", provider: .google)) == "Google was too slow. Not edited")
     }
 
     @Test("A dictation's background comes from the App Group: the field's text, recent dictations, project names")
