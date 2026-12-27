@@ -21,8 +21,8 @@ public enum DictationEditMode {
     /// Standalone conversational opener lines models sometimes prepend before the actual rewrite.
     private static let openerLinePattern = #"^(?:sure|certainly|of course|absolutely|happy to help|no problem|here you go|got it)[,!.:]*$"#
 
-    /// Meta-framing preambles ending in `:` (or em/en dash) before the rewritten text.
-    private static let preamblePattern = #"(?i)^(?:(?:sure|certainly|of course|absolutely|happy to help|no problem|okay|ok)[,!.]?\s+)?(?:here(?:'s| is| are)\s+(?:the\s+|a\s+|an\s+|your\s+)?(?:[\w-]+\s+){0,5}?(?:version|rewrite|rewritten(?:\s+text)?|revised(?:\s+text)?|edited(?:\s+text)?|updated(?:\s+text)?|replacement(?:\s+text)?|text|draft|message|email|bullets|bullet points|points|summary|list|response|result|output|copy|paragraph|sentences)(?:\s+of\s+(?:the\s+|your\s+)?(?:selected\s+)?text)?\s*[:—–-]|here you go\s*:|(?:rewritten|revised|edited|updated|replacement|cleaned|final)\s+(?:text|version|output|replacement|draft|message|copy)\s*:|(?:rewritten|revised|edited|replacement|output)\s*:)\s*"#
+    /// Standalone meta-framing preamble lines ending in `:` (or em/en dash) before the rewritten text.
+    private static let preamblePattern = #"(?i)^(?:(?:sure|certainly|of course|absolutely|happy to help|no problem|okay|ok)[,!.]?\s+)?(?:here(?:'s| is| are)\s+(?:the\s+|a\s+|an\s+|your\s+)?(?:[\w-]+\s+){0,5}?(?:version|rewrite|rewritten(?:\s+text)?|revised(?:\s+text)?|edited(?:\s+text)?|updated(?:\s+text)?|replacement(?:\s+text)?|text|draft|message|email|bullets|bullet points|points|summary|list|response|result|output|copy|paragraph|sentences)(?:\s+of\s+(?:the\s+|your\s+)?(?:selected\s+)?text)?\s*[:—–-]|here you go\s*:|(?:rewritten|revised|edited|updated|replacement|cleaned|final)\s+(?:text|version|output|replacement|draft|message|copy)\s*:|(?:rewritten|revised|edited|replacement|output)\s*:)$"#
 
     /// Cleans accidental LLM meta-preambles, XML prompt tags, outer markdown code fences (when
     /// `selectedText` had none and `instruction` didn't ask for one), and stray outer quotes while
@@ -204,29 +204,19 @@ public enum DictationEditMode {
 
     private static func stripLeadingPreamble(_ text: String, selectedTrimmed: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return trimmed }
+        guard !trimmed.isEmpty, let newline = trimmed.firstIndex(where: \.isNewline) else { return trimmed }
         let selectedNorm = normalizedQuoteCase(selectedTrimmed)
 
-        // 1. Standalone conversational opener line ("Sure!", "Certainly!", "Here you go:")
-        if let newline = trimmed.firstIndex(where: \.isNewline) {
-            let firstLine = String(trimmed[..<newline]).trimmingCharacters(in: .whitespaces)
-            let remainder = String(trimmed[trimmed.index(after: newline)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if firstLine.range(of: openerLinePattern, options: [.regularExpression, .caseInsensitive]) != nil,
-               !selectedNorm.hasPrefix(normalizedQuoteCase(firstLine)) {
-                return remainder
-            }
-        }
-
-        // 2. Meta-framing prefix ending in ':' (or dash) before the body.
-        let normalized = trimmed.replacingOccurrences(of: "’", with: "'")
-        if let match = normalized.range(of: preamblePattern, options: .regularExpression) {
-            let matchedPrefix = String(normalized[match]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !selectedNorm.hasPrefix(normalizedQuoteCase(matchedPrefix)) {
-                // Apply the same UTF-16 offset back to `trimmed` (replacing ’ with ' is 1:1 in characters).
-                let distance = normalized.distance(from: normalized.startIndex, to: match.upperBound)
-                let cutIndex = trimmed.index(trimmed.startIndex, offsetBy: distance)
-                return String(trimmed[cutIndex...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            }
+        // Only strip an opener or meta-framing preamble that sits on its own line; never cut a
+        // single-line lead-in like "Here's my email: a@b.com".
+        let firstLine = String(trimmed[..<newline]).trimmingCharacters(in: .whitespaces)
+        let remainder = String(trimmed[trimmed.index(after: newline)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !remainder.isEmpty else { return trimmed }
+        let firstNorm = normalizedQuoteCase(firstLine)
+        let isOpener = firstLine.range(of: openerLinePattern, options: [.regularExpression, .caseInsensitive]) != nil
+        let isPreamble = firstNorm.range(of: preamblePattern, options: .regularExpression) != nil
+        if (isOpener || isPreamble), !selectedNorm.hasPrefix(firstNorm) {
+            return remainder
         }
 
         return trimmed

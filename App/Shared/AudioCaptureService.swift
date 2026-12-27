@@ -1040,6 +1040,16 @@ extension AudioCaptureService: WKExtendedRuntimeSessionDelegate {
         return true
     }
 
+    /// Reacquires the wrist-down extended runtime session once the app is `.active`, when a
+    /// recording started before foreground activation (for example via Action Button, Siri, or a
+    /// complication).
+    func ensureRuntimeSession() {
+        guard isRecording, !isStopping, runtimeSession == nil else { return }
+        if startExtendedRuntimeSession() {
+            log.info("Acquired watchOS extended runtime session after app became active")
+        }
+    }
+
     fileprivate func endExtendedRuntimeSession() {
         runtimeSessionRestarts = 0
         guard let session = runtimeSession else { return }

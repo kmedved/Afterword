@@ -28,6 +28,9 @@ public struct KeyboardPendingRecording: Codable, Equatable, Sendable {
     public let style: DictationStyle
     /// That field keeps dictation as heard (`KeyboardCommand.blocksCleanup`).
     public let blocksCleanup: Bool
+    /// Captured in Voice Edit Mode with selected text. Because the selection is not persisted with
+    /// the pending record, a retry must never hold or auto-insert the spoken instruction as plain text.
+    public let isEdit: Bool
     /// How long it is: 0 until the keyboard hides or it's transcribed, so a retry reads the WAV's.
     public var seconds: TimeInterval
     public var recordedAt: TimeInterval
@@ -52,6 +55,7 @@ public struct KeyboardPendingRecording: Codable, Equatable, Sendable {
         document: UUID?,
         style: DictationStyle,
         blocksCleanup: Bool = false,
+        isEdit: Bool = false,
         seconds: TimeInterval,
         recordedAt: TimeInterval = Date().timeIntervalSince1970,
         attempts: Int = 1,
@@ -63,6 +67,7 @@ public struct KeyboardPendingRecording: Codable, Equatable, Sendable {
         self.document = document
         self.style = style
         self.blocksCleanup = blocksCleanup
+        self.isEdit = isEdit
         self.seconds = seconds
         self.recordedAt = recordedAt
         self.attempts = attempts
@@ -79,6 +84,7 @@ public struct KeyboardPendingRecording: Codable, Equatable, Sendable {
         document = try container.decodeIfPresent(UUID.self, forKey: .document)
         style = try container.decode(DictationStyle.self, forKey: .style)
         blocksCleanup = try container.decodeIfPresent(Bool.self, forKey: .blocksCleanup) ?? true
+        isEdit = try container.decodeIfPresent(Bool.self, forKey: .isEdit) ?? false
         seconds = try container.decode(TimeInterval.self, forKey: .seconds)
         recordedAt = try container.decode(TimeInterval.self, forKey: .recordedAt)
         attempts = try container.decode(Int.self, forKey: .attempts)
@@ -108,7 +114,7 @@ public struct KeyboardPendingRecording: Codable, Equatable, Sendable {
     /// otherwise, so the text is offered as Paste dictation: a dictation the keyboard said it
     /// couldn't transcribe may have been said again since, and is never typed twice.
     public func insertDocument(at now: TimeInterval = Date().timeIntervalSince1970) -> UUID? {
-        guard !reported, now - recordedAt <= Self.insertsWithin else { return nil }
+        guard !isEdit, !reported, now - recordedAt <= Self.insertsWithin else { return nil }
         return document
     }
 }

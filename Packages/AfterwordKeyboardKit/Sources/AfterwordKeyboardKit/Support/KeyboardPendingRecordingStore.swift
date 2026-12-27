@@ -61,6 +61,7 @@ public enum KeyboardPendingRecordingStore {
         guard let saved = bridge.pendingRecordings.first(where: { $0.id == record.id }) else { return false }
         let field = saved.insertDocument()
         return saved.disposition() == .retry && saved.blocksCleanup == record.blocksCleanup
+            && saved.isEdit == record.isEdit
             && (field == nil || field == record.insertDocument())
     }
 
@@ -186,7 +187,7 @@ public enum KeyboardPendingRecordingStore {
         for record in records where !inFlight.contains(record.id) {
             let url = fileURL(for: record, in: directory, bridge: bridge)
             let isGone = record.place == .keyboard && !FileManager.default.fileExists(atPath: url.path)
-            if record.disposition() == .discard || isGone {
+            if record.disposition() == .discard || record.isEdit || isGone {
                 KeyboardCaptureFiles.discard(url)
                 bridge.clearPendingRecording(id: record.id)
                 log("discarded", record)
@@ -294,6 +295,15 @@ public enum KeyboardPendingRecordingStore {
     ) -> Task<Settlement, Never>? {
         guard let bridge, let found = next(bridge: bridge, directory: directory, again: again) else { return nil }
         let url = fileURL(for: found, in: directory, bridge: bridge)
+        if found.isEdit {
+            inFlight.insert(found.id)
+            retrying.insert(found.id)
+            return Task { @MainActor in
+                let settlement = settle(found, delivery: .none(keep: false), bridge: bridge, directory: directory, discard: discard)
+                settled(settlement)
+                return settlement
+            }
+        }
         let insertInto = found.insertDocument()
         var record = found
         // Counted before it starts, so a recording that ends the keyboard can't do so forever.

@@ -700,14 +700,16 @@ final class PhoneDictationSessionService {
         let micName = AudioRouteDiagnostics.sanitize(input?.portName) ?? activeMicrophoneName
         activeMicrophoneName = micName
         // Saved as it starts: one iOS ends Afterword in the middle of is found at the next launch.
+        let editSelection = blocksCleanup ? nil : selectedText
+        let isEdit = editSelection?.contains(where: { !$0.isWhitespace }) == true
         let record = KeyboardPendingRecording(
             id: jobID, fileName: url.lastPathComponent, place: .appGroup, document: document,
-            style: style, blocksCleanup: blocksCleanup, seconds: 0, attempts: 0, reported: true
+            style: style, blocksCleanup: blocksCleanup, isEdit: isEdit, seconds: 0, attempts: 0, reported: true
         )
         recovery.begin(record)
         activeJob = (
             jobID, style, document, blocksCleanup, micName, preferences.warmEngine, preferences.parakeetVariant, record,
-            textBefore, textAfter, blocksCleanup ? nil : selectedText
+            textBefore, textAfter, editSelection
         )
         recordingStartedAt = Date()
         let fromTapMs = startCommandAt.map { Int((Date().timeIntervalSince($0) * 1_000).rounded()) }
@@ -1095,6 +1097,20 @@ final class PhoneDictationSessionService {
                 self.publishSnapshot(signal: true, jobID: job.id)
             case .failure(let message):
                 calibrationResult?.save()
+                if isEditMode {
+                    ending = .cancelled
+                    self.recordWarmTelemetry(
+                        engine: job.engine,
+                        parakeetVariant: job.parakeetVariant,
+                        microphoneName: job.microphoneName,
+                        audioSeconds: captured.duration,
+                        stopToFieldMs: nil,
+                        result: .failed,
+                        captureIncomplete: captured.hadWriteErrors
+                    )
+                    self.fail(message, jobID: job.id)
+                    break
+                }
                 // What was said is kept: the keyboard has it before it hears about the failure.
                 ending = recovery.keep(record, problem: message)
                 let report: String
