@@ -1242,12 +1242,14 @@ struct T3HandheldComposer: @unchecked Sendable {
             }
             var parent = field
             var group: AXUIElement?
-            for _ in 0..<24 {
+            var checked = 0
+            for depth in 0..<24 {
                 guard let next = ax.element(parent, kAXParentAttribute) else { break }
+                let previous = parent
                 parent = next
                 if ax.string(parent, kAXRoleAttribute) == "AXWebArea" {
                     guard let group else {
-                        log.info("R1 send: no composer controls next to the field")
+                        log.info("R1 send: no composer controls near the field (\(checked) buttons, \(depth) levels)")
                         return nil
                     }
                     guard let route = ax.values(parent, [kAXURLAttribute])[0] as? URL,
@@ -1257,15 +1259,18 @@ struct T3HandheldComposer: @unchecked Sendable {
                     }
                     return Self(field: field, window: window, group: group, page: parent, route: route, label: label, pid: pid)
                 }
-                if group == nil {
-                    let buttons = Self.controls(parent, ax)
+                if group == nil, depth < 9 {
+                    // Chromium adds transparent accessibility groups around the editor and footer.
+                    // Search only sibling controls next to the editor, never the whole T3 window.
+                    let buttons = Self.controls(parent, ax, excluding: previous)
+                    checked += buttons.count
                     guard buttons.contains(where: { $0.name.hasPrefix("Attach files") || $0.name == "Start voice input" })
                     else { continue }
                     // A pre-existing upload or attachment can make an apparently empty draft sendable.
                     let primary = buttons.filter { sendActions.contains($0.name) }
                     guard primary.count == 1 && !primary[0].enabled
                         || primary.isEmpty && buttons.contains(where: { $0.name == "Stop generation" }) else {
-                        log.info("R1 send: existing content or a special prompt")
+                        log.info("R1 send: existing content or a special prompt (\(buttons.count) controls, \(primary.count) primary)")
                         return nil
                     }
                     group = parent
@@ -1276,16 +1281,33 @@ struct T3HandheldComposer: @unchecked Sendable {
         }
     }
 
-    private static func controls(_ group: AXUIElement, _ ax: AXSession) -> [(name: String, enabled: Bool, button: AXUIElement)] {
-        let children = ax.values(group, [kAXChildrenAttribute])[0] as? [CFTypeRef] ?? []
-        return children.compactMap { child in
-            guard let button = AXSession.element(child) else { return nil }
-            let values = ax.values(button, [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXEnabledAttribute])
-            guard let role = values[0] as? String, role == kAXButtonRole || role == kAXPopUpButtonRole,
-                  let enabled = values[3] as? Bool else { return nil }
-            let name = [values[1], values[2]].compactMap { $0 as? String }.first { !$0.isEmpty }
-            return name.map { ($0, enabled, button) }
+    private static func controls(
+        _ group: AXUIElement, _ ax: AXSession, excluding: AXUIElement? = nil
+    ) -> [(name: String, enabled: Bool, button: AXUIElement)] {
+        var found: [(String, Bool, AXUIElement)] = []
+        var queue = [(group, 0)]
+        var index = 0
+        while index < queue.count, index < 80, !ax.timedOut {
+            let (container, depth) = queue[index]
+            index += 1
+            let children = ax.values(container, [kAXChildrenAttribute])[0] as? [CFTypeRef] ?? []
+            for child in children.prefix(48) {
+                guard let element = AXSession.element(child) else { continue }
+                if let excluding, CFEqual(element, excluding) { continue }
+                let values = ax.values(element, [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXEnabledAttribute])
+                guard let role = values[0] as? String else { continue }
+                if role == kAXButtonRole || role == kAXPopUpButtonRole {
+                    guard let enabled = values[3] as? Bool else { continue }
+                    let names = [values[1], values[2]].compactMap { $0 as? String }.filter { !$0.isEmpty }
+                    if let name = names.first(where: { sendActions.contains($0) }) ?? names.first {
+                        found.append((name, enabled, element))
+                    }
+                } else if depth < 7, role == kAXGroupRole || role == kAXToolbarRole {
+                    queue.append((element, depth + 1))
+                }
+            }
         }
+        return found
     }
 
     private static func value(_ field: AXUIElement, _ ax: AXSession) -> String? {

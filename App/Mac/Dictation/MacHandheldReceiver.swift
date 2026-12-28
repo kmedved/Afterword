@@ -234,6 +234,10 @@ final class MacHandheldReceiver {
                 connection.markFinished()
             }
             switch recording.kind {
+            case .checkT3:
+                let ready = await controller?.handheldT3Ready() == true
+                log.info("R1 send: T3 editor ready at mode selection: \(ready)")
+                await connection.send(.t3Ready(ready))
             case .dictation, .copy: try await dictate(recording, from: device, over: connection)
             case .note: try await receiveNote(recording, from: device, over: connection)
             }

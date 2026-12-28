@@ -1,8 +1,10 @@
 # Handheld microphone (personal builds)
 
-A Rabbit R1 used as a wireless microphone for this Mac. Hold its side button and speak: the R1 records with its own
-microphone and streams audio to the paired Mac. The words go in at this Mac's cursor as if Right Option had been
-held. Click the button instead and it records a note, until the next click, which lands in the library with its audio.
+A paired Rabbit R1 records through its own microphone. Turn the wheel or tap to select a mode.
+
+- **Dictate** starts and stops a draft with two short clicks. Hold the side button and release to submit in T3 Tabs.
+- **Notes** saves the recording in the library. Click to start and click again to save, or hold and release.
+- **Copy** puts the words on the Studio clipboard so they can be pasted on a nearby Apple device.
 
 The R1 app, its button module, the pairing tool and the wire protocol are in the owner's `rabbit-r1-mic` project
 (`docs/PROTOCOL.md` there). Everything here compiles only into personal builds (`AFTERWORD_OWNER_BUILD`).
@@ -12,9 +14,8 @@ The R1 app, its button module, the pairing tool and the wire protocol are in the
 ```
 R1 ── TLS 47613, local Wi-Fi ┐
    ── TCP 47611, tailnet ────┴► MacHandheldReceiver
-                               ├─ held:    MacDictationController.startHandheld ─► the push-to-talk pipeline
-                               │            (DictationForwardingSink is fed by the R1 instead of the Mac's microphone)
-                               └─ clicked: Dictation/Handheld/incoming/<id>.pcm ─► AfterwordStore's import ─► library
+                               ├─ words: MacDictationController.startHandheld → push-to-talk, T3 or Copy
+                               └─ note:  Dictation/Handheld/incoming/<id>.pcm → AfterwordStore → library
 ```
 
 | File | What |
@@ -32,7 +33,7 @@ a normal Copy would. Paste on a nearby iPhone using the same Apple Account with 
 The acknowledgment confirms the Mac write. The iPhone does not report whether you pasted.
 An offline recording can go to history but never overwrites a later clipboard.
 
-**Dictate** is the R1's default. **T3 Send** is an explicit choice on its screen. It requests a single submission only
+**Dictate** is the default. Tapping it checks the current editor and sends no audio or text. A hold of 300 ms or longer requests a single submission only
 on the initial live connection and only in T3 Tabs. The same empty named composer, window, thread route and field
 must stay focused through release. Afterword checks for input on the Mac, inserts the words, verifies the exact draft
 and activates that composer's Submit, Queue or Steer button. It never presses Return. A changed target keeps the

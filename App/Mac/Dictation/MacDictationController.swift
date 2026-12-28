@@ -1499,6 +1499,15 @@ final class MacDictationController: ObservableObject {
         )
     }
 
+    /// On a T3 Send mode tap, indicate whether there is a suitable editor before the user starts speaking.
+    /// The actual press always makes a new check, and the tap never reserves or edits a chat.
+    func handheldT3Ready() async -> Bool {
+        guard preferences.isEnabled, lockDescriptor >= 0, capturing == nil else { return false }
+        let target = await inserter.currentTarget(contextLength: 0)
+        guard let composer = await T3HandheldComposer.capture(target, log: log) else { return false }
+        return await composer.stillEmpty()
+    }
+
     /// A handheld's button went down `pressed` seconds ago. False when this Mac is busy with another dictation, or
     /// dictation is off: the device tries again.
     func startHandheld(_ handheld: MacHandheldDictation, pressed: TimeInterval) -> Bool {

@@ -22,6 +22,8 @@ public struct HandheldRecording: Codable, Equatable, Sendable {
         case dictation
         /// Held in Copy mode. A receiver that predates Copy must reject this instead of typing it.
         case copy
+        /// A mode tap checks the current composer without opening the microphone or sending audio.
+        case checkT3
         /// Clicked on and off: saved in the library with its audio.
         case note
     }
@@ -69,6 +71,7 @@ public enum HandheldOutcome: Equatable, Sendable {
 public enum HandheldReply: Equatable, Sendable {
     /// Send from this byte on.
     case ready(received: Int)
+    case t3Ready(Bool)
     case result(HandheldOutcome)
     case busy
     case unauthorized
@@ -77,6 +80,7 @@ public enum HandheldReply: Equatable, Sendable {
     public func encodeLine() -> Data {
         let fields: [String: Any] = switch self {
         case .ready(let received): ["ready": received]
+        case .t3Ready(let ready): ["t3Ready": ready]
         case .busy: ["busy": true]
         case .unauthorized: ["error": "unauthorized"]
         case .protocolError: ["error": "protocol"]
