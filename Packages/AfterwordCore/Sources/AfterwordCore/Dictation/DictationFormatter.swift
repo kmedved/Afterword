@@ -59,7 +59,7 @@ public enum DictationFormatter {
         }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        let replaced = vocabulary.applyingReplacements(to: trimmed)
+        let replaced = vocabulary.applyingBuiltInMishearings(to: vocabulary.applyingReplacements(to: trimmed))
         let symbols = SpokenCleanupRules.spokenSymbols(in: replaced, language: options.language)
         let counted = SpokenCleanupRules.spokenCounts(in: symbols, language: options.language)
         let numbered = options.numbersAsDigits

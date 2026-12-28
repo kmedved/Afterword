@@ -385,7 +385,7 @@ Following real-world iPhone keyboard reports (missed spaces between words, uncau
 4. **Out-of-the-box defaults polish (2026-12-10):**
    - **Fast Local (`CleanupTaggerV3.1`) default cleanup tier:** both `MacDictationPreferences.cleanupTier` and `KeyboardPreferences.hostCleanupTier` / `PhoneDictationCleanup.tier` now default to `.localTagger` (chat/mail/notes only, zero network, `~3 ms` Mac / `~21 ms` 8 GB+ iPhone, seamless `.rulesOnly` fallback until downloaded or in code/terminal/literal fields), with automatic unmetered Wi-Fi download once per launch on both Mac (`ensureMacDefaultModels`) and iPhone (`ensureKeyboardModel`).
    - **Fresh Mac automatic `Cohere 2.0 (2B)` download (`AfterwordStore.ensureMacDefaultModels`):** when no local speech model is installed yet, automatic engine routing is active, at least 10 GB disk space is free, and the network is unmetered (never in demo mode or CLI verifiers), a fresh Mac automatically fetches `Cohere 2.0 (2B)` instead of staying on Apple Speech.
-   - **iPhone Keyboard default style `.clean` & Live Preview ON on 8 GB+ iPhones:** `KeyboardPreferences.style` and `KeyboardDictationModel.style` now default to `.clean` (matching Mac so casual texts don't rewrite `"gonna" → "going to"`), and `KeyboardLivePreviewSetting.isEnabled` defaults ON on 8 GB+ iPhones (still gated by `KeyboardLivePreviewPolicy`: Apple Speech installed + `>= 96 MB` headroom).
+   - **iPhone Keyboard default style `.clean` & Live Preview ON on 8 GB+ iPhones:** `KeyboardPreferences.style` and `KeyboardDictationModel.style` now default to `.clean` (matching Mac so casual texts don't rewrite `"gonna" → "going to"`), and `KeyboardLivePreviewSetting.isEnabled` defaults ON on 8 GB+ iPhones (still gated by `KeyboardLivePreviewPolicy`: Apple Speech installed + `>= 88 MB` headroom, 96 MB before section 40).
    - **Mac catalog & mail profile parity:** unified `ParakeetModelCatalog.recommendedMacDefault` with Mac dictation on `fluid-speech-pro`, and added `Superhuman`, `Mimestream`, and `Spark` to `DictationAppProfiles.builtInDefaults` (`.mail`).
 
 
@@ -740,6 +740,20 @@ Replaces MacWhisper for Zoom, Teams, Meet, FaceTime and iPhone calls. How it wor
 - **A live preview is provisional.** It mixes both sides, so it can't tell who spoke, and saved under the hub's engine it would have kept the hub from ever transcribing the channels. A transcript made channel by channel now outranks any mixed one of the same engine: in the queue, when saving, and in both directions of sync (`TranscriptModelQuality.grade`). Without the second, a hub on Nano would have had its result refused beside a 2B preview and picked the call again forever.
 - **Echo is taken out of the transcript, never the audio.** On speakers, the others' words come in on Me's channel too; words on Me's side that repeat what the others were saying at that moment are dropped, and any word they didn't say stays. Not yet measured on real calls. The energy gate the design also had waits for such a measurement.
 - **Schema:** `Recording.audioLayout`, `Recording.callApp` and `Transcript.audioLayout`, all optional strings, on Development. An older build mixes the channels and gets a correct transcript without speakers.
+
+---
+
+## 40. Spoken Email Addresses, One-Off Vocabulary and Refused Cleanups (CBT-157 / CBT-159 / CBT-163, 2026-12-28)
+
+On build 572 the owner's own address still went in as "Kmedvinovsky at gmail.com", although the hub's list had it first and the model was given it.
+
+- **The guard took the spoken address for a web address.** With code symbols on (T3 Code), the formatter writes "gmail dot com" as "gmail.com". A reply with "kmedvedovsky@gmail.com" then had no "gmail.com" of its own left and was refused as `url_changed`, even when every letter had been heard right. "name at host" written as an address on that host is no longer a changed web address; whose address it is stays `email_changed`'s business.
+- **A known address is written out before cleanup**, from the personal dictionary or the hub's list, when the one to three words before "at gmail.com" sound like it. The guard refuses a reply whole, so a repair left to the model goes with any other mistake in it: the clip that prompted this was refused for a changed number. "At" is an ordinary word, so an address nobody listed is left to the model.
+- **Training Capture keeps the refused reply** (`cleanupRejectedText`). Without it, none of the 13 refusals in the vault could be judged.
+- **Four spellings are put right before cleanup, in personal builds:** "collats" and "Colats", "shockwalk", "PvP stats" and "PPP stats". Both Cohere models write them, and none is a word the owner uses. "Collabs", "co-ads" and "shock lock" can be, so they stay the model's.
+- **The hub learns a term from one dictation** when what was heard instead sounds like it, or when the owner has typed it too. Its own minimum of two kept out Spotrac, Kalshi, Brier and lemmas. "Sol" was 133rd because spoken it always opened its clause, where a capital says nothing; capitals in typed messages now count too. "Lean" stays out, since "lean on it" is far more common, but "Lean verify" is in.
+- **The keyboard's live preview starts with 88 MB free instead of 96.** Of the Duo's 80 dictations after the `UIInputView` fix, 36 fell back to the waveform; at 88 MB it would have been 20, by the memory logged just before the choice. It still stops below 64 MB. Not yet measured on the phone.
+- **The typing bench ends a message where the field empties.** It had matched words to the next message in the same field: 36 of 164 misses and 6 of 48 wrong fixes weren't real. `typing-replay.py score` gives the phone's own numbers, folded and unfolded apart, and writes nothing.
 
 ---
 

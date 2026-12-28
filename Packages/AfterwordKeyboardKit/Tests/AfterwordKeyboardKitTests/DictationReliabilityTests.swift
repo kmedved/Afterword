@@ -1723,7 +1723,8 @@ struct KeyboardLivePreviewTests {
         let mb = KeyboardLivePreviewPolicy.megabyte
         #expect(KeyboardLivePreviewPolicy.decide(appleSpeechInstalled: false, available: 500 * mb)
             == .waveformOnly(reason: "apple speech not installed"))
-        #expect(KeyboardLivePreviewPolicy.decide(appleSpeechInstalled: true, available: 80 * mb) == .waveformOnly(reason: "short of memory"))
+        #expect(KeyboardLivePreviewPolicy.decide(appleSpeechInstalled: true, available: 88 * mb) == .preview)
+        #expect(KeyboardLivePreviewPolicy.decide(appleSpeechInstalled: true, available: 88 * mb - 1) == .waveformOnly(reason: "short of memory"))
         #expect(KeyboardLivePreviewPolicy.decide(appleSpeechInstalled: true, available: 0) == .waveformOnly(reason: "short of memory"))
         #expect(KeyboardLivePreviewPolicy.decide(appleSpeechInstalled: true, available: 0, allowZeroAsUnlimited: true) == .preview)
         #expect(KeyboardLivePreviewPolicy.decide(appleSpeechInstalled: true, available: 200 * mb) == .preview)

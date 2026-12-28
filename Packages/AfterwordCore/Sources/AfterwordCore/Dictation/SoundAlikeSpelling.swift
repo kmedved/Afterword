@@ -300,6 +300,12 @@ public enum SoundAlikeSpelling {
         String(consonants(Array(word)).filter { !isVowel($0) }.map { "pv".contains($0) ? "b" : $0 })
     }
 
+    /// `skeleton` with each voiced consonant written as its unvoiced twin.
+    private static func unvoiced(_ skeleton: String) -> String {
+        let twins: [Character: Character] = ["g": "k", "d": "t", "z": "s", "j": "x"]
+        return String(skeleton.lowercased().map { twins[$0] ?? $0 })
+    }
+
     private static func withoutRepeats(_ skeleton: String) -> String {
         skeleton.reduce(into: "") { if $0.last != $1 { $0.append($1) } }
     }
@@ -329,6 +335,13 @@ public enum SoundAlikeSpelling {
         guard expected.count >= 3, joined.count >= 3 else { return false }
         let heardSkeleton = consonantSkeleton(joined)
         let expectedSkeleton = consonantSkeleton(expected)
+        // A long handle broken across multiple English words ("game at Vadovsky" for "kmedvedovsky") matches when all
+        // consonants match up to voicing; keep explicit initials ("G Medvedovsky") and single handles ("gmedvedovsky")
+        // gated by `startsMatch` so a different leading initial never redirects an address.
+        if expectedSkeleton.count >= 7, heard.count >= 2, (heard.first?.count ?? 0) >= 2,
+           unvoiced(heardSkeleton) == unvoiced(expectedSkeleton) {
+            return true
+        }
         let startsMatch = heardSkeleton.first == expectedSkeleton.first
             || (expectedSkeleton.count >= 5
                 && heardSkeleton.first == expectedSkeleton[expectedSkeleton.index(after: expectedSkeleton.startIndex)])
@@ -389,13 +402,14 @@ public enum SoundAlikeSpelling {
     /// `text` with each misheard email address replaced when `terms` includes a unique email on the same domain
     /// whose local part matches via `emailLocalPartMatches` (`kmedvinovsky@gmail.com` or `medvinovsky@gmail.com`
     /// -> `kmedvedovsky@gmail.com`). Never fires unless `terms` explicitly lists an email address, and never
-    /// alters common English local parts (`support@gmail.com`) or already-listed emails.
+    /// alters common English local parts (`support@gmail.com`) or already-listed emails. One that was said and never
+    /// written as an address (`Kmedvinovsky at gmail.com`) is written as one (`joiningSpokenEmails`).
     private static func respellingEmails(
         _ terms: [String], in text: String, isCommonWord: (@Sendable (String) -> Bool)?
     ) -> String {
-        guard text.contains("@") else { return text }
         let knownEmails = terms.compactMap(parseEmailTerm)
         guard !knownEmails.isEmpty else { return text }
+        let text = joiningSpokenEmails(knownEmails, in: text, isCommonWord: isCommonWord)
         let addresses = emailAddresses(in: text)
         guard !addresses.isEmpty else { return text }
         let listed = Set(knownEmails.map { "\($0.local)@\($0.domain)" })
@@ -417,6 +431,83 @@ public enum SoundAlikeSpelling {
             }
         }
         return output
+    }
+
+    /// The email addresses of `terms` written where `text` says them, for addresses learned outside the dictionary.
+    /// Before any cleanup, so a model that fails, runs late or is refused can't cost the speaker their own address.
+    static func restoringEmails(
+        _ terms: [String], in text: String, language: String?, isCommonWord: (@Sendable (String) -> Bool)?
+    ) -> String {
+        guard DictationLanguageCode.isEnglish(language) else { return text }
+        return respellingEmails(terms, in: text, isCommonWord: isCommonWord)
+    }
+
+    /// `text` with "<name> at <domain>" written as the one known address it sounds like. The domain must be that address's
+    /// own ("gmail.com" or "gmail dot com"), and the name the one to three words right before "at". The closest reading
+    /// wins, then the shortest, and two addresses equally close change nothing: "at" is an ordinary word, so an address
+    /// nobody listed is left to the cleanup model.
+    private static func joiningSpokenEmails(
+        _ known: [(local: String, domain: String, exact: String)], in text: String, isCommonWord: (@Sendable (String) -> Bool)?
+    ) -> String {
+        guard text.range(of: " at ", options: .caseInsensitive) != nil else { return text }
+        var output = text
+        // Longest domains first so multi-label domains ("example.com.au") match before prefixes ("example.com").
+        for domain in Set(known.map(\.domain)).sorted(by: { ($0.count, $0) > ($1.count, $1) }) {
+            let host = domain.split(separator: ".").map { NSRegularExpression.escapedPattern(for: String($0)) }
+                .joined(separator: #"(?:\.|[ \t]+dot[ \t]+)"#)
+            guard let spoken = try? NSRegularExpression(
+                pattern: #"[ \t]+at[ \t]+"# + host + #"(?![\w@/`?#-])(?!\.\w)(?![ \t]+dot[ \t]+[A-Za-z0-9])"#,
+                options: .caseInsensitive
+            ) else { continue }
+            let ends = spoken.matches(in: output, range: NSRange(output.startIndex..., in: output)).compactMap { Range($0.range, in: output) }
+            for end in ends.reversed() {
+                // Never rewrite inside backticked inline code spans (`...`).
+                let backticksBefore = output[..<end.lowerBound].reduce(0) { $0 + ($1 == "`" ? 1 : 0) }
+                if backticksBefore % 2 == 1 { continue }
+                let line = output[..<end.lowerBound].lastIndex(where: \.isNewline).map { output.index(after: $0) } ?? output.startIndex
+                let words = output[line..<end.lowerBound].split(whereSeparator: \.isWhitespace)
+                var best: (exact: String, start: String.Index, edits: Int)?
+                var isTied = false
+                for length in 1...3 where length <= words.count {
+                    let span = words.suffix(length)
+                    guard span.allSatisfy(isSpokenHandlePart) else { break }
+                    let heard = span.map { $0.lowercased() }
+                    let joined = heard.joined()
+                    let before = words.dropLast(length).last
+                    for address in known where address.domain == domain {
+                        let isExact = joined == address.local
+                        guard isExact || joined.count >= 5 && !commonSentenceOpeners.contains(joined) && isCommonWord?(joined) != true
+                                && emailLocalPartMatches(heard, target: address.local) else { continue }
+                        // "svetlana dot medvedovsky", "S Medvedovsky" and "Svetlana Medvedovsky" are somebody else's.
+                        if ["dot", "underscore", "dash", "hyphen", "plus"].contains(before?.lowercased()) { continue }
+                        if joined.first != address.local.first, let before, belongsToName(before, isCommonWord: isCommonWord) { continue }
+                        let edits = editDistance(letters(joined), letters(address.local), limit: joined.count + address.local.count) ?? .max
+                        if let current = best, edits >= current.edits {
+                            if edits == current.edits, address.exact != current.exact { isTied = true }
+                            continue
+                        }
+                        best = (address.exact, span.first!.startIndex, edits)
+                        isTied = false
+                    }
+                }
+                if let best, !isTied { output.replaceSubrange(best.start..<end.upperBound, with: best.exact) }
+            }
+        }
+        return output
+    }
+
+    /// A word that can be part of a spoken handle: nothing around it, so no sentence, quote, path or code ends there.
+    private static func isSpokenHandlePart(_ word: Substring) -> Bool {
+        guard let first = word.first, let last = word.last, first.isLetter || first.isNumber, last.isLetter || last.isNumber else { return false }
+        return word.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "._+-".contains($0)) }
+    }
+
+    /// Whether the word before a handle that lost its first letter reads as an initial or a first name.
+    private static func belongsToName(_ word: Substring, isCommonWord: (@Sendable (String) -> Bool)?) -> Bool {
+        let lower = word.lowercased()
+        if word.count == 1 { return lower != "a" && lower != "i" }
+        return word.first?.isUppercase == true && word.last?.isLetter == true
+            && !commonSentenceOpeners.contains(lower) && isCommonWord?(lower) != true
     }
 
     // MARK: - Web addresses

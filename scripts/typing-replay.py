@@ -18,6 +18,7 @@ left there is deleted by the next run, by the vault's hourly sweep once it is an
 purge, the device's current generation). The test writes aggregate counts only.
 
 Usage (on the hub, Xcode app closed; xcodebuild only):
+  python3 -I scripts/typing-replay.py score [--vault PATH] [--device ID] [--since YYYY-MM-DD]
   python3 -I scripts/typing-replay.py run [--vault PATH] [--device ID] [--typing-lm ZIP]
       [--simulator "iPhone 17"] [--keep]
 """
@@ -112,6 +113,15 @@ def load_stretches(vault, device):
     return stretches
 
 
+def view(state, kind):
+    """(text before the cursor, kind) of a logged field state. The keyboard leaves an empty side out, so a state with
+    nothing on either side is an empty field: the message was sent or cleared (kind "cleared")."""
+    state = state or {}
+    if not any(state.get(side) for side in ("before", "after", "selected")):
+        return "", "cleared"
+    return state.get("before") or "", kind
+
+
 def snapshots_by_document(stretches):
     """Every later view of a document's text before the cursor, in time order."""
     docs = {}
@@ -119,13 +129,15 @@ def snapshots_by_document(stretches):
         doc = record.get("document") or f"stretch-{si}"
         base = record["capturedAt"]
         snaps = docs.setdefault(doc, [])
-        snaps.append((base, si, -1, (record.get("start") or {}).get("before", ""), "start"))
+        if isinstance(record.get("start"), dict):
+            snaps.append((base, si, -1, *view(record["start"], "start")))
         for ei, event in enumerate(record["events"]):
             if event["kind"] == "word_decision" and isinstance(event.get("ctx"), str):
                 snaps.append((base + event["dt"] / 1000, si, ei, event["ctx"], "ctx"))
-            elif event["kind"] == "text" and "before" in event:
-                snaps.append((base + event["dt"] / 1000, si, ei, event["before"], "text"))
-        snaps.append((record.get("endedAt", base), si, 10**9, (record.get("end") or {}).get("before", ""), "end"))
+            elif event["kind"] == "text":
+                snaps.append((base + event["dt"] / 1000, si, ei, *view(event, "text")))
+        if isinstance(record.get("end"), dict):
+            snaps.append((record.get("endedAt", base), si, 10**9, *view(record["end"], "end")))
     for snaps in docs.values():
         snaps.sort(key=lambda s: (s[0], s[1], s[2]))
     return docs
@@ -151,12 +163,15 @@ def final_text(snaps, after, prefix, typed, live):
     The reading takes as many of the view's words (one to three) as best cover the letters typed,
     so a run split by hand ("ofthe" -> "of the") is read whole. After a short prefix (the start of
     a field, or a few characters) a later view may be another message in the same compose field:
-    one whose word doesn't resemble what was typed or committed ends the search."""
+    one whose word doesn't resemble what was typed or committed ends the search. An empty field always ends it: what
+    is typed there next is another message."""
     final = None
     letters = norm(typed).replace(" ", "")
     for (ts, si, ei, text, kind) in snaps:
         if (ts, si, ei) <= after:
             continue
+        if kind == "cleared":
+            break
         pos = locate(prefix, text)
         if pos is None:
             continue
@@ -208,8 +223,8 @@ def label(stretches):
                 if field.get("kind") != "text" or field.get("keyboardType", 0) != 0 or field.get("autocorrection") == 1:
                     skip("field without autocorrect")
                     continue
-                if layout is None or layout.get("posture") != "cover" or layout.get("split"):
-                    skip("not the folded cover screen")
+                if layout is None:
+                    skip("no layout")
                     continue
                 ctx, typed, taps = event.get("ctx"), event.get("typed") or "", event.get("taps") or []
                 if not isinstance(ctx, str) or not typed or not ctx.endswith(typed) or len(taps) != len(typed) or not typed.isalpha():
@@ -246,6 +261,10 @@ def label(stretches):
                     "live": live,
                     "label": final,
                     "labelKind": kind_,
+                    "posture": layout.get("posture"),
+                    "split": bool(layout.get("split")),
+                    "folded": layout.get("posture") == "cover" and not layout.get("split"),
+                    "unfolded": layout.get("posture") in ("unfoldedWide", "unfoldedTall") or bool(layout.get("split")),
                     "layoutWidth": layout["width"],
                     "viewWidth": width or layout["width"],
                     "viewHeight": height or layout["height"],
@@ -254,6 +273,34 @@ def label(stretches):
         if words:
             out.append({"index": si, "capturedAt": record["capturedAt"], "words": words})
     return out, skipped
+
+
+def folded_only(stretches, skipped):
+    """The words the simulator can replay: its keyboard is the Duo's cover screen."""
+    kept = [dict(s, words=[w for w in s["words"] if w["folded"]]) for s in stretches]
+    unfolded = sum(not w["folded"] for s in stretches for w in s["words"])
+    return [s for s in kept if s["words"]], dict(skipped, **({"not the folded cover screen": unfolded} if unfolded else {}))
+
+
+def scorecard(stretches):
+    """What the phone itself did, folded and unfolded apart: the labels alone, nothing replayed."""
+    words = [w for s in stretches for w in s["words"]]
+    print(f"\n{'as typed on the phone':<24}{'scored':>8}{'Missed':>16}{'Wrong fix':>16}{'Undone':>16}")
+    rows = [
+        ("folded", [w for w in words if w["folded"]]),
+        ("unfolded", [w for w in words if w["unfolded"]]),
+    ]
+    phone_only = [w for w in words if not w["folded"] and not w["unfolded"]]
+    if phone_only:
+        rows.append(("phone", phone_only))
+    rows.append(("all", words))
+    for name, chosen in rows:
+        counts = {}
+        for w in chosen:
+            counts[w["labelKind"]] = counts.get(w["labelKind"], 0) + 1
+        scored = sum(counts.get(k, 0) for k in ("kept", "fixed", "missed", "wrongFix", "undone"))
+        cells = "".join(f"{counts.get(k, 0):>8} {counts.get(k, 0) / max(1, scored):>6.2%}" for k in ("missed", "wrongFix", "undone"))
+        print(f"{name:<24}{scored:>8}{cells}")
 
 
 def write_episodes(path, stretches, skipped):
@@ -331,11 +378,20 @@ def end_on_signals():
 
 def run(args):
     end_on_signals()
-    if not args.keep:
+    if args.command == "run" and not args.keep:
         sweep_leftovers(args.vault)
     stretches = load_stretches(args.vault, args.device)
-    episodes, skipped = label(stretches)
+    if getattr(args, "since", None):
+        since = datetime.datetime.strptime(args.since, "%Y-%m-%d").timestamp()
+        stretches = [s for s in stretches if s["capturedAt"] >= since]
+    labelled, skipped = label(stretches)
+    if args.command == "score":
+        summary(labelled, skipped)
+        scorecard(labelled)
+        return
+    episodes, skipped = folded_only(labelled, skipped)
     summary(episodes, skipped)
+    scorecard(labelled)
     if not episodes:
         sys.exit("no replayable words in the vault")
     scratch = os.path.join(args.vault, ".replay", secrets.token_hex(8))
@@ -381,6 +437,11 @@ def main():
     p.add_argument("--keep", action="store_true",
                    help="keep the scratch episodes under the vault's .replay/ (the next run, the vault's hourly sweep "
                         "after an hour, or Delete Everything deletes them)")
+    p = sub.add_parser("score", help="only the scorecard from the phone's own log, folded and unfolded: reads the vault, "
+                                     "writes nothing, starts no simulator")
+    p.add_argument("--vault", default=DEFAULT_VAULT)
+    p.add_argument("--device", help="vault device id (default: every device with keystrokes)")
+    p.add_argument("--since", help="only stretches from this local day on (YYYY-MM-DD)")
     run(parser.parse_args())
 
 

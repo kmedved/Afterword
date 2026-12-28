@@ -283,6 +283,8 @@ public enum DictationPipeline {
         public var cleanupReason: String?
         #if !AFTERWORD_DISTRIBUTION
         public var skippedShortClean = false
+        /// The cleanup a guard turned down (`DictationCleanupResult.rejectedText`).
+        public var rejectedCleanup: String?
         #endif
         public var formatMs: Int
         public var cleanupMs: Int
@@ -361,7 +363,7 @@ public enum DictationPipeline {
         let style = resolved.style
 
         let formatStart = ContinuousClock.now
-        let formatted = prepared?.formattedText ?? DictationFormatter.format(
+        var formatted = prepared?.formattedText ?? DictationFormatter.format(
             input.rawText,
             style: style,
             vocabulary: preferences.vocabulary,
@@ -369,6 +371,16 @@ public enum DictationPipeline {
             projectSymbols: input.projectSymbols,
             isCommonWord: input.isWord
         )
+        #if !AFTERWORD_DISTRIBUTION
+        if prepared == nil, style != .verbatim {
+            // Pass manual dictionary terms alongside hub-learned terms so exact personal addresses are never
+            // overridden by a similar hub-learned address (e.g. stacy@gmail.com vs stacey@gmail.com).
+            formatted = SoundAlikeSpelling.restoringEmails(
+                preferences.vocabulary.terms + input.autoDomainTerms,
+                in: formatted, language: resolved.options.language, isCommonWord: input.isWord
+            )
+        }
+        #endif
         let formatMs = formatStart.duration(to: .now).milliseconds
 
         // Select-to-Rewrite needs the user's opt-in, a non-secure field, and a target that isn't a
@@ -465,6 +477,7 @@ public enum DictationPipeline {
         #if !AFTERWORD_DISTRIBUTION
         var diagnosed = output
         diagnosed.skippedShortClean = cleaned.reason == "short_clean"
+        diagnosed.rejectedCleanup = cleaned.rejectedText
         return diagnosed
         #else
         return output

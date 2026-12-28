@@ -865,8 +865,15 @@ final class PhoneDictationSessionService {
                 let hubTriedCloud = false
                 let prepared: DictationPipeline.Prepared? = nil
                 #endif
+                #if AFTERWORD_OWNER_BUILD
+                let hubFormatted = (!isEditMode ? hub.cleanup?.formattedText : nil).flatMap { $0.isEmpty ? nil : $0 }
+                #else
+                let hubFormatted: String? = nil
+                #endif
                 if let prepared {
                     formatted = prepared.formattedText
+                } else if let hubFormatted {
+                    formatted = hubFormatted
                 } else {
                     formatted = await Self.format(raw, style: job.style, preferences: preferences)
                 }
@@ -946,6 +953,7 @@ final class PhoneDictationSessionService {
                     training?.cleanupStatus = cleaned.outcome.rawValue
                     training?.cleanupMs = cleaned.milliseconds
                     training?.cleanupReason = cleaned.reason
+                    training?.cleanupRejectedText = cleaned.rejectedText
                     training?.cleanupEngine = ran.engine
                     training?.cleanupHTTPStatus = ran.httpStatus
                     training?.cleanupProvider = ran.provider?.rawValue

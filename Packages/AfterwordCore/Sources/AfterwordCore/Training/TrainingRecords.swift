@@ -183,6 +183,9 @@ public struct TrainingDictationRecord: Codable, Equatable, Sendable {
     public var cleanupStatus: String?
     public var cleanupMs: Int?
     public var cleanupReason: String?
+    /// The cleanup a guard turned down (`cleanupReason` says why); the text that went in is the formatter's. Optional
+    /// and additive.
+    public var cleanupRejectedText: String?
     /// The HTTP status a cloud cleanup attempt failed with (401, 402, 429, 5xx…), even when Automatic then cleaned
     /// up on-device, and the provider asked (`DictationCloudProvider.rawValue`). Optional and additive.
     public var cleanupHTTPStatus: Int?

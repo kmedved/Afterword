@@ -2781,6 +2781,7 @@ struct MacFinishedDictation: Sendable {
         kept.insertedText = output.insertionText
         kept.cleanupStatus = output.cleanup.rawValue
         kept.cleanupReason = output.cleanupReason
+        kept.cleanupRejectedText = output.rejectedCleanup
         kept.cleanupMs = output.cleanupMs
         kept.cleanupHTTPStatus = cleanupHTTPStatus
         kept.cleanupProvider = cleanupProvider
