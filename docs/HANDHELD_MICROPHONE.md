@@ -32,13 +32,14 @@ Paste Last as the hotkey's, and never presses Return.
   so removing a device there locks it out.
 - **Only the tailnet and this Mac may connect.** Any other address is reset before it can send a byte; then the token is
   checked. Only the copy of Afterword that owns the hotkey listens.
-- **Never typed into the wrong place because it was late.** The R1 says how long ago the button was let go. Up to one
-  second counts as on time, like the hotkey. Up to ten seconds it is typed only if nobody has pressed a key, clicked or
-  switched apps on this Mac since the release. After that, or if the Mac is locked, never. What isn't typed waits under
+- **Never typed into the wrong place because it was late.** The R1 counts the release from this Mac's own `ready`, so a
+  bad connection makes it look earlier, never later. Up to one second counts as on time, like the hotkey. Up to ten seconds it is typed only if nobody has pressed a key, clicked or
+  switched apps on this Mac since the release. After that, if the Mac is locked, or if Afterword has restarted since, never. What isn't typed waits under
   Paste Last, or only in the history when something newer was dictated here meanwhile (`HandheldDelivery`).
-- **A password field only stops what was on its way into it.** Then nothing is typed or kept, as with the hotkey. Words
-  spoken long ago, or to a locked Mac, were never going there, so they are kept.
-- **Never lost.** The R1 deletes a recording only after a final answer. A dropped dictation is discarded here and sent
+- **A password field only stops what was on its way into it.** Then nothing is typed or kept, as with the hotkey. One that
+  has the cursor when a late dictation arrives, or a locked Mac's, had nothing to do with it, so the words are kept.
+- **Never lost.** The R1 deletes a recording only after a final answer, and `kept` is said only once the text is in the
+  history file. A dropped dictation is discarded here and sent
   again whole; a dropped note resumes. A note is answered `saved` only after its SHA-256 matched and the library has it.
 - **Never twice.** The last 100 results are remembered by recording ID, and a note keeps its ID in the library.
 - **One dictation at a time, and this Mac's own comes first.** While the hotkey or T3 is dictating the R1 is told `busy`

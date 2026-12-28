@@ -12,6 +12,8 @@ final class MacHandheldDictation {
     let deviceName: String
     /// Set as the controller starts it; takes the device's audio in order.
     var sink: DictationForwardingSink?
+    /// The press got here as it happened, so what had the cursor then is where it was going.
+    var isLive = true
     /// Decided as it ends.
     var delivery = HandheldDelivery.insert
     var wasLocked = false
@@ -204,12 +206,14 @@ final class MacHandheldReceiver {
         _ recording: HandheldRecording, from device: HandheldDevices.Device, over connection: HandheldConnection
     ) async throws {
         let dictation = MacHandheldDictation(deviceName: device.name)
+        dictation.isLive = recording.ageMs <= HandheldDelivery.onTime * 1_000
         guard let controller, controller.startHandheld(dictation, pressed: recording.ageMs / 1_000), let sink = dictation.sink else {
             return await connection.send(.busy)
         }
         var hasEnded = false
         // Cut off before the end: nothing is typed, and the device sends the whole of it again.
         defer { if !hasEnded { controller.cancelHandheld(dictation) } }
+        let ready = ContinuousClock.now
         await connection.send(.ready(received: 0))
         var received = 0
         while let event = try await connection.next() {
@@ -225,7 +229,7 @@ final class MacHandheldReceiver {
                 guard end.bytes == received else { throw HandheldStreamParser.Failure.invalidLine }
                 hasEnded = true
                 controller.finishHandheld(
-                    dictation, released: end.ageMs / 1_000, durationMs: received * 1_000 / HandheldProtocol.bytesPerSecond
+                    dictation, released: Self.since(ready, end), durationMs: received * 1_000 / HandheldProtocol.bytesPerSecond
                 )
                 let outcome = await dictation.result()
                 if dictation.wasInterrupted { return await connection.send(.busy) }
@@ -258,6 +262,7 @@ final class MacHandheldReceiver {
             return await finish(recording.id, .failed(why: error.localizedDescription), over: connection)
         }
         defer { try? file.close() }
+        let ready = ContinuousClock.now
         await connection.send(.ready(received: received))
         while let event = try await connection.next() {
             switch event {
@@ -274,14 +279,18 @@ final class MacHandheldReceiver {
                     try? FileManager.default.removeItem(at: partial)
                     return await finish(recording.id, .empty, over: connection)
                 }
-                let digest = try? AudioDigest.sha256Hex(fileURL: partial)
+                // Off the main thread, where the hotkey's event tap runs: an hour is over 100 MB.
+                let digest = await Task.detached { try? AudioDigest.sha256Hex(fileURL: partial) }.value
                 guard end.bytes == received, digest == end.sha256.lowercased() else {
                     // What is here isn't what was recorded: start this one again from nothing.
                     try? FileManager.default.removeItem(at: partial)
                     log.warning("Handheld note \(recording.id) didn't match its checksum; asking for it again")
                     return await connection.send(.busy)
                 }
-                let outcome = await save(partial, recording: recording, duration: Double(received) / Double(HandheldProtocol.bytesPerSecond), end: end)
+                let duration = Double(received) / Double(HandheldProtocol.bytesPerSecond)
+                // By this Mac's clock, whatever the device's says.
+                let recordedAt = Date(timeIntervalSinceNow: -(Self.since(ready, end) + duration))
+                let outcome = await save(partial, id: recording.id, recordedAt: recordedAt)
                 if outcome == .saved {
                     try? FileManager.default.removeItem(at: partial)
                     log.info("Handheld note from \(device.name) saved: \(received / HandheldProtocol.bytesPerSecond) s")
@@ -291,18 +300,21 @@ final class MacHandheldReceiver {
         }
     }
 
-    private func save(_ pcm: URL, recording: HandheldRecording, duration: Double, end: HandheldEnd) async -> HandheldOutcome {
+    /// Seconds since the button was let go: at least as long as it really is.
+    private static func since(_ ready: ContinuousClock.Instant, _ end: HandheldEnd) -> TimeInterval {
+        max(0, (ContinuousClock.now - ready) / .seconds(1) - end.afterReadyMs / 1_000)
+    }
+
+    private func save(_ pcm: URL, id: UUID, recordedAt: Date) async -> HandheldOutcome {
         // Lossless: the device's own samples in a container the library keeps as it is.
         let audio = pcm.deletingPathExtension().appendingPathExtension("caf")
         defer { try? FileManager.default.removeItem(at: audio) }
-        // By this Mac's clock, whatever the device's says.
-        let recordedAt = Date(timeIntervalSinceNow: -(end.ageMs / 1_000 + duration))
         do {
             try await Task.detached(priority: .userInitiated) { try Self.writeCAF(from: pcm, to: audio) }.value
-            try await saveNote(audio, recording.id, recordedAt)
+            try await saveNote(audio, id, recordedAt)
             return .saved
         } catch {
-            log.error("Handheld note \(recording.id) could not be saved: \(error)")
+            log.error("Handheld note \(id) could not be saved: \(error)")
             return .failed(why: error.localizedDescription)
         }
     }

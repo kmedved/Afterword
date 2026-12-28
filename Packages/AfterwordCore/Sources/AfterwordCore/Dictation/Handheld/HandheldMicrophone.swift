@@ -38,8 +38,10 @@ public struct HandheldRecording: Codable, Equatable, Sendable {
 public struct HandheldEnd: Codable, Equatable, Sendable {
     public var bytes: Int
     public var sha256: String
-    /// Since the button was let go, on the device's monotonic clock.
-    public var ageMs: Double
+    /// When the button was let go, on the device's monotonic clock, counted from its reading `ready`; negative when it
+    /// was before that. An age would leave out how long this line took to get here, which a bad connection can make
+    /// seconds. Counted from `ready`, which this Mac sent, the release can only seem earlier than it was.
+    public var afterReadyMs: Double
 }
 
 /// What became of a recording. The device deletes its copy on every one but `failed`.
@@ -134,7 +136,7 @@ public struct HandheldStreamParser: Sendable {
                 events.append(.audio(take(length)))
             case .closing:
                 guard let line = try takeLine() else { return events }
-                guard let end = try? JSONDecoder().decode(HandheldEnd.self, from: line), end.bytes >= 0, end.ageMs >= 0
+                guard let end = try? JSONDecoder().decode(HandheldEnd.self, from: line), end.bytes >= 0
                 else { throw Failure.invalidLine }
                 events.append(.end(end))
                 mode = .done
@@ -202,9 +204,12 @@ public enum HandheldDelivery: Equatable, Sendable {
     /// Up to this it is on time.
     public static let onTime: TimeInterval = 1
 
-    /// All in seconds before now: the release, the last switch of the app in front, the last key or click here.
-    public init(released: TimeInterval, lastAppSwitch: TimeInterval, lastInput: TimeInterval, isLocked: Bool) {
-        if isLocked || released > Self.latest {
+    /// All in seconds before now: the release, the last switch of the app in front, the last key or click here, and
+    /// this Afterword's start. One let go before that may have been typed by the Afterword that ran then.
+    public init(
+        released: TimeInterval, lastAppSwitch: TimeInterval, lastInput: TimeInterval, launched: TimeInterval, isLocked: Bool
+    ) {
+        if isLocked || released > min(Self.latest, launched) {
             self = .detached
         } else if lastAppSwitch > released, released <= Self.onTime || lastInput > released {
             self = .insert

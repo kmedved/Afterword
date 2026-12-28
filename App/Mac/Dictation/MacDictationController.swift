@@ -176,6 +176,7 @@ final class MacDictationController: ObservableObject {
     private var handheldReceiver: MacHandheldReceiver?
     /// When another app last came to the front (`systemUptime`): a handheld's late dictation isn't typed after one.
     private var lastAppSwitch: TimeInterval = 0
+    private let launchedAt = ProcessInfo.processInfo.systemUptime
     #endif
     private let diagnostics: MacDictationDiagnosticCapture
     private let audio: MacDictationAudioCapture
@@ -212,9 +213,10 @@ final class MacDictationController: ObservableObject {
     /// How the current physical Space press was dispatched (swallowed or not), so its repeats and
     /// its release always go the same way as its first key-down.
     private var spacePressSwallowed: Bool?
-    private var historySaveTask: Task<Void, Never>?
-    private var latencySaveTask: Task<Void, Never>?
-    private var syncedSymbolsSaveTask: Task<Void, Never>?
+    /// Whether the file was written.
+    private var historySaveTask: Task<Bool, Never>?
+    private var latencySaveTask: Task<Bool, Never>?
+    private var syncedSymbolsSaveTask: Task<Bool, Never>?
     private var projectScanTask: Task<Void, Never>?
     private var isApplyingSyncedLedger = false
     private var lastHistoryPrune = Date()
@@ -751,7 +753,7 @@ final class MacDictationController: ObservableObject {
         ownershipEpoch &+= 1
         let pendingWrites = [historySaveTask, latencySaveTask]
         Task.detached(priority: .utility) {
-            for task in pendingWrites { await task?.value }
+            for task in pendingWrites { _ = await task?.value }
             _ = flock(descriptor, LOCK_UN)
             close(descriptor)
         }
@@ -1373,7 +1375,11 @@ final class MacDictationController: ObservableObject {
         //    long mute can never keep the microphone open indefinitely.
         dictation.lengthLimit = Task { @MainActor [weak self] in
             guard (try? await Task.sleep(for: .seconds(MacDictationPreferences.maxUtteranceSeconds))) != nil else { return }
-            self?.finishEarly("maximum length", includingHandheld: true)
+            #if AFTERWORD_OWNER_BUILD
+            // A handheld stops itself before this. Here only part of its audio can have arrived: it sends all of it again.
+            if let handheld = dictation.handheld { return self?.cancelHandheld(handheld) ?? () }
+            #endif
+            self?.finishEarly("maximum length")
         }
 
         // 4. Fail fast (in the HUD) when the microphone or the engine can't start.
@@ -1465,9 +1471,9 @@ final class MacDictationController: ObservableObject {
 
     /// Something other than the key ends the dictation (the microphone went away, the release can't
     /// arrive any more, the maximum length): keep what was said.
-    /// The key and this Mac's microphone have no part in a handheld's dictation: only the length can end that one.
-    private func finishEarly(_ reason: String, includingHandheld: Bool = false) {
-        guard let capturing, includingHandheld || !capturing.isHandheld else { return }
+    /// The key and this Mac's microphone have no part in a handheld's dictation.
+    private func finishEarly(_ reason: String) {
+        guard let capturing, !capturing.isHandheld else { return }
         log.warning("Dictation ended early: \(reason)")
         _ = machine.handle(.reset)
         finishCapture(keyUpAt: ProcessInfo.processInfo.systemUptime)
@@ -1505,7 +1511,8 @@ final class MacDictationController: ObservableObject {
         let session = CGSessionCopyCurrentDictionary() as? [String: Any]
         handheld.wasLocked = session?["CGSSessionScreenIsLocked"] as? Bool == true
         handheld.delivery = HandheldDelivery(
-            released: released, lastAppSwitch: now - lastAppSwitch, lastInput: lastInput, isLocked: handheld.wasLocked
+            released: released, lastAppSwitch: now - lastAppSwitch, lastInput: lastInput, launched: now - launchedAt,
+            isLocked: handheld.wasLocked
         )
         dictation.handheldDurationMs = durationMs
         log.info("Handheld dictation from \(handheld.deviceName): \(durationMs) ms, released \(Int(released * 1_000)) ms ago")
@@ -1589,11 +1596,12 @@ final class MacDictationController: ObservableObject {
         // The insertion target is wherever focus is at release (toggle users may click into the
         // target after starting); read it while the tail and the engine run.
         #if AFTERWORD_OWNER_BUILD
-        let isDetached = dictation.handheld?.delivery == .detached
+        // Kept, not typed: what has the cursor now has nothing to do with it.
+        let staysHere = dictation.handheld.map { $0.delivery != .insert } ?? false
         #else
-        let isDetached = false
+        let staysHere = false
         #endif
-        let releaseTargetRead = Task { isDetached ? .nowhere : await inserter.currentTarget(contextLength: 0) }
+        let releaseTargetRead = Task { staysHere ? .nowhere : await inserter.currentTarget(contextLength: 0) }
 
         // The session attaches to the sink before its task returns, so samples buffered while a
         // model was still loading are delivered before the sink closes.
@@ -1613,7 +1621,18 @@ final class MacDictationController: ObservableObject {
 
         // Resolve key-down target before starting any remote hub race (it ran while speaking, so
         // it is normally already complete at key-up) so password fields and denied apps stay local.
-        let keyDownTarget = isDetached ? .nowhere : await dictation.keyDownTarget?.value ?? .unknown
+        let spokenTo = await dictation.keyDownTarget?.value ?? .unknown
+        #if AFTERWORD_OWNER_BUILD
+        // Spoken into a password field, so it isn't kept either.
+        if staysHere, let handheld = dictation.handheld, spokenTo.isSecure, handheld.isLive, !handheld.wasLocked {
+            log.info("Handheld dictation dropped: it was for a password field")
+            session.cancel()
+            handheld.settle(.blocked)
+            showResult(.notInserted(Self.secureMessage), for: dictation)
+            return
+        }
+        #endif
+        let keyDownTarget = staysHere ? .nowhere : spokenTo
         dictation.timings.asrStart = ProcessInfo.processInfo.systemUptime
         let transcription: MacDictationTranscription
         #if AFTERWORD_OWNER_BUILD
@@ -1826,7 +1845,9 @@ final class MacDictationController: ObservableObject {
         let keptFor: String? = nil
         #endif
         if let keptFor {
-            isNewest = (lastDictation?.createdAt ?? .distantPast) < dictation.startedAt
+            // With the history off there is nowhere else for it.
+            isNewest = !(prefs.historyEnabled && preferences.historyEnabled)
+                || (lastDictation?.createdAt ?? .distantPast) < dictation.startedAt
             log.info("Handheld dictation not inserted: \(keptFor)")
             resultPhase = .notInserted(
                 keptFor + " — " + (isNewest ? "press \(pasteLastShortcutDisplay) to paste" : "it's in the dictation history")
@@ -1880,7 +1901,7 @@ final class MacDictationController: ObservableObject {
         let timings = dictation.timings
         let finished = MacFinishedDictation(
             entry: DictationHistoryEntry(
-                createdAt: Date(),
+                createdAt: isNewest ? Date() : dictation.startedAt,
                 text: text.trimmingCharacters(in: .whitespacesAndNewlines),
                 rawText: raw,
                 engineID: transcription.engineID,
@@ -1986,7 +2007,15 @@ final class MacDictationController: ObservableObject {
         signposter.emitEvent("Dictation done", "\(timings.summary, privacy: .public)")
         lastTimingSummary = timings.summary
         #if AFTERWORD_OWNER_BUILD
-        if insertion != .notInserted { dictation.handheld?.settle(.inserted(app: releaseTarget.appName)) }
+        if let handheld = dictation.handheld {
+            if insertion != .notInserted {
+                handheld.settle(.inserted(app: releaseTarget.appName))
+            } else if case .notInserted(let why) = resultPhase {
+                // Its own copy goes once it hears this, so not before the text is on disk (with the history on).
+                let isSaved = await historySaveTask?.value ?? true
+                handheld.settle(isSaved ? .kept(why: why) : .failed(why: "Couldn't save the dictation history"))
+            }
+        }
         #endif
         showResult(resultPhase, for: dictation)
     }
@@ -2128,7 +2157,7 @@ final class MacDictationController: ObservableObject {
         }
         // History must have been on when the dictation started and still be on now.
         guard historyAllowed, preferences.historyEnabled else { return }
-        history.add(entry, now: Date(), retention: preferences.historyRetention)
+        history.add(entry, now: Date(), retention: preferences.historyRetention, isNewest: isNewest)
         saveHistory()
     }
 
@@ -2150,8 +2179,8 @@ final class MacDictationController: ObservableObject {
     private func showResult(_ result: Phase, for dictation: Dictation) {
         #if AFTERWORD_OWNER_BUILD
         switch result {
-        case .notInserted(let why): dictation.handheld?.settle(.kept(why: why))
-        case .failed(let why): dictation.handheld?.settle(.failed(why: why))
+        // Settled already where the text was typed or kept. Anywhere else it's gone from here, so the device keeps it.
+        case .notInserted(let why), .failed(let why): dictation.handheld?.settle(.failed(why: why))
         default: break
         }
         #endif
@@ -2325,14 +2354,16 @@ final class MacDictationController: ObservableObject {
 
     /// Off the main thread, after the last write of the same file.
     private func write(
-        _ what: String, after previous: Task<Void, Never>?, _ write: @escaping @Sendable () throws -> Void
-    ) -> Task<Void, Never> {
+        _ what: String, after previous: Task<Bool, Never>?, _ write: @escaping @Sendable () throws -> Void
+    ) -> Task<Bool, Never> {
         Task.detached(priority: .utility) { [log] in
-            await previous?.value
+            _ = await previous?.value
             do {
                 try write()
+                return true
             } catch {
                 log.error("Failed saving \(what): \(error.localizedDescription)")
+                return false
             }
         }
     }

@@ -19,7 +19,7 @@ struct HandheldMicrophoneTests {
     @Test func parsesARecordingHoweverItArrives() throws {
         let pcm = Data([0x00, 0x80, 0xFF, 0x7F, 0x0A, 0x7B])
         let wire = Self.opening() + Self.block(pcm) + Self.block(pcm.prefix(2)) + Self.block(Data())
-            + Data(#"{"bytes":8,"sha256":"ab","ageMs":40}"#.utf8) + [0x0A]
+            + Data(#"{"bytes":8,"sha256":"ab","afterReadyMs":-40}"#.utf8) + [0x0A]
         let whole = try { var parser = HandheldStreamParser(); return try parser.feed(wire) }()
         var parser = HandheldStreamParser()
         let trickled = try wire.flatMap { try parser.feed(Data([$0])) }
@@ -30,7 +30,7 @@ struct HandheldMicrophoneTests {
         #expect(recording.kind == .dictation)
         #expect(recording.ageMs == 300.5)
         #expect(whole[1] == .audio(pcm))
-        #expect(whole[3] == .end(HandheldEnd(bytes: 8, sha256: "ab", ageMs: 40)))
+        #expect(whole[3] == .end(HandheldEnd(bytes: 8, sha256: "ab", afterReadyMs: -40)))
     }
 
     @Test func refusesWhatIsNotTheProtocol() {
@@ -51,8 +51,10 @@ struct HandheldMicrophoneTests {
     }
 
     @Test func aLateDictationIsTypedOnlyWhileNobodyTouchedTheMac() {
-        func delivery(_ released: TimeInterval, appSwitch: TimeInterval, input: TimeInterval, locked: Bool = false) -> HandheldDelivery {
-            HandheldDelivery(released: released, lastAppSwitch: appSwitch, lastInput: input, isLocked: locked)
+        func delivery(
+            _ released: TimeInterval, appSwitch: TimeInterval, input: TimeInterval, launched: TimeInterval = 9_000, locked: Bool = false
+        ) -> HandheldDelivery {
+            HandheldDelivery(released: released, lastAppSwitch: appSwitch, lastInput: input, launched: launched, isLocked: locked)
         }
         // On time: typing meanwhile doesn't matter, as with the hotkey. Switching apps does.
         #expect(delivery(0.25, appSwitch: 60, input: 0.1) == .insert)
@@ -64,6 +66,22 @@ struct HandheldMicrophoneTests {
         // Nothing on the screen now was its target.
         #expect(delivery(3_600, appSwitch: 9_000, input: 9_000) == .detached)
         #expect(delivery(0.25, appSwitch: 60, input: 60, locked: true) == .detached)
+        // Afterword restarted since: the one before may have typed it already.
+        #expect(delivery(6, appSwitch: 60, input: 60, launched: 4) == .detached)
+    }
+
+    /// Something spoken before the newest dictation but delivered after it is in the history without becoming Paste Last.
+    @Test func aLateDictationGoesBehindNewerOnesInTheHistory() {
+        func entry(_ text: String, minutesAgo: Double) -> DictationHistoryEntry {
+            DictationHistoryEntry(
+                createdAt: Date(timeIntervalSinceNow: -minutesAgo * 60), text: text, rawText: text, engineID: "test", model: nil,
+                style: .clean, appBundleID: nil, appName: nil, audioDurationMs: 1_000, insertion: .notInserted, timings: DictationStageTimings()
+            )
+        }
+        var history = DictationHistory(entries: [entry("newest", minutesAgo: 1), entry("oldest", minutesAgo: 60)])
+        history.add(entry("late", minutesAgo: 30), now: Date(), retention: 86_400, isNewest: false)
+        #expect(history.entries.map(\.text) == ["newest", "late", "oldest"])
+        #expect(history.last?.text == "newest")
     }
 
     @Test func onlyThePairedTokenGetsIn() throws {
