@@ -45,6 +45,16 @@ struct HandheldMicrophoneTests {
         #expect(recording.live == false)
     }
 
+    @Test func copyingIsDistinctFromTyping() throws {
+        var parser = HandheldStreamParser()
+        guard case .begin(let recording)? = try parser.feed(Self.opening(kind: "copy")).first else {
+            Issue.record("no recording")
+            return
+        }
+        #expect(recording.kind == .copy)
+        #expect(String(decoding: HandheldReply.result(.copied).encodeLine(), as: UTF8.self) == "{\"result\":\"copied\"}\n")
+    }
+
     @Test func t3SubmissionIsExplicitAndHasADistinctReceipt() throws {
         var parser = HandheldStreamParser()
         let opening = Data(#"{"v":1,"token":"paired","id":"\#(Self.id.uuidString)","kind":"dictation","startedAt":1,"ageMs":350,"live":true,"sendToT3":true}"#.utf8)

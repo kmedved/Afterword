@@ -41,6 +41,7 @@ final class MacHandheldDictation {
     /// The press got here as it happened, so what had the cursor then is where it was going.
     var isLive = true
     var sendToT3 = false
+    var copyOnly = false
     var composer: T3HandheldComposer?
     /// Decided as it ends.
     var delivery = HandheldDelivery.insert
@@ -233,7 +234,7 @@ final class MacHandheldReceiver {
                 connection.markFinished()
             }
             switch recording.kind {
-            case .dictation: try await dictate(recording, from: device, over: connection)
+            case .dictation, .copy: try await dictate(recording, from: device, over: connection)
             case .note: try await receiveNote(recording, from: device, over: connection)
             }
         } catch is HandheldStreamParser.Failure {
@@ -256,7 +257,8 @@ final class MacHandheldReceiver {
     ) async throws {
         let dictation = MacHandheldDictation(deviceName: device.name)
         dictation.isLive = recording.live != false && recording.ageMs <= 1_500
-        dictation.sendToT3 = dictation.isLive && recording.live == true && recording.sendToT3 == true
+        dictation.copyOnly = recording.kind == .copy
+        dictation.sendToT3 = recording.kind == .dictation && dictation.isLive && recording.live == true && recording.sendToT3 == true
         guard let controller, controller.startHandheld(dictation, pressed: recording.ageMs / 1_000), let sink = dictation.sink else {
             return await connection.send(.busy)
         }

@@ -1320,6 +1320,10 @@ final class MacDictationController: ObservableObject {
             && !DictationPrivacyDenyList.isDenied(bundleID: frontBundle)
         dictation.keyDownTarget = Task { @MainActor [weak self] in
             guard let self else { return .unknown }
+            #if AFTERWORD_OWNER_BUILD
+            // The text is for another Apple device. The Mac's selection and surrounding app are unrelated.
+            if dictation.handheld?.copyOnly == true { return .nowhere }
+            #endif
             let target = await self.inserter.currentTarget(
                 readsSelection: selectionPolicy, readsSurroundings: readsSurroundings
             )
@@ -1608,7 +1612,7 @@ final class MacDictationController: ObservableObject {
         // target after starting); read it while the tail and the engine run.
         #if AFTERWORD_OWNER_BUILD
         // Kept, not typed: what has the cursor now has nothing to do with it.
-        let staysHere = dictation.handheld.map { $0.delivery != .insert } ?? false
+        let staysHere = dictation.handheld.map { $0.delivery != .insert || $0.copyOnly } ?? false
         #else
         let staysHere = false
         #endif
@@ -1868,10 +1872,19 @@ final class MacDictationController: ObservableObject {
                 keptFor = "Focus an empty T3 chat"
             }
         }
+        var copied = false
+        if keptFor == nil, dictation.handheld?.copyOnly == true {
+            copied = await inserter.copyForHandoff(text.trimmingCharacters(in: .whitespacesAndNewlines))
+            if copied { log.info("Handheld dictation copied for Universal Clipboard") }
+            else { keptFor = "Clipboard unavailable" }
+        }
         #else
+        let copied = false
         let keptFor: String? = nil
         #endif
-        if let keptFor {
+        if copied {
+            resultPhase = .idle
+        } else if let keptFor {
             // With the history off there is nowhere else for it.
             isNewest = !(prefs.historyEnabled && preferences.historyEnabled)
                 || (lastDictation?.createdAt ?? .distantPast) < dictation.startedAt
@@ -2045,7 +2058,9 @@ final class MacDictationController: ObservableObject {
         lastTimingSummary = timings.summary
         #if AFTERWORD_OWNER_BUILD
         if let handheld = dictation.handheld {
-            if insertion != .notInserted {
+            if copied {
+                handheld.settle(.copied)
+            } else if insertion != .notInserted {
                 handheld.settle(submission ?? .inserted(app: releaseTarget.appName))
             } else if case .notInserted(let why) = resultPhase {
                 // Its own copy goes once it hears this, so not before the text is on disk (with the history on).

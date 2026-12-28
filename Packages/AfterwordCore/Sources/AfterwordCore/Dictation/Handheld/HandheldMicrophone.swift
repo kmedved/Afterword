@@ -20,6 +20,8 @@ public struct HandheldRecording: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable {
         /// Held: typed at the cursor.
         case dictation
+        /// Held in Copy mode. A receiver that predates Copy must reject this instead of typing it.
+        case copy
         /// Clicked on and off: saved in the library with its audio.
         case note
     }
@@ -54,6 +56,7 @@ public enum HandheldOutcome: Equatable, Sendable {
     case inserted(app: String?)
     /// T3 accepted the submit action and cleared this exact draft, or the action was issued but not confirmed.
     case submitted(confirmed: Bool)
+    case copied
     /// Transcribed but not typed: in Paste Last or the dictation history.
     case kept(why: String)
     case saved
@@ -81,6 +84,7 @@ public enum HandheldReply: Equatable, Sendable {
             switch outcome {
             case .inserted(let app): ["result": "inserted", "detail": app ?? ""]
             case .submitted(let confirmed): ["result": confirmed ? "sent" : "unconfirmed"]
+            case .copied: ["result": "copied"]
             case .kept(let why): ["result": "kept", "detail": why]
             case .saved: ["result": "saved"]
             case .empty: ["result": "empty"]

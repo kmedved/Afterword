@@ -465,6 +465,20 @@ final class MacTextInserter {
         return true
     }
 
+    #if AFTERWORD_OWNER_BUILD
+    /// An explicit user copy. Leave a plain item for Universal Clipboard, without any paste keystroke.
+    func copyForHandoff(_ text: String) async -> Bool {
+        await beginInsertionTurn()
+        defer { endInsertionTurn() }
+        do { _ = try await waitForPasteDelivery() } catch { return false }
+        let board = NSPasteboard.general
+        board.clearContents()
+        guard board.setString(text, forType: .string) else { return false }
+        MacClipboardContext.shared.noteOwnWrite()
+        return true
+    }
+    #endif
+
     /// Types one plain space keystroke (a quick Space tap while dictating), tagged so the hotkey
     /// monitor ignores it.
     func typeSpace() {

@@ -27,6 +27,11 @@ A handheld dictation uses the same engine, formatting, cleanup, secure-field and
 Paste Last as the hotkey. For speed, ordinary handheld holds on Automatic use Afterword's local formatting rules,
 dictionary and replacements. Explicit cleanup choices, custom modes, edits and the Mac hotkey keep their usual behavior.
 
+**Copy** sends a held dictation to the Studio's general pasteboard only. It replaces the previous clipboard as
+a normal Copy would. Paste on a nearby iPhone using the same Apple Account with Handoff, Bluetooth and Wi-Fi on.
+The acknowledgment confirms the Mac write. The iPhone does not report whether you pasted.
+An offline recording can go to history but never overwrites a later clipboard.
+
 **Dictate** is the R1's default. **T3 Send** is an explicit choice on its screen. It requests a single submission only
 on the initial live connection and only in T3 Tabs. The same empty named composer, window, thread route and field
 must stay focused through release. Afterword checks for input on the Mac, inserts the words, verifies the exact draft
