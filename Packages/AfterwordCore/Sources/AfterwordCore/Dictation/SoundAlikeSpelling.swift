@@ -335,9 +335,13 @@ public enum SoundAlikeSpelling {
         guard expected.count >= 3, joined.count >= 3 else { return false }
         let heardSkeleton = consonantSkeleton(joined)
         let expectedSkeleton = consonantSkeleton(expected)
-        // A long handle whose consonants are all there, give or take their voicing, is the one that was said, however
-        // the recognizer broke it up ("game at Vadovsky" for "kmedvedovsky").
-        if expectedSkeleton.count >= 7, unvoiced(heardSkeleton) == unvoiced(expectedSkeleton) { return true }
+        // A long handle broken across multiple English words ("game at Vadovsky" for "kmedvedovsky") matches when all
+        // consonants match up to voicing; keep explicit initials ("G Medvedovsky") and single handles ("gmedvedovsky")
+        // gated by `startsMatch` so a different leading initial never redirects an address.
+        if expectedSkeleton.count >= 7, heard.count >= 2, (heard.first?.count ?? 0) >= 2,
+           unvoiced(heardSkeleton) == unvoiced(expectedSkeleton) {
+            return true
+        }
         let startsMatch = heardSkeleton.first == expectedSkeleton.first
             || (expectedSkeleton.count >= 5
                 && heardSkeleton.first == expectedSkeleton[expectedSkeleton.index(after: expectedSkeleton.startIndex)])
@@ -447,14 +451,19 @@ public enum SoundAlikeSpelling {
     ) -> String {
         guard text.range(of: " at ", options: .caseInsensitive) != nil else { return text }
         var output = text
-        for domain in Set(known.map(\.domain)).sorted() {
+        // Longest domains first so multi-label domains ("example.com.au") match before prefixes ("example.com").
+        for domain in Set(known.map(\.domain)).sorted(by: { ($0.count, $0) > ($1.count, $1) }) {
             let host = domain.split(separator: ".").map { NSRegularExpression.escapedPattern(for: String($0)) }
                 .joined(separator: #"(?:\.|[ \t]+dot[ \t]+)"#)
             guard let spoken = try? NSRegularExpression(
-                pattern: #"[ \t]+at[ \t]+"# + host + #"(?![\w@/`-])(?!\.\w)"#, options: .caseInsensitive
+                pattern: #"[ \t]+at[ \t]+"# + host + #"(?![\w@/`?#-])(?!\.\w)(?![ \t]+dot[ \t]+[A-Za-z0-9])"#,
+                options: .caseInsensitive
             ) else { continue }
             let ends = spoken.matches(in: output, range: NSRange(output.startIndex..., in: output)).compactMap { Range($0.range, in: output) }
             for end in ends.reversed() {
+                // Never rewrite inside backticked inline code spans (`...`).
+                let backticksBefore = output[..<end.lowerBound].reduce(0) { $0 + ($1 == "`" ? 1 : 0) }
+                if backticksBefore % 2 == 1 { continue }
                 let line = output[..<end.lowerBound].lastIndex(where: \.isNewline).map { output.index(after: $0) } ?? output.startIndex
                 let words = output[line..<end.lowerBound].split(whereSeparator: \.isWhitespace)
                 var best: (exact: String, start: String.Index, edits: Int)?

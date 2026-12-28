@@ -129,13 +129,15 @@ def snapshots_by_document(stretches):
         doc = record.get("document") or f"stretch-{si}"
         base = record["capturedAt"]
         snaps = docs.setdefault(doc, [])
-        snaps.append((base, si, -1, *view(record.get("start"), "start")))
+        if isinstance(record.get("start"), dict):
+            snaps.append((base, si, -1, *view(record["start"], "start")))
         for ei, event in enumerate(record["events"]):
             if event["kind"] == "word_decision" and isinstance(event.get("ctx"), str):
                 snaps.append((base + event["dt"] / 1000, si, ei, event["ctx"], "ctx"))
             elif event["kind"] == "text":
                 snaps.append((base + event["dt"] / 1000, si, ei, *view(event, "text")))
-        snaps.append((record.get("endedAt", base), si, 10**9, *view(record.get("end"), "end")))
+        if isinstance(record.get("end"), dict):
+            snaps.append((record.get("endedAt", base), si, 10**9, *view(record["end"], "end")))
     for snaps in docs.values():
         snaps.sort(key=lambda s: (s[0], s[1], s[2]))
     return docs
@@ -259,7 +261,10 @@ def label(stretches):
                     "live": live,
                     "label": final,
                     "labelKind": kind_,
+                    "posture": layout.get("posture"),
+                    "split": bool(layout.get("split")),
                     "folded": layout.get("posture") == "cover" and not layout.get("split"),
+                    "unfolded": layout.get("posture") in ("unfoldedWide", "unfoldedTall") or bool(layout.get("split")),
                     "layoutWidth": layout["width"],
                     "viewWidth": width or layout["width"],
                     "viewHeight": height or layout["height"],
@@ -281,7 +286,15 @@ def scorecard(stretches):
     """What the phone itself did, folded and unfolded apart: the labels alone, nothing replayed."""
     words = [w for s in stretches for w in s["words"]]
     print(f"\n{'as typed on the phone':<24}{'scored':>8}{'Missed':>16}{'Wrong fix':>16}{'Undone':>16}")
-    for name, chosen in (("folded", [w for w in words if w["folded"]]), ("unfolded", [w for w in words if not w["folded"]]), ("all", words)):
+    rows = [
+        ("folded", [w for w in words if w["folded"]]),
+        ("unfolded", [w for w in words if w["unfolded"]]),
+    ]
+    phone_only = [w for w in words if not w["folded"] and not w["unfolded"]]
+    if phone_only:
+        rows.append(("phone", phone_only))
+    rows.append(("all", words))
+    for name, chosen in rows:
         counts = {}
         for w in chosen:
             counts[w["labelKind"]] = counts.get(w["labelKind"], 0) + 1
@@ -372,11 +385,13 @@ def run(args):
         since = datetime.datetime.strptime(args.since, "%Y-%m-%d").timestamp()
         stretches = [s for s in stretches if s["capturedAt"] >= since]
     labelled, skipped = label(stretches)
+    if args.command == "score":
+        summary(labelled, skipped)
+        scorecard(labelled)
+        return
     episodes, skipped = folded_only(labelled, skipped)
     summary(episodes, skipped)
     scorecard(labelled)
-    if args.command == "score":
-        return
     if not episodes:
         sys.exit("no replayable words in the vault")
     scratch = os.path.join(args.vault, ".replay", secrets.token_hex(8))

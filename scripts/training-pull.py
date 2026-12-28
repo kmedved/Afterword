@@ -2912,10 +2912,17 @@ def english_words(path=ENGLISH_WORDS):
     return {w.decode("ascii", "ignore").lower() for w in (read_bytes(path) or b"").split()}
 
 
+SPOKEN_EMAIL_RE = re.compile(
+    r"(?i)(?<![\w'’-])[A-Za-z][A-Za-z0-9._-]{1,63}(?:\s+[A-Za-z][A-Za-z0-9._-]{1,31})?"
+    r"\s+at\s+(?:[A-Za-z0-9-]+\s+dot\s+|[A-Za-z0-9-]+\.)+(?:com|org|net|edu|gov|io|co|ai|me|uk|ca|au|de|fr)\b"
+)
+
+
 def term_clauses(text):
-    """The words of each clause of `text`, without web or email addresses (emails are harvested intact separately) and
-    words the speaker broke off, which a blind listen writes with a hyphen ("the forec- we", "G-Gemini")."""
-    stripped = EMAIL_RE.sub(" ", re.sub(r"\w+://\S+", " ", text))
+    """The words of each clause of `text`, without web or email addresses (including spoken '<name> at <host> dot <tld>',
+    harvested intact separately) and words the speaker broke off, which a blind listen writes with a hyphen
+    ("the forec- we", "G-Gemini")."""
+    stripped = SPOKEN_EMAIL_RE.sub(" ", EMAIL_RE.sub(" ", re.sub(r"\w+://\S+", " ", text)))
     stripped = re.sub(r"[\w'-]*\w-(?![\w-])", "\n", stripped)
     stripped = re.sub(r"\b(\w+)-(?=\1)", "", stripped, flags=re.I)  # a stutter: "G-Gemini"
     return [TERM_WORD_RE.findall(c) for c in re.split(r"[^\w'\s-]+|\n", stripped)]
@@ -2979,14 +2986,15 @@ def sounds_like(term, word):
     return any(longer[:i] + longer[i + 1:] == shorter for i in range(len(longer)))
 
 
-def heard_as(term, heard):
-    """Whether speech recognition wrote something that sounds like `term` in its place: one of the words `heard`, or two of
-    them together, which must sound just like it ("call she" for "Kalshi")."""
+def heard_as(term, heard, heard_pairs=()):
+    """Whether speech recognition wrote something that sounds like `term` in its place: one of the words `heard`, or two
+    adjacent words in order from the transcript whose concatenation sounds just like it ("call she" for "Kalshi",
+    "spot track" for "Spotrac" — never unrelated separated words in reverse order)."""
     if any(sounds_like(term, w) for w in heard):
         return True
     skeleton = sound_skeleton(term)
     return (len(term) >= 5 and len(skeleton) >= 2 and "-" not in term
-            and any(sound_skeleton(a + b) == skeleton for a in heard for b in heard if a != b))
+            and any(sound_skeleton(a + b) == skeleton for a, b in heard_pairs))
 
 
 def same_term(phrase):
@@ -3139,7 +3147,8 @@ def auto_domain_terms(records, manual=(), english=frozenset(), limit=CONTEXT_AUT
 
     # 3. Dictation & fixture terms. A capital counts wherever the owner's words have it: said, a name mostly opens its
     # clause ("Sol thought this"), where any word has one; typed in a message, it doesn't.
-    parsed = [(term_clauses(said), {w.lower() for w in TERM_WORD_RE.findall(heard)} if isinstance(heard, str) else set())
+    parsed = [(term_clauses(said),
+               [[w.lower() for w in c] for c in term_clauses(heard)] if isinstance(heard, str) else [])
               for heard, said in records if isinstance(said, str)]
     capitalized, lowercase = capital_counts([*(clauses for clauses, _ in parsed), *extra_parsed])
 
@@ -3154,14 +3163,22 @@ def auto_domain_terms(records, manual=(), english=frozenset(), limit=CONTEXT_AUT
 
     counts, misheard, named, spelled, sounded, ordinary_uses = {}, {}, set(), {}, set(), {}
     manual_words = {w.lower() for t in manual if isinstance(t, str) for w in TERM_WORD_RE.findall(t)}
-    for clauses, heard in parsed:
+    for clauses, heard_clauses in parsed:
+        heard = {w for c in heard_clauses for w in c}
+        said_words = {w.lower() for words in clauses for w in words}
         found = {}
-        instead = heard - {w.lower() for words in clauses for w in words}
+        instead = heard - said_words
+        heard_pairs = [(a, b) for c in heard_clauses for a, b in zip(c, c[1:])
+                       if (a in instead or b in instead)]
 
         def sounds_misheard(low):
             # One that sounds like a dictionary term is more likely the listener's own mishearing ("Afterworld").
+            low_base = base_form(low, english)
+            filtered_instead = {w for w in instead if base_form(w, english) != low_base}
+            filtered_pairs = [(a, b) for a, b in heard_pairs
+                              if base_form(a, english) != low_base and base_form(b, english) != low_base]
             return (low not in heard and not any(sounds_like(low, w) for w in manual_words)
-                    and heard_as(low, {w for w in instead if base_form(w, english) != base_form(low, english)}))
+                    and heard_as(low, filtered_instead, filtered_pairs))
 
         for words in clauses:
             useful = [len(w) > 1 and "'" not in w and w.lower() not in ordinary for w in words]
@@ -3185,11 +3202,15 @@ def auto_domain_terms(records, manual=(), english=frozenset(), limit=CONTEXT_AUT
             if low not in found and "'" not in low and low not in ordinary and same_term(low) not in known:
                 ordinary_uses.setdefault(low, []).append(word if heard and sounds_misheard(low) else None)
 
-    # An ordinary word ("lemmas", "Brier") is worth a hint when it was heard as another and they never otherwise use it.
+    # An ordinary word ("lemmas", "Brier") is worth a hint when every recorded use was heard as another word and they
+    # never otherwise use it.
     typed = {w.lower() for clauses in extra_parsed for words in clauses for w in words}
     for low, uses in ordinary_uses.items():
-        if len(uses) == 1 and uses[0] and low not in typed and low not in counts:
-            counts[low], misheard[low], spelled[low] = 1, 1, {uses[0]: 1}
+        if uses and all(uses) and low not in typed and low not in counts:
+            forms = {}
+            for u in uses:
+                forms[u] = forms.get(u, 0) + 1
+            counts[low], misheard[low], spelled[low] = len(uses), len(uses), forms
             named.add(low)
             sounded.add(low)
 
@@ -5875,6 +5896,9 @@ class TrainingPullTests(unittest.TestCase):
         pulls = [o for _, o, _ in jsonl(read_bytes(self.vault.p("pulls.jsonl")))]
         self.assertEqual({(p["device"], p["transport"]) for p in pulls}, {(f"tailnet:{DEV}", "https")})
         self.assertEqual(os.listdir(self.vault.p(HANDOFF_DIR)), [])
+        deadline = time.monotonic() + 2.0
+        while len(self.http_log.getvalue().splitlines()) < 4 and time.monotonic() < deadline:
+            time.sleep(0.01)
         log = self.http_log.getvalue()
         self.assertEqual(len(log.splitlines()), 4)
         self.assertIn(f"POST /v1/handoff 200 ", log)
@@ -6136,7 +6160,7 @@ class TrainingPullTests(unittest.TestCase):
         cleanup = {"style": "clean", "wantsCleanup": True, "textBefore": "é"}
         self.assertEqual(post("finish", self.finish_body({"locale": "en-US", "cleanup": cleanup}, tail), seq=2),
                          (200, mode["reply"]))
-        header, pcm = seen[-1]
+        header, pcm = [item for item in seen if not item[0].get("op")][-1]
         self.assertEqual(pcm, first + second + tail)
         hub_context = header["cleanup"].pop("hubContext")
         self.assertEqual(header, {"v": 1, "sampleRate": 16000, "bytes": len(pcm), "locale": "en-US", "cleanup": cleanup})
@@ -6154,12 +6178,16 @@ class TrainingPullTests(unittest.TestCase):
                                  ["Look at the shot clock.", "The shot clock.", "Heard on the phone."])
         self.assertEqual([r["text"] for r in context.answer()["recentDictations"]],
                          ["Look at the shot clock.", "Heard on the phone.", "The shot clock parser."])
+        warm_deadline = time.monotonic() + 2.0
+        while not any(h.get("op") for h, _ in seen) and time.monotonic() < warm_deadline:
+            time.sleep(0.01)
         self.assertEqual([h for h, _ in seen if h.get("op")], [{"v": 1, "op": "warm"}])  # the first chunk woke it
         self.assertEqual(post("finish", self.finish_body({}, tail), seq=2)[0], 409)  # taken: nothing left to finish
 
         # A short dictation is one finish. Without `cleanup`, the app gets the plain request it always did.
         self.assertEqual(post("finish", self.finish_body({}, tail), "short-0001")[0], 200)
-        self.assertEqual(seen[-1], ({"v": 1, "sampleRate": 16000, "bytes": len(tail)}, tail))
+        self.assertEqual([item for item in seen if not item[0].get("op")][-1],
+                         ({"v": 1, "sampleRate": 16000, "bytes": len(tail)}, tail))
         self.assertEqual(post("finish", self.finish_body({}), "short-0002")[0], 400)
 
         # Out of order: 409, and the stream is gone. Another device can't reach a stream.
@@ -6378,10 +6406,20 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(terms([("evaluated using briar score", "Evaluated using Brier score.")]), ["Brier"])
         self.assertEqual(terms([("the market", "The Zorblatt market.")]), [])
         self.assertEqual(terms([("the market", "The Zorblatt market.")], ["Zorblatt events"]), ["Zorblatt"])
-        # So does an ordinary word they don't otherwise use; one they type, or another form of what was heard, doesn't.
+        # So does an ordinary word they don't otherwise use (including repeated sound-alike corrections); one they type,
+        # or another form of what was heard, doesn't.
         self.assertEqual(terms([("grinding on side lemons", "Grinding on side lemmas.")]), ["lemmas"])
+        self.assertEqual(terms([("check the lemons", "Check the lemmas."), ("prove those lemons", "Prove those lemmas.")]), ["lemmas"])
         self.assertEqual(terms([("grinding on side lemons", "Grinding on side lemmas.")], ["Prove the lemmas"]), [])
         self.assertEqual(terms([("the evaluated data", "The evaluate data.")]), [])
+        # Non-adjacent or reversed words never fabricate a sound-alike bigram ("track ... spot" != "Spotrac").
+        self.assertEqual(terms([("track the best spot", "Use Spotrac.")]), [])
+        # Spoken email spans are excluded so standalone handle fragments aren't added beside the full address.
+        self.assertEqual(
+            auto_domain_terms([("use kmedvinovsky at gmail dot com", "Use Kmedvedovsky at Gmail dot com.")],
+                              (), english, seed_emails=["kmedvedovsky@gmail.com"]),
+            ["kmedvedovsky@gmail.com"],
+        )
         self.assertEqual(auto_domain_terms([("on the after word", "On the Afterworld.")], ["Afterword"], english), [])
         self.assertEqual(auto_domain_terms([("on spot track", "On Spotrac.")], ["SSH", "PyTorch"], english), ["Spotrac"])
         # A word the speaker broke off is none.

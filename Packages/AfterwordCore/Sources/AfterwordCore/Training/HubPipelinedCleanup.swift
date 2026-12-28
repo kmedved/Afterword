@@ -361,7 +361,7 @@ public struct HubCleanupPipeline: Sendable {
         let symbols = request.projectSymbols + mine.filter { !request.projectSymbols.contains($0) }
         let hub = request.hubContext?.ignoring(request.ignoredTerms)
         let formatted = SoundAlikeSpelling.restoringEmails(
-            hub?.autoDomainTerms ?? [],
+            request.vocabulary.terms + (hub?.autoDomainTerms ?? []),
             in: DictationFormatter.format(
                 text, style: request.style, vocabulary: request.vocabulary, options: request.options,
                 projectSymbols: symbols, isCommonWord: isCommonWord

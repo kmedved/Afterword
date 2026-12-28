@@ -1480,9 +1480,18 @@ final class KeyboardLocalDictation {
             let hubTriedCloud = false
             let prepared: DictationPipeline.Prepared? = nil
             #endif
+            #if AFTERWORD_OWNER_BUILD
+            let hubFormatted = (!isEditMode ? trace.hubCleanup?.formattedText : nil).flatMap { $0.isEmpty ? nil : $0 }
+            #else
+            let hubFormatted: String? = nil
+            #endif
             let formatted: String
             if let prepared {
                 formatted = prepared.formattedText
+            } else if let hubFormatted {
+                // Keep the hub's formatted text (which resolved hub-learned email addresses) when falling back to
+                // local cleanup after a hub cleanup timeout in Automatic mode.
+                formatted = hubFormatted
             } else {
                 // Formatting is pure string work: off the main actor, so typing never stalls.
                 formatted = await Task.detached(priority: .userInitiated) {

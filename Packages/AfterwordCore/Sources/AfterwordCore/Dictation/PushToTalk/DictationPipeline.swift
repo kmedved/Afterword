@@ -373,8 +373,11 @@ public enum DictationPipeline {
         )
         #if !AFTERWORD_DISTRIBUTION
         if prepared == nil, style != .verbatim {
+            // Pass manual dictionary terms alongside hub-learned terms so exact personal addresses are never
+            // overridden by a similar hub-learned address (e.g. stacy@gmail.com vs stacey@gmail.com).
             formatted = SoundAlikeSpelling.restoringEmails(
-                input.autoDomainTerms, in: formatted, language: resolved.options.language, isCommonWord: input.isWord
+                preferences.vocabulary.terms + input.autoDomainTerms,
+                in: formatted, language: resolved.options.language, isCommonWord: input.isWord
             )
         }
         #endif

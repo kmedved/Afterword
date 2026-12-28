@@ -563,8 +563,8 @@ public enum DictationCleanupGuard {
             if !origPaths.isEmpty, !origPaths.isSubset(of: literalPaths(trimmed)) {
                 return .reject("path_changed")
             }
-            if !keepsWebAddresses(original, trimmed, terms: glossaryTerms + topicPhrases) { return .reject("url_changed") }
             if !keepsEmailAddresses(original, trimmed, terms: glossaryTerms + topicPhrases) { return .reject("email_changed") }
+            if !keepsWebAddresses(original, trimmed, terms: glossaryTerms + topicPhrases) { return .reject("url_changed") }
 
             // Guard against clause dropping / accidental summarization on non-trivial utterances.
             if origContent.count >= 6 {
@@ -924,20 +924,54 @@ public enum DictationCleanupGuard {
     }
 
     /// Every web address is still there, letter for letter but for its case. A label of its host may have become the
-    /// dictionary term it sounds like ("docs.pbpstat.com" → "docs.pbpstats.com").
+    /// dictionary term it sounds like ("docs.pbpstat.com" → "docs.pbpstats.com"). A spoken email whose host was already
+    /// dotted ("kmedvedovsky at gmail.com") may become a single newly formatted email on that same host whose local part
+    /// matches the contiguous spoken name right before "at", consuming each email once.
     private static func keepsWebAddresses(_ original: String, _ candidate: String, terms: [String]) -> Bool {
         let said = SoundAlikeSpelling.webAddresses(in: original)
         guard !said.isEmpty else { return true }
         let kept = SoundAlikeSpelling.webAddresses(in: candidate)
         let names = Set(terms.map { $0.lowercased() })
-        let mailDomains = Set(SoundAlikeSpelling.emailAddresses(in: candidate).map { $0.domain.lowercased() })
+        // Only emails newly formed in `candidate` (not already present verbatim in `original`) can explain a consumed
+        // "<name> at <host>" web address.
+        var existingEmailCounts: [String: Int] = [:]
+        for email in SoundAlikeSpelling.emailAddresses(in: original) {
+            existingEmailCounts[email.normalized, default: 0] += 1
+        }
+        var newlyFormedEmails: [SoundAlikeSpelling.EmailAddress] = []
+        for email in SoundAlikeSpelling.emailAddresses(in: candidate) {
+            if let remaining = existingEmailCounts[email.normalized], remaining > 0 {
+                existingEmailCounts[email.normalized] = remaining - 1
+            } else {
+                newlyFormedEmails.append(email)
+            }
+        }
         return said.allSatisfy { address in
-            // "kmedvedovsky at gmail.com" is a spoken email address: written with its "@" it has no web address left.
-            // `keepsEmailAddresses` judges whose it is.
-            if address.prefix.isEmpty, address.path.isEmpty, mailDomains.contains(address.labels.joined(separator: ".")),
+            if address.prefix.isEmpty, address.path.isEmpty,
                let start = address.ranges.first?.lowerBound,
-               original[..<start].range(of: #"(?<![\w'’])at\s+$"#, options: [.regularExpression, .caseInsensitive]) != nil {
-                return true
+               let atMatch = original[..<start].range(of: #"(?<![\w'’])at\s+$"#, options: [.regularExpression, .caseInsensitive]) {
+                let domain = address.labels.joined(separator: ".").lowercased()
+                let lineStart = original[..<atMatch.lowerBound].lastIndex(where: \.isNewline)
+                    .map { original.index(after: $0) } ?? original.startIndex
+                let wordsBeforeAt = original[lineStart..<atMatch.lowerBound]
+                    .split(whereSeparator: \.isWhitespace)
+                    .map { $0.trimmingCharacters(in: .punctuationCharacters).lowercased() }
+                    .filter { !$0.isEmpty }
+                if let matchIdx = newlyFormedEmails.firstIndex(where: { email in
+                    guard email.domain.lowercased() == domain else { return false }
+                    let targetLocal = email.local.lowercased()
+                    for count in 1...min(3, wordsBeforeAt.count) {
+                        let span = Array(wordsBeforeAt.suffix(count))
+                        if span.joined() == targetLocal
+                            || SoundAlikeSpelling.emailLocalPartMatches(span, target: targetLocal) {
+                            return true
+                        }
+                    }
+                    return false
+                }) {
+                    newlyFormedEmails.remove(at: matchIdx)
+                    return true
+                }
             }
             return kept.contains { other in
                 other.prefix == address.prefix && other.path == address.path && other.labels.count == address.labels.count

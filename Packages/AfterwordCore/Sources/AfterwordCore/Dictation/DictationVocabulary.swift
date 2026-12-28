@@ -92,23 +92,52 @@ public struct DictationVocabulary: Codable, Equatable, Sendable {
         return hints
     }
 
-    /// `text` with every usable replacement applied. Longer phrases win over shorter ones that
+    /// `text` with every usable user replacement applied. Longer phrases win over shorter ones that
     /// overlap them ("new york city" before "new york"), and each rule's output is never
-    /// rewritten by a later rule. Personal builds add `provenMishearings`, which a rule of the user's own overrides.
+    /// rewritten by a later rule.
     public func applyingReplacements(to text: String) -> String {
-        guard !replacements.isEmpty || !Self.provenMishearings.isEmpty, !text.isEmpty else { return text }
+        guard !replacements.isEmpty, !text.isEmpty else { return text }
         return Self.replacers.value(for: replacements) {
-            let own = Set(usableReplacements.map { $0.from.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
-            let rules = usableReplacements + Self.provenMishearings.filter { !own.contains($0.from) }
-            return PhraseReplacer(rules.sorted { Self.wordCount($0.from) > Self.wordCount($1.from) }.map {
+            PhraseReplacer(usableReplacements.sorted { Self.wordCount($0.from) > Self.wordCount($1.from) }.map {
                 .init(phrase: $0.from, replacement: $0.to.trimmingCharacters(in: .whitespacesAndNewlines))
             }, crossesLines: true)
         }.replacing(in: text)
     }
 
-    #if AFTERWORD_DISTRIBUTION
-    private static let provenMishearings: [DictationReplacement] = []
-    #else
+    /// Personal-build automatic mishearing repairs (`provenMishearings`), skipped in Verbatim mode and never applied
+    /// inside code/path/CLI/email literals (`--model=shockwalk`, `shockwalk-parser.py`, `shockwalk-alerts@example.com`)
+    /// or over an explicit replacement of the user's own.
+    func applyingBuiltInMishearings(to text: String) -> String {
+        #if AFTERWORD_DISTRIBUTION
+        return text
+        #else
+        guard !Self.provenMishearings.isEmpty, !text.isEmpty else { return text }
+        let own = Set(usableReplacements.map { $0.from.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let active = Self.provenMishearings.filter { !own.contains($0.from) }
+        guard !active.isEmpty else { return text }
+        var output = text
+        for rule in active {
+            let pattern = rule.from.split(whereSeparator: \.isWhitespace)
+                .map { NSRegularExpression.escapedPattern(for: String($0)) }
+                .joined(separator: #"\s+"#)
+            guard let regex = try? NSRegularExpression(
+                pattern: #"(?<![\w=@/\\.:`'’-])"# + pattern + #"(?![\w=@/\\.:`'’-])"#,
+                options: .caseInsensitive
+            ) else { continue }
+            let matches = regex.matches(in: output, range: NSRange(output.startIndex..., in: output))
+            for match in matches.reversed() {
+                guard let range = Range(match.range, in: output) else { continue }
+                // Never rewrite inside backticked inline code spans (`...`).
+                let backticksBefore = output[..<range.lowerBound].reduce(0) { $0 + ($1 == "`" ? 1 : 0) }
+                if backticksBefore % 2 == 1 { continue }
+                output.replaceSubrange(range, with: rule.to)
+            }
+        }
+        return output
+        #endif
+    }
+
+    #if !AFTERWORD_DISTRIBUTION
     /// What Cohere's two models both write for three of the owner's terms (CBT-157's blind listens). None is a word, or
     /// a phrase they use; whatever could be one ("collabs", "co-ads", "shock lock") is left to the cleanup model.
     private static let provenMishearings = [

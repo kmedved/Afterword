@@ -1042,9 +1042,13 @@ struct CleanupContextTests {
         #expect(formatted("working on collats and the Colats track") == "Working on Collatz and the Collatz track.")
         #expect(formatted("the shockwalk parser into PvP stats") == "The shot clock parser into pbpstats.")
         #expect(formatted("check PPP Stats today") == "Check pbpstats today.")
-        for kept in ["The collabs work.", "The co-ads work.", "A shock lock.", "PvP is fun.", "The PPP loan stats."] {
+        for kept in ["The collabs work.", "The co-ads work.", "A shock lock.", "PvP is fun.", "The PPP loan stats.",
+                     "Run --model=shockwalk now.", "Email shockwalk-alerts@example.com now.",
+                     "Open shockwalk-parser.py now.", "Run `shockwalk` now."] {
             #expect(formatted(kept) == kept)
         }
+        #expect(DictationFormatter.format("--model=shockwalk", style: .verbatim) == "--model=shockwalk")
+        #expect(DictationFormatter.format("the shockwalk", style: .verbatim) == "the shockwalk")
         let own = DictationVocabulary(replacements: [.init(from: "PVP stats", to: "PvP stats page")])
         #expect(formatted("open pvp stats", own) == "Open PvP stats page.")
     }
@@ -1057,9 +1061,39 @@ struct CleanupContextTests {
         #expect(SoundAlikeSpelling.emailLocalPartMatches(["medvinovsky"], target: "kmedvedovsky"))
         #expect(SoundAlikeSpelling.emailLocalPartMatches(["k", "med", "vinovsky"], target: "kmedvedovsky"))
         #expect(!SoundAlikeSpelling.emailLocalPartMatches(["jmedvedovsky"], target: "kmedvedovsky"))
+        #expect(!SoundAlikeSpelling.emailLocalPartMatches(["gmedvedovsky"], target: "kmedvedovsky"))
+        #expect(!SoundAlikeSpelling.emailLocalPartMatches(["g", "medvedovsky"], target: "kmedvedovsky"))
+        #expect(SoundAlikeSpelling.emailLocalPartMatches(["game", "at", "vadovsky"], target: "kmedvedovsky"))
         #expect(!SoundAlikeSpelling.emailLocalPartMatches(["alice"], target: "kmedvedovsky"))
         #expect(SoundAlikeSpelling.apply([email], to: "Use kmedvinovsky@gmail.com now.") == "Use kmedvedovsky@gmail.com now.")
         #expect(SoundAlikeSpelling.apply([email], to: "Use medvinovsky@gmail.com now.") == "Use kmedvedovsky@gmail.com now.")
+        #expect(SoundAlikeSpelling.apply([email], to: "Use gmedvedovsky@gmail.com now.") == "Use gmedvedovsky@gmail.com now.")
+        #expect(SoundAlikeSpelling.apply([email], to: "Use G Medvedovsky at gmail.com now.") == "Use G Medvedovsky at gmail.com now.")
+        // Multi-label domains match longest first, never truncate, and never touch backtick code or query strings.
+        #expect(SoundAlikeSpelling.apply(
+            ["stacey@example.com", "stacey@example.com.au"],
+            to: "Email stacey at example dot com dot au."
+        ) == "Email stacey@example.com.au.")
+        #expect(SoundAlikeSpelling.apply(
+            ["stacey@example.com"],
+            to: "Email stacey at example dot com dot au."
+        ) == "Email stacey at example dot com dot au.")
+        #expect(SoundAlikeSpelling.apply([email], to: "Run `kmedvinovsky at gmail dot com` now.") == "Run `kmedvinovsky at gmail dot com` now.")
+        #expect(SoundAlikeSpelling.apply([email], to: "Open kmedvinovsky at gmail.com?x=1") == "Open kmedvinovsky at gmail.com?x=1")
+        // Exact manual dictionary email is never overwritten by a similar learned address.
+        #expect(SoundAlikeSpelling.restoringEmails(
+            ["stacy@gmail.com", "stacey@gmail.com"],
+            in: "Email stacy@gmail.com today.", language: "en", isCommonWord: nil
+        ) == "Email stacy@gmail.com today.")
+        // Swapped email recipients and unrelated URL changes remain rejected by keepsWebAddresses.
+        #expect(verdict(
+            "Email alice at example.com and bob at gmail.com.",
+            "Email alice@gmail.com and bob@example.com."
+        ).reason == "url_changed")
+        #expect(verdict(
+            "Email bob@example.com. Look at example.com.",
+            "Email bob@example.com. Look at example.org."
+        ).reason == "url_changed")
         #expect(SoundAlikeSpelling.apply([email], to: "Use alice@gmail.com now.") == "Use alice@gmail.com now.")
         #expect(SoundAlikeSpelling.apply([email], to: "Use jmedvedovsky@gmail.com now.") == "Use jmedvedovsky@gmail.com now.")
         #expect(SoundAlikeSpelling.apply([email], to: "Use medvinovsky@yahoo.com now.") == "Use medvinovsky@yahoo.com now.")
