@@ -643,6 +643,54 @@ struct HubStreamingTests {
         #expect(HubTranscriptionClient.pipelinedCleanupTimeoutMs(within: .milliseconds(1_200)) == 900)
     }
 
+    @Test("A Mac's dictation, a T3 Tabs session included, races the hub only when Automatic leaves the engine open", arguments: [
+        "local.t3tabs.desktop", "com.apple.TextEdit",
+    ])
+    func macMayRaceHub(bundleID: String) {
+        var preferences = MacDictationPreferences()
+        preferences.engine = .automatic
+        #expect(preferences.mayRaceHub(runsCohere2B: false, bundleID: bundleID))
+        // This Mac has the better model itself.
+        #expect(!preferences.mayRaceHub(runsCohere2B: true, bundleID: bundleID))
+        // The hub leaves out the fillers Verbatim keeps.
+        preferences.appProfiles = DictationAppProfiles(overrides: [bundleID: DictationAppProfile(style: .verbatim)])
+        #expect(!preferences.mayRaceHub(runsCohere2B: false, bundleID: bundleID))
+        preferences.appProfiles = DictationAppProfiles()
+        #expect(!preferences.mayRaceHub(runsCohere2B: false, bundleID: "com.1password.1password"))
+        #expect(!preferences.mayRaceHub(runsCohere2B: false, bundleID: nil))
+        // An engine asked for by name is never swapped (Invariant 5).
+        for engine in MacDictationEngineChoice.allCases where engine != .automatic {
+            preferences.engine = engine
+            #expect(!preferences.mayRaceHub(runsCohere2B: false, bundleID: bundleID), "\(engine)")
+        }
+    }
+
+    @Test("The hub is asked to clean up as the Mac is set to, and only for a cloud model's work")
+    func macCleanupRequest() throws {
+        let bundleID = "local.t3tabs.desktop"
+        var preferences = MacDictationPreferences()
+        preferences.cleanupTier = .automatic
+        preferences.vocabulary = DictationVocabulary(terms: ["shot clock"])
+        preferences.appProfiles = DictationAppProfiles(overrides: [bundleID: DictationAppProfile(style: .casual, endsWithPeriod: false)])
+        let asked = try #require(HubCleanupRequest(preferences, bundleID: bundleID))
+        #expect(asked.wantsCleanup && !asked.blocksCleanup && asked.appBundleID == bundleID)
+        #expect(asked.style == .casual && !asked.endsWithPeriod && asked.vocabulary.terms == ["shot clock"])
+        #expect(asked.cleanupTier == .automatic && asked.cloudModel == preferences.cloudCleanup.model)
+        #expect(asked.cleanupTimeoutMs == 900)
+
+        for tier in [DictationCleanupTier.rulesOnly, .foundationModels, .localTagger, .localLLM] {
+            preferences.cleanupTier = tier
+            #expect(HubCleanupRequest(preferences, bundleID: bundleID) == nil, "\(tier)")
+        }
+        preferences.cleanupTier = .automatic
+        preferences.cloudCleanup.useCloudInAutomatic = false
+        #expect(HubCleanupRequest(preferences, bundleID: bundleID) == nil)
+        preferences.cloudCleanup.useCloudInAutomatic = true
+        #expect(HubCleanupRequest(preferences, bundleID: "com.1password.1password") == nil)
+        preferences.appProfiles = DictationAppProfiles(overrides: [bundleID: DictationAppProfile(style: .verbatim)])
+        #expect(HubCleanupRequest(preferences, bundleID: bundleID) == nil)
+    }
+
     @Test("The race carries the hub's cleanup, and a stream that failed leaves the dictation to the device")
     func racesTheStream() async throws {
         let hub = StubHub { sent in

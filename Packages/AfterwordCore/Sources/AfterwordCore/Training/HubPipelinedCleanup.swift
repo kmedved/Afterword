@@ -235,6 +235,41 @@ extension HubCleanupRequest {
     }
 }
 
+extension HubCleanupRequest {
+    /// This Mac's settings for a dictation into `bundleID`, for the hub to clean it up as this Mac would; the caller adds
+    /// what is around the cursor. Nil when that isn't a cloud model's work: another cleanup is chosen, Verbatim, or a
+    /// denied app. The hub has the keys, so none is needed here.
+    public init?(_ preferences: MacDictationPreferences, bundleID: String?) {
+        let profile = preferences.resolvedProfile(forBundleID: bundleID)
+        guard profile.style != .verbatim, !DictationPrivacyDenyList.isDenied(bundleID: bundleID),
+              preferences.resolvedCleanupTier(forBundleID: bundleID, hasConfiguredCloudKey: true).usesCloud else { return nil }
+        self.init()
+        wantsCleanup = true
+        style = profile.style
+        options = profile.options
+        flattensNewlines = profile.flattensNewlines
+        vocabulary = preferences.vocabulary
+        customMode = preferences.activeCustomMode
+        appBundleID = bundleID
+        cleanupTier = preferences.requestedCleanupTier(forBundleID: bundleID)
+        cloudModel = preferences.cloudCleanup.model
+        useCloudInAutomatic = preferences.cloudCleanup.useCloudInAutomatic
+        sendSurroundingContext = preferences.cloudCleanup.sendSurroundingContext
+        cleanupTimeoutMs = HubTranscriptionClient.pipelinedCleanupTimeoutMs(within: HubTranscriptionClient.macPipelinedDeadline)
+    }
+}
+
+extension MacDictationPreferences {
+    /// Whether the hub's Cohere 2B may race this Mac's own model for a dictation into `bundleID`. Only Automatic leaves
+    /// the engine open (one asked for by name is never swapped), and a Mac that runs 2B itself gains nothing. Not
+    /// Verbatim, whose fillers the hub leaves out, and never a denied app.
+    public func mayRaceHub(runsCohere2B: Bool, bundleID: String?) -> Bool {
+        engine == .automatic && !runsCohere2B
+            && resolvedProfile(forBundleID: bundleID).style != .verbatim
+            && !DictationPrivacyDenyList.isDenied(bundleID: bundleID)
+    }
+}
+
 /// The JSON part of a finish request.
 public struct HubFinishMetadata: Codable, Equatable, Sendable {
     /// `STREAM_META_MAX` in `training-pull.py`.

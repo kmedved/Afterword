@@ -2012,7 +2012,8 @@ final class MacDictationController: ObservableObject {
         let isDenied = DictationPrivacyDenyList.isDenied(bundleID: finished.entry.appBundleID)
         if !isDenied { remember(finished.entry) }
         #if AFTERWORD_OWNER_BUILD
-        if !isDenied { tellHub(finished.entry) }
+        if !isDenied { tellHub(finished.entry, heard: finished.hubHeard) }
+        if let diagnostic = finished.diagnostic { RecentDictationDiagnostics.record(diagnostic, in: defaults) }
         if trainingAllowed, MacTrainingCapture.shared.isCapturing, !isDenied {
             MacTrainingCapture.shared.keep(finished.trainingRecord(delivery: "ipc"), samples: finished.samples)
         }
@@ -2598,6 +2599,10 @@ struct MacFinishedDictation: Sendable {
     var cleanupProvider: String? = nil
 
     #if AFTERWORD_OWNER_BUILD
+    /// A shared-speech session's: what the hub has of it already, and its line in the recent dictations.
+    var hubHeard: HubHeardDictation? = nil
+    var diagnostic: RecentDictationDiagnostic? = nil
+
     func trainingRecord(delivery: String) -> TrainingDictationRecord {
         var kept = TrainingDictationRecord(
             capturedAt: entry.createdAt.timeIntervalSince1970, source: .macPushToTalk, rawText: entry.rawText

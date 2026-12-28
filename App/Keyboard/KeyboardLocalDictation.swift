@@ -218,6 +218,12 @@ final class KeyboardLocalDictation {
     /// Started and committed: the keyboard shows it.
     var isVisible: Bool { isCommitted && phase != .idle }
 
+    /// Recording, and the microphone has sent its first sound: the keyboard says it's recording only now. A stream opens
+    /// with up to a quarter second of zeros, and words said over them are lost (CBT-151). Everything is kept from the
+    /// first packet all the same, and Stop, Cancel and the length limit follow `phase`, so a microphone that sends only
+    /// silence still ends as any other dictation.
+    var isHearing: Bool { phase == .recording && firstAudioAt != nil }
+
     static var memoryHeadroom: UInt64 { UInt64(os_proc_available_memory()) }
 
     /// Whether `bytes` are free before iOS ends the keyboard.
@@ -569,6 +575,8 @@ final class KeyboardLocalDictation {
                 let heard = arrived - .seconds(sinceSignal)
                 firstAudioAt = armedAt.map { max($0, heard) } ?? heard
                 logStartTimeline()
+                // Already recording: only what the keyboard shows changes (`isHearing`).
+                if phase == .recording { onPhaseChange?(phase) }
             }
             capturePeak = max(capturePeak, peak)
             onLoudness?(20 * log10(max(peak, 0.000_8)))
