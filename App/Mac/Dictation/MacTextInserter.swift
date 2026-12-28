@@ -1196,6 +1196,141 @@ private enum AXWorker {
     }
 }
 
+
+#if AFTERWORD_OWNER_BUILD
+/// An empty T3 Tabs composer seen while the gray button was held. T3 can reuse an editor when
+/// changing threads, so both its accessible thread name and the web area's route must still match.
+struct T3HandheldComposer: @unchecked Sendable {
+    private let field: AXUIElement
+    private let window: AXUIElement
+    private let group: AXUIElement
+    private let page: AXUIElement
+    private let route: URL
+    private let label: String
+    private let pid: pid_t
+
+    private static let sendActions = ["Submit message", "Queue message", "Steer message"]
+
+    @MainActor static func capture(_ target: MacDictationTarget, log: AppLog) async -> Self? {
+        guard target.appBundleID == "local.t3tabs.desktop", !target.isSecure, !target.isSearchOrURLField,
+              let pid = target.processID, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
+        return await AXWorker.run {
+            let ax = AXSession()
+            guard let field = target.element, ax.string(field, kAXRoleAttribute) == kAXTextAreaRole,
+                  let label = ax.string(field, kAXDescriptionAttribute), label.hasPrefix("Message "),
+                  let window = ax.element(field, kAXWindowAttribute) else {
+                log.info("R1 send: the focused field is not a named T3 message editor")
+                return nil
+            }
+            guard Self.value(field, ax) == "" else {
+                log.info("R1 send: an existing draft or an unreadable field")
+                return nil
+            }
+            var parent = field
+            var group: AXUIElement?
+            for _ in 0..<24 {
+                guard let next = ax.element(parent, kAXParentAttribute) else { break }
+                parent = next
+                if ax.string(parent, kAXRoleAttribute) == "AXWebArea" {
+                    guard let group else {
+                        log.info("R1 send: no composer controls next to the field")
+                        return nil
+                    }
+                    guard let route = ax.values(parent, [kAXURLAttribute])[0] as? URL,
+                          route.scheme == "t3code", route.host == "app" else {
+                        log.info("R1 send: cannot confirm the thread route")
+                        return nil
+                    }
+                    return Self(field: field, window: window, group: group, page: parent, route: route, label: label, pid: pid)
+                }
+                if group == nil {
+                    let buttons = Self.controls(parent, ax)
+                    guard buttons.contains(where: { $0.name.hasPrefix("Attach files") || $0.name == "Start voice input" })
+                    else { continue }
+                    // A pre-existing upload or attachment can make an apparently empty draft sendable.
+                    let primary = buttons.filter { sendActions.contains($0.name) }
+                    guard primary.count == 1 && !primary[0].enabled
+                        || primary.isEmpty && buttons.contains(where: { $0.name == "Stop generation" }) else {
+                        log.info("R1 send: existing content or a special prompt")
+                        return nil
+                    }
+                    group = parent
+                }
+            }
+            log.info("R1 send: no T3 web area above the editor")
+            return nil
+        }
+    }
+
+    private static func controls(_ group: AXUIElement, _ ax: AXSession) -> [(name: String, enabled: Bool, button: AXUIElement)] {
+        let children = ax.values(group, [kAXChildrenAttribute])[0] as? [CFTypeRef] ?? []
+        return children.compactMap { child in
+            guard let button = AXSession.element(child) else { return nil }
+            let values = ax.values(button, [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXEnabledAttribute])
+            guard let role = values[0] as? String, role == kAXButtonRole || role == kAXPopUpButtonRole,
+                  let enabled = values[3] as? Bool else { return nil }
+            let name = [values[1], values[2]].compactMap { $0 as? String }.first { !$0.isEmpty }
+            return name.map { ($0, enabled, button) }
+        }
+    }
+
+    private static func value(_ field: AXUIElement, _ ax: AXSession) -> String? {
+        ax.string(field, kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func matches(_ ax: AXSession) -> Bool {
+        guard !IsSecureEventInputEnabled(),
+              let current = ax.element(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute), CFEqual(current, field),
+              let currentWindow = ax.element(field, kAXWindowAttribute), CFEqual(currentWindow, window),
+              ax.string(field, kAXDescriptionAttribute) == label,
+              ax.values(page, [kAXURLAttribute])[0] as? URL == route else { return false }
+        return true
+    }
+
+    @MainActor func stillEmpty() async -> Bool {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+        return await AXWorker.run {
+            let ax = AXSession()
+            return matches(ax) && Self.value(field, ax) == ""
+        }
+    }
+
+    /// Wait for Electron to reflect this paste. Press the composer button at most once, never Return.
+    /// A missing receipt after pressing is inconclusive and must not cause an automatic retry.
+    @MainActor func submit(_ text: String) async -> HandheldOutcome? {
+        let expected = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !expected.isEmpty else { return nil }
+        for delay in [0, 20, 45, 85, 150] {
+            if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
+            let attempt = await AXWorker.run { () -> AXError? in
+                let ax = AXSession()
+                guard matches(ax), let actual = Self.value(field, ax) else { return .failure }
+                if actual.isEmpty { return nil }
+                guard actual == expected else { return .failure }
+                let primary = Self.controls(group, ax).filter { Self.sendActions.contains($0.name) && $0.enabled }
+                guard primary.count == 1 else { return nil }
+                guard matches(ax), Self.value(field, ax) == expected else { return .failure }
+                return AXUIElementPerformAction(primary[0].button, kAXPressAction as CFString)
+            }
+            guard let attempt else { continue }
+            if attempt == .cannotComplete { return .submitted(confirmed: false) }
+            guard attempt == .success else { return nil }
+            for delay in [30, 60, 120, 240] {
+                try? await Task.sleep(for: .milliseconds(delay))
+                if await AXWorker.run({
+                    let ax = AXSession()
+                    return ax.string(field, kAXDescriptionAttribute) == label
+                        && ax.values(page, [kAXURLAttribute])[0] as? URL == route && Self.value(field, ax) == ""
+                }) { return .submitted(confirmed: true) }
+            }
+            return .submitted(confirmed: false)
+        }
+        return nil
+    }
+}
+#endif
+
 /// One pass of AX reads. After the first timeout every later read is skipped, so a hung app costs
 /// one messaging timeout, not one per attribute.
 private final class AXSession {

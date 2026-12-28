@@ -1323,6 +1323,12 @@ final class MacDictationController: ObservableObject {
             let target = await self.inserter.currentTarget(
                 readsSelection: selectionPolicy, readsSurroundings: readsSurroundings
             )
+            #if AFTERWORD_OWNER_BUILD
+            if let handheld = dictation.handheld, handheld.sendToT3, self.capturing === dictation {
+                handheld.composer = await T3HandheldComposer.capture(target, log: self.log)
+                self.log.info(handheld.composer == nil ? "R1 send: no empty T3 composer" : "R1 send: captured T3 composer")
+            }
+            #endif
             if self.capturing === dictation {
                 self.targetAppName = target.appName
                 let resolvedProfile = dictation.preferences.resolvedProfile(forBundleID: target.appBundleID)
@@ -1514,6 +1520,7 @@ final class MacDictationController: ObservableObject {
             released: released, lastAppSwitch: now - lastAppSwitch, lastInput: lastInput, launched: now - launchedAt,
             isLocked: handheld.wasLocked
         ) : .detached
+        if released > HandheldDelivery.onTime { handheld.composer = nil }
         dictation.handheldDurationMs = durationMs
         log.info("Handheld dictation from \(handheld.deviceName): \(durationMs) ms, released \(Int(released * 1_000)) ms ago")
         finishCapture(keyUpAt: now - released)
@@ -1843,11 +1850,23 @@ final class MacDictationController: ObservableObject {
         // A late one from a handheld never becomes Paste Last over something said here since.
         var isNewest = true
         #if AFTERWORD_OWNER_BUILD
-        let keptFor: String? = switch dictation.handheld {
+        var submission: HandheldOutcome?
+        var keptFor: String? = switch dictation.handheld {
         case let handheld? where handheld.wasLocked: "The Mac was locked"
         case let handheld? where handheld.delivery != .insert: "Arrived late"
         case .some where !inserter.isSameTarget(keyDownTarget, releaseTarget): "Focus changed"
         default: nil
+        }
+        if keptFor == nil, let handheld = dictation.handheld, handheld.sendToT3 {
+            if let composer = handheld.composer, let pressed = dictation.timings.keyDown, !output.isSelectionRewrite,
+               await composer.stillEmpty(), lastAppSwitch <= pressed {
+                let age = ProcessInfo.processInfo.systemUptime - pressed
+                if [CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown].contains(where: {
+                    CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < age
+                }) { keptFor = "The Mac was in use" }
+            } else {
+                keptFor = "Focus an empty T3 chat"
+            }
         }
         #else
         let keptFor: String? = nil
@@ -1876,6 +1895,16 @@ final class MacDictationController: ObservableObject {
                 )
                 dictation.timings.insertEnd = ProcessInfo.processInfo.systemUptime
                 insertion = outcome == .accessibility ? .accessibility : .paste
+                #if AFTERWORD_OWNER_BUILD
+                if let handheld = dictation.handheld, handheld.sendToT3, let composer = handheld.composer {
+                    submission = await composer.submit(text)
+                    switch submission {
+                    case .submitted(confirmed: true): log.info("R1 send: T3 cleared the submitted draft")
+                    case .submitted(confirmed: false): log.info("R1 send: T3 submission unconfirmed")
+                    default: log.info("R1 send: left a draft")
+                    }
+                }
+                #endif
                 resultPhase = output.isSelectionRewrite ? .edited(outcome) : .inserted(outcome)
             } catch MacTextInserter.InsertionError.secureField {
                 // Focus reached a password field (or secure input came on) after the checks above:
@@ -2017,7 +2046,7 @@ final class MacDictationController: ObservableObject {
         #if AFTERWORD_OWNER_BUILD
         if let handheld = dictation.handheld {
             if insertion != .notInserted {
-                handheld.settle(.inserted(app: releaseTarget.appName))
+                handheld.settle(submission ?? .inserted(app: releaseTarget.appName))
             } else if case .notInserted(let why) = resultPhase {
                 // Its own copy goes once it hears this, so not before the text is on disk (with the history on).
                 let isSaved = await historySaveTask?.value ?? true

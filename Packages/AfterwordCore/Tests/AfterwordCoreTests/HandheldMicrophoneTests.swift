@@ -30,6 +30,7 @@ struct HandheldMicrophoneTests {
         #expect(recording.kind == .dictation)
         #expect(recording.ageMs == 300.5)
         #expect(recording.live == nil)
+        #expect(recording.sendToT3 == nil)
         #expect(whole[1] == .audio(pcm))
         #expect(whole[3] == .end(HandheldEnd(bytes: 8, sha256: "ab", afterReadyMs: -40)))
     }
@@ -42,6 +43,20 @@ struct HandheldMicrophoneTests {
             return
         }
         #expect(recording.live == false)
+    }
+
+    @Test func t3SubmissionIsExplicitAndHasADistinctReceipt() throws {
+        var parser = HandheldStreamParser()
+        let opening = Data(#"{"v":1,"token":"paired","id":"\#(Self.id.uuidString)","kind":"dictation","startedAt":1,"ageMs":350,"live":true,"sendToT3":true}"#.utf8)
+        guard case .begin(let recording)? = try parser.feed(opening + [0x0A]).first else {
+            Issue.record("no recording")
+            return
+        }
+        #expect(recording.sendToT3 == true)
+        #expect(String(decoding: HandheldReply.result(.submitted(confirmed: true)).encodeLine(), as: UTF8.self)
+            == "{\"result\":\"sent\"}\n")
+        #expect(String(decoding: HandheldReply.result(.submitted(confirmed: false)).encodeLine(), as: UTF8.self)
+            == "{\"result\":\"unconfirmed\"}\n")
     }
 
     @Test func refusesWhatIsNotTheProtocol() {

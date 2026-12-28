@@ -40,6 +40,8 @@ final class MacHandheldDictation {
     var sink: DictationForwardingSink?
     /// The press got here as it happened, so what had the cursor then is where it was going.
     var isLive = true
+    var sendToT3 = false
+    var composer: T3HandheldComposer?
     /// Decided as it ends.
     var delivery = HandheldDelivery.insert
     var wasLocked = false
@@ -254,6 +256,7 @@ final class MacHandheldReceiver {
     ) async throws {
         let dictation = MacHandheldDictation(deviceName: device.name)
         dictation.isLive = recording.live != false && recording.ageMs <= 1_500
+        dictation.sendToT3 = dictation.isLive && recording.live == true && recording.sendToT3 == true
         guard let controller, controller.startHandheld(dictation, pressed: recording.ageMs / 1_000), let sink = dictation.sink else {
             return await connection.send(.busy)
         }

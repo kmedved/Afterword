@@ -24,7 +24,14 @@ R1 ── TLS 47613, local Wi-Fi ┐
 | `App/Mac/Dictation/MacDictationController.swift` | `startHandheld`, `finishHandheld`, `cancelHandheld`: a second audio source for a dictation |
 
 A handheld dictation uses the same engine, formatting, cleanup, secure-field and focus checks, insertion, history and
-Paste Last as the hotkey's, and never presses Return.
+Paste Last as the hotkey. For speed, ordinary handheld holds on Automatic use Afterword's local formatting rules,
+dictionary and replacements. Explicit cleanup choices, custom modes, edits and the Mac hotkey keep their usual behavior.
+
+**Dictate** is the R1's default. **T3 Send** is an explicit choice on its screen. It requests a single submission only
+on the initial live connection and only in T3 Tabs. The same empty named composer, window, thread route and field
+must stay focused through release. Afterword checks for input on the Mac, inserts the words, verifies the exact draft
+and activates that composer's Submit, Queue or Steer button. It never presses Return. A changed target keeps the
+dictation for Paste Last. If T3 does not clear the draft after a press, the R1 says to check T3 and does not retry.
 
 ## Rules
 
