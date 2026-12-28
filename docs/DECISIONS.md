@@ -757,6 +757,21 @@ On build 572 the owner's own address still went in as "Kmedvinovsky at gmail.com
 
 ---
 
+## 41. The Owner's Speech as a Permanent Corpus, Labeled by Two Models (CBT-162, CBT-166, CBT-167 / DEC-108, DEC-121, DEC-122, 2026-12-28)
+
+What it does and how to run it: [ASR_BENCH.md](ASR_BENCH.md). DEC-108 was the first version, 3-minute excerpts of recordings with one blind label each. This replaces it before it was ever run.
+
+- **Labels in two steps by two companies (DEC-121).** A model that only hears the audio writes names the way they sound, which marks down the engine that got them right. One that also reads the context can make a wrong guess look certain. So Step 1 hears and knows nothing, Step 2 knows and hears nothing, every change is listed, and the report scores engines against both and says when the order flips.
+- **Nothing an engine wrote gets near a reference.** The library's transcripts lend the segmenter their times only. A title the app generated came from a transcript, so it counts as one. The model that cleans up dictations, `gemini-3.5-flash-lite`, can't be either step. Checking its name isn't enough: since 2026-12-01 Google answers `gemini-2.5-flash` with it, so what each answer says served it is checked too.
+- **Whole days and whole recordings are held out, before anything is labeled.** Clips of one day share names and subjects, so splitting clip by clip would leak. The hub's own vocabulary for cleanup had been learning from every day, so the bench would have graded it on words it had been fed. It now leaves held-out days out, and T3 Code messages sent on them, since many are dictated. The cost: about one day in seven teaches it nothing.
+- **Contiguous clips, not spliced ones.** Taking the dead air out and joining the rest would make fuller 30 to 60 s clips and fewer calls, but every join is a sound no microphone made, and `offset_s` would no longer say where a clip is.
+- **An edit's reference names the engine it started from,** so that family isn't graded on it (bench invariant 4). Most dictations ran on Cohere, so Cohere has few gold clips.
+- **Dictations can outlive the window (DEC-122),** by a setting that is off until chosen and can be turned back. Copies are made at every sweep, not just before expiry, because the Mac app sweeps the vault too and knows nothing of the archive. The app also rewrites `settings.json` without the setting, so it is kept in a file of its own as well. Flipping back never deletes the archive.
+- **Deletions are carried over by comparing,** at every sweep, with the tombstones, generations and ledger already there, so a Forget in the Mac app counts without the app knowing about the corpus. What is forgotten is written down first, for a `bench_vault.py` running at the time.
+- **Not done:** no LaunchAgent for `queue`, and nothing in the app. Neither step has been tried on the owner's audio; `pilot` comes first.
+
+---
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |

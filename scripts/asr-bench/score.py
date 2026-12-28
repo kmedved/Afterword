@@ -49,7 +49,8 @@ def main():
         rows = read_jsonl(args.rows)
         selection = args.clip_ids.split(",") if args.clip_ids else None
         family, latency = args.engine_family, args.latency
-    scores = scoring.score_run(suite, rows, textnorm.load(names), selection, family, latency=latency, meeteval=not args.no_meeteval)
+    scores = scoring.score_run(suite, rows, textnorm.load(names, persist_cache=suite.meta.get("privacy_tier") != "private"),
+                               selection, family, latency=latency, meeteval=not args.no_meeteval)
     print(scoring.report(scores))
     if args.out:
         Path(args.out).write_text(json.dumps(scores, indent=2, sort_keys=True) + "\n")

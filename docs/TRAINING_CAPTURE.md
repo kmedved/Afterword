@@ -74,7 +74,8 @@ unless the keyboard saw it still in place.
 - **Keep For** is configurable per device: 7, 14, 21, 30, 60 or 90 days. **Default: 21 days.**
 - The clock starts at **capture** and covers every copy and everything derived from it: the
   phone's files, the hub's vault, re-transcriptions, attribution rows and report excerpts.
-  Only numeric trends outlive it.
+  Only numeric trends outlive it, and, with [the permanent archive](#the-permanent-archive-dec-122) on,
+  the dictations themselves on the hub.
 - **One setting on the hub caps every device.** The hub applies the shorter of its own setting
   and the device's (`device.json`), and every receipt carries the hub's (`studioRetentionDays`),
   which each phone and each Mac that hands off applies to its own copy when it is shorter
@@ -93,8 +94,8 @@ unless the keyboard saw it still in place.
 - **Approved text-only test cases** (`training-pull.py promote`) may outlive the window. Their cap
   is configurable on the Mac: 0 (off), 100, 250, 500, 1,000 or 2,000. **Default: 500.** Audio is
   never promoted and never kept past the window.
-- Everything is excluded from iCloud backup and Time Machine (the pull tool adds the vault's
-  exclusion with `tmutil addexclusion` before it copies anything), and the iPhone's files use
+- Everything in the vault is excluded from iCloud backup and Time Machine (the pull tool adds its
+  exclusion with `tmutil addexclusion` before it copies anything; the permanent archive isn't excluded), and the iPhone's files use
   `completeUntilFirstUserAuthentication` protection.
 
 ## Controls
@@ -316,7 +317,9 @@ the hub), so a deletion on the hub reaches the phone.
 
 ```
 TrainingVault/
-  settings.json             retentionDays, fixtureCap, localDeviceID, hubHost (written by the Mac app)
+  settings.json             retentionDays, fixtureCap, localDeviceID, hubHost (written by the Mac app);
+                            archiveDictationsPermanently, archiveVault (`archive-policy`)
+  archive-policy.json       the same two, kept because the app rewrites settings.json without them
   ledger.jsonl              what was forgotten: deviceID, kind, id, purgedAt
   pulls.jsonl               one line per pull or handoff: counts and errors, no text
   nightly.jsonl             one line per nightly run: counts and errors, no text
@@ -330,6 +333,7 @@ TrainingVault/
   .staging/, .handoff/      a pull's scratch copy; a handoff being received (or, on a Mac that
                             hands off, its outgoing snapshot); swept once stale
   hub/id_ed25519(.pub)      on a Mac that hands off: its restricted training key
+  hub/gemini-api-key        optional, 0600: `bench_vault.py --listener gemini`'s key
 ```
 
 On every Mac the vault's `devices/` also holds the Mac's own push-to-talk folder, named for the
@@ -384,6 +388,9 @@ python3 scripts/training-pull.py uninstall-agent
 # Expire the vault now; list the devices and when each was last collected; run the tool's own tests
 python3 scripts/training-pull.py sweep
 python3 scripts/training-pull.py status
+# Keep dictations for good, or only for the window again; forget one dictation on the hub, archived or not
+python3 scripts/training-pull.py archive-policy --permanent | --rolling | --status
+python3 scripts/training-pull.py forget --id <dictation id>
 python3 scripts/training-pull.py self-test
 ```
 
@@ -405,6 +412,29 @@ finishes, so a long transfer can't carry a record past its window. A pull cut sh
 copying a WAV and writing its line leaves no audio behind: tombstones and sweeps delete audio with
 no dictation. A phone whose `generation` went backwards fails the pull
 rather than risk bringing back deleted records.
+
+### The permanent archive (DEC-122)
+
+Off by default. `archive-policy --permanent` makes every sweep, and so every pull, first copy each dictation still in the
+vault to `<BenchVault>/dictation-archive/<deviceID>/<UTC day>/<id>.wav` and `.json`, even one already past the window that
+hadn't been deleted yet. A day with a dictation that couldn't be copied waits for the next sweep. The record holds what
+describes the capture, the outcome with the text of an edit, and what the blind listener heard, and never what speech
+recognition or cleanup wrote. `--rolling` goes back to the window: later dictations expire as before, and what is archived
+stays. `--archive-vault` puts the archive elsewhere. Run `install-agent` again after updating the tool, or the hourly pull
+keeps running the version without it. [`bench_vault.py`](ASR_BENCH.md#benchvault-the-owners-own-speech-cbt-162-cbt-167--dec-108-dec-121-dec-122)
+turns the archive into labeled clips.
+
+**Deletions reach it.** Forget Last Dictation, a device's Delete Everything (a new `generation`) and Delete Everything on the
+hub, from this tool or the Mac app, also delete the archived copy, every clip and label made from it, and the suite and
+reports that quote it, at the next sweep at the latest. `forget --id` does it for one dictation at once, however old. The
+corpus's `forgotten.jsonl` (ids and times, kept 90 days) keeps a `bench_vault.py` running at that moment from writing it
+back. A shorter **Keep For** also sets `purgeBefore`, but to the window's new start instead of now:
+that ends the window's copies, not the archive.
+
+**Held-out days (DEC-121).** 15% of UTC days, picked by a hash of the date (`is_eval_dictation_day`), are the bench's exam. The
+hub learns nothing from them by itself: their dictations, and T3 Code messages sent on them (many are dictated), stay out of
+`autoDomainTerms` and `domainPhrases`. Everything else about those days is as before, and the nightly report and its proposals,
+which the owner approves, still use them.
 
 ### Setting up a phone
 
@@ -606,7 +636,7 @@ Connected Macs receive their own `hub.json` token over their existing restricted
 
 **What the owner is doing now (`/v1/context`, DEC-101)** is background for cleanup's prompt ([DECISIONS.md §31](DECISIONS.md)). Devices fetch it as a dictation starts, keep it in memory and never wait for it, and post each finished dictation that didn't go into a secure field or a denied app. `activeT3` is T3 Code's five most recently active top-level threads, read from `~/.t3/userdata/statev2.sqlite` strictly read-only (`mode=ro`, at most 250 ms on a lock; empty when it can't be read). `recentDictations` holds five dictations for five minutes, 240 characters each, in memory only; a device's finished text replaces what the hub heard under the same `dictationId`, and a device doesn't post text the hub's answer already had. `domainPhrases` is up to 40 phrases and names that come up in at least three of the last 21 days' dictations (undone and re-dictated ones left out; four for a phrase with no name in it), worked out in the background every 15 minutes at most. It leaves out whatever the personal dictionary or `autoDomainTerms` already says, however it is spaced, capitalized or pluralized.
 
-`activeT3Snippet` is what is being said in the thread the owner last wrote in, at most 800 characters: their newest message and the two newest others, without code blocks, link addresses, ids or Markdown. Agents write to each other's threads with the role `user` too and keep most threads busy, so only messages with `createdBy = 'user'` count as the owner's, and they pick the thread. `autoDomainTerms` is up to 80 names, words no dictionary has and phrases speech recognition keeps mishearing, each in at least two of the last 30 days' dictations, most misheard first. One dictation is enough for a word that was misheard as something that sounds like it ("call she" for "Kalshi"), or that the owner has also typed in T3 Code. Both lists come from what was really said: the owner's edit, else the blind listen, else the words speech recognition heard and the owner kept (and, for `autoDomainTerms`, the approved fixtures). A word only cleanup wrote doesn't count, since it may have come from these lists. `autoDomainTerms` never repeats the personal dictionary either. **Learned from your dictations** in each app's dictionary settings lists them; one ignored there is left out of cleanup on that device.
+`activeT3Snippet` is what is being said in the thread the owner last wrote in, at most 800 characters: their newest message and the two newest others, without code blocks, link addresses, ids or Markdown. Agents write to each other's threads with the role `user` too and keep most threads busy, so only messages with `createdBy = 'user'` count as the owner's, and they pick the thread. `autoDomainTerms` is up to 80 names, words no dictionary has and phrases speech recognition keeps mishearing, each in at least two of the last 30 days' dictations, most misheard first. One dictation is enough for a word that was misheard as something that sounds like it ("call she" for "Kalshi"), or that the owner has also typed in T3 Code. Both lists leave out held-out days (DEC-121) and come from what was really said: the owner's edit, else the blind listen, else the words speech recognition heard and the owner kept (and, for `autoDomainTerms`, the approved fixtures). A word only cleanup wrote doesn't count, since it may have come from these lists. `autoDomainTerms` never repeats the personal dictionary either. **Learned from your dictations** in each app's dictionary settings lists them; one ignored there is left out of cleanup on that device.
 
 After pulling a new `scripts/training-pull.py`, run `install-listener` again: the listener runs the copy in `TrainingVault/bin/`.
 
@@ -851,7 +881,8 @@ transcripts stay in the vault and expire with their clip.
 ```bash
 # On the hub, once: run `listen-auto` hourly and at login (LaunchAgent com.kmedved.afterword.training-listen,
 # log TrainingVault/logs/listen.log: one line per run, counts and the listener used, never the words)
-python3 scripts/training-pull.py install-listen-agent --all [--interval 3600] [--codex ~/.local/bin/codex]
+# With 240 dictations a day, 20 an hour one at a time falls behind: --workers 4 --max 60
+python3 scripts/training-pull.py install-listen-agent --all [--workers 1] [--max 20] [--interval 3600] [--codex ~/.local/bin/codex]
 # The off switch: no clip is sent any more (what was heard stays, and expires with its clip)
 python3 "$HOME/Library/Application Support/Afterword/TrainingVault/bin/training-pull.py" uninstall-listen-agent
 # By hand: what would go now, or send it now
