@@ -1510,10 +1510,10 @@ final class MacDictationController: ObservableObject {
             .map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? 0
         let session = CGSessionCopyCurrentDictionary() as? [String: Any]
         handheld.wasLocked = session?["CGSSessionScreenIsLocked"] as? Bool == true
-        handheld.delivery = HandheldDelivery(
+        handheld.delivery = handheld.isLive ? HandheldDelivery(
             released: released, lastAppSwitch: now - lastAppSwitch, lastInput: lastInput, launched: now - launchedAt,
             isLocked: handheld.wasLocked
-        )
+        ) : .detached
         dictation.handheldDurationMs = durationMs
         log.info("Handheld dictation from \(handheld.deviceName): \(durationMs) ms, released \(Int(released * 1_000)) ms ago")
         finishCapture(keyUpAt: now - released)
@@ -1839,6 +1839,7 @@ final class MacDictationController: ObservableObject {
         let keptFor: String? = switch dictation.handheld {
         case let handheld? where handheld.wasLocked: "The Mac was locked"
         case let handheld? where handheld.delivery != .insert: "Arrived late"
+        case .some where !inserter.isSameTarget(keyDownTarget, releaseTarget): "Focus changed"
         default: nil
         }
         #else

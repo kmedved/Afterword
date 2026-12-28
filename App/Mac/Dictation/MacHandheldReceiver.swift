@@ -4,6 +4,32 @@ import AVFoundation
 import CryptoKit
 import Foundation
 import Network
+import Security
+
+/// The same local identity that the R1 pinned at USB pairing. Nothing is added to the
+/// system trust store or Keychain. The private key never travels over the network.
+private enum HandheldWiFi {
+    static let port: NWEndpoint.Port = 47_613
+
+    static func options(in directory: URL) throws -> NWProtocolTLS.Options {
+        let certPEM = try String(contentsOf: directory.appendingPathComponent("studio.pem"), encoding: .utf8)
+        let keyPEM = try String(contentsOf: directory.appendingPathComponent("studio-key.pem"), encoding: .utf8)
+        let key = try P256.Signing.PrivateKey(pemRepresentation: keyPEM)
+        let attributes = [
+            kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeyClass: kSecAttrKeyClassPrivate,
+        ] as CFDictionary
+        let body = certPEM.split(whereSeparator: \.isNewline).filter { !$0.hasPrefix("-----") }.joined()
+        guard let der = Data(base64Encoded: body),
+              let cert = SecCertificateCreateWithData(nil, der as CFData),
+              let privateKey = SecKeyCreateWithData(key.x963Representation as CFData, attributes, nil),
+              let identity = SecIdentityCreate(nil, cert, privateKey),
+              let local = sec_identity_create(identity) else { throw CocoaError(.fileReadCorruptFile) }
+        let tls = NWProtocolTLS.Options()
+        sec_protocol_options_set_local_identity(tls.securityProtocolOptions, local)
+        return tls
+    }
+}
 
 /// A dictation spoken into a handheld microphone: the audio comes from `sink`'s other end instead of this Mac's
 /// microphone, and what became of it goes back to the device.
@@ -44,7 +70,7 @@ final class MacHandheldDictation {
     }
 }
 
-/// Listens for paired handheld microphones (docs/HANDHELD_MICROPHONE.md). A held button's audio becomes a dictation in
+/// Listens for USB-paired Wi-Fi and tailnet microphones (docs/HANDHELD_MICROPHONE.md). A held button's audio becomes a dictation in
 /// `MacDictationController`, as if the hotkey had been held; a clicked one a recording in the library.
 ///
 /// Nothing listens until a device is paired, and only this Mac's hotkey owner does.
@@ -59,10 +85,14 @@ final class MacHandheldReceiver {
     private let port: NWEndpoint.Port
     private let log: AppLog
     private let saveNote: SaveNote
-    private var listener: NWListener?
-    private var devices = HandheldDevices()
-    private var devicesModified: Date?
-    private var didLogFailure = false
+    /// Each transport has its own allow list. A token provisioned for local Wi-Fi
+    /// is accepted only after a TLS handshake with the Studio's paired identity.
+    private enum Route: String, Sendable { case tailnet, wifi }
+    private var listeners: [Route: NWListener] = [:]
+    private var paired: [Route: HandheldDevices] = [:]
+    private var modified: [Route: Date] = [:]
+    private var reportedFailure: Set<Route> = []
+    private var wifiDirectory: URL { incomingURL.deletingLastPathComponent().appendingPathComponent("wifi", isDirectory: true) }
     /// The last results, by recording: a device that lost the answer asks again and must not be typed twice.
     private var results: [(id: UUID, outcome: HandheldOutcome)] = []
     /// Being received now; a device that reconnects takes over from its own dead connection.
@@ -82,71 +112,88 @@ final class MacHandheldReceiver {
         self.port = NWEndpoint.Port(rawValue: port)!
     }
 
-    /// Called every couple of seconds: follows pairings, and starts or stops listening.
+    /// Called every couple of seconds. Pairing and removal need no app restart.
     func refresh(mayListen: Bool) {
-        let modified = (try? FileManager.default.attributesOfItem(atPath: devicesURL.path))?[.modificationDate] as? Date
-        if modified != devicesModified {
-            devicesModified = modified
-            devices = HandheldDevices.load(from: devicesURL)
-            log.info("Handheld microphones paired: \(devices.devices.count)")
+        guard mayListen else { stop(); return }
+        refresh(.tailnet, marker: devicesURL)
+        refresh(.wifi, marker: wifiDirectory.appendingPathComponent("r1.sha256"))
+    }
+
+    private func refresh(_ route: Route, marker: URL) {
+        let date = (try? marker.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        if modified[route] != date {
+            modified[route] = date
+            listeners.removeValue(forKey: route)?.cancel()
+            switch route {
+            case .tailnet: paired[route] = HandheldDevices.load(from: marker)
+            case .wifi:
+                paired[route] = nil
+                if let digest = try? Data(contentsOf: marker), digest.count == 32 {
+                    paired[route] = HandheldDevices(devices: [
+                        .init(name: "Rabbit R1", tokenSHA256: digest.map { String(format: "%02x", $0) }.joined())
+                    ])
+                }
+            }
+            log.info("Handheld microphones on \(route.rawValue): \(paired[route]?.devices.count ?? 0)")
         }
-        if mayListen, !devices.devices.isEmpty {
-            if listener == nil { listen() }
-        } else {
-            stop()
-        }
+        if paired[route]?.devices.isEmpty == false, listeners[route] == nil { listen(route) }
     }
 
     func stop() {
-        listener?.cancel()
-        listener = nil
+        listeners.values.forEach { $0.cancel() }
+        listeners.removeAll()
         active.values.forEach { $0.drop() }
     }
 
-    private func listen() {
+    private func listen(_ route: Route) {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
-        // A device that walked out of range mid-sentence is noticed in about five seconds.
         tcp.enableKeepalive = true
         tcp.keepaliveIdle = 2
         tcp.keepaliveInterval = 1
         tcp.keepaliveCount = 3
-        let parameters = NWParameters(tls: nil, tcp: tcp)
-        parameters.allowLocalEndpointReuse = true
+        let listenPort = route == .wifi ? HandheldWiFi.port : port
         do {
-            let listener = try NWListener(using: parameters, on: port)
-            listener.newConnectionHandler = { [weak self] connection in
-                MainActor.assumeIsolated { self?.accept(connection) }
+            let tls = route == .wifi ? try HandheldWiFi.options(in: wifiDirectory) : nil
+            let parameters = NWParameters(tls: tls, tcp: tcp)
+            parameters.allowLocalEndpointReuse = true
+            if route == .wifi {
+                parameters.requiredInterfaceType = .wifi
+                parameters.acceptLocalOnly = true
+            }
+            let listener = try NWListener(using: parameters, on: listenPort)
+            listener.newConnectionHandler = { [weak self, weak listener] connection in
+                MainActor.assumeIsolated {
+                    guard let self, let listener, self.listeners[route] === listener,
+                          route == .wifi || Self.isAllowed(connection.endpoint) else { return connection.cancel() }
+                    let handheld = HandheldConnection(connection)
+                    Task { await self.serve(handheld, route: route) }
+                }
             }
             listener.stateUpdateHandler = { [weak self, weak listener] state in
                 MainActor.assumeIsolated {
-                    guard let self, let listener, self.listener === listener else { return }
+                    guard let self, let listener, self.listeners[route] === listener else { return }
                     switch state {
                     case .ready:
-                        self.didLogFailure = false
-                        self.log.info("Handheld microphone receiver listening on port \(self.port)")
+                        self.reportedFailure.remove(route)
+                        self.log.info("Handheld microphone receiver listening on port \(listenPort) (\(route.rawValue))")
                     case .failed(let error):
-                        // The next `refresh` tries again.
-                        if !self.didLogFailure { self.log.warning("Handheld microphone receiver stopped: \(error)") }
-                        self.didLogFailure = true
+                        if self.reportedFailure.insert(route).inserted {
+                            self.log.warning("Handheld microphone \(route.rawValue) stopped: \(error)")
+                        }
                         listener.cancel()
-                        self.listener = nil
+                        self.listeners[route] = nil
                     default: break
                     }
                 }
             }
-            self.listener = listener
+            listeners[route] = listener
             listener.start(queue: .main)
         } catch {
-            if !didLogFailure { log.warning("Handheld microphone receiver could not start: \(error)") }
-            didLogFailure = true
+            if reportedFailure.insert(route).inserted {
+                log.warning("Handheld microphone \(route.rawValue) could not start: \(error.localizedDescription)")
+            }
         }
-    }
-
-    private func accept(_ connection: NWConnection) {
-        guard Self.isAllowed(connection.endpoint) else { return connection.cancel() }
-        let handheld = HandheldConnection(connection)
-        Task { await serve(handheld) }
     }
 
     private static func isAllowed(_ endpoint: NWEndpoint) -> Bool {
@@ -160,12 +207,12 @@ final class MacHandheldReceiver {
 
     // MARK: - One connection
 
-    private func serve(_ connection: HandheldConnection) async {
+    private func serve(_ connection: HandheldConnection, route: Route) async {
         defer { connection.close() }
         do {
             // The Mac's own opening line has a few seconds to arrive; after that the audio sets the pace.
             guard case .begin(let recording)? = try await connection.next(within: .seconds(20)) else { return }
-            guard let device = devices.device(token: recording.token) else {
+            guard let device = paired[route]?.device(token: recording.token) else {
                 log.warning("Handheld microphone refused: unknown token")
                 return await connection.send(.unauthorized)
             }
@@ -206,7 +253,7 @@ final class MacHandheldReceiver {
         _ recording: HandheldRecording, from device: HandheldDevices.Device, over connection: HandheldConnection
     ) async throws {
         let dictation = MacHandheldDictation(deviceName: device.name)
-        dictation.isLive = recording.ageMs <= HandheldDelivery.onTime * 1_000
+        dictation.isLive = recording.live != false && recording.ageMs <= 1_500
         guard let controller, controller.startHandheld(dictation, pressed: recording.ageMs / 1_000), let sink = dictation.sink else {
             return await connection.send(.busy)
         }
@@ -216,17 +263,21 @@ final class MacHandheldReceiver {
         let ready = ContinuousClock.now
         await connection.send(.ready(received: 0))
         var received = 0
+        var digest = SHA256()
         while let event = try await connection.next() {
             switch event {
             case .begin: throw HandheldStreamParser.Failure.invalidLine
             case .audio(let pcm):
                 received += pcm.count
+                digest.update(data: pcm)
                 let samples = HandheldAudio.samples(pcm)
                 sink.append(samples)
                 controller.showHandheldLevel(HandheldAudio.level(samples), of: dictation)
                 if dictation.wasInterrupted { return await connection.send(.busy) }
             case .end(let end):
-                guard end.bytes == received else { throw HandheldStreamParser.Failure.invalidLine }
+                guard end.bytes == received, digest.finalize().map({ String(format: "%02x", $0) }).joined() == end.sha256
+                else { throw HandheldStreamParser.Failure.invalidLine }
+                dictation.isLive = dictation.isLive && end.afterReadyMs >= 0
                 hasEnded = true
                 controller.finishHandheld(
                     dictation, released: Self.since(ready, end), durationMs: received * 1_000 / HandheldProtocol.bytesPerSecond

@@ -29,8 +29,19 @@ struct HandheldMicrophoneTests {
         #expect(recording.id == Self.id)
         #expect(recording.kind == .dictation)
         #expect(recording.ageMs == 300.5)
+        #expect(recording.live == nil)
         #expect(whole[1] == .audio(pcm))
         #expect(whole[3] == .end(HandheldEnd(bytes: 8, sha256: "ab", afterReadyMs: -40)))
+    }
+
+    @Test func recognizesFinishedOfflineRecordings() throws {
+        var parser = HandheldStreamParser()
+        let opening = Data(#"{"v":1,"token":"paired","id":"\#(Self.id.uuidString)","kind":"dictation","startedAt":1,"ageMs":500,"live":false}"#.utf8)
+        guard case .begin(let recording)? = try parser.feed(opening + [0x0A]).first else {
+            Issue.record("no recording")
+            return
+        }
+        #expect(recording.live == false)
     }
 
     @Test func refusesWhatIsNotTheProtocol() {

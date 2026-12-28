@@ -2,7 +2,7 @@
 import CryptoKit
 import Foundation
 
-/// A handheld microphone (a Rabbit R1) that sends its own audio to this Mac over the tailnet, protocol v1:
+/// A paired handheld microphone that sends its own audio over TLS on Wi-Fi or the tailnet, protocol v1:
 /// one TCP connection per recording, opened with the token the device got when it was paired. See
 /// docs/HANDHELD_MICROPHONE.md.
 public enum HandheldProtocol {
@@ -32,6 +32,8 @@ public struct HandheldRecording: Codable, Equatable, Sendable {
     public var startedAt: Double
     /// Since the press, on the device's monotonic clock.
     public var ageMs: Double
+    /// False for an offline recording. Older senders rely on age and release time alone.
+    public var live: Bool?
 }
 
 /// What follows the audio.
