@@ -1222,7 +1222,7 @@ struct T3HandheldComposer: @unchecked Sendable {
     private let route: URL
     private let label: String
     private let pid: pid_t
-    private let draft: HandheldDraft
+    let draft: HandheldDraft
 
     private static let sendActions = ["Submit message", "Queue message", "Steer message"]
 
@@ -1315,8 +1315,9 @@ struct T3HandheldComposer: @unchecked Sendable {
     }
 
     private static func readDraft(_ field: AXUIElement, _ ax: AXSession) -> HandheldDraft? {
-        guard let text = ax.string(field, kAXValueAttribute) else { return nil }
-        let selection = ax.range(field, kAXSelectedTextRangeAttribute).map {
+        let snapshot = ax.values(field, [kAXValueAttribute, kAXSelectedTextRangeAttribute])
+        guard let text = snapshot[0] as? String else { return nil }
+        let selection = AXSession.range(snapshot[1]).map {
             NSRange(location: $0.location, length: $0.length)
         }
         return HandheldDraft(text: text, selection: selection)
@@ -1343,29 +1344,52 @@ struct T3HandheldComposer: @unchecked Sendable {
         }
     }
 
-    /// Wait for Electron to reflect this paste. Press the composer button at most once, never Return.
-    /// A missing receipt after pressing is inconclusive and must not cause an automatic retry.
-    @MainActor func submit(_ text: String) async -> HandheldOutcome? {
+    private enum SendStep: Sendable {
+        case wait(String)
+        case changedTarget
+        case pressed(AXError)
+    }
+
+    /// Electron can briefly expose part of a paste. Retry only the reads, and only while the same
+    /// chat is focused. The first button press ends the loop, even if its receipt is inconclusive.
+    @MainActor func submit(_ text: String, log: AppLog) async -> HandheldOutcome? {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let original = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let expected = draft.inserting(text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard expected != original else { return nil }
+        var reason = "paste not visible"
         for delay in [0, 20, 45, 85, 150] {
             if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
-            let attempt = await AXWorker.run { () -> AXError? in
-                let ax = AXSession()
-                guard matches(ax), let actual = Self.value(field, ax) else { return .failure }
-                if actual == original { return nil } // Electron has not applied the paste yet.
-                guard actual == expected else { return .failure }
-                let primary = Self.controls(group, ax).filter { Self.sendActions.contains($0.name) && $0.enabled }
-                guard primary.count == 1 else { return nil }
-                guard matches(ax), Self.value(field, ax) == expected else { return .failure }
-                return AXUIElementPerformAction(primary[0].button, kAXPressAction as CFString)
+            guard !Task.isCancelled, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                log.info("R1 send: T3 lost focus or dictation stopped")
+                return nil
             }
-            guard let attempt else { continue }
-            if attempt == .cannotComplete { return .submitted(confirmed: false) }
-            guard attempt == .success else { return nil }
+            let step = await AXWorker.run { () -> SendStep in
+                let ax = AXSession()
+                guard matches(ax) else { return .changedTarget }
+                guard let actual = Self.value(field, ax) else { return .wait("draft unreadable") }
+                if actual == original { return .wait("paste not visible") }
+                guard actual == expected else { return .wait("combined text differs") }
+                let primary = Self.controls(group, ax).filter { Self.sendActions.contains($0.name) && $0.enabled }
+                guard primary.count == 1 else { return .wait("no unique enabled send button") }
+                guard matches(ax) else { return .changedTarget }
+                guard Self.value(field, ax) == expected else { return .wait("draft changed before send") }
+                return .pressed(AXUIElementPerformAction(primary[0].button, kAXPressAction as CFString))
+            }
+            switch step {
+            case .wait(let why):
+                reason = why
+                continue
+            case .changedTarget:
+                log.info("R1 send: could not revalidate the focused chat")
+                return nil
+            case .pressed(let result):
+                if result == .cannotComplete { return .submitted(confirmed: false) }
+                guard result == .success else {
+                    log.info("R1 send: button press failed (AX \(result.rawValue))")
+                    return nil
+                }
+            }
             for delay in [30, 60, 120, 240] {
                 try? await Task.sleep(for: .milliseconds(delay))
                 if await AXWorker.run({
@@ -1376,6 +1400,7 @@ struct T3HandheldComposer: @unchecked Sendable {
             }
             return .submitted(confirmed: false)
         }
+        log.info("R1 send: \(reason) after waiting for the paste")
         return nil
     }
 }
@@ -1427,7 +1452,11 @@ private final class AXSession {
     }
 
     func range(_ element: AXUIElement, _ attribute: String) -> CFRange? {
-        guard let value = copy(element, attribute), CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        Self.range(copy(element, attribute))
+    }
+
+    static func range(_ value: CFTypeRef?) -> CFRange? {
+        guard let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
         let axValue = value as! AXValue
         var range = CFRange()
         guard AXValueGetType(axValue) == .cfRange, AXValueGetValue(axValue, .cfRange, &range) else { return nil }

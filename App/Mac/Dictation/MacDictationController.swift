@@ -1324,13 +1324,21 @@ final class MacDictationController: ObservableObject {
             // The text is for another Apple device. The Mac's selection and surrounding app are unrelated.
             if dictation.handheld?.copyOnly == true { return .nowhere }
             #endif
-            let target = await self.inserter.currentTarget(
+            var target = await self.inserter.currentTarget(
                 readsSelection: selectionPolicy, readsSurroundings: readsSurroundings
             )
             #if AFTERWORD_OWNER_BUILD
             if let handheld = dictation.handheld, handheld.sendToT3, self.capturing === dictation {
                 handheld.composer = await T3HandheldComposer.capture(target, log: self.log)
-                self.log.info(handheld.composer == nil ? "R1 send: could not verify T3 draft" : "R1 send: captured T3 composer")
+                if let composer = handheld.composer {
+                    let context = composer.draft.context
+                    let corrected = (target.textBefore ?? "") != context.before || (target.textAfter ?? "") != context.after
+                    target.textBefore = context.before
+                    target.textAfter = context.after
+                    self.log.info(corrected ? "R1 send: corrected cursor context from T3 draft" : "R1 send: captured T3 composer")
+                } else {
+                    self.log.info("R1 send: could not verify T3 draft")
+                }
             }
             #endif
             if self.capturing === dictation {
@@ -1919,7 +1927,7 @@ final class MacDictationController: ObservableObject {
                 insertion = outcome == .accessibility ? .accessibility : .paste
                 #if AFTERWORD_OWNER_BUILD
                 if let handheld = dictation.handheld, handheld.sendToT3, let composer = handheld.composer {
-                    submission = await composer.submit(text)
+                    submission = await composer.submit(text, log: log)
                     switch submission {
                     case .submitted(confirmed: true): log.info("R1 send: T3 cleared the submitted draft")
                     case .submitted(confirmed: false): log.info("R1 send: T3 submission unconfirmed")

@@ -216,6 +216,13 @@ public struct HandheldDraft: Equatable, Sendable {
         self.caret = index
     }
 
+    /// Format against the same text and UTF-16 caret used to verify the paste. A separate
+    /// AXStringForRange read in an Electron editor can report the other side of the cursor.
+    public var context: (before: String, after: String) {
+        let limit = DictationCleanupPromptBuilder.surroundingCharacters
+        return (String(text[..<caret].suffix(limit)), String(text[caret...].prefix(limit)))
+    }
+
     /// Use the exact insertion, including the spacing Afterword chose at the cursor.
     public func inserting(_ words: String) -> String {
         String(text[..<caret]) + words + text[caret...]

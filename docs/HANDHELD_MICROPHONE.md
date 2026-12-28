@@ -38,9 +38,11 @@ R1 Mic 1.7.1 remembers the last address that passed the Studio's TLS checks. A f
 **Dictate** is the default. Tapping it checks the current editor and sends no audio or text. A hold of 300 ms or longer requests a single submission only
 on the initial live connection and only in T3 Tabs. You may paste first. Put the caret where you want to dictate and leave
 the selection collapsed. The same named composer, window, thread route, text and caret must remain in place through release.
-Afterword checks for input on the Mac, inserts the dictated words, reads back the complete draft and verifies it against the
-original with exactly that insertion before it activates Submit, Queue or Steer. It never presses Return. A changed target keeps the
-dictation for Paste Last. If T3 does not clear the draft after a press, the R1 says to check T3 and does not retry.
+Afterword reads the editor text and caret together and uses that same snapshot to choose spaces and verify the insertion.
+It checks for input on the Mac and inserts the dictated words once. T3 can briefly show an intermediate value, so Afterword
+can reread the editor over 300 ms. It activates Submit, Queue or Steer only when the whole draft matches the original with
+the exact insertion and the same chat still has focus. A failed verification leaves a draft and logs the reason without the text.
+The button is pressed at most once. If T3 does not clear the draft, the R1 says to check T3. It never presses Return.
 
 With Training Capture enabled, eligible R1 insertions follow the [Mac push-to-talk capture policy](TRAINING_CAPTURE.md).
 The training record identifies the microphone with `micReason: "rabbit-r1"`. The record includes only the dictated addition

@@ -137,6 +137,26 @@ struct HandheldMicrophoneTests {
         #expect(HandheldDraft(text: original, selection: nil) == nil)
     }
 
+    @Test func aT3HoldUsesOneCaretForSpacingAndForSendVerification() throws {
+        let words = "Test does this work now?"
+        for prefix in ["+", "+ "] {
+            let end = NSRange(location: prefix.utf16.count, length: 0)
+            let draft = try #require(HandheldDraft(text: prefix, selection: end))
+            let context = draft.context
+            let insertion = DictationFormatter.insertionText(for: words, before: context.before, after: context.after)
+            #expect(draft.inserting(insertion) == "+ Test does this work now?")
+            #expect(!insertion.hasSuffix(" "))
+        }
+
+        let prefix = "🐇\nRead"
+        let middle = try #require(HandheldDraft(
+            text: prefix + "today", selection: NSRange(location: prefix.utf16.count, length: 0)
+        ))
+        let context = middle.context
+        let insertion = DictationFormatter.insertionText(for: "this", before: context.before, after: context.after)
+        #expect(middle.inserting(insertion) == "🐇\nRead this today")
+    }
+
     @Test func onlyThePairedTokenGetsIn() throws {
         // printf secret | shasum -a 256
         let hash = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"
