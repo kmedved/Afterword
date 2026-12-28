@@ -1,6 +1,6 @@
 # Handheld microphone (personal builds)
 
-A paired Rabbit R1 records through its own microphone. Turn the wheel or tap to select a mode.
+A paired Rabbit R1 records through its own microphone. Roll up for Dictate or down for Notes. You can tap either mode or choose Copy by touch.
 
 - **Dictate** starts and stops a draft with two short clicks. Hold the side button and release to submit in T3 Tabs.
 - **Notes** saves the recording in the library. Click to start and click again to save, or hold and release.
@@ -28,10 +28,12 @@ A handheld dictation uses the same engine, formatting, cleanup, secure-field and
 Paste Last as the hotkey. For speed, ordinary handheld holds on Automatic use Afterword's local formatting rules,
 dictionary and replacements. Explicit cleanup choices, custom modes, edits and the Mac hotkey keep their usual behavior.
 
-**Copy** sends a held dictation to the Studio's general pasteboard only. It replaces the previous clipboard as
+**Copy** sends the dictation to the Studio's general pasteboard only. It replaces the previous clipboard as
 a normal Copy would. Paste on a nearby iPhone using the same Apple Account with Handoff, Bluetooth and Wi-Fi on.
 The acknowledgment confirms the Mac write. The iPhone does not report whether you pasted.
 An offline recording can go to history but never overwrites a later clipboard.
+
+R1 Mic 1.7.1 remembers the last address that passed the Studio's TLS checks. A fresh lookup follows a failed connection. Both routes check the same local hostname and paired certificate. If local discovery repeatedly fails, recordings whose first connection takes over 1.5 seconds go to history.
 
 **Dictate** is the default. Tapping it checks the current editor and sends no audio or text. A hold of 300 ms or longer requests a single submission only
 on the initial live connection and only in T3 Tabs. The same empty named composer, window, thread route and field
