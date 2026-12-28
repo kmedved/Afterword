@@ -76,6 +76,6 @@ xcodebuild -project Afterword.xcodeproj -scheme Afterword-Mac -destination 'plat
 
 ## More
 
-[Mac dictation](docs/MAC_DICTATION.md) · [Call recording](docs/CALL_RECORDING.md) · [Training Capture and the hub](docs/TRAINING_CAPTURE.md) ·
+[Mac dictation](docs/MAC_DICTATION.md) · [Handheld microphone](docs/HANDHELD_MICROPHONE.md) · [Call recording](docs/CALL_RECORDING.md) · [Training Capture and the hub](docs/TRAINING_CAPTURE.md) ·
 [Speech bench](docs/ASR_BENCH.md) · [Importer](docs/IMPORT.md) ·
 [Personal and release builds](docs/RELEASE_PIPELINE.md) · [Architecture and hardware checks still open](SPEC.md)

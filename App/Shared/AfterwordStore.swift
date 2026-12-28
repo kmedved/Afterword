@@ -432,6 +432,13 @@ final class AfterwordStore {
             }
             dictation = controller
             dictationAtLaunch = (controller.preferences.vocabulary, controller.preferences.appProfiles)
+            #if AFTERWORD_OWNER_BUILD
+            controller.receiveHandhelds { [weak self] audio, id, recordedAt in
+                guard let self else { throw CancellationError() }
+                // No title of its own, so automatic titles name it like any other recording.
+                _ = try await self.importAudioFileOrThrow(from: audio, titleOverride: "", recordingID: id, createdAt: recordedAt)
+            }
+            #endif
             controller.start()
             if let coordinator = transcription {
                 // Settings' Remove unloads the model from dictation first; a download (or removal)
@@ -1616,7 +1623,8 @@ final class AfterwordStore {
     private func importAudioFileOrThrow(
         from sourceURL: URL,
         titleOverride: String?,
-        recordingID: UUID? = nil
+        recordingID: UUID? = nil,
+        createdAt: Date? = nil
     ) async throws -> UUID {
         activeImportCount += 1
         defer { activeImportCount -= 1 }
@@ -1629,7 +1637,8 @@ final class AfterwordStore {
             from: sourceURL,
             device: device,
             titleOverride: titleOverride,
-            recordingID: recordingID
+            recordingID: recordingID,
+            createdAt: createdAt
         )
         defer { try? FileManager.default.removeItem(at: prepared.tempDirectoryURL) }
 

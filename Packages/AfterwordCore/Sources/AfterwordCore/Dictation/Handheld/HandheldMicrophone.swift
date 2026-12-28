@@ -1,0 +1,265 @@
+#if !AFTERWORD_DISTRIBUTION
+import CryptoKit
+import Foundation
+
+/// A handheld microphone (a Rabbit R1) that sends its own audio to this Mac over the tailnet, protocol v1:
+/// one TCP connection per recording, opened with the token the device got when it was paired. See
+/// docs/HANDHELD_MICROPHONE.md.
+public enum HandheldProtocol {
+    public static let version = 1
+    public static let port: UInt16 = 47_611
+    public static let sampleRate = 16_000
+    public static let maxLineBytes = 4_096
+    public static let maxAudioBytes = 65_536
+    /// 16-bit mono.
+    public static let bytesPerSecond = sampleRate * 2
+}
+
+/// The first line of a connection: who is calling, and which recording this is.
+public struct HandheldRecording: Codable, Equatable, Sendable {
+    public enum Kind: String, Codable, Sendable {
+        /// Held: typed at the cursor.
+        case dictation
+        /// Clicked on and off: saved in the library with its audio.
+        case note
+    }
+
+    public var v: Int
+    public var token: String
+    public var id: UUID
+    public var kind: Kind
+    /// The device's clock, epoch milliseconds.
+    public var startedAt: Double
+    /// Since the press, on the device's monotonic clock.
+    public var ageMs: Double
+}
+
+/// What follows the audio.
+public struct HandheldEnd: Codable, Equatable, Sendable {
+    public var bytes: Int
+    public var sha256: String
+    /// Since the button was let go, on the device's monotonic clock.
+    public var ageMs: Double
+}
+
+/// What became of a recording. The device deletes its copy on every one but `failed`.
+public enum HandheldOutcome: Equatable, Sendable {
+    /// Typed at the cursor, in this app.
+    case inserted(app: String?)
+    /// Transcribed but not typed: in Paste Last or the dictation history.
+    case kept(why: String)
+    case saved
+    case empty
+    /// A password field: nothing typed, nothing kept.
+    case blocked
+    case failed(why: String)
+}
+
+public enum HandheldReply: Equatable, Sendable {
+    /// Send from this byte on.
+    case ready(received: Int)
+    case result(HandheldOutcome)
+    case busy
+    case unauthorized
+    case protocolError
+
+    public func encodeLine() -> Data {
+        let fields: [String: Any] = switch self {
+        case .ready(let received): ["ready": received]
+        case .busy: ["busy": true]
+        case .unauthorized: ["error": "unauthorized"]
+        case .protocolError: ["error": "protocol"]
+        case .result(let outcome):
+            switch outcome {
+            case .inserted(let app): ["result": "inserted", "detail": app ?? ""]
+            case .kept(let why): ["result": "kept", "detail": why]
+            case .saved: ["result": "saved"]
+            case .empty: ["result": "empty"]
+            case .blocked: ["result": "blocked"]
+            case .failed(let why): ["result": "failed", "detail": why]
+            }
+        }
+        let line = (try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8)
+        return line + [0x0A]
+    }
+}
+
+/// Splits a connection's bytes into the opening line, audio blocks and the closing line, however they arrive.
+public struct HandheldStreamParser: Sendable {
+    public enum Event: Equatable, Sendable {
+        case begin(HandheldRecording)
+        case audio(Data)
+        case end(HandheldEnd)
+    }
+
+    public enum Failure: Error, Equatable, Sendable {
+        case lineTooLong
+        case invalidLine
+        case invalidAudioLength(Int)
+        case dataAfterEnd
+    }
+
+    private enum Mode: Sendable { case opening, block, closing, done }
+
+    private var buffer = Data()
+    private var mode = Mode.opening
+
+    public init() {}
+
+    public mutating func feed(_ data: Data) throws -> [Event] {
+        buffer.append(data)
+        var events: [Event] = []
+        while true {
+            switch mode {
+            case .opening:
+                guard let line = try takeLine() else { return events }
+                guard let recording = try? JSONDecoder().decode(HandheldRecording.self, from: line),
+                      recording.v == HandheldProtocol.version, recording.ageMs >= 0, recording.startedAt >= 0
+                else { throw Failure.invalidLine }
+                events.append(.begin(recording))
+                mode = .block
+            case .block:
+                guard buffer.count >= 4 else { return events }
+                let length = buffer.prefix(4).reduce(0) { $0 << 8 | Int($1) }
+                guard length <= HandheldProtocol.maxAudioBytes, length.isMultiple(of: 2) else {
+                    throw Failure.invalidAudioLength(length)
+                }
+                if length == 0 {
+                    take(4)
+                    mode = .closing
+                    continue
+                }
+                guard buffer.count >= 4 + length else { return events }
+                take(4)
+                events.append(.audio(take(length)))
+            case .closing:
+                guard let line = try takeLine() else { return events }
+                guard let end = try? JSONDecoder().decode(HandheldEnd.self, from: line), end.bytes >= 0, end.ageMs >= 0
+                else { throw Failure.invalidLine }
+                events.append(.end(end))
+                mode = .done
+            case .done:
+                guard buffer.isEmpty else { throw Failure.dataAfterEnd }
+                return events
+            }
+        }
+    }
+
+    private mutating func takeLine() throws -> Data? {
+        guard let newline = buffer.firstIndex(of: 0x0A) else {
+            guard buffer.count <= HandheldProtocol.maxLineBytes else { throw Failure.lineTooLong }
+            return nil
+        }
+        let length = buffer.distance(from: buffer.startIndex, to: newline)
+        guard length <= HandheldProtocol.maxLineBytes else { throw Failure.lineTooLong }
+        let line = take(length)
+        take(1)
+        return line
+    }
+
+    @discardableResult
+    private mutating func take(_ count: Int) -> Data {
+        let taken = Data(buffer.prefix(count))
+        // A new buffer rather than a slice of the old one, so a long note never stays in memory.
+        buffer = Data(buffer.dropFirst(count))
+        return taken
+    }
+}
+
+/// 16-bit little-endian PCM as the dictation engines take it.
+public enum HandheldAudio {
+    public static func samples(_ pcm: Data) -> [Float] {
+        pcm.withUnsafeBytes { raw in
+            (0..<raw.count / 2).map { index in
+                Float(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: index * 2, as: Int16.self))) / 32_768
+            }
+        }
+    }
+
+    /// 0...1 as the microphone's own level: -60 dBFS is 0, full scale 1.
+    public static func level(_ samples: [Float]) -> Float {
+        guard !samples.isEmpty else { return 0 }
+        let meanSquare = samples.reduce(0) { $0 + $1 * $1 } / Float(samples.count)
+        return min(max((DictationRoomLevel.decibels(meanSquare: meanSquare) + 60) / 60, 0), 1)
+    }
+}
+
+/// Whether a dictation that reached the Mac some time after the button was let go may still be typed.
+///
+/// Sent as it is spoken, it gets here a fraction of a second after the release and goes in like the hotkey's. After a
+/// lost connection it can be seconds or hours late, and the cursor may be somewhere else by then, even inside the same
+/// app. So a late one goes in only while nobody has touched this Mac since the release.
+public enum HandheldDelivery: Equatable, Sendable {
+    case insert
+    /// Kept for Paste Last: the cursor may have moved.
+    case late
+    /// Kept, and nothing on this Mac's screen has anything to do with it: spoken long ago, or while the Mac was locked.
+    /// A password field that has the cursor now was never where it was going, so its words aren't thrown away for one.
+    case detached
+
+    /// Later than this it is never typed.
+    public static let latest: TimeInterval = 10
+    /// Up to this it is on time.
+    public static let onTime: TimeInterval = 1
+
+    /// All in seconds before now: the release, the last switch of the app in front, the last key or click here.
+    public init(released: TimeInterval, lastAppSwitch: TimeInterval, lastInput: TimeInterval, isLocked: Bool) {
+        if isLocked || released > Self.latest {
+            self = .detached
+        } else if lastAppSwitch > released, released <= Self.onTime || lastInput > released {
+            self = .insert
+        } else {
+            self = .late
+        }
+    }
+}
+
+/// The devices paired with this Mac, in `Dictation/Handheld/devices.json`. Pairing is done by the device's own
+/// installer; only a hash of each token is kept here.
+public struct HandheldDevices: Codable, Equatable, Sendable {
+    public struct Device: Codable, Equatable, Sendable {
+        public var name: String
+        public var tokenSHA256: String
+
+        public init(name: String, tokenSHA256: String) {
+            self.name = name
+            self.tokenSHA256 = tokenSHA256
+        }
+    }
+
+    public var devices: [Device]
+
+    public init(devices: [Device] = []) { self.devices = devices }
+
+    public static func fileURL(dictationDirectory: URL) -> URL {
+        dictationDirectory.appendingPathComponent("Handheld", isDirectory: true).appendingPathComponent("devices.json")
+    }
+
+    /// None when the file is missing or unreadable: then nothing listens.
+    public static func load(from url: URL) -> HandheldDevices {
+        (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(HandheldDevices.self, from: $0) } ?? HandheldDevices()
+    }
+
+    /// Compares hashes, so how long it takes says nothing about a token.
+    public func device(token: String) -> Device? {
+        let hash = SHA256.hash(data: Data(token.utf8)).map { String(format: "%02x", $0) }.joined()
+        return devices.first { !$0.tokenSHA256.isEmpty && $0.tokenSHA256 == hash }
+    }
+}
+
+/// The addresses Tailscale gives out, and this Mac itself. Nothing else gets as far as the token.
+public enum HandheldPeer {
+    public static func isAllowed(ipv4 address: [UInt8]) -> Bool {
+        guard address.count == 4 else { return false }
+        return address[0] == 127 || (address[0] == 100 && address[1] & 0xC0 == 64)
+    }
+
+    public static func isAllowed(ipv6 address: [UInt8]) -> Bool {
+        guard address.count == 16 else { return false }
+        if address.starts(with: [0xFD, 0x7A, 0x11, 0x5C, 0xA1, 0xE0]) { return true }
+        if address == [UInt8](repeating: 0, count: 15) + [1] { return true }
+        // An IPv4 peer on a dual-stack socket: ::ffff:a.b.c.d
+        return address.starts(with: [UInt8](repeating: 0, count: 10) + [0xFF, 0xFF]) && isAllowed(ipv4: Array(address.suffix(4)))
+    }
+}
+#endif

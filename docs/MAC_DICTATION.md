@@ -16,6 +16,7 @@ Hex, and Superwhisper; the iPhone half is `Afterword-Keyboard`
   default, push-to-talk dictations are kept in the local `TrainingVault` for the chosen window
   (default 21 days) and then deleted. A Mac using an engine other than Cohere 2B streams eligible Automatic
   dictations, T3 Tabs' over the shared-speech socket included, to the paired hub, which transcribes them in memory.
+  A paired Rabbit R1 can speak instead of the Mac's microphone ([HANDHELD_MICROPHONE.md](HANDHELD_MICROPHONE.md)).
 - **No silent engine fallback.** An explicitly chosen engine whose model isn't installed is an
   error in the HUD, never a different engine. The dictation model store never downloads and never
   deletes; Settings → Transcription manages models, and Remove unloads dictation's copy first.
@@ -82,6 +83,7 @@ logged as a one-line summary (never the text).
 | Recognition session | `.../PushToTalk/DictationWindowSession.swift`, `DictationRoomLevel.swift` | Decodes everything captured: complete windows as they fill, the open one at release. The HUD's preview is a separate `LiveTranscriptionSession`. The room's noise floor ends the release tail. Unit-tested. |
 | Controller | `App/Mac/Dictation/MacDictationController.swift` | Orchestration, ownership lock, permissions polling, Paste Last, history/latency persistence. |
 | Microphone | `App/Mac/Dictation/MacDictationAudioCapture.swift` | Start-on-press on one microphone opened by device (HAL unit, about 10 ms buffers); Keep Warm option; built-in mic when the default input is Bluetooth; DEBUG fixture source (`AFTERWORD_DICTATION_FIXTURE`). |
+| Handheld microphone | `App/Mac/Dictation/MacHandheldReceiver.swift` | Personal builds: a paired Rabbit R1's audio over the tailnet, as a dictation or a library note ([HANDHELD_MICROPHONE.md](HANDHELD_MICROPHONE.md)). |
 | Engine | `App/Mac/Dictation/MacDictationTranscriber.swift` | Dedicated model stores for Parakeet and Cohere 2B / Nano. Both use complete windows for final text. Cohere runs on Metal 4 with a key-down GPU wake. Apple Speech streams through `SpeechAnalyzer`. |
 | Hotkey | `App/Mac/Dictation/MacHotkeyMonitor.swift` | Active session `CGEventTap`; swallows only Space/Escape while dictating; re-enables on tap timeout. |
 | Insertion | `App/Mac/Dictation/MacTextInserter.swift` | Off-main AX with messaging timeouts; verified AX insert outside a deny list; transient/concealed pasteboard with full restore. |

@@ -1,0 +1,102 @@
+#if !AFTERWORD_DISTRIBUTION
+import Foundation
+import Testing
+@testable import AfterwordCore
+
+@Suite("Handheld microphone")
+struct HandheldMicrophoneTests {
+    private static let id = UUID()
+
+    private static func opening(kind: String = "dictation", v: Int = 1) -> Data {
+        Data(#"{"v":\#(v),"token":"secret","id":"\#(id.uuidString)","kind":"\#(kind)","startedAt":1766900000000,"ageMs":300.5}"#.utf8) + [0x0A]
+    }
+
+    private static func block(_ pcm: Data) -> Data {
+        withUnsafeBytes(of: UInt32(pcm.count).bigEndian) { Data($0) } + pcm
+    }
+
+    /// The same events come out whether the bytes arrive together or one at a time.
+    @Test func parsesARecordingHoweverItArrives() throws {
+        let pcm = Data([0x00, 0x80, 0xFF, 0x7F, 0x0A, 0x7B])
+        let wire = Self.opening() + Self.block(pcm) + Self.block(pcm.prefix(2)) + Self.block(Data())
+            + Data(#"{"bytes":8,"sha256":"ab","ageMs":40}"#.utf8) + [0x0A]
+        let whole = try { var parser = HandheldStreamParser(); return try parser.feed(wire) }()
+        var parser = HandheldStreamParser()
+        let trickled = try wire.flatMap { try parser.feed(Data([$0])) }
+        #expect(whole == trickled)
+        #expect(whole.count == 4)
+        guard case .begin(let recording) = whole[0] else { Issue.record("no opening line"); return }
+        #expect(recording.id == Self.id)
+        #expect(recording.kind == .dictation)
+        #expect(recording.ageMs == 300.5)
+        #expect(whole[1] == .audio(pcm))
+        #expect(whole[3] == .end(HandheldEnd(bytes: 8, sha256: "ab", ageMs: 40)))
+    }
+
+    @Test func refusesWhatIsNotTheProtocol() {
+        for wire in [
+            Self.opening(v: 2), Self.opening(kind: "video"), Data("GET / HTTP/1.1\r\n".utf8),
+            Data(repeating: 0x41, count: HandheldProtocol.maxLineBytes + 1),
+            Self.opening() + [0, 0, 0, 3], Self.opening() + [0x7F, 0, 0, 0],
+        ] {
+            var parser = HandheldStreamParser()
+            #expect(throws: HandheldStreamParser.Failure.self) { try parser.feed(wire) }
+        }
+    }
+
+    @Test func samplesAreTheMicrophonesOwn() {
+        #expect(HandheldAudio.samples(Data([0x00, 0x80, 0x00, 0x00, 0x00, 0x40])) == [-1, 0, 0.5])
+        #expect(HandheldAudio.level([0, 0, 0]) == 0)
+        #expect(HandheldAudio.level([1, -1]) == 1)
+    }
+
+    @Test func aLateDictationIsTypedOnlyWhileNobodyTouchedTheMac() {
+        func delivery(_ released: TimeInterval, appSwitch: TimeInterval, input: TimeInterval, locked: Bool = false) -> HandheldDelivery {
+            HandheldDelivery(released: released, lastAppSwitch: appSwitch, lastInput: input, isLocked: locked)
+        }
+        // On time: typing meanwhile doesn't matter, as with the hotkey. Switching apps does.
+        #expect(delivery(0.25, appSwitch: 60, input: 0.1) == .insert)
+        #expect(delivery(0.25, appSwitch: 0.1, input: 60) == .late)
+        // A few seconds late: a click or key could have moved the cursor inside the same app.
+        #expect(delivery(3, appSwitch: 60, input: 60) == .insert)
+        #expect(delivery(3, appSwitch: 60, input: 2) == .late)
+        #expect(delivery(3, appSwitch: 2, input: 60) == .late)
+        // Nothing on the screen now was its target.
+        #expect(delivery(3_600, appSwitch: 9_000, input: 9_000) == .detached)
+        #expect(delivery(0.25, appSwitch: 60, input: 60, locked: true) == .detached)
+    }
+
+    @Test func onlyThePairedTokenGetsIn() throws {
+        // printf secret | shasum -a 256
+        let hash = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("handheld-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data(#"{"devices":[{"name":"Rabbit R1","tokenSHA256":"\#(hash)"},{"name":"Blank","tokenSHA256":""}]}"#.utf8).write(to: url)
+        let devices = HandheldDevices.load(from: url)
+        #expect(devices.device(token: "secret")?.name == "Rabbit R1")
+        #expect(devices.device(token: "") == nil)
+        #expect(devices.device(token: hash) == nil)
+        #expect(HandheldDevices.load(from: url.appendingPathExtension("missing")).devices.isEmpty)
+    }
+
+    @Test func onlyTheTailnetGetsAsFarAsTheToken() {
+        #expect(HandheldPeer.isAllowed(ipv4: [100, 64, 0, 1]))
+        #expect(HandheldPeer.isAllowed(ipv4: [100, 127, 255, 254]))
+        #expect(HandheldPeer.isAllowed(ipv4: [127, 0, 0, 1]))
+        #expect(!HandheldPeer.isAllowed(ipv4: [100, 128, 0, 1]))
+        #expect(!HandheldPeer.isAllowed(ipv4: [192, 168, 50, 9]))
+        let mapped = [UInt8](repeating: 0, count: 10) + [0xFF, 0xFF]
+        #expect(HandheldPeer.isAllowed(ipv6: mapped + [100, 100, 1, 1]))
+        #expect(!HandheldPeer.isAllowed(ipv6: mapped + [10, 0, 0, 1]))
+        #expect(HandheldPeer.isAllowed(ipv6: [0xFD, 0x7A, 0x11, 0x5C, 0xA1, 0xE0] + [UInt8](repeating: 1, count: 10)))
+        #expect(!HandheldPeer.isAllowed(ipv6: [0xFE, 0x80] + [UInt8](repeating: 0, count: 14)))
+    }
+
+    @Test func repliesAreOneLineOfJSON() {
+        #expect(String(decoding: HandheldReply.ready(received: 640).encodeLine(), as: UTF8.self) == "{\"ready\":640}\n")
+        #expect(String(decoding: HandheldReply.result(.inserted(app: "T3 Code")).encodeLine(), as: UTF8.self)
+            == "{\"detail\":\"T3 Code\",\"result\":\"inserted\"}\n")
+        #expect(String(decoding: HandheldReply.busy.encodeLine(), as: UTF8.self) == "{\"busy\":true}\n")
+    }
+}
+#endif

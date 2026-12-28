@@ -37,6 +37,11 @@ struct MacDictationTarget: @unchecked Sendable {
         appBundleID: nil, appName: nil, processID: nil, windowTitle: nil,
         element: nil, isSecure: false, textBefore: nil, textAfter: nil, selectedText: nil
     )
+    /// For text that isn't going anywhere on screen, only into Paste Last and the history: formatted as for Afterword.
+    static let nowhere = MacDictationTarget(
+        appBundleID: Bundle.main.bundleIdentifier, appName: nil, processID: nil, windowTitle: nil,
+        element: nil, isSecure: false, textBefore: nil, textAfter: nil, selectedText: nil
+    )
 }
 
 #if AFTERWORD_OWNER_BUILD
