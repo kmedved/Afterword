@@ -266,9 +266,9 @@ rewords the clip, is refused.
 
 **No circles.** Neither step sees what an engine or cleanup wrote. `gemini-3.5-flash-lite`, cleanup's own model, can be
 neither: it is refused by name, by the names Google answers with it (`gemini-2.5-flash` since 2026-12-01), and by the
-`modelVersion` of every answer. **`gemini-2.5-pro`, the default, was shut down the same day and Google answers with
-`gemini-3.8-flash`** ([deprecations](https://aistudio.google.com/docs/deprecations)). Labels and suites name the model that
-answered, and `--gemini-model` takes another.
+`modelVersion` of every answer. The default Gemini listener is `gemini-4-hydrogen` (`thinkingBudget: 0`, safety filters
+`OFF` so benign business/antitrust calls aren't blocked); `--gemini-model` takes another. Labels and suites name the model
+that answered.
 
 **Labels are never overwritten.** One made from other audio, with another prompt or by another Step 2 model is replaced, and
 the old one goes to `labels/superseded/`.

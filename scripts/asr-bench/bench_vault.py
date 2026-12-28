@@ -166,11 +166,17 @@ INVENTED_WORDS = 8  # this many words in a row that Step 1 never had, or lost, i
 CLAUDE_PRICE = {"opus": (4.0, 20.0), "sonnet": (2.0, 10.0), "haiku": (0.5, 2.5)}  # $ per million tokens in, out
 CLAUDE_PRICE_OTHER = (8.0, 40.0)
 
-GEMINI_MODEL = "gemini-2.5-pro"
+GEMINI_MODEL = "gemini-4-hydrogen"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent"
 GEMINI_KEY_FILE = "gemini-api-key"
 GEMINI_MAX_OUTPUT, GEMINI_AUDIO_TOKENS_PER_S = 8192, 32
 GEMINI_TRIES, GEMINI_TIMEOUT, GEMINI_WAIT_MAX = 5, 300, 60.0
+GEMINI_SAFETY_OFF = [
+    {"category": c, "threshold": "OFF"}
+    for c in ("HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH",
+              "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT",
+              "HARM_CATEGORY_CIVIC_INTEGRITY")
+]
 # $ per million tokens: text in, audio in, out with thinking (aistudio.google.com/docs/pricing, read 2026-12-28, at the
 # rates from 2027-01-01). gemini-2.5-pro was shut down on 2026-12-01: Google answers with gemini-3.8-flash at its rates, and
 # this keeps the dearer of the two. A name not here is charged as the dearest, so the cap still holds.
@@ -880,7 +886,10 @@ class GeminiListener:
         body = json.dumps({
             "contents": [{"role": "user", "parts": [{"text": PREFACE["gemini"] + task},
                                                     {"inlineData": {"mimeType": "audio/wav", "data": sound}}]}],
-            "generationConfig": {"maxOutputTokens": GEMINI_MAX_OUTPUT, "responseMimeType": "application/json",
+            "safetySettings": GEMINI_SAFETY_OFF,
+            "generationConfig": {"maxOutputTokens": GEMINI_MAX_OUTPUT,
+                                 "thinkingConfig": {"thinkingBudget": 0},
+                                 "responseMimeType": "application/json",
                                  "responseSchema": GEMINI_ANSWER_SCHEMA}}).encode("utf-8")
         reply, cost = self.ask(body, seconds)
         usage = reply.get("usageMetadata") or {}

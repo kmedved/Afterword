@@ -1323,7 +1323,7 @@ class PilotTests(VaultCase):
             self.assertEqual(self.quietly(bench_vault.main, ["pilot", "--library", str(self.library), "--count", "40", "--dry-run",
                                                              "--fixtures-suite", str(self.fixtures)]), 0)
         self.assertFalse(self.vault.exists())
-        self.assertIn("codex:gpt-6.3-astra, gemini:gemini-2.5-pro", self.out.getvalue())
+        self.assertIn("codex:gpt-6.3-astra, gemini:gemini-4-hydrogen", self.out.getvalue())
         with mock.patch.dict(os.environ):
             os.environ.pop("GEMINI_API_KEY", None)
             self.quietly(bench_vault.main, ["pilot", "--library", str(self.library), "--dry-run"])
