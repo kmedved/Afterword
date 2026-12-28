@@ -101,6 +101,11 @@ public struct DictationCleanupResult: Sendable {
     public var error: (any Error)?
     /// Whether the on-device model had yet to answer in this process, for the keyboard's log.
     public var wasCold: Bool?
+    #if !AFTERWORD_DISTRIBUTION
+    /// What the model wrote and a guard turned down, for Training Capture: only it says whether the guard stopped a
+    /// mistake or a good repair.
+    public var rejectedText: String?
+    #endif
 }
 
 /// One dictation's cleanup, the same on the Mac, in the keyboard and in the iPhone's warm session: which ones skip
@@ -137,6 +142,15 @@ public struct DictationCleanup: Sendable {
         _ outcome: DictationCleanupOutcome, _ reason: String?, milliseconds: Int = 0, wasCold: Bool? = nil
     ) -> DictationCleanupResult {
         DictationCleanupResult(text: request.text, outcome: outcome, milliseconds: milliseconds, reason: reason, wasCold: wasCold)
+    }
+
+    /// The formatter's text in place of `reply`, which a guard turned down.
+    private func rejecting(_ reply: String, _ verdict: DictationCleanupGuard.Verdict, milliseconds: Int) -> DictationCleanupResult {
+        var result = keepingText(.failed, verdict.reason ?? "rejected", milliseconds: milliseconds)
+        #if !AFTERWORD_DISTRIBUTION
+        result.rejectedText = reply
+        #endif
+        return result
     }
 
     /// The result when no model should see this text (`DictationCleanupSkipPolicy`), else nil. `run` asks too; ask
@@ -191,9 +205,7 @@ public struct DictationCleanup: Sendable {
                     instruction: request.text,
                     candidate: sanitized
                 )
-                guard verdict.accepted else {
-                    return keepingText(.failed, verdict.reason ?? "rejected", milliseconds: milliseconds)
-                }
+                guard verdict.accepted else { return rejecting(sanitized, verdict, milliseconds: milliseconds) }
             }
             return DictationCleanupResult(text: sanitized, outcome: .applied, milliseconds: milliseconds)
         }
@@ -213,9 +225,7 @@ public struct DictationCleanup: Sendable {
                 topicPhrases: topicPhrases,
                 isCommonWord: isCommonWord
             )
-            guard verdict.accepted else {
-                return keepingText(.failed, verdict.reason ?? "rejected", milliseconds: milliseconds)
-            }
+            guard verdict.accepted else { return rejecting(reply, verdict, milliseconds: milliseconds) }
         }
         // A model may re-case or "correct" dictionary words, or put a full stop back on a casual text.
         let spelled = request.vocabulary.restoringSpellings(

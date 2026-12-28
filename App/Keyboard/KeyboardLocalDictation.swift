@@ -1220,6 +1220,7 @@ final class KeyboardLocalDictation {
         kept.cleanupStatus = finished.cleanupStatus
         kept.cleanupMs = finished.cleanupMs
         kept.cleanupReason = finished.cleanupReason
+        kept.cleanupRejectedText = finished.cleanupRejectedText
         kept.cleanupHTTPStatus = finished.cleanupHTTPStatus
         kept.cleanupProvider = finished.cleanupProvider
         kept.delivery = "typed"
@@ -1272,6 +1273,9 @@ final class KeyboardLocalDictation {
         var cleanupStatus: String?
         var cleanupMs: Int?
         var cleanupReason: String?
+        #if AFTERWORD_OWNER_BUILD
+        var cleanupRejectedText: String?
+        #endif
         var cleanupHTTPStatus: Int?
         var cleanupProvider: String?
         /// Why no cloud model cleaned it up, when one was asked for.
@@ -1388,6 +1392,9 @@ final class KeyboardLocalDictation {
         var cleanupMs: Int?
         var cleanupCold: Bool?
         var cleanupReason: String?
+        #if AFTERWORD_OWNER_BUILD
+        var cleanupRejectedText: String?
+        #endif
         /// The cloud provider asked, and the HTTP status it failed with (even when Automatic then used Fast Local).
         var cleanupHTTPStatus: Int?
         var cleanupProvider: String?
@@ -1473,9 +1480,18 @@ final class KeyboardLocalDictation {
             let hubTriedCloud = false
             let prepared: DictationPipeline.Prepared? = nil
             #endif
+            #if AFTERWORD_OWNER_BUILD
+            let hubFormatted = (!isEditMode ? trace.hubCleanup?.formattedText : nil).flatMap { $0.isEmpty ? nil : $0 }
+            #else
+            let hubFormatted: String? = nil
+            #endif
             let formatted: String
             if let prepared {
                 formatted = prepared.formattedText
+            } else if let hubFormatted {
+                // Keep the hub's formatted text (which resolved hub-learned email addresses) when falling back to
+                // local cleanup after a hub cleanup timeout in Automatic mode.
+                formatted = hubFormatted
             } else {
                 // Formatting is pure string work: off the main actor, so typing never stalls.
                 formatted = await Task.detached(priority: .userInitiated) {
@@ -1498,6 +1514,9 @@ final class KeyboardLocalDictation {
                 trace.cleanup = cleaned.outcome.rawValue
                 trace.cleanupMs = cleaned.milliseconds
                 trace.cleanupReason = cleaned.reason
+                #if AFTERWORD_OWNER_BUILD
+                trace.cleanupRejectedText = cleaned.rejectedText
+                #endif
             } else if !formatted.isEmpty, wantsInKeyboardCleanup {
                 let shownNow = await MainActor.run { context.isKeyboardShown() }
                 if retry {
@@ -1571,6 +1590,9 @@ final class KeyboardLocalDictation {
                     trace.cleanupMs = cleaned.milliseconds
                     trace.cleanupCold = cleaned.wasCold
                     trace.cleanupReason = cleaned.reason
+                    #if AFTERWORD_OWNER_BUILD
+                    trace.cleanupRejectedText = cleaned.rejectedText
+                    #endif
                 }
             }
             cleanedCaptured = finalText
@@ -1634,6 +1656,9 @@ final class KeyboardLocalDictation {
         finished.cleanupStatus = trace.cleanup
         finished.cleanupMs = trace.cleanupMs
         finished.cleanupReason = trace.cleanupReason
+        #if AFTERWORD_OWNER_BUILD
+        finished.cleanupRejectedText = trace.cleanupRejectedText
+        #endif
         finished.cleanupHTTPStatus = trace.cleanupHTTPStatus
         finished.cleanupProvider = trace.cleanupProvider
         finished.cloudFailure = trace.cloudFailure

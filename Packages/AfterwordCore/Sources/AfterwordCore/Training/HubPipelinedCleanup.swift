@@ -13,6 +13,8 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
     public var status: DictationCleanupOutcome
     public var ms: Int
     public var reason: String?
+    /// The reply a guard turned down, for the device's Training Capture.
+    public var rejectedText: String?
     public var provider: DictationCloudProvider?
     public var httpStatus: Int?
     /// Every key on the hub that could have been asked is in its 7-day backoff.
@@ -31,6 +33,7 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
         status: DictationCleanupOutcome,
         ms: Int = 0,
         reason: String? = nil,
+        rejectedText: String? = nil,
         provider: DictationCloudProvider? = nil,
         httpStatus: Int? = nil,
         isPaused: Bool = false,
@@ -44,6 +47,7 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
         self.status = status
         self.ms = ms
         self.reason = reason
+        self.rejectedText = rejectedText
         self.provider = provider
         self.httpStatus = httpStatus
         self.isPaused = isPaused
@@ -76,9 +80,9 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
         }
         guard triedCloud else { return nil }
         if tier == .automatic, fallbackToLocal { return nil }
-        return DictationPipeline.Prepared(formattedText: formattedText, cleaned: DictationCleanupResult(
-            text: formattedText, outcome: status, milliseconds: ms, reason: reason
-        ))
+        var cleaned = DictationCleanupResult(text: formattedText, outcome: status, milliseconds: ms, reason: reason)
+        cleaned.rejectedText = rejectedText
+        return DictationPipeline.Prepared(formattedText: formattedText, cleaned: cleaned)
     }
 
     /// Flat, beside the reply's `text` and `engine`.
@@ -88,6 +92,7 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
         case status = "cleanupStatus"
         case ms = "cleanupMs"
         case reason = "cleanupReason"
+        case rejectedText = "cleanupRejectedText"
         case provider = "cleanupProvider"
         case httpStatus = "cleanupHTTPStatus"
         case isPaused = "cleanupPaused"
@@ -106,6 +111,7 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
         reply.read(.engine, into: &engine)
         reply.read(.ms, into: &ms)
         reply.read(.reason, into: &reason)
+        reply.read(.rejectedText, into: &rejectedText)
         reply.read(.provider, into: &provider)
         reply.read(.httpStatus, into: &httpStatus)
         reply.read(.isPaused, into: &isPaused)
@@ -353,11 +359,15 @@ public struct HubCleanupPipeline: Sendable {
         let isCommonWord = DictationLanguageCode.code(request.locale) == "en" ? isCommonEnglishWord : nil
         let mine = await projectSymbols()
         let symbols = request.projectSymbols + mine.filter { !request.projectSymbols.contains($0) }
-        let formatted = DictationFormatter.format(
-            text, style: request.style, vocabulary: request.vocabulary, options: request.options,
-            projectSymbols: symbols, isCommonWord: isCommonWord
-        )
         let hub = request.hubContext?.ignoring(request.ignoredTerms)
+        let formatted = SoundAlikeSpelling.restoringEmails(
+            request.vocabulary.terms + (hub?.autoDomainTerms ?? []),
+            in: DictationFormatter.format(
+                text, style: request.style, vocabulary: request.vocabulary, options: request.options,
+                projectSymbols: symbols, isCommonWord: isCommonWord
+            ),
+            language: request.locale, isCommonWord: isCommonWord
+        )
         let elsewhere = recentDictations.recent(with: hub?.recentDictations ?? [])
         let recents = elsewhere.filter { !request.recentDictations.contains($0) } + request.recentDictations
         var asking = DictationCleanupRequest(
@@ -438,6 +448,7 @@ public struct HubCleanupPipeline: Sendable {
             status: result.outcome,
             ms: result.milliseconds,
             reason: result.reason,
+            rejectedText: result.rejectedText,
             provider: heard.provider,
             httpStatus: heard.httpStatus,
             isPaused: isPaused,
