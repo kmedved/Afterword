@@ -308,6 +308,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// after the acknowledged batch was built (otherwise the newer edit would never be uploaded).
     private var recordingEditGeneration: [UUID: Int] = [:]
     private var sentRecordingGeneration: [UUID: Int] = [:]
+    /// Audio confirmation generation at the moment an `AudioFile` save was built; a late ACK or conflict from before an
+    /// `Audio` zone loss/invalidation must never re-confirm the missing audio as evictable.
+    private var sentAudioConfirmationGeneration: [UUID: Int] = [:]
     private var transcriptEditGeneration: [String: Int] = [:]
     private var sentTranscriptGeneration: [String: Int] = [:]
     private var summaryEditGeneration: [String: Int] = [:]
@@ -1524,15 +1527,27 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             return .send(CloudKitSchema.apply(manifest: manifest, to: loadCachedServerRecord(recordID)))
 
         case .audio:
+            guard !state.confirmedServerTombstones.contains(id) else {
+                // Confirmed deleted on the server; never upload a child over a tombstone even if local purge failed.
+                return .hold
+            }
             guard !local.manifest.isTombstoned, !state.pendingPurges.contains(id),
                   let audioURL = local.audioURL else {
                 state.pendingAudioUploads.remove(id)
                 return .drop
             }
+            sentAudioConfirmationGeneration[id] = state.confirmationGeneration
             return .send(CloudKitSchema.makeAudioRecord(manifest: local.manifest, audioFileURL: audioURL))
 
         case .transcript(_, let engineKey):
             let compound = Self.transcriptKey(id, engineKey)
+            guard !state.confirmedServerTombstones.contains(id) else {
+                return .hold
+            }
+            guard state.dirtyTranscriptKeys.contains(compound) else {
+                // Already settled (e.g. a fetched server copy won a conflict without local edits to merge).
+                return .drop
+            }
             guard !local.manifest.isTombstoned, !state.pendingPurges.contains(id),
                   let transcript = Self.transcript(engineKey, in: local) else {
                 state.dirtyTranscriptKeys.remove(compound)
@@ -1562,7 +1577,13 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
         case .summary(_, let preset):
             let key = Self.summaryKey(id, preset)
+            guard !state.confirmedServerTombstones.contains(id) else {
+                return .hold
+            }
             if savingSummaryKeys.contains(key) { return .hold }
+            guard state.dirtySummaryKeys.contains(key) else {
+                return .drop
+            }
             // Never for a deleted recording (Invariant 4). One in Trash still sends it, like its transcripts.
             guard !local.manifest.isTombstoned, !state.pendingPurges.contains(id), let summary = local.summaries[preset] else {
                 state.dirtySummaryKeys.remove(key)
@@ -1576,10 +1597,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         }
     }
 
-    /// The server's copy of this record changed and isn't merged here yet: applying it failed, or it is still to be
-    /// fetched. Until it is, a save would replace it unseen.
+    /// The server's copy of this record changed and isn't merged here yet: applying it failed, it was quarantined due to
+    /// an unreadable/newer schema, or it is still to be fetched. Until it is merged, a save would replace it unseen.
     private func isAwaitingServerCopy(_ recordID: CKRecord.ID, kind: CloudKitSchema.RecordKind) -> Bool {
-        if state.pendingRefetches[Self.token(recordID), default: 0] > 0 { return true }
+        let token = Self.token(recordID)
+        if state.pendingRefetches[token, default: 0] > 0 || state.quarantinedRecords.contains(token) { return true }
         switch kind {
         case .transcript(let id, let engineKey):
             return FileManager.default.fileExists(atPath: incomingTranscriptStagingURL(for: id, engineKey: engineKey).path)
@@ -1823,9 +1845,18 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 log.info("CloudKit saved Recording \(id)")
 
             case .audio(let id):
-                state.pendingAudioUploads.remove(id)
-                confirmAudioUpload(id)
-                log.info("CloudKit confirmed AudioFile \(id)")
+                let sentGeneration = sentAudioConfirmationGeneration.removeValue(forKey: id)
+                if sentGeneration == state.confirmationGeneration,
+                   !state.lostZones.contains(CloudKitSchema.audioZoneID.zoneName) {
+                    state.pendingAudioUploads.remove(id)
+                    confirmAudioUpload(id)
+                    log.info("CloudKit confirmed AudioFile \(id)")
+                } else {
+                    // An Audio zone loss/invalidation happened while this upload was in flight: keep pending so it is
+                    // re-uploaded/re-verified under the current generation before cache eviction can touch it.
+                    state.pendingAudioUploads.insert(id)
+                    log.warning("Ignored stale AudioFile \(id) confirmation from prior zone generation")
+                }
 
             case .transcript(let id, let engineKey):
                 let compound = Self.transcriptKey(id, engineKey)
@@ -2004,6 +2035,13 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 return becameRemoved ? id : nil
 
             case .audio(let id):
+                let sentGeneration = sentAudioConfirmationGeneration.removeValue(forKey: id)
+                guard sentGeneration == state.confirmationGeneration,
+                      !state.lostZones.contains(CloudKitSchema.audioZoneID.zoneName) else {
+                    state.pendingAudioUploads.insert(id)
+                    log.warning("Ignored stale AudioFile \(id) conflict confirmation from prior zone generation")
+                    return nil
+                }
                 queueServerRecordCache(serverRecord)
                 if serverRecord["audioSHA256"] as? String == failure.record["audioSHA256"] as? String {
                     state.pendingAudioUploads.remove(id)
@@ -2172,7 +2210,17 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 return nil
             }
 
-            try stageFile(of: record, at: incomingTranscriptStagingURL(for: id, engineKey: engineKey))
+            let staged = incomingTranscriptStagingURL(for: id, engineKey: engineKey)
+            try stageFile(of: record, at: staged)
+            do {
+                // Validate decodability before `acceptFetchedRecord` caches the fresh change tag or clears the
+                // conflict refetch hold; an unreadable/newer-schema transcript must quarantine instead of letting a
+                // dirty local transcript overwrite it unmerged.
+                _ = try CloudKitSchema.decodeTranscript(from: staged, expectedRecordingID: id)
+            } catch {
+                try? FileManager.default.removeItem(at: staged)
+                throw error
+            }
             await applyStagedChildrenIfReady(recordingID: id)
             return nil
 
@@ -2261,7 +2309,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                     try? fm.removeItem(at: file)
                     log.info("Applied CloudKit Transcript \(recordingID) (\(storedTranscript.engine))\(needsUpload ? "; local copy kept and queued for upload" : "")")
                 } catch is CloudKitSchema.SchemaError, is DecodingError {
-                    log.error("Dropped malformed incoming Transcript \(file.lastPathComponent)")
+                    let engineKey = file.deletingPathExtension().lastPathComponent
+                    let token = Self.token(CloudKitSchema.RecordKind.transcript(recordingID: recordingID, engineKey: engineKey).recordID)
+                    state.quarantinedRecords.insert(token)
+                    log.error("Quarantined malformed incoming Transcript \(file.lastPathComponent)")
                     try? fm.removeItem(at: file)
                 } catch {
                     log.warning("Retaining staged Transcript \(file.lastPathComponent) after transient error: \(error)")

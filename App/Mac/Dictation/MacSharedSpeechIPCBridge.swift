@@ -267,6 +267,9 @@ private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandl
         var hub: HubStreamingSession?
         /// What the hub made of its text, when that text won.
         var hubCleanup: HubPipelinedCleanup?
+        /// True when a cleanup-bearing `/finish` already left this Mac and timed out or failed ambiguously, so running
+        /// a second cloud cleanup locally would double-charge the provider.
+        var hubDispatchedCleanup = false
         /// Nil when this Mac's own model won.
         var hubASRMs: Int?
         #endif
@@ -494,6 +497,23 @@ private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandl
         }
     }
 
+    private struct EmptyLocalSpeech: Error {
+        let transcription: MacDictationTranscription
+    }
+
+    /// True when the hub rejected `/finish` cleanly before running cloud cleanup, so local cleanup is safe to run.
+    private static func hubRejectedBeforeCleanup(_ miss: HubTranscriptionAttempt) -> Bool {
+        guard case .miss(let reason, _, let statusCode) = miss else { return false }
+        switch reason {
+        case .notConfigured, .unauthorized, .busy, .unavailable, .tooLong, .lowMemory, .slowUpload, .empty:
+            return true
+        case .httpError:
+            return statusCode.map { (400..<500).contains($0) } ?? false
+        case .deadlineExceeded, .offline, .invalidReply, .cancelled:
+            return false
+        }
+    }
+
     /// As push-to-talk's race (`MacDictationController.transcribe`): the hub's text and its own cleanup of it, or this
     /// Mac's text when the hub has none by the deadline. The race then drops the hub's request, cleanup included, so
     /// only one of them asks a cloud model.
@@ -507,12 +527,26 @@ private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandl
         let deadline = cleanup?.wantsCleanup == true
             ? HubTranscriptionClient.macPipelinedDeadline : HubTranscriptionClient.defaultMacDeadline
         let session = session
-        let raced = try await HubTranscriptionRacer.race(
-            // A hub that didn't answer when last asked isn't waited for.
-            hubDeadline: HubTranscriptionClient.isAnswering(hub.endpoint) ? deadline : .zero,
-            hub: { await hub.finish(metadata: metadata) },
-            local: { try await session.finish() }
-        )
+        let raced: HubTranscriptionRaceResult<MacDictationTranscription>
+        do {
+            raced = try await HubTranscriptionRacer.race(
+                // A hub that didn't answer when last asked isn't waited for.
+                hubDeadline: HubTranscriptionClient.isAnswering(hub.endpoint) ? deadline : .zero,
+                hub: { await hub.finish(metadata: metadata) },
+                local: {
+                    let local = try await session.finish()
+                    try HubTranscriptionRacer.requireSpeech(in: local.rawText, orThrow: EmptyLocalSpeech(transcription: local))
+                    return local
+                }
+            )
+        } catch let empty as EmptyLocalSpeech {
+            return Heard(
+                transcription: empty.transcription,
+                raceNote: ", hub=miss(empty-local)",
+                hub: hub,
+                hubDispatchedCleanup: hub.didDispatchCleanupFinish
+            )
+        }
         switch raced {
         case .hub(let text, let engine, let asrMs, let totalMs, let cleanup):
             session.cancel()
@@ -532,9 +566,12 @@ private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandl
             if miss.missReason == .unauthorized {
                 _ = await MainActor.run { MacTrainingCapture.shared.vault }.localStore().removeHubEndpoint()
             }
+            let dispatchedCleanup = hub.didDispatchCleanupFinish && !Self.hubRejectedBeforeCleanup(miss)
             return Heard(
                 transcription: transcription,
-                raceNote: ", hub=miss(\(miss.missReason?.rawValue ?? "miss")) \(miss.totalMs)ms", hub: hub
+                raceNote: ", hub=miss(\(miss.missReason?.rawValue ?? "miss")) \(miss.totalMs)ms",
+                hub: hub,
+                hubDispatchedCleanup: dispatchedCleanup
             )
         }
     }
@@ -566,8 +603,9 @@ private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandl
         let usedLocalFallback = Mutex(false)
         #if AFTERWORD_OWNER_BUILD
         let requestedTier = context.preferences.requestedCleanupTier(forBundleID: context.bundleID)
-        // Asking a provider again right after the hub did would only take longer.
-        let hubTriedCloud = heard.hubCleanup?.triedCloud == true
+        // Asking a provider again right after the hub did (or after a cleanup-bearing /finish already left this Mac)
+        // would risk double-charging and add another cleanup wait.
+        let hubTriedCloud = heard.hubCleanup?.triedCloud == true || heard.hubDispatchedCleanup
         let prepared = heard.hubCleanup?.prepared(for: requestedTier)
         #else
         let hubTriedCloud = false

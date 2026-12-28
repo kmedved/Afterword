@@ -771,7 +771,7 @@ final class FullKeyboardView: UIView {
 
     func refreshRecordingPanel() {
         guard let panel = recordingPanel, showsRecording else { return }
-        panel.update(phase: model.recordingPhase)
+        panel.update(phase: model.recordingPhase, canStopWhileStarting: model.canStopWhileStarting)
         panel.setPreview(model.livePreviewText)
     }
 

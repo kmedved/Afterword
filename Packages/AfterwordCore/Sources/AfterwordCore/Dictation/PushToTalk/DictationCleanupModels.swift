@@ -608,8 +608,9 @@ public enum DictationCleanupGuard {
         }
 
         // The rest comes last, so that a changed path or a dropped clause is reported as that.
-        // What a self-correction replaces may go; what the speaker settled on keeps its spelling, names and wording.
-        let settled = hasSelfCorrection ? afterLastCorrection(original) : original
+        // What a self-correction replaces may go; earlier completed sentences and what the speaker settled on keep
+        // their spelling, names and wording.
+        let settled = hasSelfCorrection ? settledTextForWordingChecks(original, candidate: trimmed) : original
         if !keepsSpelledLetters(settled, in: trimmed) { return .reject("spelling_changed") }
         if !keepsRepeatedNames(settled, candWords: candWords, terms: glossaryTerms) { return .reject("name_dropped") }
         if !keepsBluntWords(settled, candWords: candWords) { return .reject("wording_softened") }
@@ -617,10 +618,30 @@ public enum DictationCleanupGuard {
         return .ok
     }
 
-    /// What follows the last correction cue; all of `text` without one ("at 3, make it 4").
-    private static func afterLastCorrection(_ text: String) -> String {
-        let ends = correctionCues.compactMap { text.range(of: $0, options: [.caseInsensitive, .backwards])?.upperBound }
-        return ends.max().map { String(text[$0...]) } ?? text
+    /// Portions of `original` that are NOT superseded by a self-correction cue.
+    /// An unrelated later sentence starting with a cue word like "Sorry, I missed lunch" (where the cue still appears
+    /// in `candidate`) never exempts earlier completed sentences ("He is autistic."). A genuine self-correction strips
+    /// only the clause/sentence immediately retracted by the cue.
+    private static func settledTextForWordingChecks(_ text: String, candidate: String) -> String {
+        let lowerCandidate = candidate.lowercased()
+        let activeCues = correctionCues.compactMap { cue -> Range<String.Index>? in
+            guard let range = text.range(of: cue, options: [.caseInsensitive, .backwards]) else { return nil }
+            // If the cue itself remained verbatim in the candidate, the model did not treat it as a retracted
+            // self-correction cue (e.g. "He is autistic. Sorry, I missed lunch.").
+            if lowerCandidate.range(of: cue, options: .caseInsensitive) != nil { return nil }
+            return range
+        }
+        guard let lastCue = activeCues.max(by: { $0.upperBound < $1.upperBound }) else { return text }
+        // Preserve any earlier completed sentences before the retracted clause/sentence when the cue occurs mid-sentence.
+        let beforeCue = text[..<lastCue.lowerBound]
+        if let boundary = beforeCue.range(of: #"[.!?…]+["'”’)\]]*(?:\s+|\n+)"#, options: [.regularExpression, .backwards]) {
+            let trimmedBetween = text[boundary.upperBound..<lastCue.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedBetween.isEmpty {
+                // Cue is inside the later sentence (e.g. "He is autistic. Meet at 3, actually 4."): preserve earlier sentences.
+                return String(text[..<boundary.upperBound]) + " " + String(text[lastCue.upperBound...])
+            }
+        }
+        return String(text[lastCue.upperBound...])
     }
 
     /// Three or more single letters in a row with the same thing between each: "B-I-B-I-G-O-N", "B I B I G O N", "B, I, G".
@@ -645,22 +666,28 @@ public enum DictationCleanupGuard {
     /// letters missing ("BIGON"). It may be joined to a word beside it ("P B P stats" → "pbpstats"), take a plural "s", or
     /// turn out to be a list ("A, B, and C").
     private static func keepsSpelledLetters(_ original: String, in candidate: String) -> Bool {
-        let kept = letterRuns(candidate).filter { $0 != "and" && $0 != "or" }
-        return spelledRuns(original).allSatisfy { range in
-            let spelled = letterRuns(original[range]).joined()
-            let before = letterRuns(original[..<range.lowerBound]).last ?? ""
-            let after = letterRuns(original[range.upperBound...]).first ?? ""
-            let spellings: Set<String> = [spelled, spelled + "s", before + spelled, spelled + after, before + spelled + after]
-            let longest = before.count + spelled.count + max(1, after.count)
-            return kept.indices.contains { start in
+        let rawKept = letterRuns(candidate)
+        let listKept = rawKept.filter { $0 != "and" && $0 != "or" }
+        func matches(_ tokens: [String], spellings: Set<String>, longest: Int) -> Bool {
+            tokens.indices.contains { start in
                 var joined = ""
-                for word in kept[start...] {
+                for word in tokens[start...] {
                     joined += word
                     if spellings.contains(joined) { return true }
                     if joined.count >= longest { return false }
                 }
                 return false
             }
+        }
+        return spelledRuns(original).allSatisfy { range in
+            let spelled = letterRuns(original[range]).joined()
+            let before = letterRuns(original[..<range.lowerBound]).last ?? ""
+            let after = letterRuns(original[range.upperBound...]).first ?? ""
+            let spellings: Set<String> = [spelled, spelled + "s", before + spelled, spelled + after, before + spelled + after]
+            let longest = before.count + spelled.count + max(1, after.count)
+            // Check intact candidate tokens first ("A-N-D" -> "AND"), then allow list conjunction removal ("A, B, and C").
+            return matches(rawKept, spellings: spellings, longest: longest)
+                || matches(listKept, spellings: spellings, longest: longest)
         }
     }
 

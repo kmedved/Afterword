@@ -706,12 +706,17 @@ final class KeyboardViewController: UIInputViewController {
         if isShown { deliverResults(bridge: bridge, now: now) }
         syncSavedRecording(bridge: bridge)
         if let local = localDictation, local.isVisible {
+            let canStop = local.canStopBeforeSound
+            if model.canStopWhileStarting != canStop { model.canStopWhileStarting = canStop }
             setPhase(local.phase == .transcribing ? .transcribing : (local.isHearing ? .recording : .starting))
         } else if let job = warmJobID {
+            if model.canStopWhileStarting { model.canStopWhileStarting = false }
             syncWarmJob(job, snapshot: snapshot, now: now)
         } else if dictateAwaitsAssetCheck {
+            if model.canStopWhileStarting { model.canStopWhileStarting = false }
             setPhase(.starting)
         } else if model.stagePhase != .failed {
+            if model.canStopWhileStarting { model.canStopWhileStarting = false }
             setPhase(.idle)
         }
         syncTypingModel(now: now)

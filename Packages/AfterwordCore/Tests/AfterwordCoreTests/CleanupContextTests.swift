@@ -181,6 +181,7 @@ struct CleanupContextTests {
         ("Ask whether the P B P stats A P I returns the same numbers", "Ask whether the pbpstats API returns the same numbers.", nil),
         ("Read the K P I s from the C I C D page before the meeting", "Read the KPIs from the CI/CD page before the meeting.", nil),
         ("Compare options A B C against the plan from last week", "Compare options A, B, and C against the plan from last week.", nil),
+        ("Use A-N-D for both conditions in the filter.", "Use AND for both conditions in the filter.", nil),
         ("I I I think we should move the launch to next week", "I think we should move the launch to next week.", nil),
         ("Meet at 3 p.m. I will bring the slides and the printed handouts", "Meet at 3 PM. I will bring the slides and the printed handouts.", nil),
     ] as [(String, String, String?)])
@@ -217,6 +218,7 @@ struct CleanupContextTests {
 
     @Test("A blunt word isn't swapped for a nicer one (CBT-151, clip E8F2B104)", arguments: [
         ("He is almost autistic about how the tables line up in the report", "He is almost meticulous about how the tables line up in the report.", "wording_softened"),
+        ("He is autistic. Sorry, I missed lunch.", "He is meticulous. Sorry, I missed lunch.", "wording_softened"),
         ("He is almost autistic about how the tables line up in the report", "He is almost autistic about how the tables line up in the report.", nil),
         ("That is an insane amount of work for a stupid little button", "That is a large amount of work for a stupid little button.", "wording_softened"),
         ("The plan is stupid, I mean, risky for a team this small", "The plan is risky for a team this small.", nil),

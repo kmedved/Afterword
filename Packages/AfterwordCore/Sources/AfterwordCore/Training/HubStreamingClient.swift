@@ -116,6 +116,11 @@ public final class HubStreamingSession: @unchecked Sendable {
 
     public var isAcceptingAudio: Bool { accepting.load(ordering: .relaxed) }
     private let finishAudioBytes = Atomic<Int>(-1)
+    /// True once a `/transcribe/finish` carrying cloud cleanup was handed to the network; cancelling the race after
+    /// that point cannot undo an already-billed provider request on the hub.
+    private let dispatchedCleanupFinish = Atomic<Bool>(false)
+
+    public var didDispatchCleanupFinish: Bool { dispatchedCleanupFinish.load(ordering: .acquiring) }
 
     /// PCM bytes carried in the finish request, excluding the metadata envelope.
     public var stopTailBytes: Int? {
@@ -260,6 +265,9 @@ public final class HubStreamingSession: @unchecked Sendable {
             return .miss(reason: reason, totalMs: started.elapsedMilliseconds, statusCode: statusCode)
         case .ready(let seq, let tail):
             finishAudioBytes.store(tail.count, ordering: .relaxed)
+            if metadata.cleanup?.wantsCleanup == true {
+                dispatchedCleanupFinish.store(true, ordering: .releasing)
+            }
             let answer = await client.post(
                 "transcribe/finish", body: metadata.envelope(tail: tail), contentType: "application/vnd.afterword.finish",
                 headers: headers(seq: seq), endpoint: endpoint, timeout: timeout - started.duration(to: .now),

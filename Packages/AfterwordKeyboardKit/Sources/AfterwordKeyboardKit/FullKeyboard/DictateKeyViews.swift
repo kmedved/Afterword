@@ -275,18 +275,17 @@ final class DictateRecordingPanel: UIView {
         scope.tearDown()
     }
 
-    func update(phase: RecordingPhase) {
+    func update(phase: RecordingPhase, canStopWhileStarting: Bool = false) {
         let wasShowingSpinner = showsSpinner
         let firstUpdate = currentPhase == nil
         currentPhase = phase
-        showsSpinner = phase == .starting || phase == .processing
+        // While waiting for the first nonzero microphone sample, keep the waveform in `.starting` (muted pulse)
+        // while allowing Done to appear and stop a committed recording if silence persists (e.g. muted mic).
+        showsSpinner = phase == .processing || (phase == .starting && !canStopWhileStarting)
         scope.phase = phase
-        // The scope, then two round buttons, ✕ and ✓; while starting (waiting for the first
-        // audio buffer) and while transcribing, ✓'s spot shows the spinner so there's one place
-        // to look and no checkmark before the mic is live, while ✕ still cancels.
         doneButton.isEnabled = !showsSpinner
         doneButton.accessibilityLabel = switch phase {
-        case .starting: String(localized: "Starting microphone")
+        case .starting: canStopWhileStarting ? String(localized: "Done") : String(localized: "Starting microphone")
         case .processing: String(localized: "Transcribing")
         default: String(localized: "Done")
         }

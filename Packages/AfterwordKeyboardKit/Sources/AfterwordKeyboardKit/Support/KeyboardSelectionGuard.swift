@@ -28,11 +28,38 @@ public enum KeyboardSelectionGuard {
         return spansSeveralSentences(selected) ? .severalSentences : nil
     }
 
-    /// Whether `text` holds more than one sentence or line: a line break, or a sentence's end
-    /// (. ! ? … or their Chinese forms, maybe closed by a quote or bracket) followed by space and more.
+    /// Common abbreviations ending with `.` that do not end a sentence when followed by another word.
+    private static let nonSentenceAbbreviations: Set<String> = [
+        "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc",
+        "e.g", "i.e", "a.m", "p.m", "u.s", "u.k", "no", "fig", "dept", "inc", "ltd",
+    ]
+
+    private static let westernBoundaryRegex = try! NSRegularExpression(
+        pattern: #"([.!?]+)["'”’)\]）」]*\s+\S"#
+    )
+
+    /// Whether `text` holds more than one sentence or line: a line break, a Chinese/CJK sentence end
+    /// (`。！？…`, with or without following space), or a Western sentence end (`. ! ?` followed by space and more,
+    /// ignoring common abbreviations like `Dr.` or `p.m.`).
     static func spansSeveralSentences(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.contains(where: \.isNewline) { return true }
-        return trimmed.range(of: #"[.!?…。！？]+["'”’)\]）」]*\s+\S"#, options: .regularExpression) != nil
+        // Chinese and CJK sentences do not require spaces between them ("First。Last。", "第一句。 第二句").
+        if trimmed.range(of: #"[。！？…]+["'”’)\]）」]*\s*\S"#, options: .regularExpression) != nil {
+            return true
+        }
+        let fullRange = NSRange(trimmed.startIndex..., in: trimmed)
+        for match in westernBoundaryRegex.matches(in: trimmed, range: fullRange) {
+            guard let punctRange = Range(match.range(at: 1), in: trimmed) else { continue }
+            // `!`, `?`, and ellipses (`...`) always end a sentence; only a single `.` can be an abbreviation.
+            if trimmed[punctRange] != "." { return true }
+            let prefix = trimmed[..<punctRange.lowerBound]
+            let tokenStart = prefix.lastIndex(where: { $0.isWhitespace || $0 == "(" || $0 == "\"" || $0 == "“" })
+                .map { prefix.index(after: $0) } ?? prefix.startIndex
+            let token = prefix[tokenStart...].lowercased()
+            if nonSentenceAbbreviations.contains(token) { continue }
+            return true
+        }
+        return false
     }
 }
