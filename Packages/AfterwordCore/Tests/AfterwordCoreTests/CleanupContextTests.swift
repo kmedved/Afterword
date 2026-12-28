@@ -165,7 +165,94 @@ struct CleanupContextTests {
         #expect(verdict("We use socket.io, then https://a.example.com/Path.", "We use Socket.IO, then https://a.example.com/Path.") == .ok)
     }
 
+    @Test("What the speaker spells out keeps every letter (CBT-151, clip 74B6AE20)", arguments: [
+        ("The restaurant we want is spelled B-I-B-I-G-O-N, so book a table there", "The restaurant we want is spelled B-I-B-I-G-O-N, so book a table there.", nil),
+        ("The restaurant we want is spelled B-I-B-I-G-O-N, so book a table there", "The restaurant we want is spelled BIBIGON, so book a table there.", nil),
+        ("The restaurant we want is spelled B-I-B-I-G-O-N, so book a table there", "The restaurant we want is spelled BIGON, so book a table there.", "spelling_changed"),
+        ("The restaurant we want is spelled B I B I G O N so book a table there", "The restaurant we want is spelled Bibigon, so book a table there.", nil),
+        ("The restaurant we want is spelled B I B I G O N so book a table there", "The restaurant we want is spelled BIGON, so book a table there.", "spelling_changed"),
+        ("The restaurant we want is spelled B-I-B-I-G-O-N, so book a table there", "The restaurant we want is spelled, so book a table there.", "spelling_changed"),
+        ("B-I-B-I-G-O-N.", "BIBIGON.", nil),
+        ("It's called B-I-B-I-G-O-N.", "It's called BIGON.", "spelling_changed"),
+        // What was settled on is what has to survive a self-correction.
+        ("Put B-I-G-O-N on the sign, sorry, put B-I-B-I-G-O-N on the sign", "Put BIBIGON on the sign.", nil),
+        ("Put B-I-B-I-G-O-N on the sign, sorry, put the owner's name on the sign", "Put the owner's name on the sign.", nil),
+        // Acronyms joined, joined to a neighbour or made plural, lists, and stutters are no spelling mistakes.
+        ("Ask whether the P B P stats A P I returns the same numbers", "Ask whether the pbpstats API returns the same numbers.", nil),
+        ("Read the K P I s from the C I C D page before the meeting", "Read the KPIs from the CI/CD page before the meeting.", nil),
+        ("Compare options A B C against the plan from last week", "Compare options A, B, and C against the plan from last week.", nil),
+        ("Use A-N-D for both conditions in the filter.", "Use AND for both conditions in the filter.", nil),
+        ("I I I think we should move the launch to next week", "I think we should move the launch to next week.", nil),
+        ("Meet at 3 p.m. I will bring the slides and the printed handouts", "Meet at 3 PM. I will bring the slides and the printed handouts.", nil),
+    ] as [(String, String, String?)])
+    func keepsSpelledLetters(heard: String, reply: String, reason: String?) {
+        #expect(verdict(heard, reply).reason == reason)
+    }
+
+    @Test("A name said twice can't vanish from both places (CBT-151, clip C68C1153)", arguments: [
+        ("Start with the Fable review and then compare the second Fable review with last week's notes", "Start with the review and then compare the second review with last week's notes.", "name_dropped"),
+        ("Start with the Fable review and then compare the second Fable review with last week's notes", "Start with the Fable review, and then compare the second review with last week's notes.", nil),
+        ("Start with the Fable review, actually, send Priya the Fable review and Fable's notes after lunch today", "Send Priya the review and notes after lunch today.", "name_dropped"),
+        // Said in place of another, a name goes with what it was part of.
+        ("Ask Fable about the plan and have Fable write it up, no wait, ask Opus about the plan and the budget", "Ask Opus about the plan and the budget.", nil),
+        // A repair that sounds alike, a joined name and a respelled one still have it.
+        ("Send the new Shockwalk numbers and the older Shockwalk trends before the meeting", "Send the new shot clock numbers and the older shot clock trends before the meeting.", nil),
+        ("Put it in Base Camp today and tell everyone that Base Camp has the final numbers", "Put it in Basecamp today and tell everyone that Basecamp has the final numbers.", nil),
+        ("Shipping from the US takes a week and returns to the US take longer than that", "Shipping from the U.S. takes a week, and returns to the U.S. take longer than that.", nil),
+        // Capitals that open a sentence or a line are no names, and neither is "OK".
+        ("Please send the draft over. Please check the numbers in the second table first.", "Send the draft over. Check the numbers in the second table first.", nil),
+        ("So I said OK, it is OK if we ship the plan on Friday after lunch", "I said we ship the plan on Friday after lunch.", nil),
+        ("Buy oat milk\nBuy brown eggs\nCall the landlord about the broken heating", "- Oat milk\n- Brown eggs\n- Call the landlord about the broken heating", nil),
+    ] as [(String, String, String?)])
+    func keepsRepeatedNames(heard: String, reply: String, reason: String?) {
+        #expect(verdict(heard, reply).reason == reason)
+    }
+
+    @Test("A word of the dictionary said twice counts as a name wherever it stands")
+    func keepsRepeatedDictionaryWords() {
+        let heard = "Fable review is finished. Fable review found two problems in the parser."
+        let reply = "The review is finished. The review found two problems in the parser."
+        #expect(verdict(heard, reply, terms: ["Fable"]).reason == "name_dropped")
+        #expect(verdict(heard, "The Fable review is finished. It found two problems in the parser.", terms: ["Fable"]) == .ok)
+    }
+
+    @Test("A blunt word isn't swapped for a nicer one (CBT-151, clip E8F2B104)", arguments: [
+        ("He is almost autistic about how the tables line up in the report", "He is almost meticulous about how the tables line up in the report.", "wording_softened"),
+        ("He is autistic. Sorry, I missed lunch.", "He is meticulous. Sorry, I missed lunch.", "wording_softened"),
+        ("He is almost autistic about how the tables line up in the report", "He is almost autistic about how the tables line up in the report.", nil),
+        ("That is an insane amount of work for a stupid little button", "That is a large amount of work for a stupid little button.", "wording_softened"),
+        ("The plan is stupid, I mean, risky for a team this small", "The plan is risky for a team this small.", nil),
+        ("Run the database dumb before the migration starts on Friday", "Run the database dump before the migration starts on Friday.", nil),
+        ("Clear the cash and restart the staging server before the demo", "Clear the cache and restart the staging server before the demo.", nil),
+    ] as [(String, String, String?)])
+    func keepsBluntWords(heard: String, reply: String, reason: String?) {
+        #expect(verdict(heard, reply).reason == reason)
+    }
+
+    @Test("A cleanup that mangles a spelling, a name or a blunt word leaves the formatter's text, and says the guard did it")
+    func rejectedWordingKeepsText() {
+        let cleanup = DictationCleanup(request("He is almost autistic about how the tables line up in the report."))
+        let result = cleanup.checked("He is almost meticulous about how the tables line up in the report.", milliseconds: 1)
+        #expect(result.outcome == .failed && result.reason == "wording_softened")
+        #expect(result.text == "He is almost autistic about how the tables line up in the report.")
+        for reason in ["spelling_changed", "name_dropped", "wording_softened"] {
+            #expect(RecentDictationDiagnostic.Cleanup(outcome: .failed, reason: reason).status == .guardRejected)
+        }
+    }
+
     // MARK: Prompt
+
+    @Test("The prompt keeps the speaker's own words, names and spelling, whatever the style and the model", arguments: [DictationStyle.casual, .clean, .polished, .notes])
+    func promptKeepsWording(style: DictationStyle) {
+        var asked = request("He is almost autistic about it.")
+        asked.style = style
+        let prompt = DictationCleanupPromptBuilder.build(request: asked, includeSurroundingContext: true).systemPrompt
+        #expect(prompt.contains("NEVER euphemize, soften, censor") && prompt.contains("NEVER swap one for a synonym"))
+        #expect(prompt.contains("\"autistic\" stays \"autistic\"") && prompt.contains("BIBIGON") && prompt.contains("the Fable review"))
+        // A small model could copy an example into its reply.
+        let small = DictationCleanupPromptBuilder.build(request: asked, includeSurroundingContext: true, isSmallModel: true).systemPrompt
+        #expect(small.contains("NEVER soften one or swap it for a synonym") && !small.contains("BIBIGON"))
+    }
 
     @Test("Background goes in the user prompt as read-only blocks, and the system prompt doesn't change with it")
     func contextBlocks() throws {
@@ -452,6 +539,28 @@ struct CleanupContextTests {
         #expect(steps == [true, false, true])
         #expect(fromPhone.modifiedAt > fromMac.modifiedAt)
         #expect(mac.pending?.cleanupTier == .rulesOnly && mac.pending?.cloudModel == .sonnet55)
+    }
+
+    @Test("A cleanup-settings date that came back a floating-point step off is still the same edit")
+    func cloudSettingsCompareWholeMilliseconds() throws {
+        var ledger = DictationCloudSettingsLedger()
+        let isEdited = ledger.reconcileForSync(DictationCloudSettings(sendSurroundingContext: false), now: Date(timeIntervalSince1970: 1_800_000_000.123))
+        #expect(isEdited)
+        let mine = try #require(ledger.current)
+        for step in [mine.modifiedAt.timeIntervalSinceReferenceDate.nextUp, mine.modifiedAt.timeIntervalSinceReferenceDate.nextDown] {
+            var saved = mine
+            saved.modifiedAt = Date(timeIntervalSinceReferenceDate: step)
+            #expect(saved.modifiedAt != mine.modifiedAt)
+            #expect(ledger.acknowledgesCurrentEdit(saved))
+            var other = ledger
+            let isTaken = other.merge(saved) // a tie settles on the server's copy, so nothing goes up again
+            #expect(isTaken)
+        }
+        var earlier = mine
+        earlier.modifiedAt = mine.modifiedAt.addingTimeInterval(-0.001)
+        #expect(!ledger.acknowledgesCurrentEdit(earlier))
+        let isTaken = ledger.merge(earlier)
+        #expect(!isTaken)
     }
 
     @Test("Mac and keyboard preferences carry the same shared settings, on by default and tolerant of older files")

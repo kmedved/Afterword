@@ -86,21 +86,13 @@ enum KeyboardTranslationEdit {
         // deletes all of it, so it's replaced in place only when it's one sentence on one line,
         // the shape hosts report whole.
         if let selected = snapshot.selected {
-            return spansSeveralSentences(selected) ? .compose(.severalSentences) : .selection(selected)
+            return KeyboardSelectionGuard.spansSeveralSentences(selected) ? .compose(.severalSentences) : .selection(selected)
         }
         let draft = snapshot.before + snapshot.after
         guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .empty }
         if draft.contains(where: \.isNewline) { return .compose(.multiLine) }
         if draft.count >= maxInPlaceCharacters { return .compose(.long) }
         return .draft(draft)
-    }
-
-    /// Whether `text` holds more than one sentence or line: a line break, or a sentence's end
-    /// (. ! ? … or their Chinese forms, maybe closed by a quote or bracket) followed by space and more.
-    static func spansSeveralSentences(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.contains(where: \.isNewline) { return true }
-        return trimmed.range(of: #"[.!?…。！？]+["'”’)\]）」]*\s+\S"#, options: .regularExpression) != nil
     }
 
     enum ApplyResult: Equatable {

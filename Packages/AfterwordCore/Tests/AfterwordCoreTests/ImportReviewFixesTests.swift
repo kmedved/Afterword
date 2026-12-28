@@ -152,6 +152,41 @@ struct ImportReviewFixesTests {
         #expect(resumed.kind == .createRecording && resumed.members.contains(m1))
     }
 
+    @Test("A recording deleted before its batch finalized it stays deleted when the same audio comes back under another key")
+    func deletedReservationSuppressesItsAudio() async throws {
+        let scenario = try ImportScenario()
+        let plan = try scenario.plan(batch: "a")
+        let j4Key = P.key(plan, "jpr:2025-03-09")
+        var crashing = scenario.committer(plan)
+        crashing.crashPoint = .afterSave(Self.ordinal(of: j4Key, in: plan))
+        await #expect(throws: ImportCommitError.self) { _ = try await crashing.commit() }
+        let j4ID = try #require(P.action(plan, containing: j4Key)?.recordingID)
+        let index = ImportLedgerIndex(entries: try scenario.ledger.entries())
+        #expect(index.reservedID(forSourceKey: j4Key) == j4ID)
+
+        // The same audio under a new key, proposing a fresh ID.
+        let newKey = "voicememos:file:00000000000000000000000000000000"
+        let copy = Self.rekeyed(try #require(plan.candidate(j4Key)), key: newKey)
+        var stale = plan
+        stale.candidates = [copy]
+        stale.actions = [ImportAction(
+            kind: .createRecording, recordingID: UUID(), members: [newKey], evidence: [], skipReason: nil,
+            recordedAt: nil, captureDevice: .appleWatch, durationMs: nil, newAudioBytes: 1
+        )]
+        stale.reviews = []
+
+        // Reserved and live, or never saved at all: not a deletion.
+        #expect(Self.planner([], library: scenario.library, cache: nil).ledgerDecision(for: copy) == nil)
+
+        _ = try await scenario.repository.purgeToTombstone(id: j4ID)
+        let decision = try #require(Self.planner([], library: scenario.library, cache: nil).ledgerDecision(for: copy))
+        #expect(decision.kind == .suppressed && decision.recordingID == j4ID)
+        let count = try await scenario.allRecordings().count
+        let report = try await scenario.committer(stale).commit()
+        #expect(report.created == 0 && report.suppressed == 1)
+        #expect(try await scenario.allRecordings().count == count)
+    }
+
     // 6
     @Test("#6 Re-planning after the manifest was saved but before transcripts resumes and completes every attachment")
     func resumeCompletesAttachments() async throws {

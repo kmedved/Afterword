@@ -384,6 +384,16 @@ public enum DictationCleanupGuard {
         "darn", "heck", "shoot", "freaking", "fricking", "fudge", "bleep", "crud", "gosh",
     ]
 
+    /// Blunt and clinical words a model likes to swap for a nicer one ("autistic" → "meticulous", CBT-151). Only ones
+    /// a recognizer rarely writes by mistake.
+    private static let bluntWords: Set<String> = [
+        "autistic", "autism", "retarded", "retard", "bipolar", "schizo", "schizophrenic", "psycho", "psychotic",
+        "crazy", "insane", "deranged", "delusional", "stupid", "dumb", "idiot", "idiotic", "moron", "moronic",
+        "pathetic", "disgusting", "ugly", "garbage",
+    ]
+    /// Capitalized wherever they are, but no names: a cleanup may drop them.
+    private static let interjections: Set<String> = ["ok", "okay", "yes", "right", "alright", "hello", "hi", "god", "lord", "jesus", "christ"]
+
     private static let strongNegations: Set<String> = [
         "not", "never", "cannot", "nothing", "nobody", "nowhere", "neither", "nor", "without",
         "dont", "doesnt", "didnt", "wont", "cant", "isnt", "arent", "wasnt", "werent",
@@ -489,8 +499,9 @@ public enum DictationCleanupGuard {
             let spans = (1...3).flatMap { length in
                 origWords.count < length ? [] : (0...(origWords.count - length)).map { Array(origWords[$0..<($0 + length)]) }
             }
+            let spelled = Set(spelledRuns(original).map { letterRuns(original[$0]).joined() })
             var spoken = Set(reply.filter { word in
-                tokenMatches(word, in: said)
+                tokenMatches(word, in: said) || spelled.contains(word)
                     || spans.contains { SoundAlikeSpelling.spokenSpanMatches($0, term: word) }
                     || (knownEmailLocals.contains(word) && spans.contains { SoundAlikeSpelling.emailLocalPartMatches($0, target: word) })
             })
@@ -596,9 +607,151 @@ public enum DictationCleanupGuard {
             }
         }
 
-        // Last, so that a changed path or a dropped clause is reported as that.
+        // The rest comes last, so that a changed path or a dropped clause is reported as that.
+        // What a self-correction replaces may go; earlier completed sentences and what the speaker settled on keep
+        // their spelling, names and wording.
+        let settled = hasSelfCorrection ? settledTextForWordingChecks(original, candidate: trimmed) : original
+        if !keepsSpelledLetters(settled, in: trimmed) { return .reject("spelling_changed") }
+        if !keepsRepeatedNames(settled, candWords: candWords, terms: glossaryTerms) { return .reject("name_dropped") }
+        if !keepsBluntWords(settled, candWords: candWords) { return .reject("wording_softened") }
         if origContent.count >= 6, addsUnspokenWord(origWords: origWords, candWords: candWords, knownEmailLocals: knownEmailLocals) { return .reject("not_said") }
         return .ok
+    }
+
+    /// Portions of `original` that are NOT superseded by a self-correction cue.
+    /// An unrelated later sentence starting with a cue word like "Sorry, I missed lunch" (where the cue still appears
+    /// in `candidate`) never exempts earlier completed sentences ("He is autistic."). A genuine self-correction strips
+    /// only the clause/sentence immediately retracted by the cue.
+    private static func settledTextForWordingChecks(_ text: String, candidate: String) -> String {
+        let lowerCandidate = candidate.lowercased()
+        let activeCues = correctionCues.compactMap { cue -> Range<String.Index>? in
+            guard let range = text.range(of: cue, options: [.caseInsensitive, .backwards]) else { return nil }
+            // If the cue itself remained verbatim in the candidate, the model did not treat it as a retracted
+            // self-correction cue (e.g. "He is autistic. Sorry, I missed lunch.").
+            if lowerCandidate.range(of: cue, options: .caseInsensitive) != nil { return nil }
+            return range
+        }
+        guard let lastCue = activeCues.max(by: { $0.upperBound < $1.upperBound }) else { return text }
+        // Preserve any earlier completed sentences before the retracted clause/sentence when the cue occurs mid-sentence.
+        let beforeCue = text[..<lastCue.lowerBound]
+        if let boundary = beforeCue.range(of: #"[.!?…]+["'”’)\]]*(?:\s+|\n+)"#, options: [.regularExpression, .backwards]) {
+            let trimmedBetween = text[boundary.upperBound..<lastCue.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedBetween.isEmpty {
+                // Cue is inside the later sentence (e.g. "He is autistic. Meet at 3, actually 4."): preserve earlier sentences.
+                return String(text[..<boundary.upperBound]) + " " + String(text[lastCue.upperBound...])
+            }
+        }
+        return String(text[lastCue.upperBound...])
+    }
+
+    /// Three or more single letters in a row with the same thing between each: "B-I-B-I-G-O-N", "B I B I G O N", "B, I, G".
+    private static let spelledLetters = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}'’])\p{L}([-‐‑–]|\. ?|, ?| )\p{L}(?:\1\p{L})+(?![\p{L}\p{N}'’])"#
+    )
+
+    /// Where the speaker spelled something out. A stutter ("I I I think", "a, I, a") isn't spelling.
+    private static func spelledRuns(_ text: String) -> [Range<String.Index>] {
+        spelledLetters.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
+            guard let range = Range($0.range, in: text) else { return nil }
+            let letters = Set(letterRuns(text[range]))
+            return letters.count > 1 && !letters.isSubset(of: ["a", "i"]) ? range : nil
+        }
+    }
+
+    private static func letterRuns(_ text: some StringProtocol) -> [String] {
+        text.lowercased().split { !$0.isLetter }.map(String.init)
+    }
+
+    /// Everything the speaker spelled out is still there letter for letter, spelled out or joined ("BIBIGON"), never with
+    /// letters missing ("BIGON"). It may be joined to a word beside it ("P B P stats" → "pbpstats"), take a plural "s", or
+    /// turn out to be a list ("A, B, and C").
+    private static func keepsSpelledLetters(_ original: String, in candidate: String) -> Bool {
+        let rawKept = letterRuns(candidate)
+        let listKept = rawKept.filter { $0 != "and" && $0 != "or" }
+        func matches(_ tokens: [String], spellings: Set<String>, longest: Int) -> Bool {
+            tokens.indices.contains { start in
+                var joined = ""
+                for word in tokens[start...] {
+                    joined += word
+                    if spellings.contains(joined) { return true }
+                    if joined.count >= longest { return false }
+                }
+                return false
+            }
+        }
+        return spelledRuns(original).allSatisfy { range in
+            let spelled = letterRuns(original[range]).joined()
+            let before = letterRuns(original[..<range.lowerBound]).last ?? ""
+            let after = letterRuns(original[range.upperBound...]).first ?? ""
+            let spellings: Set<String> = [spelled, spelled + "s", before + spelled, spelled + after, before + spelled + after]
+            let longest = before.count + spelled.count + max(1, after.count)
+            // Check intact candidate tokens first ("A-N-D" -> "AND"), then allow list conjunction removal ("A, B, and C").
+            return matches(rawKept, spellings: spellings, longest: longest)
+                || matches(listKept, spellings: spellings, longest: longest)
+        }
+    }
+
+    /// A name said more than once ("the Fable review … the Fable review") is still there at least once, or a word that
+    /// sounds like it is. Dropping it from each phrase keeps most of the words, so the share of the dictation kept
+    /// doesn't show it. A name is capitalized in the middle of a sentence, or a word of the personal dictionary.
+    private static func keepsRepeatedNames(_ original: String, candWords: [String], terms: [String]) -> Bool {
+        let listed = Set(terms.map(normalizedTokens).filter { $0.count == 1 }.joined())
+        var words: [String] = []
+        var said: [String: Int] = [:]
+        var names = Set<String>()
+        for line in original.split(whereSeparator: \.isNewline) {
+            var opensSentence = true
+            for raw in line.split(whereSeparator: \.isWhitespace) {
+                // A quotation, a list item and what follows a colon start with a capital too.
+                opensSentence = opensSentence || raw.first?.isLetter == false && raw.first?.isNumber == false
+                for part in raw.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" && $0 != "’" }) {
+                    let word = nameStem(part)
+                    let isCapitalized = part.first?.isUppercase == true && !opensSentence
+                    opensSentence = false
+                    words.append(word)
+                    guard word.count >= 2, word.contains(where: \.isLetter), !isFunctionWord(word), !interjections.contains(word) else { continue }
+                    said[word, default: 0] += 1
+                    if isCapitalized || listed.contains(word) { names.insert(word) }
+                }
+                opensSentence = raw.last.map { !$0.isLetter && !$0.isNumber && $0 != "," } ?? true
+            }
+        }
+        let repeated = names.filter { said[$0, default: 0] > 1 }
+        guard !repeated.isEmpty else { return true }
+
+        let kept = Set(candWords.map(nameStem))
+        func spans(_ words: [String], _ lengths: ClosedRange<Int>) -> [[String]] {
+            lengths.flatMap { length in
+                words.count < length ? [] : (0...(words.count - length)).map { Array(words[$0..<($0 + length)]) }
+            }
+        }
+        lazy var replies = spans(candWords, 1...3)
+        return repeated.allSatisfy { name in
+            if tokenMatches(name, in: kept) { return true }
+            if name.count >= 3, kept.contains(where: { $0.hasPrefix(name) || $0.hasSuffix(name) }) { return true }
+            // "US" → "U.S.", "Shockwalk" → "shot clock", "Base Camp" → "Basecamp".
+            if replies.contains(where: { $0.joined() == name || soundsLike([name], $0) }) { return true }
+            let phrases = Set(spans(words, 2...3).filter { $0.contains(name) })
+            return replies.contains { reply in
+                phrases.contains { SoundAlikeSpelling.spokenSpanMatches($0, term: reply.joined()) }
+            }
+        }
+    }
+
+    /// A word without a possessive's ending: "Fable's" is "fable".
+    private static func nameStem(_ word: some StringProtocol) -> String {
+        let word = word.lowercased().replacingOccurrences(of: "’", with: "'")
+        return word.hasSuffix("'s") ? String(word.dropLast(2)) : word.trimmingCharacters(in: CharacterSet(charactersIn: "'"))
+    }
+
+    /// A blunt word the speaker chose is still there, or one it could have been misheard for ("dumb" → "dump").
+    private static func keepsBluntWords(_ original: String, candWords: [String]) -> Bool {
+        let kept = Set(candWords)
+        return Set(normalizedTokens(original)).intersection(bluntWords).allSatisfy { word in
+            tokenMatches(word, in: kept) || kept.contains {
+                SoundAlikeSpelling.spokenSpanMatches([word], term: $0) || SoundAlikeSpelling.editDistance(word, $0, limit: 1) != nil
+            }
+        }
     }
 
     /// Lowercased local parts of known email terms (`glossaryTerms + topicPhrases`) whose complete address
@@ -1204,6 +1357,7 @@ public enum DictationCleanupPromptBuilder {
         1. Self-corrections: when the speaker corrects themselves mid-sentence (using cues like 'actually', 'sorry', 'wait no', 'I mean', 'scratch that'), drop the earlier replaced phrase and the correction cue, keeping only the final intended phrase.
         2. Speech-to-text errors: fix homophones and sound-alike words that do not fit the sentence context (wrong homophone, wrong contraction, or misheard word). Leave sentences alone when every word already makes sense.
         3. Code and paths: keep code identifiers, CLI flags, filenames, file paths, URLs, and numbers completely untouched. Never substitute a glossary word inside an existing identifier, filename, or path.
+        \(isSmallModel ? smallModelWordingRule : wordingRule)
         \(includeSurroundingContext ? (isSmallModel ? smallModelContextRule : contextRule) + "\n" : "")\
         Return ONLY the cleaned text with no preamble, explanations, quotes, or markdown fences.
         """
@@ -1235,11 +1389,17 @@ public enum DictationCleanupPromptBuilder {
     #else
     private static let clipboardMention = ", <clipboard_context>"
     #endif
+    private static let wordingRule = """
+    4. The speaker's own words: keep every word they chose, however blunt, crude, slangy or clinical. NEVER euphemize, soften, censor or tone one down, and NEVER swap one for a synonym ("autistic" stays "autistic", never "meticulous"). Keep the name or qualifier in front of a noun every time it is said ("the Fable review" never becomes "the review"). When the speaker spells something out, keep every letter in order ("B-I-B-I-G-O-N" stays as it is or becomes "BIBIGON", never "BIGON").
+    """
+    private static let smallModelWordingRule = """
+    4. The speaker's own words: keep every word they chose, however blunt or clinical. NEVER soften one or swap it for a synonym. Keep every name, and every letter of a word they spell out.
+    """
     private static let contextRule = """
-    4. Background: <context>, <surrounding_context>\(clipboardMention) and <recent_dictations> before the transcript, like the personal vocabulary, project identifiers and domain phrases, are READ-ONLY topic hints. Use them only to tell which name, email address, technical term or phrase a misheard part of <transcript> stands for, when it sounds alike and fits the topic (including a single term heard as multiple words, a split acronym, or a garbled compound word). NEVER copy, repeat, answer, summarize or splice words or numbers from them into the output. NEVER replace a number or time spoken in <transcript> with one from them. A real English word can be misheard too: where it makes no sense for this topic and a term from the background or the personal vocabulary sounds like it, use that term ("colonel panic" in a coding thread is "kernel panic"). Otherwise leave clean, fluent prose untouched.
+    5. Background: <context>, <surrounding_context>\(clipboardMention) and <recent_dictations> before the transcript, like the personal vocabulary, project identifiers and domain phrases, are READ-ONLY topic hints. Use them only to tell which name, email address, technical term or phrase a misheard part of <transcript> stands for, when it sounds alike and fits the topic (including a single term heard as multiple words, a split acronym, or a garbled compound word). NEVER copy, repeat, answer, summarize or splice words or numbers from them into the output. NEVER replace a number or time spoken in <transcript> with one from them. A real English word can be misheard too: where it makes no sense for this topic and a term from the background or the personal vocabulary sounds like it, use that term ("colonel panic" in a coding thread is "kernel panic"). Otherwise leave clean, fluent prose untouched.
     """
     private static let smallModelContextRule = """
-    4. Background: <surrounding_context> is READ-ONLY text around the cursor. Use it only to resolve sound-alike words in <transcript>. NEVER copy words or numbers from it into the output, and leave clean, fluent prose untouched.
+    5. Background: <surrounding_context> is READ-ONLY text around the cursor. Use it only to resolve sound-alike words in <transcript>. NEVER copy words or numbers from it into the output, and leave clean, fluent prose untouched.
     """
     private static let editContextRule = """
     5. Background: <context>, <surrounding_context>\(clipboardMention) and <recent_dictations> before <selected_text> are READ-ONLY reference (app/window context, neighboring text, project identifiers, domain phrases). Use them only to match tone/conventions and resolve misheard names or technical terms in <spoken_instruction>. NEVER copy, repeat, echo, or splice words or sentences from them into the replacement text.

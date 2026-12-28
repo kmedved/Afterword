@@ -15,7 +15,7 @@ Hex, and Superwhisper; the iPhone half is `Afterword-Keyboard`
   [TRAINING_CAPTURE.md](TRAINING_CAPTURE.md)): with Settings › Dictation › Training on, as it is by
   default, push-to-talk dictations are kept in the local `TrainingVault` for the chosen window
   (default 21 days) and then deleted. A Mac using an engine other than Cohere 2B streams eligible Automatic
-  dictations to the paired hub, which transcribes them in memory.
+  dictations, T3 Tabs' over the shared-speech socket included, to the paired hub, which transcribes them in memory.
 - **No silent engine fallback.** An explicitly chosen engine whose model isn't installed is an
   error in the HUD, never a different engine. The dictation model store never downloads and never
   deletes; Settings → Transcription manages models, and Remove unloads dictation's copy first.

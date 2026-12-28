@@ -198,6 +198,34 @@ struct VoiceEditModeUndoTests {
         #expect(bridge.pendingResult() == nil)
     }
 
+    @Test("Voice Edit Mode won't replace a selection the host may have reported with parts missing, as 中 won't (DEC-118)")
+    func partialSelectionRejected() {
+        // What a host reported of a three-sentence selection: its middle sentence is missing.
+        let reported = "I'm running late tonight. See you at nine."
+        for selection in [reported, "Running late! Save me a seat", "She said “go.” Then she left.", "Hi\nYes", "第一句。 第二句", "First。Last。", "First。”Last。"] {
+            #expect(KeyboardSelectionGuard.editRejection(selection) == .severalSentences, "\(selection)")
+            let plan = KeyboardTranslationEdit.plan(TranslationFieldSnapshot(before: "", after: "", selected: selection, document: UUID()))
+            #expect(plan == .compose(.severalSentences), "\(selection)")
+        }
+        // One sentence on one line is reported whole; its own line break, decimals, titles and times don't make it two.
+        for selection in ["On my way.", "Pick up Lily at 3:15 and get 2.5 lbs of rice", "See you at 6 p.m.", "See you at 6 p.m. tomorrow.", "Please ask Dr. Lee.", " a whole paragraph\n", "  \n", ""] {
+            #expect(KeyboardSelectionGuard.editRejection(selection) == nil, "\(selection)")
+        }
+        #expect(KeyboardSelectionGuard.editRejection(nil) == nil)
+    }
+
+    @Test("Voice Edit Mode won't take a selection over its limit in UTF-16 units, and says so before anything else (DEC-118)")
+    func oversizedSelectionRejected() {
+        let limit = DictationPipeline.maxSelectionLength
+        #expect(KeyboardSelectionGuard.editRejection(String(repeating: "a", count: limit)) == nil)
+        #expect(KeyboardSelectionGuard.editRejection(String(repeating: "a", count: limit + 1)) == .tooLong)
+        // An emoji is two units.
+        #expect(KeyboardSelectionGuard.editRejection(String(repeating: "😀", count: limit / 2)) == nil)
+        #expect(KeyboardSelectionGuard.editRejection(String(repeating: "😀", count: limit / 2 + 1)) == .tooLong)
+        #expect(KeyboardSelectionGuard.editRejection(String(repeating: "One. Two. ", count: limit)) == .tooLong)
+        #expect(KeyboardSelectionGuard.EditRejection.tooLong.message != KeyboardSelectionGuard.EditRejection.severalSentences.message)
+    }
+
     @Test("KeyboardCleanupBackground forwards selectedText to cleanup request and skips hub pipelined cleanup during Edit Mode")
     func cleanupBackgroundEditModeSupport() {
         var bg = KeyboardCleanupBackground()

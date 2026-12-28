@@ -69,7 +69,8 @@ public enum RecordingRepositoryError: Error, Sendable, Equatable {
 
 /// Local-first per-device recording store.
 /// Each device renders its UI from this local store; CloudKit syncs records into and out of it.
-/// Actor-serialized so transcript writes can never race with trash/purge operations.
+/// Actor-serialized so transcript writes can never race with trash/purge operations, and locked per recording because
+/// the importer is another process with a repository of its own (`withRecordingLock`).
 public actor FileRecordingRepository {
     public nonisolated let layout: RecordingStoreLayout
     /// Each recording as last read, reused until something in its folders changes. Every write here (and in the
@@ -127,24 +128,32 @@ public actor FileRecordingRepository {
     // MARK: - Audio
 
     public func saveRecording(manifest: RecordingManifest, audioSourceURL: URL) throws -> StoredRecording {
-        if try manifestState(id: manifest.id)?.isTombstoned == true {
-            throw RecordingRepositoryError.recordingNotLive(manifest.id)
+        try withRecordingLock(manifest.id) {
+            if try manifestOnDisk(manifest.id)?.isTombstoned == true {
+                throw RecordingRepositoryError.recordingNotLive(manifest.id)
+            }
+            return try store(manifest, audioSourceURL: audioSourceURL)
         }
-        try storeAudio(for: manifest, from: audioSourceURL)
-        try writeManifest(manifest)
-        return try loadRecording(id: manifest.id)!
     }
 
     /// Commits a new imported recording without ever replacing an existing one: unlike `saveRecording`, any
     /// manifest already at this ID (live, trashed, or tombstoned) is refused, so a re-run or a late resume can
     /// never revive a recording the user trashed or deleted.
     public func saveNewImportedRecording(manifest: RecordingManifest, audioSourceURL: URL) throws -> StoredRecording {
-        if let existing = try manifestState(id: manifest.id) {
-            throw existing.isLive
-                ? RecordingRepositoryError.recordingAlreadyExists(manifest.id)
-                : RecordingRepositoryError.recordingNotLive(manifest.id)
+        try withRecordingLock(manifest.id) {
+            if let existing = try manifestOnDisk(manifest.id) {
+                throw existing.isLive
+                    ? RecordingRepositoryError.recordingAlreadyExists(manifest.id)
+                    : RecordingRepositoryError.recordingNotLive(manifest.id)
+            }
+            return try store(manifest, audioSourceURL: audioSourceURL)
         }
-        return try saveRecording(manifest: manifest, audioSourceURL: audioSourceURL)
+    }
+
+    private func store(_ manifest: RecordingManifest, audioSourceURL: URL) throws -> StoredRecording {
+        try storeAudio(for: manifest, from: audioSourceURL)
+        try writeManifest(manifest)
+        return try loadRecording(id: manifest.id)!
     }
 
     /// Attaches verified local audio to an existing recording in one actor turn, without rewriting its manifest,
@@ -152,8 +161,10 @@ public actor FileRecordingRepository {
     /// their `trashedAt`; tombstones are refused.
     @discardableResult
     public func attachLocalAudio(id: UUID, audioSourceURL: URL) throws -> StoredRecording {
-        try storeAudio(for: undeletedManifest(id), from: audioSourceURL)
-        return try loadRecording(id: id)!
+        try withRecordingLock(id) {
+            try storeAudio(for: undeletedManifest(id), from: audioSourceURL)
+            return try loadRecording(id: id)!
+        }
     }
 
     /// Hashes the audio already on disk for `id` and, if it is missing or doesn't match the manifest's SHA-256,
@@ -240,19 +251,21 @@ public actor FileRecordingRepository {
         allowTrashed: Bool = false,
         rejectLowerQualityModel: Bool = false
     ) throws -> Bool {
-        guard let stored = try loadRecording(id: transcript.recordingId) else {
-            throw RecordingRepositoryError.recordingNotFound(transcript.recordingId)
+        try withRecordingLock(transcript.recordingId) {
+            guard let stored = try loadRecording(id: transcript.recordingId) else {
+                throw RecordingRepositoryError.recordingNotFound(transcript.recordingId)
+            }
+            guard stored.manifest.isLive || (allowTrashed && stored.manifest.isTrashed) else {
+                throw RecordingRepositoryError.recordingNotLive(transcript.recordingId)
+            }
+            if rejectLowerQualityModel,
+               let existing = stored.transcriptsByEngine[transcript.engine],
+               TranscriptModelQuality.isLower(transcript.grade, than: existing.grade, engine: transcript.engine) {
+                throw RecordingRepositoryError.lowerQualityTranscript(existingModel: existing.model, newModel: transcript.model)
+            }
+            try writeTranscript(transcript)
+            return stored.transcriptsByEngine.isEmpty
         }
-        guard stored.manifest.isLive || (allowTrashed && stored.manifest.isTrashed) else {
-            throw RecordingRepositoryError.recordingNotLive(transcript.recordingId)
-        }
-        if rejectLowerQualityModel,
-           let existing = stored.transcriptsByEngine[transcript.engine],
-           TranscriptModelQuality.isLower(transcript.grade, than: existing.grade, engine: transcript.engine) {
-            throw RecordingRepositoryError.lowerQualityTranscript(existingModel: existing.model, newModel: transcript.model)
-        }
-        try writeTranscript(transcript)
-        return stored.transcriptsByEngine.isEmpty
     }
 
     /// Applies a transcript fetched from another device in one actor turn: the stronger model (then the newer
@@ -260,23 +273,25 @@ public actor FileRecordingRepository {
     /// clobbered between the comparison and the write. `needsUpload` is true when the stored result differs from
     /// the incoming copy (the server should converge on it).
     public func mergeRemoteTranscript(_ incoming: Transcript) throws -> (stored: Transcript, needsUpload: Bool) {
-        _ = try undeletedManifest(incoming.recordingId)
-        guard let existing = try loadRecording(id: incoming.recordingId)?.transcriptsByEngine[incoming.engine] else {
-            try writeTranscript(incoming)
-            return (incoming, false)
+        try withRecordingLock(incoming.recordingId) {
+            _ = try undeletedManifest(incoming.recordingId)
+            guard let existing = try loadRecording(id: incoming.recordingId)?.transcriptsByEngine[incoming.engine] else {
+                try writeTranscript(incoming)
+                return (incoming, false)
+            }
+            if TranscriptModelQuality.prefersLocal(
+                localModel: existing.grade, localCompletedAt: existing.completedAt,
+                remoteModel: incoming.grade, remoteCompletedAt: incoming.completedAt,
+                engine: incoming.engine
+            ) {
+                let merged = existing.mergingSpeakerNames(from: incoming)
+                if merged != existing { try writeTranscript(merged) }
+                return (merged, true)
+            }
+            let merged = incoming.mergingSpeakerNames(from: existing)
+            try writeTranscript(merged)
+            return (merged, merged != incoming)
         }
-        if TranscriptModelQuality.prefersLocal(
-            localModel: existing.grade, localCompletedAt: existing.completedAt,
-            remoteModel: incoming.grade, remoteCompletedAt: incoming.completedAt,
-            engine: incoming.engine
-        ) {
-            let merged = existing.mergingSpeakerNames(from: incoming)
-            if merged != existing { try writeTranscript(merged) }
-            return (merged, true)
-        }
-        let merged = incoming.mergingSpeakerNames(from: existing)
-        try writeTranscript(merged)
-        return (merged, merged != incoming)
     }
 
     // MARK: - Summaries
@@ -284,25 +299,28 @@ public actor FileRecordingRepository {
     /// Saves a summary made on this device. Only for a live recording: never one in Trash or deleted, so a summary
     /// that finishes after a delete can't bring anything back.
     public func saveSummary(_ summary: RecordingSummary) throws {
-        guard let stored = try loadRecording(id: summary.recordingId) else {
-            throw RecordingRepositoryError.recordingNotFound(summary.recordingId)
+        try withRecordingLock(summary.recordingId) {
+            guard try undeletedManifest(summary.recordingId).isLive else {
+                throw RecordingRepositoryError.recordingNotLive(summary.recordingId)
+            }
+            try write(summary, to: layout.summaryURL(for: summary.recordingId, preset: summary.preset))
         }
-        guard stored.manifest.isLive else { throw RecordingRepositoryError.recordingNotLive(summary.recordingId) }
-        try write(summary, to: layout.summaryURL(for: summary.recordingId, preset: summary.preset))
     }
 
     /// Applies a summary fetched from another device in one actor turn: the newer one wins (ties broken by content,
     /// so two devices always agree). Kept for a recording in Trash, which can be restored; refused once it's deleted.
     /// `needsUpload` is true when this device's copy won and the server should converge on it.
     public func mergeRemoteSummary(_ incoming: RecordingSummary) throws -> (stored: RecordingSummary, needsUpload: Bool) {
-        _ = try undeletedManifest(incoming.recordingId)
-        if let existing = try loadRecording(id: incoming.recordingId)?.summaries[incoming.preset] {
-            if existing == incoming { return (existing, false) }
-            let order = { (summary: RecordingSummary) in (summary.generatedAt, summary.sourceHash, summary.text) }
-            if order(existing) > order(incoming) { return (existing, true) }
+        try withRecordingLock(incoming.recordingId) {
+            _ = try undeletedManifest(incoming.recordingId)
+            if let existing = try loadRecording(id: incoming.recordingId)?.summaries[incoming.preset] {
+                if existing == incoming { return (existing, false) }
+                let order = { (summary: RecordingSummary) in (summary.generatedAt, summary.sourceHash, summary.text) }
+                if order(existing) > order(incoming) { return (existing, true) }
+            }
+            try write(incoming, to: layout.summaryURL(for: incoming.recordingId, preset: incoming.preset))
+            return (incoming, false)
         }
-        try write(incoming, to: layout.summaryURL(for: incoming.recordingId, preset: incoming.preset))
-        return (incoming, false)
     }
 
     private func writeTranscript(_ transcript: Transcript) throws {
@@ -313,10 +331,12 @@ public actor FileRecordingRepository {
 
     /// Saves metadata-only recording (e.g. synced from CloudKit `Library` zone on iPhone before audio is downloaded).
     public func saveManifestOnly(_ manifest: RecordingManifest) throws {
-        if try manifestState(id: manifest.id)?.isTombstoned == true, !manifest.isTombstoned {
-            throw RecordingRepositoryError.recordingNotLive(manifest.id)
+        try withRecordingLock(manifest.id) {
+            if try manifestOnDisk(manifest.id)?.isTombstoned == true, !manifest.isTombstoned {
+                throw RecordingRepositoryError.recordingNotLive(manifest.id)
+            }
+            try writeManifest(manifest)
         }
-        try writeManifest(manifest)
     }
 
     /// Merges a server manifest into the local one (or stores it if there is none) in one actor turn, so a
@@ -324,17 +344,19 @@ public actor FileRecordingRepository {
     /// when the merge result is tombstoned. `becameRemoved` is true when a live recording left the library or a
     /// recording in Trash was permanently deleted (either way, playback and queued work must stop).
     public func mergeRemoteManifest(_ serverManifest: RecordingManifest) throws -> (merged: RecordingManifest, becameRemoved: Bool) {
-        guard let local = try manifestState(id: serverManifest.id) else {
-            try writeManifest(serverManifest)
-            return (serverManifest, false)
+        try withRecordingLock(serverManifest.id) {
+            guard let local = try manifestOnDisk(serverManifest.id) else {
+                try writeManifest(serverManifest)
+                return (serverManifest, false)
+            }
+            let merged = RecordingManifest.merge(local: local, server: serverManifest)
+            let becameRemoved = (local.isLive && !merged.isLive) || (!local.isTombstoned && merged.isTombstoned)
+            if merged.isTombstoned {
+                return (try purge(local, at: merged.deletedAt ?? Date()), becameRemoved)
+            }
+            try writeManifest(merged)
+            return (merged, becameRemoved)
         }
-        let merged = RecordingManifest.merge(local: local, server: serverManifest)
-        let becameRemoved = (local.isLive && !merged.isLive) || (!local.isTombstoned && merged.isTombstoned)
-        if merged.isTombstoned {
-            return (try purgeToTombstone(id: merged.id, at: merged.deletedAt ?? Date()), becameRemoved)
-        }
-        try writeManifest(merged)
-        return (merged, becameRemoved)
     }
 
     @discardableResult
@@ -358,20 +380,20 @@ public actor FileRecordingRepository {
         try Task.checkCancellation()
         let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
-        guard let manifest = try manifestState(id: id) else {
-            throw RecordingRepositoryError.recordingNotFound(id)
+        return try withRecordingLock(id) {
+            let manifest = try undeletedManifest(id)
+            guard manifest.isLive else {
+                throw RecordingRepositoryError.recordingNotLive(id)
+            }
+            guard manifest.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true,
+                  manifest.titleModifiedAt == nil else {
+                return nil
+            }
+            // Use an untimestamped title so the existing CloudKit merge prefers any user rename or clear.
+            let updated = manifest.withTitle(cleaned)
+            try writeManifest(updated)
+            return updated
         }
-        guard manifest.isLive else {
-            throw RecordingRepositoryError.recordingNotLive(id)
-        }
-        guard manifest.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true,
-              manifest.titleModifiedAt == nil else {
-            return nil
-        }
-        // Use an untimestamped title so the existing CloudKit merge prefers any user rename or clear.
-        let updated = manifest.withTitle(cleaned)
-        try writeManifest(updated)
-        return updated
     }
 
     /// Replaces the recording's tags (one last-writer-wins set). Trashed recordings may be tagged; tombstones not.
@@ -399,8 +421,11 @@ public actor FileRecordingRepository {
     /// Trashing a deleted recording changes nothing (and isn't an error).
     @discardableResult
     public func trashRecording(id: UUID, at date: Date = Date()) throws -> RecordingManifest {
-        if let manifest = try manifestState(id: id), manifest.isTombstoned { return manifest }
-        return try updateManifest(id: id) { $0.withTrashedAt($0.trashedAt ?? date, modifiedAt: date) }
+        do {
+            return try updateManifest(id: id) { $0.withTrashedAt($0.trashedAt ?? date, modifiedAt: date) }
+        } catch RecordingRepositoryError.recordingNotLive {
+            return try manifestOnDisk(id)!
+        }
     }
 
     @discardableResult
@@ -417,11 +442,17 @@ public actor FileRecordingRepository {
     /// summaries alike.
     @discardableResult
     public func purgeToTombstone(id: UUID, at date: Date = Date()) throws -> RecordingManifest {
-        guard let manifest = try manifestState(id: id) else { throw RecordingRepositoryError.recordingNotFound(id) }
+        try withRecordingLock(id) {
+            guard let manifest = try manifestOnDisk(id) else { throw RecordingRepositoryError.recordingNotFound(id) }
+            return try purge(manifest, at: date)
+        }
+    }
+
+    private func purge(_ manifest: RecordingManifest, at date: Date) throws -> RecordingManifest {
         let tombstone = manifest.strippedTombstone(deletedAt: manifest.deletedAt ?? date)
         try writeManifest(tombstone)
         let fm = FileManager.default
-        let entries = try fm.contentsOfDirectory(at: layout.recordingDirectoryURL(for: id), includingPropertiesForKeys: nil)
+        let entries = try fm.contentsOfDirectory(at: layout.recordingDirectoryURL(for: manifest.id), includingPropertiesForKeys: nil)
         for entry in entries where entry.lastPathComponent != RecordingStoreLayout.manifestFilename {
             try fm.removeItem(at: entry)
         }
@@ -429,16 +460,31 @@ public actor FileRecordingRepository {
     }
 
     private func updateManifest(id: UUID, _ transform: (RecordingManifest) throws -> RecordingManifest) throws -> RecordingManifest {
-        let manifest = try undeletedManifest(id)
-        let updated = try transform(manifest)
-        if updated != manifest { try writeManifest(updated) }
-        return updated
+        try withRecordingLock(id) {
+            let manifest = try undeletedManifest(id)
+            let updated = try transform(manifest)
+            if updated != manifest { try writeManifest(updated) }
+            return updated
+        }
     }
 
     private func undeletedManifest(_ id: UUID) throws -> RecordingManifest {
-        guard let manifest = try manifestState(id: id) else { throw RecordingRepositoryError.recordingNotFound(id) }
+        guard let manifest = try manifestOnDisk(id) else { throw RecordingRepositoryError.recordingNotFound(id) }
         guard !manifest.isTombstoned else { throw RecordingRepositoryError.recordingNotLive(id) }
         return manifest
+    }
+
+    /// Runs `body`, which reads this recording's manifest and then writes, while no other process can write in between:
+    /// without it, the importer's edit of a live manifest could land on top of the tombstone the app just wrote and
+    /// bring a deleted recording back. Never nested, as a second claim would wait for the first.
+    private func withRecordingLock<T>(_ id: UUID, _ body: () throws -> T) throws -> T {
+        let url = layout.recordingLockURL(for: id)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard case .held(let lock) = ExclusiveFileLock.claim(url, waiting: true) else {
+            // Not a `RecordingRepositoryError`: sync drops what one of those refuses, and tries this again.
+            throw CocoaError(.fileLocking, userInfo: [NSFilePathErrorKey: url.path])
+        }
+        return try withExtendedLifetime(lock, body)
     }
 
     // MARK: - Files
@@ -452,14 +498,25 @@ public actor FileRecordingRepository {
         try AfterwordJSONCoding.makeEncoder().encode(value).write(to: url, options: .atomic)
     }
 
-    private static func read(_ id: UUID, _ layout: RecordingStoreLayout) throws -> StoredRecording? {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: layout.manifestURL(for: id).path) else { return nil }
-        let decoder = AfterwordJSONCoding.makeDecoder()
-        let manifest = try decoder.decode(RecordingManifest.self, from: Data(contentsOf: layout.manifestURL(for: id)))
+    /// The manifest as it is on disk now, whatever `cache` holds: what a write under the lock starts from.
+    private func manifestOnDisk(_ id: UUID) throws -> RecordingManifest? {
+        try Self.readManifest(id, layout)
+    }
+
+    private static func readManifest(_ id: UUID, _ layout: RecordingStoreLayout) throws -> RecordingManifest? {
+        let url = layout.manifestURL(for: id)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let manifest = try AfterwordJSONCoding.makeDecoder().decode(RecordingManifest.self, from: Data(contentsOf: url))
         guard manifest.id == id else {
             throw RecordingRepositoryError.recordingIDMismatch(expected: id, actual: manifest.id)
         }
+        return manifest
+    }
+
+    private static func read(_ id: UUID, _ layout: RecordingStoreLayout) throws -> StoredRecording? {
+        guard let manifest = try readManifest(id, layout) else { return nil }
+        let fm = FileManager.default
+        let decoder = AfterwordJSONCoding.makeDecoder()
         var recording = StoredRecording(manifest: manifest)
         // A crash between writing the tombstone and removing its children can leave files behind.
         guard !manifest.isTombstoned else { return recording }

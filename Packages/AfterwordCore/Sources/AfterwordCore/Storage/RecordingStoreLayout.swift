@@ -20,6 +20,13 @@ public struct RecordingStoreLayout: Sendable, Equatable, Hashable {
         recordingDirectoryURL(for: id).appendingPathComponent(Self.manifestFilename, isDirectory: false)
     }
 
+    /// Held while a recording's files are read and rewritten (`FileRecordingRepository`). Outside its folder, which a
+    /// purge empties, and never deleted: a lock file replaced while someone holds it locks nothing.
+    public func recordingLockURL(for id: UUID) -> URL {
+        rootURL.appendingPathComponent("RecordingLocks", isDirectory: true)
+            .appendingPathComponent("\(id.uuidString).lock", isDirectory: false)
+    }
+
     public func transcriptsDirectoryURL(for id: UUID) -> URL {
         recordingDirectoryURL(for: id).appendingPathComponent(Self.transcriptsDirectoryName, isDirectory: true)
     }

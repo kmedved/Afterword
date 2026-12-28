@@ -706,12 +706,17 @@ final class KeyboardViewController: UIInputViewController {
         if isShown { deliverResults(bridge: bridge, now: now) }
         syncSavedRecording(bridge: bridge)
         if let local = localDictation, local.isVisible {
-            setPhase(local.phase == .transcribing ? .transcribing : (local.phase == .recording ? .recording : .starting))
+            let canStop = local.canStopBeforeSound
+            if model.canStopWhileStarting != canStop { model.canStopWhileStarting = canStop }
+            setPhase(local.phase == .transcribing ? .transcribing : (local.isHearing ? .recording : .starting))
         } else if let job = warmJobID {
+            if model.canStopWhileStarting { model.canStopWhileStarting = false }
             syncWarmJob(job, snapshot: snapshot, now: now)
         } else if dictateAwaitsAssetCheck {
+            if model.canStopWhileStarting { model.canStopWhileStarting = false }
             setPhase(.starting)
         } else if model.stagePhase != .failed {
+            if model.canStopWhileStarting { model.canStopWhileStarting = false }
             setPhase(.idle)
         }
         syncTypingModel(now: now)
@@ -906,16 +911,10 @@ final class KeyboardViewController: UIInputViewController {
         case .needsFullAccess:
             host?.showFullAccessHint()
         case .warmSession:
-            if selectionTooLongForEdit {
-                showFailure("Selection too long to edit")
-                return
-            }
+            if rejectsEditSelection() { return }
             startWarm()
         case .inKeyboard:
-            if selectionTooLongForEdit {
-                showFailure("Selection too long to edit")
-                return
-            }
+            if rejectsEditSelection() { return }
             localJobDocument = currentDocument
             let local = makeLocalDictation()
             local.jobDocument = localJobDocument
@@ -941,10 +940,6 @@ final class KeyboardViewController: UIInputViewController {
             // Lockdown Mode: say why, with Open Afterword (which records there) and ✕.
             model.dictationBlock = .captureUnavailable(KeyboardCaptureAvailability.lockdownLine)
         case .openAppForWarmSession:
-            if selectionTooLongForEdit {
-                showFailure("Selection too long to edit")
-                return
-            }
             openAppToRecord()
         }
     }
@@ -972,29 +967,33 @@ final class KeyboardViewController: UIInputViewController {
 
     /// Selected text for Select-to-Rewrite Voice Edit Mode when opted in on a non-literal, non-secure field.
     private var selectionForEdit: String? {
-        let proxy = textDocumentProxy
-        guard preferences.editModeEnabled,
-              !model.translatesNextDictation,
-              !isSearchOrURLTarget,
-              KeyboardCapturePolicy.allowsCapture(KeyboardFieldTraits(proxy)),
-              let selected = proxy.selectedText,
+        guard editModeApplies,
+              let selected = textDocumentProxy.selectedText,
               selected.contains(where: { !$0.isWhitespace }),
-              selected.utf16.count <= DictationPipeline.maxSelectionLength else {
+              KeyboardSelectionGuard.editRejection(selected) == nil else {
             return nil
         }
         return selected
     }
 
-    private var selectionTooLongForEdit: Bool {
-        let proxy = textDocumentProxy
-        guard preferences.editModeEnabled,
-              !model.translatesNextDictation,
-              !isSearchOrURLTarget,
-              KeyboardCapturePolicy.allowsCapture(KeyboardFieldTraits(proxy)),
-              let selected = proxy.selectedText else {
+    /// Voice Edit Mode is on, and this field and this dictation may use it.
+    private var editModeApplies: Bool {
+        preferences.editModeEnabled
+            && !model.translatesNextDictation
+            && !isSearchOrURLTarget
+            && KeyboardCapturePolicy.allowsCapture(KeyboardFieldTraits(textDocumentProxy))
+    }
+
+    /// A selection Voice Edit Mode would rewrite but can't safely replace (`KeyboardSelectionGuard`): says so, and drops
+    /// what the touch-down armed, which only a committed dictation would ever stop. Every way a dictation starts asks
+    /// first, so that selection is neither rewritten nor typed over by an ordinary dictation.
+    private func rejectsEditSelection() -> Bool {
+        guard editModeApplies, let rejection = KeyboardSelectionGuard.editRejection(textDocumentProxy.selectedText) else {
             return false
         }
-        return selected.utf16.count > DictationPipeline.maxSelectionLength
+        localDictation?.discard()
+        showFailure(rejection.message)
+        return true
     }
 
     /// Privacy-safe summary of `UITextInputTraits` (never text) for keyboard diagnostics.
@@ -1018,6 +1017,7 @@ final class KeyboardViewController: UIInputViewController {
     private func stopTapped() {
         if dictateAwaitsAssetCheck {
             dictateAwaitsAssetCheck = false
+            localDictation?.discard()
             setPhase(.idle)
             return
         }
@@ -1089,6 +1089,8 @@ final class KeyboardViewController: UIInputViewController {
             host?.showFullAccessHint()
             return
         }
+        // Here too: a blocked dictation's button comes straight here.
+        if rejectsEditSelection() { return }
         let job = UUID().uuidString
         let now = Date().timeIntervalSince1970
         let document = currentDocument

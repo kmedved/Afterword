@@ -628,4 +628,34 @@ struct RegressionAuditTests {
         #expect(afterMerge.stored.speakerNames == nil)
         #expect(try await repo.loadRecording(id: base.id)?.transcriptsByEngine["whisperkit"]?.speakerNames == nil)
     }
+
+    @Test("Speaker fix-ups two devices made to one transcript offline both survive the conflict, whichever is newer")
+    func mergeRemoteTranscriptKeepsBothDevicesFixups() async throws {
+        let start = Date(timeIntervalSince1970: 1_796_060_000)
+        let recording = manifest()
+        let base = Transcript(
+            recordingId: recording.id, engine: "parakeet", model: "v3", localeIdentifier: "en_US", completedAt: start,
+            segments: [
+                TranscriptSegment(startMs: 0, endMs: 1_000, text: "Hi", speaker: "Speaker 1"),
+                TranscriptSegment(startMs: 1_000, endMs: 2_000, text: "Hello", speaker: "Speaker 2"),
+            ]
+        )
+        // A reaches the server first; B, edited later, is refused and merges what the server holds before it tries again.
+        let onServer = base.reassigningSegment(0, to: "Me", updatedAt: start.addingTimeInterval(10))
+        let onB = base.reassigningSegment(1, to: "Speaker 3", updatedAt: start.addingTimeInterval(20))
+        let b = FileRecordingRepository(rootURL: root)
+        try await b.saveManifestOnly(recording)
+        try await b.saveTranscript(onB)
+        let retried = try await b.mergeRemoteTranscript(onServer)
+        #expect(retried.needsUpload)
+        #expect(retried.stored.segments.map(retried.stored.speaker(of:)) == ["Me", "Speaker 3"])
+        #expect(try await b.loadRecording(id: recording.id)?.transcriptsByEngine["parakeet"] == retried.stored)
+
+        // A takes the merged copy as it is, so the two settle.
+        let a = FileRecordingRepository(rootURL: root.appendingPathComponent("a"))
+        try await a.saveManifestOnly(recording)
+        try await a.saveTranscript(onServer)
+        let settled = try await a.mergeRemoteTranscript(retried.stored)
+        #expect(!settled.needsUpload && settled.stored == retried.stored)
+    }
 }

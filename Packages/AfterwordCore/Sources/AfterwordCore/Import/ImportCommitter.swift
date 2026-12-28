@@ -163,6 +163,10 @@ public struct ImportCommitter {
             for id in index.recordings(forHashes: hashes).sorted(by: { $0.uuidString < $1.uuidString }) where !(try await isLive(id)) {
                 return becoming(.suppressed, id)
             }
+            for id in index.reservations(forHashes: hashes).sorted(by: { $0.uuidString < $1.uuidString }) {
+                // Saved, then trashed or deleted, before its batch finalized it. One never saved is still free to resume.
+                if let state = try await repository.manifestState(id: id), !state.isLive { return becoming(.suppressed, id) }
+            }
         }
         return action
     }

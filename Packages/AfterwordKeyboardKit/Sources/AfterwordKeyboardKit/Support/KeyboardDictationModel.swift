@@ -55,6 +55,9 @@ public final class KeyboardDictationModel: ObservableObject {
     @Published public var hasFullAccess = true
     @Published public var needsGlobeKey = true
     @Published public var stagePhase: StagePhase = .idle
+    /// True when capture is already committed/recording while still waiting for the first nonzero microphone sample
+    /// (for example a hardware-muted mic), so Done can still stop the recording without waiting for the duration limit.
+    @Published public var canStopWhileStarting = false
     @Published public var style: DictationStyle = .clean
     /// A warm session in Afterword is live: the Dictate key shows its teal core.
     @Published public var isWarmAvailable = false

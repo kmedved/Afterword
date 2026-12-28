@@ -2064,11 +2064,12 @@ final class AfterwordStore {
                 provider: provider.id, providerName: provider.displayName,
                 sourceEngine: transcript.engine, sourceHash: SummaryInput.hash(of: transcript)
             )
-            // The upload intent first, so a quit between the two can't leave the new summary unsynced (reconciliation
-            // only finds summaries the server has never seen). If the save is refused, it sends what's stored, if any.
-            await cloudSync?.recordSummaryCreated(recordingID: recordingID, preset: preset)
             // Refused for a recording moved to Trash or deleted meanwhile.
-            try await repository.saveSummary(summary)
+            if let cloudSync {
+                try await cloudSync.saveSummary(summary)
+            } else {
+                try await repository.saveSummary(summary)
+            }
             summaryJobs[key] = nil
             log.info("Summarized \(recordingID) (\(preset.rawValue)) with \(provider.id)")
             await refreshLibrary()

@@ -164,6 +164,7 @@ final class KeyboardLocalDictation {
     private var committedAt: ContinuousClock.Instant?
     private var firstPacketAt: ContinuousClock.Instant?
     private var firstAudioAt: ContinuousClock.Instant?
+    private var notifiedSilentStopReady = false
     private var inputInterrupted = false
     private var linkStalled = false
     private var pageWasReady = false
@@ -218,6 +219,19 @@ final class KeyboardLocalDictation {
     /// Started and committed: the keyboard shows it.
     var isVisible: Bool { isCommitted && phase != .idle }
 
+    /// Recording, and the microphone has sent its first sound: the keyboard says it's recording only now. A stream opens
+    /// with up to a quarter second of zeros, and words said over them are lost (CBT-151). Everything is kept from the
+    /// first packet all the same, and Stop, Cancel and the length limit follow `phase`, so a microphone that sends only
+    /// silence still ends as any other dictation.
+    var isHearing: Bool { phase == .recording && firstAudioAt != nil }
+
+    /// Recording is committed, still receiving pure zeros past normal startup warmup (e.g. a muted microphone), so the
+    /// user can tap Done to stop while the waveform stays in its waiting pulse.
+    var canStopBeforeSound: Bool {
+        guard phase == .recording, firstAudioAt == nil, let pcm else { return false }
+        return Double(pcm.frames) / max(1, pcm.sampleRate) >= 1.0
+    }
+
     static var memoryHeadroom: UInt64 { UInt64(os_proc_available_memory()) }
 
     /// Whether `bytes` are free before iOS ends the keyboard.
@@ -255,6 +269,7 @@ final class KeyboardLocalDictation {
         committedAt = nil
         firstPacketAt = nil
         firstAudioAt = nil
+        notifiedSilentStopReady = false
         inputInterrupted = false
         linkStalled = false
         startRoute = nil
@@ -569,6 +584,11 @@ final class KeyboardLocalDictation {
                 let heard = arrived - .seconds(sinceSignal)
                 firstAudioAt = armedAt.map { max($0, heard) } ?? heard
                 logStartTimeline()
+                // Already recording: only what the keyboard shows changes (`isHearing`).
+                if phase == .recording { onPhaseChange?(phase) }
+            } else if firstAudioAt == nil, !notifiedSilentStopReady, canStopBeforeSound {
+                notifiedSilentStopReady = true
+                onPhaseChange?(phase)
             }
             capturePeak = max(capturePeak, peak)
             onLoudness?(20 * log10(max(peak, 0.000_8)))
