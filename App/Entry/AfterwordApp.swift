@@ -53,7 +53,7 @@ struct AfterwordApp: App {
         .windowResizability(.contentMinSize)
         #elseif os(iOS)
         WindowGroup("Afterword") {
-            iPhoneRootView(store: store)
+            iPhoneTabsView(store: store)
                 .task { await store.performLaunchRecovery() }
                 .onOpenURL { url in
                     Task { await store.handleIncomingURL(url) }

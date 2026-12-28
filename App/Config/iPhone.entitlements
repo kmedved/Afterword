@@ -23,6 +23,7 @@
 	<key>keychain-access-groups</key>
 	<array>
 		<string>$(AppIdentifierPrefix)$(AFTERWORD_BUNDLE_ID)</string>
+		<string>$(AppIdentifierPrefix)$(AFTERWORD_BUNDLE_ID).notes</string>
 	</array>
 </dict>
 </plist>

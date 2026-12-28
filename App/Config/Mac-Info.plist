@@ -6,11 +6,33 @@
 	<string>$(AFTERWORD_CLOUDKIT_CONTAINER)</string>
 	<key>AfterwordCloudKitEnvironment</key>
 	<string>$(AFTERWORD_CLOUDKIT_ENVIRONMENT)</string>
+	<key>AfterwordNotesKeychainGroup</key>
+	<string>$(AppIdentifierPrefix)$(AFTERWORD_BUNDLE_ID).notes</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>Afterword records what this Mac plays while it records a call, so the others on the call are in it. Audio is transcribed on your own devices.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Afterword transcribes recordings and dictation with Apple's on-device speech recognition. Audio stays on this Mac.</string>
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.darkonotes.archive</string>
+			<key>UTTypeDescription</key>
+			<string>DARKO Notes Encrypted Archive</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>darkoarchive</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
 </dict>
 </plist>

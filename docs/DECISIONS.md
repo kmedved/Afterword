@@ -743,6 +743,20 @@ Replaces MacWhisper for Zoom, Teams, Meet, FaceTime and iPhone calls. How it wor
 
 ---
 
+## 40. DARKO Notes Moves In: One Open Vault, Checked Before It's Kept (CBT-161 / DEC-113 Option 1, Phase 1, 2026-12-28)
+
+The iPhone gets a second tab, Notes, on the standalone app's own vault format. How it works and how to move: [NOTES.md](NOTES.md).
+
+- **VaultCore is linked into the iPhone and Mac apps only**, never the Watch, its widgets, the keyboard or the share extension, so their memory and the Watch's delivery rules are untouched. `verify-all.sh` checks.
+- **It opens with the app.** The master key is in iCloud Keychain and on the device, under a second access group; the main group stays first, or new API keys would land where the keyboard can't read them.
+- **A restore is compared in full before it's kept.** The standalone app's restore deleted keys first and thinned out old versions as soon as the vault opened. Here every item, version and attachment is matched against the archive, in a folder of its own, and nothing is cleaned up for 14 days.
+- **The 24 words are typed once, on the Mac**, which checks the archive and puts its key in iCloud Keychain.
+- **Attachments play through the app's one playback service**, not an audio session of their own, which could have cut off a recording or a dictation.
+- **Left out:** app password, Face ID, privacy cover, locked Quick Capture, erase after failed tries, the ban on other keyboards, and the clipboard that emptied itself (DEC-101).
+- **Not excluded from the iPhone's backup**, as the standalone vault was: until Phase 2's sync there's no other automatic copy.
+
+---
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |

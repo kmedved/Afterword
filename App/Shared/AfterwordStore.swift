@@ -89,6 +89,10 @@ final class AfterwordStore {
     private let audioCache: AudioCacheManager
     /// The keyboard's warm dictation session (never part of the recordings library).
     private(set) var dictationSession: PhoneDictationSessionService?
+    /// Notes (DEC-113). Opens its own vault when the app's window appears; nothing here waits for it.
+    @ObservationIgnored private(set) lazy var notes = NotesStore(
+        rootURL: rootURL, synchronizesKeys: !Self.isDemoMode, defaults: defaults, log: log
+    )
     /// `afterword://keyboard/setup` asked for the Keyboard settings.
     var keyboardSetupRequested = false
     /// The keyboard opened Afterword to dictate, and that dictation hasn't ended yet.
@@ -202,7 +206,7 @@ final class AfterwordStore {
         bindSubservices()
     }
 
-    private static var isDemoMode: Bool {
+    static var isDemoMode: Bool {
         ProcessInfo.processInfo.arguments.contains("--seed-demo")
     }
 
@@ -1398,6 +1402,40 @@ final class AfterwordStore {
             )
         }
     }
+
+    #if os(iOS)
+    /// Plays or pauses a Notes attachment, under the same rules as a recording. Returns why it can't start.
+    func toggleNoteAudio(_ audio: NoteAudio) -> String? {
+        let pauses = playback.isPlaying && playback.loadedRecordingID == audio.id
+        if !pauses {
+            if let refusal = noteAudioRefusal { return refusal }
+            // A recording still downloading must not start over this.
+            playbackRequestGeneration += 1
+        }
+        playback.togglePlayPause(audio)
+        return nil
+    }
+
+    /// Moves an attachment's playhead without starting it.
+    func seekNoteAudio(_ audio: NoteAudio, toSeconds seconds: TimeInterval) -> String? {
+        if playback.loadedRecordingID != audio.id {
+            if let refusal = noteAudioRefusal { return refusal }
+            playbackRequestGeneration += 1
+        }
+        playback.seek(audio, toSeconds: seconds)
+        return nil
+    }
+
+    /// Playing would take the audio session from what's being said. An idle warm microphone does give way
+    /// (`onWillActivatePlayback`).
+    private var noteAudioRefusal: String? {
+        if capture.isRecording || capture.isTransitioning { return "Stop recording before starting playback." }
+        switch dictationSession?.state {
+        case .starting, .recording: return "Finish dictating before starting playback."
+        default: return nil
+        }
+    }
+    #endif
 
     /// Returns the recording with local audio, downloading it once if needed. Concurrent callers for the same
     /// recording share one download instead of the later ones being silently dropped.

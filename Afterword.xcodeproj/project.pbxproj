@@ -148,6 +148,28 @@
 		AF0000000000000000000D14 /* CohereNanoInstaller.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000D04 /* CohereNanoInstaller.swift */; };
 		AF0000000000000000000D21 /* CohereNanoModelStore.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000D01 /* CohereNanoModelStore.swift */; };
 		AF0000000000000000000D24 /* KeyboardCohereNano.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000D05 /* KeyboardCohereNano.swift */; };
+		AF00000000000000C1610013 /* NotesKeyStore.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C1610001 /* NotesKeyStore.swift */; };
+		AF00000000000000C1610014 /* NotesMigration.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C1610002 /* NotesMigration.swift */; };
+		AF00000000000000C1610015 /* NotesStore.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C1610003 /* NotesStore.swift */; };
+		AF00000000000000C1610016 /* NotesSearch.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C1610004 /* NotesSearch.swift */; };
+		AF00000000000000C1610017 /* NotesRootView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C1610005 /* NotesRootView.swift */; };
+		AF00000000000000C1610018 /* NotesSetupView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C1610006 /* NotesSetupView.swift */; };
+		AF00000000000000C1610019 /* NotesLists.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C1610007 /* NotesLists.swift */; };
+		AF00000000000000C161001A /* PageColumns.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C1610008 /* PageColumns.swift */; };
+		AF00000000000000C161001B /* NoteDetailView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C1610009 /* NoteDetailView.swift */; };
+		AF00000000000000C161001C /* TopicViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C161000A /* TopicViews.swift */; };
+		AF00000000000000C161001D /* HistoryViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C161000B /* HistoryViews.swift */; };
+		AF00000000000000C161001E /* AttachmentViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C161000C /* AttachmentViews.swift */; };
+		AF00000000000000C161001F /* NotesComponents.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C161000D /* NotesComponents.swift */; };
+		AF00000000000000C1610020 /* BinderTheme.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C161000E /* BinderTheme.swift */; };
+		AF00000000000000C1610021 /* Dense.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C161000F /* Dense.swift */; };
+		AF00000000000000C1610022 /* NoteTextView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C1610010 /* NoteTextView.swift */; };
+		AF00000000000000C1610023 /* MarkdownHighlighter.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C1610011 /* MarkdownHighlighter.swift */; };
+		AF00000000000000C1610024 /* NotesKeyStore.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C1610001 /* NotesKeyStore.swift */; };
+		AF00000000000000C1610025 /* NotesMigration.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C1610002 /* NotesMigration.swift */; };
+		AF00000000000000C1610026 /* MacNotesSettings.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000C1610012 /* MacNotesSettings.swift */; };
+		AF00000000000000C161002A /* VaultCore in Frameworks */ = { isa = PBXBuildFile; productRef = AF00000000000000C1610028 /* VaultCore */; };
+		AF00000000000000C161002B /* VaultCore in Frameworks */ = { isa = PBXBuildFile; productRef = AF00000000000000C1610029 /* VaultCore */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -313,6 +335,24 @@
 		AF0000000000000000000024 /* Afterword-Share.appex */ = { isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "Afterword-Share.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AF0000000000000000000030 /* Afterword-Keyboard.appex */ = { isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "Afterword-Keyboard.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AF00000000000000000B1006 /* Afterword-WatchWidgets.appex */ = { isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "Afterword-WatchWidgets.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
+		AF00000000000000C1610001 /* NotesKeyStore.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NotesKeyStore.swift"; sourceTree = "<group>"; };
+		AF00000000000000C1610002 /* NotesMigration.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NotesMigration.swift"; sourceTree = "<group>"; };
+		AF00000000000000C1610003 /* NotesStore.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NotesStore.swift"; sourceTree = "<group>"; };
+		AF00000000000000C1610004 /* NotesSearch.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NotesSearch.swift"; sourceTree = "<group>"; };
+		AF00000000000000C1610005 /* NotesRootView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NotesRootView.swift"; sourceTree = "<group>"; };
+		AF00000000000000C1610006 /* NotesSetupView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NotesSetupView.swift"; sourceTree = "<group>"; };
+		AF00000000000000C1610007 /* NotesLists.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NotesLists.swift"; sourceTree = "<group>"; };
+		AF00000000000000C1610008 /* PageColumns.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PageColumns.swift"; sourceTree = "<group>"; };
+		AF00000000000000C1610009 /* NoteDetailView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NoteDetailView.swift"; sourceTree = "<group>"; };
+		AF00000000000000C161000A /* TopicViews.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TopicViews.swift"; sourceTree = "<group>"; };
+		AF00000000000000C161000B /* HistoryViews.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "HistoryViews.swift"; sourceTree = "<group>"; };
+		AF00000000000000C161000C /* AttachmentViews.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AttachmentViews.swift"; sourceTree = "<group>"; };
+		AF00000000000000C161000D /* NotesComponents.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NotesComponents.swift"; sourceTree = "<group>"; };
+		AF00000000000000C161000E /* BinderTheme.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "BinderTheme.swift"; sourceTree = "<group>"; };
+		AF00000000000000C161000F /* Dense.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Dense.swift"; sourceTree = "<group>"; };
+		AF00000000000000C1610010 /* NoteTextView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NoteTextView.swift"; sourceTree = "<group>"; };
+		AF00000000000000C1610011 /* MarkdownHighlighter.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MarkdownHighlighter.swift"; sourceTree = "<group>"; };
+		AF00000000000000C1610012 /* MacNotesSettings.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacNotesSettings.swift"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -324,6 +364,7 @@
 				AF0000000000000000000110 /* AfterwordKeyboardKit in Frameworks */,
 				AF0000000000000000000105 /* WhisperKit in Frameworks */,
 				AF0000000000000000000107 /* FluidAudio in Frameworks */,
+				AF00000000000000C161002A /* VaultCore in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -340,6 +381,7 @@
 				AF0000000000000000000104 /* AfterwordCore in Frameworks */,
 				AF0000000000000000000106 /* WhisperKit in Frameworks */,
 				AF0000000000000000000108 /* FluidAudio in Frameworks */,
+				AF00000000000000C161002B /* VaultCore in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -429,6 +471,7 @@
 				AF0000000000000000000017 /* AudioDenoiseService.swift */,
 				AF0000000000000000000018 /* SpeakerDiarizationService.swift */,
 				AF0000000000000000000019 /* SharedInboxService.swift */,
+				AF00000000000000C161002C /* Notes */,
 			);
 			path = Shared;
 			sourceTree = "<group>";
@@ -461,6 +504,7 @@
 				AF0000000000000000000013 /* MacSettingsView.swift */,
 				AF00000000000000000A0020 /* Calls */,
 				AF000000000000000000080D /* Dictation */,
+				AF00000000000000C161002F /* Notes */,
 			);
 			path = Mac;
 			sourceTree = "<group>";
@@ -506,6 +550,7 @@
 				AF0000000000000000000032 /* iPhoneKeyboardSettingsView.swift */,
 				AF00000000000000000007A3 /* iPhoneTrainingCaptureView.swift */,
 				AF0000000000000000000D04 /* CohereNanoInstaller.swift */,
+				AF00000000000000C161002D /* Notes */,
 			);
 			path = iPhone;
 			sourceTree = "<group>";
@@ -598,6 +643,53 @@
 			);
 			sourceTree = "<group>";
 		};
+		AF00000000000000C161002C /* Notes */ = {
+			isa = PBXGroup;
+			children = (
+				AF00000000000000C1610001 /* NotesKeyStore.swift */,
+				AF00000000000000C1610002 /* NotesMigration.swift */,
+				AF00000000000000C1610003 /* NotesStore.swift */,
+				AF00000000000000C1610004 /* NotesSearch.swift */,
+			);
+			path = Notes;
+			sourceTree = "<group>";
+		};
+		AF00000000000000C161002D /* Notes */ = {
+			isa = PBXGroup;
+			children = (
+				AF00000000000000C1610005 /* NotesRootView.swift */,
+				AF00000000000000C1610006 /* NotesSetupView.swift */,
+				AF00000000000000C1610007 /* NotesLists.swift */,
+				AF00000000000000C1610008 /* PageColumns.swift */,
+				AF00000000000000C1610009 /* NoteDetailView.swift */,
+				AF00000000000000C161000A /* TopicViews.swift */,
+				AF00000000000000C161000B /* HistoryViews.swift */,
+				AF00000000000000C161000C /* AttachmentViews.swift */,
+				AF00000000000000C161000D /* NotesComponents.swift */,
+				AF00000000000000C161000E /* BinderTheme.swift */,
+				AF00000000000000C161000F /* Dense.swift */,
+				AF00000000000000C161002E /* Editor */,
+			);
+			path = Notes;
+			sourceTree = "<group>";
+		};
+		AF00000000000000C161002E /* Editor */ = {
+			isa = PBXGroup;
+			children = (
+				AF00000000000000C1610010 /* NoteTextView.swift */,
+				AF00000000000000C1610011 /* MarkdownHighlighter.swift */,
+			);
+			path = Editor;
+			sourceTree = "<group>";
+		};
+		AF00000000000000C161002F /* Notes */ = {
+			isa = PBXGroup;
+			children = (
+				AF00000000000000C1610012 /* MacNotesSettings.swift */,
+			);
+			path = Notes;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -624,6 +716,7 @@
 				AF0000000000000000000432 /* AfterwordKeyboardKit */,
 				AF0000000000000000000411 /* WhisperKit */,
 				AF0000000000000000000421 /* FluidAudio */,
+				AF00000000000000C1610028 /* VaultCore */,
 			);
 			productName = "Afterword";
 			productReference = AF0000000000000000000021 /* Afterword-iPhone.app */;
@@ -664,6 +757,7 @@
 				AF0000000000000000000403 /* AfterwordCore */,
 				AF0000000000000000000413 /* WhisperKit */,
 				AF0000000000000000000423 /* FluidAudio */,
+				AF00000000000000C1610029 /* VaultCore */,
 			);
 			productName = "Afterword";
 			productReference = AF0000000000000000000023 /* Afterword-Mac.app */;
@@ -750,6 +844,7 @@
 			packageReferences = (
 				AF0000000000000000000400 /* AfterwordCore */,
 				AF0000000000000000000430 /* AfterwordKeyboardKit */,
+				AF00000000000000C1610027 /* VaultCore */,
 				AF0000000000000000000410 /* XCRemoteSwiftPackageReference "argmax-oss-swift" */,
 				AF0000000000000000000420 /* XCRemoteSwiftPackageReference "FluidAudio" */,
 			);
@@ -882,6 +977,23 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AF00000000000000C1610013 /* NotesKeyStore.swift in Sources */,
+				AF00000000000000C1610014 /* NotesMigration.swift in Sources */,
+				AF00000000000000C1610015 /* NotesStore.swift in Sources */,
+				AF00000000000000C1610016 /* NotesSearch.swift in Sources */,
+				AF00000000000000C1610017 /* NotesRootView.swift in Sources */,
+				AF00000000000000C1610018 /* NotesSetupView.swift in Sources */,
+				AF00000000000000C1610019 /* NotesLists.swift in Sources */,
+				AF00000000000000C161001A /* PageColumns.swift in Sources */,
+				AF00000000000000C161001B /* NoteDetailView.swift in Sources */,
+				AF00000000000000C161001C /* TopicViews.swift in Sources */,
+				AF00000000000000C161001D /* HistoryViews.swift in Sources */,
+				AF00000000000000C161001E /* AttachmentViews.swift in Sources */,
+				AF00000000000000C161001F /* NotesComponents.swift in Sources */,
+				AF00000000000000C1610020 /* BinderTheme.swift in Sources */,
+				AF00000000000000C1610021 /* Dense.swift in Sources */,
+				AF00000000000000C1610022 /* NoteTextView.swift in Sources */,
+				AF00000000000000C1610023 /* MarkdownHighlighter.swift in Sources */,
 				AF00000000000000000007B4 /* iPhoneTrainingCaptureView.swift in Sources */,
 				AF00000000000000000007B2 /* TrainingCaptureLaunch.swift in Sources */,
 				AF0000000000000000000C15 /* SharedSpeechModels.swift in Sources */,
@@ -936,6 +1048,9 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AF00000000000000C1610024 /* NotesKeyStore.swift in Sources */,
+				AF00000000000000C1610025 /* NotesMigration.swift in Sources */,
+				AF00000000000000C1610026 /* MacNotesSettings.swift in Sources */,
 				AF00000000000000000007B3 /* TrainingCaptureLaunch.swift in Sources */,
 				AF00000000000000000007B1 /* MacTrainingCapture.swift in Sources */,
 				AF00000000000000000007C2 /* MacTrainingNightly.swift in Sources */,
@@ -1343,6 +1458,10 @@
 			isa = XCLocalSwiftPackageReference;
 			relativePath = Packages/AfterwordKeyboardKit;
 		};
+		AF00000000000000C1610027 /* VaultCore */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/VaultCore;
+		};
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCRemoteSwiftPackageReference section */
@@ -1424,6 +1543,16 @@
 			isa = XCSwiftPackageProductDependency;
 			package = AF0000000000000000000420 /* XCRemoteSwiftPackageReference "FluidAudio" */;
 			productName = FluidAudio;
+		};
+		AF00000000000000C1610028 /* VaultCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AF00000000000000C1610027 /* VaultCore */;
+			productName = VaultCore;
+		};
+		AF00000000000000C1610029 /* VaultCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AF00000000000000C1610027 /* VaultCore */;
+			productName = VaultCore;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

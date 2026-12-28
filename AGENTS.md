@@ -19,6 +19,7 @@ listening (`--all`) ([TRAINING_CAPTURE.md](docs/TRAINING_CAPTURE.md)).
 | --- | --- |
 | `Packages/AfterwordCore` | Everything without UI: models, local store, queue, formatting, dictionary, cleanup, Training Capture, importer, the `afterword` CLI |
 | `Packages/AfterwordKeyboardKit` | The iPhone keyboard, adapted from Hex. Read `UPSTREAM.md` before touching `FullKeyboard/` |
+| `Packages/VaultCore`, `App/*/Notes` | Notes, from DARKO Notes: the encrypted vault, the iPhone tab and the move ([NOTES.md](docs/NOTES.md)). iPhone and Mac apps only |
 | `App/Shared` | Capture, playback, CloudKit sync, engines, `AfterwordStore` |
 | `App/Mac`, `App/Mac/Dictation`, `App/Mac/Calls` | Mac app, push-to-talk, and call recording ([CALL_RECORDING.md](docs/CALL_RECORDING.md)) |
 | `App/iPhone`, `App/Keyboard`, `App/Watch`, `App/ShareExtension` | The other targets |
@@ -76,6 +77,6 @@ xcodebuild -project Afterword.xcodeproj -scheme Afterword-Mac -destination 'plat
 
 ## More
 
-[Mac dictation](docs/MAC_DICTATION.md) · [Call recording](docs/CALL_RECORDING.md) · [Training Capture and the hub](docs/TRAINING_CAPTURE.md) ·
+[Mac dictation](docs/MAC_DICTATION.md) · [Call recording](docs/CALL_RECORDING.md) · [Notes](docs/NOTES.md) · [Training Capture and the hub](docs/TRAINING_CAPTURE.md) ·
 [Speech bench](docs/ASR_BENCH.md) · [Importer](docs/IMPORT.md) ·
 [Personal and release builds](docs/RELEASE_PIPELINE.md) · [Architecture and hardware checks still open](SPEC.md)

@@ -8,6 +8,7 @@ enum MacSettingsTab: Hashable {
     case dictation
     case calls
     case transcription
+    case notes
     case syncAndLogs
 }
 
@@ -43,6 +44,9 @@ struct MacSettingsView: View {
             }
             Tab("Transcription", systemImage: "text.quote", value: MacSettingsTab.transcription) {
                 MacTranscriptionSettings(store: store, settings: store.settings)
+            }
+            Tab("Notes", systemImage: "note.text", value: MacSettingsTab.notes) {
+                MacNotesSettings(store: store)
             }
             Tab("Sync & Logs", systemImage: "icloud", value: MacSettingsTab.syncAndLogs) {
                 MacSyncLogsSettings(store: store)

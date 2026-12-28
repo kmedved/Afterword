@@ -17,6 +17,41 @@ private let libraryButtonFill = Color(uiColor: UIColor { traits in
 })
 let recordTint = Color(red: 0.78, green: 0.14, blue: 0.20)
 
+/// Afterword's two tabs. What isn't about one of them, such as models and dictations kept to try again, is looked
+/// after here, whichever is showing. A keyboard request brings Recordings forward: its notices and setup sheet are there.
+struct iPhoneTabsView: View {
+    private enum Page { case recordings, notes }
+
+    let store: AfterwordStore
+    @State private var page = Page.recordings
+
+    var body: some View {
+        TabView(selection: $page) {
+            Tab("Recordings", systemImage: "waveform", value: Page.recordings) {
+                iPhoneRootView(store: store)
+            }
+            Tab("Notes", systemImage: "note.text", value: Page.notes) {
+                NotesRootView(notes: store.notes)
+                    .environment(store)
+            }
+        }
+        .tint(libraryTint)
+        .onChange(of: store.keyboardSetupRequested || store.keyboardHandoffRequested, initial: true) { _, requested in
+            if requested { page = .recordings }
+        }
+        // Smart context autocorrect's typing model downloads by itself on Wi-Fi (the keyboard
+        // never downloads anything); checked at launch and each time Afterword comes forward.
+        .task {
+            TypingModelDownload.shared.startAutomaticallyIfNeeded()
+            store.notes.open()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            TypingModelDownload.shared.startAutomaticallyIfNeeded()
+            store.dictationSession?.recovery.resume()
+        }
+    }
+}
+
 struct iPhoneRootView: View {
     @Bindable var store: AfterwordStore
     @State private var showsTrash = false
@@ -248,13 +283,6 @@ struct iPhoneRootView: View {
             .permanentDeletionAlert(recording: $pendingDeletion, store: store)
         }
         .tint(libraryTint)
-        // Smart context autocorrect's typing model downloads by itself on Wi-Fi (the keyboard
-        // never downloads anything); checked at launch and each time Afterword comes forward.
-        .task { TypingModelDownload.shared.startAutomaticallyIfNeeded() }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-            TypingModelDownload.shared.startAutomaticallyIfNeeded()
-            store.dictationSession?.recovery.resume()
-        }
     }
 
     private func importPhotoVideo(_ item: PhotosPickerItem) async {

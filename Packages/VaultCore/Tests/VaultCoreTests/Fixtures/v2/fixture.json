@@ -1,0 +1,41 @@
+{
+  "archive_notes" : [
+    "Groceries\nmilk\neggs\nbread",
+    "Ünïcödé 🔐 日本語",
+    "Rated note\nwith a field",
+    "Child item\nnotes"
+  ],
+  "backup_generations" : {
+    "1" : [
+      "Groceries\nmilk\neggs",
+      "Ünïcödé 🔐 日本語",
+      "This note gets deleted"
+    ],
+    "2" : [
+      "Groceries\nmilk\neggs\nbread",
+      "Ünïcödé 🔐 日本語"
+    ],
+    "3" : [
+      "Groceries\nmilk\neggs\nbread",
+      "Ünïcödé 🔐 日本語",
+      "Rated note\nwith a field",
+      "Child item\nnotes"
+    ]
+  },
+  "current_notes" : [
+    "Groceries\nmilk\neggs\nbread",
+    "Ünïcödé 🔐 日本語",
+    "Rated note\nwith a field",
+    "Child item\nnotes"
+  ],
+  "device_id" : "00000000-0000-4000-8000-000000000001",
+  "device_secret_hex" : "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+  "draft_text" : "Unsaved thought",
+  "folders" : [
+    "Fixture Folder",
+    "Sub Topic"
+  ],
+  "passphrase" : "Fixture passphrase, café ✓",
+  "recovery_phrase" : "ticket vocal sport unique rotate half page foster debate refuse grid cherry umbrella desk wear treat edit phrase quote skin reduce ignore category gauge",
+  "vault_id" : "890E4A73-5D85-487A-8150-0D18A03C74A5"
+}

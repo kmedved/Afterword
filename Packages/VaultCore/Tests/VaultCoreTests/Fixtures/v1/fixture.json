@@ -1,0 +1,30 @@
+{
+  "archive_notes" : [
+    "Groceries\nmilk\neggs\nbread",
+    "Ünïcödé 🔐 日本語"
+  ],
+  "backup_generations" : {
+    "1" : [
+      "Groceries\nmilk\neggs",
+      "Ünïcödé 🔐 日本語",
+      "This note gets deleted"
+    ],
+    "2" : [
+      "Groceries\nmilk\neggs\nbread",
+      "Ünïcödé 🔐 日本語"
+    ]
+  },
+  "current_notes" : [
+    "Groceries\nmilk\neggs\nbread",
+    "Ünïcödé 🔐 日本語"
+  ],
+  "device_id" : "00000000-0000-4000-8000-000000000001",
+  "device_secret_hex" : "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+  "draft_text" : "Unsaved thought",
+  "folders" : [
+    "Fixture Folder"
+  ],
+  "passphrase" : "Fixture passphrase, café ✓",
+  "recovery_phrase" : "inner soap dragon seminar walnut ability soon fantasy grunt fresh walk balcony head apology foot lock blame junk typical frozen minimum rocket make close",
+  "vault_id" : "79ECD9DE-70FE-47DE-AD55-3902678EE7FD"
+}

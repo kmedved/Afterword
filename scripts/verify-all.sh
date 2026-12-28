@@ -14,6 +14,7 @@ set -euo pipefail
 #   mac           Unsigned Mac build; the app carries its privacy manifest and notices.
 #   iphone        Unsigned iPhone + embedded Watch, Share, and Keyboard build for the iOS Simulator; every bundle
 #                 carries its privacy manifest.
+#   vault         VaultCore tests (Notes).
 #   core          Builds AfterwordCore and its tests; makes the distribution lane's check on a personal build.
 # Then the AfterwordCore tests run on their own: several have deadlines a Mac busy with builds can miss.
 #
@@ -179,6 +180,18 @@ if preferred:
   grep -E "Test run with .* passed|Executed .* tests, with" "$LOGS/keyboardkit-tests.log" | tail -2 || true
 }
 
+check_vault() {
+  run_logged "$LOGS/vault-tests.log" swift test --package-path "$REPO_ROOT/Packages/VaultCore" --scratch-path "$DERIVED_DATA/Vault"
+  grep -E "Test run with .* passed" "$LOGS/vault-tests.log" || true
+}
+
+# Binaries under a bundle that contain VaultCore or libsodium, which is linked statically: only symbols show it.
+vault_binaries() {
+  find "$1" -type f \( -perm +111 -o -name '*.dylib' \) | while IFS= read -r binary; do
+    if nm "$binary" 2>/dev/null | grep -E '9VaultCore|_crypto_secretstream' > /dev/null; then echo "$binary"; fi
+  done
+}
+
 check_mac() {
   build_app Mac Afterword-Mac 'platform=macOS,arch=arm64'
   local resources="$DERIVED_DATA/Mac/Build/Products/Debug/Afterword-Mac.app/Contents/Resources"
@@ -201,6 +214,11 @@ check_iphone() {
   require_in_bundle "$watch/PlugIns/Afterword-WatchWidgets.appex" PrivacyInfo.xcprivacy
   require_in_bundle "$phone/PlugIns/Afterword-Share.appex" PrivacyInfo.xcprivacy
   require_in_bundle "$phone/PlugIns/Afterword-Keyboard.appex" PrivacyInfo.xcprivacy
+  # Notes stays out of the Watch app and every extension.
+  [[ -n "$(vault_binaries "$phone")" ]] || fail "the VaultCore check finds nothing in Afterword-iPhone.app"
+  leftover="$(vault_binaries "$watch"; vault_binaries "$phone/PlugIns")"
+  [[ -z "$leftover" ]] || fail "VaultCore is linked outside the iPhone app: $leftover"
+  echo "[OK] VaultCore is in Afterword-iPhone.app only, not in the Watch app or an extension"
   leftover="$(find "$phone" -name 'FluidAudio_LuxTtsG2pResources.bundle' 2>/dev/null || true)"
   [[ -z "$leftover" ]] || fail "iOS bundle still contains unused FluidAudio_LuxTtsG2pResources.bundle: $leftover"
   echo "[OK] FluidAudio_LuxTtsG2pResources.bundle stripped from Afterword-iPhone.app and embedded targets"
@@ -230,6 +248,7 @@ trap stop_lanes EXIT
 
 lane hygiene check_hygiene
 lane core check_core personal --build-tests
+lane vault check_vault
 lane distribution check_core distribution --product afterword -Xswiftc -DAFTERWORD_DISTRIBUTION
 lane keyboard check_keyboard
 lane mac check_mac

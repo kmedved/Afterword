@@ -3,6 +3,30 @@ import AfterwordCore
 import AVFAudio
 import SwiftUI
 
+/// Audio held in memory: a Notes attachment, decrypted to be played. Making one reads its length and never touches the
+/// audio session. Nil when this device can't play it.
+struct NoteAudio {
+    let id: UUID
+    let duration: TimeInterval
+    private let data: Data
+    private let typeHint: String?
+
+    init?(id: UUID, data: Data, typeHint: String?) {
+        self.id = id
+        self.data = data
+        self.typeHint = typeHint
+        guard let player = try? Self.player(data, typeHint) else { return nil }
+        duration = max(0, player.duration)
+    }
+
+    fileprivate func makePlayer() throws -> AVAudioPlayer { try Self.player(data, typeHint) }
+
+    private static func player(_ data: Data, _ typeHint: String?) throws -> AVAudioPlayer {
+        if let typeHint, let player = try? AVAudioPlayer(data: data, fileTypeHint: typeHint) { return player }
+        return try AVAudioPlayer(data: data)
+    }
+}
+
 /// App-scoped audio playback service supporting accurate seeking, transcript-segment tracking,
 /// and safe AVAudioSession coordination on iOS.
 @MainActor
@@ -78,6 +102,36 @@ final class AudioPlaybackService: NSObject, AVAudioPlayerDelegate {
         // Prefer exact AVAudioFile-measured manifest duration over ADTS header estimates when available.
         durationSeconds = knownSeconds > 0 ? knownSeconds : max(0, audioPlayer.duration)
         lastError = nil
+    }
+
+    /// Loads an attachment without touching the audio session; `play()` takes it, as for a recording.
+    private func loadIfNeeded(_ audio: NoteAudio) throws {
+        if loadedRecordingID == audio.id, player != nil { return }
+        let audioPlayer = try audio.makePlayer()
+        stop()
+        audioPlayer.delegate = self
+        audioPlayer.enableRate = true
+        audioPlayer.rate = playbackRate
+        player = audioPlayer
+        loadedRecordingID = audio.id
+        durationSeconds = audio.duration
+        lastError = nil
+    }
+
+    /// Ask `AfterwordStore.toggleNoteAudio`, which checks that nothing is being recorded or dictated.
+    func togglePlayPause(_ audio: NoteAudio) {
+        do {
+            try loadIfNeeded(audio)
+            if isPlaying { pause() } else { play() }
+        } catch {
+            lastError = "Playback failed: \(error.localizedDescription)"
+            log.error("AudioPlaybackService failed for attachment \(audio.id): \(error)")
+        }
+    }
+
+    func seek(_ audio: NoteAudio, toSeconds seconds: TimeInterval) {
+        guard (try? loadIfNeeded(audio)) != nil else { return }
+        seek(toSeconds: seconds)
     }
 
     func clearLastError() {

@@ -1,0 +1,48 @@
+{
+  "archive_notes" : [
+    "Groceries\nmilk\neggs\nbread",
+    "Ünïcödé 🔐 日本語",
+    "Rated note\nwith a field",
+    "Child item\nnotes",
+    "Attached note\nwith files"
+  ],
+  "attachments" : {
+    "dots.png" : "4914460e865b5e4d9cb5e4a440e125f3120e7b4cbe8586032f0cefa067d48b1c",
+    "hello.txt" : "fe6c263b50d77e363259583647329caf8b059eae183a4e32eca1e63f0948198d"
+  },
+  "backup_generations" : {
+    "1" : [
+      "Groceries\nmilk\neggs",
+      "Ünïcödé 🔐 日本語",
+      "This note gets deleted"
+    ],
+    "2" : [
+      "Groceries\nmilk\neggs\nbread",
+      "Ünïcödé 🔐 日本語"
+    ],
+    "3" : [
+      "Groceries\nmilk\neggs\nbread",
+      "Ünïcödé 🔐 日本語",
+      "Rated note\nwith a field",
+      "Child item\nnotes",
+      "Attached note\nwith files"
+    ]
+  },
+  "current_notes" : [
+    "Groceries\nmilk\neggs\nbread",
+    "Ünïcödé 🔐 日本語",
+    "Rated note\nwith a field",
+    "Child item\nnotes",
+    "Attached note\nwith files"
+  ],
+  "device_id" : "00000000-0000-4000-8000-000000000001",
+  "device_secret_hex" : "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+  "draft_text" : "Unsaved thought",
+  "folders" : [
+    "Fixture Folder",
+    "Sub Topic"
+  ],
+  "passphrase" : "Fixture passphrase, café ✓",
+  "recovery_phrase" : "board squeeze leg cereal pact dinosaur cube roof deliver exhibit example list sword snow seed foot analyst canyon extra soap other tennis large capable",
+  "vault_id" : "6A5B1445-1262-4D86-A7B8-9D258289EDC5"
+}
