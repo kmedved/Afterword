@@ -41,12 +41,14 @@ enum AudioImportService {
     /// Reads an external audio or video URL (handling security-scoped access), archives directly if already
     /// an allowed audio container (`.aac`, `.m4a`, `.caf`), or extracts/transcodes cleanly into 24 kHz mono ADTS `.aac`.
     /// `recordingID` lets a retried import (e.g. a Share Sheet item re-imported after a crash) reuse the same
-    /// identity instead of creating a duplicate recording.
+    /// identity instead of creating a duplicate recording. `createdAt`: when it was recorded, when that is known and
+    /// the file doesn't say.
     static func prepareImport(
         from sourceURL: URL,
         device: SourceDevice,
         titleOverride: String? = nil,
-        recordingID: UUID? = nil
+        recordingID: UUID? = nil,
+        createdAt: Date? = nil
     ) async throws -> PreparedImport {
         let didAccess = sourceURL.startAccessingSecurityScopedResource()
         defer {
@@ -108,7 +110,7 @@ enum AudioImportService {
                 : nil
             let manifest = RecordingManifest(
                 id: recordingID ?? UUID(),
-                createdAt: recordedAt?.date ?? Date(),
+                createdAt: recordedAt?.date ?? createdAt ?? Date(),
                 sourceDevice: device,
                 audioFilename: archiveFilename,
                 durationMs: durationMs,

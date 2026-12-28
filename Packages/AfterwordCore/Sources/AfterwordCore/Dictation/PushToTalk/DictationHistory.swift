@@ -70,9 +70,10 @@ public struct DictationHistory: Codable, Equatable, Sendable {
         entries.first { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
-    /// Inserts at the front, then prunes.
-    public mutating func add(_ entry: DictationHistoryEntry, now: Date, retention: TimeInterval) {
-        entries.insert(entry, at: 0)
+    /// Inserts at the front, then prunes. One that arrived after something newer (`isNewest` false) goes behind it, so
+    /// it never becomes `last`.
+    public mutating func add(_ entry: DictationHistoryEntry, now: Date, retention: TimeInterval, isNewest: Bool = true) {
+        entries.insert(entry, at: isNewest ? 0 : entries.firstIndex { $0.createdAt <= entry.createdAt } ?? entries.count)
         prune(now: now, retention: retention)
     }
 

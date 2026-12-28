@@ -37,6 +37,11 @@ struct MacDictationTarget: @unchecked Sendable {
         appBundleID: nil, appName: nil, processID: nil, windowTitle: nil,
         element: nil, isSecure: false, textBefore: nil, textAfter: nil, selectedText: nil
     )
+    /// For text that isn't going anywhere on screen, only into Paste Last and the history: formatted as for Afterword.
+    static let nowhere = MacDictationTarget(
+        appBundleID: Bundle.main.bundleIdentifier, appName: nil, processID: nil, windowTitle: nil,
+        element: nil, isSecure: false, textBefore: nil, textAfter: nil, selectedText: nil
+    )
 }
 
 #if AFTERWORD_OWNER_BUILD
@@ -459,6 +464,20 @@ final class MacTextInserter {
         }
         return true
     }
+
+    #if AFTERWORD_OWNER_BUILD
+    /// An explicit user copy. Leave a plain item for Universal Clipboard, without any paste keystroke.
+    func copyForHandoff(_ text: String) async -> Bool {
+        await beginInsertionTurn()
+        defer { endInsertionTurn() }
+        do { _ = try await waitForPasteDelivery() } catch { return false }
+        let board = NSPasteboard.general
+        board.clearContents()
+        guard board.setString(text, forType: .string) else { return false }
+        MacClipboardContext.shared.noteOwnWrite()
+        return true
+    }
+    #endif
 
     /// Types one plain space keystroke (a quick Space tap while dictating), tagged so the hotkey
     /// monitor ignores it.
@@ -1191,6 +1210,202 @@ private enum AXWorker {
     }
 }
 
+
+#if AFTERWORD_OWNER_BUILD
+/// A T3 Tabs composer and its draft when the gray button went down. T3 can reuse an editor when
+/// changing threads, so both its accessible thread name and the web area's route must still match.
+struct T3HandheldComposer: @unchecked Sendable {
+    private let field: AXUIElement
+    private let window: AXUIElement
+    private let group: AXUIElement
+    private let page: AXUIElement
+    private let route: URL
+    private let label: String
+    private let pid: pid_t
+    let draft: HandheldDraft
+
+    private static let sendActions = ["Submit message", "Queue message", "Steer message"]
+
+    @MainActor static func capture(_ target: MacDictationTarget, log: AppLog) async -> Self? {
+        guard target.appBundleID == "local.t3tabs.desktop", !target.isSecure, !target.isSearchOrURLField,
+              let pid = target.processID, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
+        return await AXWorker.run {
+            let ax = AXSession()
+            guard let field = target.element, ax.string(field, kAXRoleAttribute) == kAXTextAreaRole,
+                  let label = ax.string(field, kAXDescriptionAttribute), label.hasPrefix("Message "),
+                  let window = ax.element(field, kAXWindowAttribute) else {
+                log.info("R1 send: the focused field is not a named T3 message editor")
+                return nil
+            }
+            guard let draft = Self.readDraft(field, ax) else {
+                log.info("R1 send: unreadable draft or selected text")
+                return nil
+            }
+            var parent = field
+            var group: AXUIElement?
+            var checked = 0
+            for depth in 0..<24 {
+                guard let next = ax.element(parent, kAXParentAttribute) else { break }
+                let previous = parent
+                parent = next
+                if ax.string(parent, kAXRoleAttribute) == "AXWebArea" {
+                    guard let group else {
+                        log.info("R1 send: no composer controls near the field (\(checked) buttons, \(depth) levels)")
+                        return nil
+                    }
+                    guard let route = ax.values(parent, [kAXURLAttribute])[0] as? URL,
+                          route.scheme == "t3code", route.host == "app" else {
+                        log.info("R1 send: cannot confirm the thread route")
+                        return nil
+                    }
+                    return Self(field: field, window: window, group: group, page: parent, route: route,
+                                label: label, pid: pid, draft: draft)
+                }
+                if group == nil, depth < 9 {
+                    // Chromium adds transparent accessibility groups around the editor and footer.
+                    // Search only sibling controls next to the editor, never the whole T3 window.
+                    let buttons = Self.controls(parent, ax, excluding: previous)
+                    checked += buttons.count
+                    guard buttons.contains(where: { $0.name.hasPrefix("Attach files") || $0.name == "Start voice input" })
+                    else { continue }
+                    // Pasted text can already enable Submit. An enabled button without any readable
+                    // words might instead send an attachment that the text check cannot verify.
+                    let primary = buttons.filter { sendActions.contains($0.name) }
+                    let hasText = !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    guard primary.count == 1 && (hasText || !primary[0].enabled)
+                        || primary.isEmpty && buttons.contains(where: { $0.name == "Stop generation" }) else {
+                        log.info("R1 send: cannot identify a regular text prompt (\(buttons.count) controls, \(primary.count) primary)")
+                        return nil
+                    }
+                    group = parent
+                }
+            }
+            log.info("R1 send: no T3 web area above the editor")
+            return nil
+        }
+    }
+
+    private static func controls(
+        _ group: AXUIElement, _ ax: AXSession, excluding: AXUIElement? = nil
+    ) -> [(name: String, enabled: Bool, button: AXUIElement)] {
+        var found: [(String, Bool, AXUIElement)] = []
+        var queue = [(group, 0)]
+        var index = 0
+        while index < queue.count, index < 80, !ax.timedOut {
+            let (container, depth) = queue[index]
+            index += 1
+            let children = ax.values(container, [kAXChildrenAttribute])[0] as? [CFTypeRef] ?? []
+            for child in children.prefix(48) {
+                guard let element = AXSession.element(child) else { continue }
+                if let excluding, CFEqual(element, excluding) { continue }
+                let values = ax.values(element, [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXEnabledAttribute])
+                guard let role = values[0] as? String else { continue }
+                if role == kAXButtonRole || role == kAXPopUpButtonRole {
+                    guard let enabled = values[3] as? Bool else { continue }
+                    let names = [values[1], values[2]].compactMap { $0 as? String }.filter { !$0.isEmpty }
+                    if let name = names.first(where: { sendActions.contains($0) }) ?? names.first {
+                        found.append((name, enabled, element))
+                    }
+                } else if depth < 7, role == kAXGroupRole || role == kAXToolbarRole {
+                    queue.append((element, depth + 1))
+                }
+            }
+        }
+        return found
+    }
+
+    private static func readDraft(_ field: AXUIElement, _ ax: AXSession) -> HandheldDraft? {
+        let snapshot = ax.values(field, [kAXValueAttribute, kAXSelectedTextRangeAttribute])
+        guard let text = snapshot[0] as? String else { return nil }
+        let selection = AXSession.range(snapshot[1]).map {
+            NSRange(location: $0.location, length: $0.length)
+        }
+        return HandheldDraft(text: text, selection: selection)
+    }
+
+    private static func value(_ field: AXUIElement, _ ax: AXSession) -> String? {
+        ax.string(field, kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func matches(_ ax: AXSession) -> Bool {
+        guard !IsSecureEventInputEnabled(),
+              let current = ax.element(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute), CFEqual(current, field),
+              let currentWindow = ax.element(field, kAXWindowAttribute), CFEqual(currentWindow, window),
+              ax.string(field, kAXDescriptionAttribute) == label,
+              ax.values(page, [kAXURLAttribute])[0] as? URL == route else { return false }
+        return true
+    }
+
+    @MainActor func stillUnchanged() async -> Bool {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+        return await AXWorker.run {
+            let ax = AXSession()
+            return matches(ax) && Self.readDraft(field, ax) == draft
+        }
+    }
+
+    private enum SendStep: Sendable {
+        case wait(String)
+        case changedTarget
+        case pressed(AXError)
+    }
+
+    /// Electron can briefly expose part of a paste. Retry only the reads, and only while the same
+    /// chat is focused. The first button press ends the loop, even if its receipt is inconclusive.
+    @MainActor func submit(_ text: String, log: AppLog) async -> HandheldOutcome? {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let original = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expected = draft.inserting(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard expected != original else { return nil }
+        var reason = "paste not visible"
+        for delay in [0, 20, 45, 85, 150] {
+            if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+            guard !Task.isCancelled, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                log.info("R1 send: T3 lost focus or dictation stopped")
+                return nil
+            }
+            let step = await AXWorker.run { () -> SendStep in
+                let ax = AXSession()
+                guard matches(ax) else { return .changedTarget }
+                guard let actual = Self.value(field, ax) else { return .wait("draft unreadable") }
+                if actual == original { return .wait("paste not visible") }
+                guard actual == expected else { return .wait("combined text differs") }
+                let primary = Self.controls(group, ax).filter { Self.sendActions.contains($0.name) && $0.enabled }
+                guard primary.count == 1 else { return .wait("no unique enabled send button") }
+                guard matches(ax) else { return .changedTarget }
+                guard Self.value(field, ax) == expected else { return .wait("draft changed before send") }
+                return .pressed(AXUIElementPerformAction(primary[0].button, kAXPressAction as CFString))
+            }
+            switch step {
+            case .wait(let why):
+                reason = why
+                continue
+            case .changedTarget:
+                log.info("R1 send: could not revalidate the focused chat")
+                return nil
+            case .pressed(let result):
+                if result == .cannotComplete { return .submitted(confirmed: false) }
+                guard result == .success else {
+                    log.info("R1 send: button press failed (AX \(result.rawValue))")
+                    return nil
+                }
+            }
+            for delay in [30, 60, 120, 240] {
+                try? await Task.sleep(for: .milliseconds(delay))
+                if await AXWorker.run({
+                    let ax = AXSession()
+                    return ax.string(field, kAXDescriptionAttribute) == label
+                        && ax.values(page, [kAXURLAttribute])[0] as? URL == route && Self.value(field, ax) == ""
+                }) { return .submitted(confirmed: true) }
+            }
+            return .submitted(confirmed: false)
+        }
+        log.info("R1 send: \(reason) after waiting for the paste")
+        return nil
+    }
+}
+#endif
+
 /// One pass of AX reads. After the first timeout every later read is skipped, so a hung app costs
 /// one messaging timeout, not one per attribute.
 private final class AXSession {
@@ -1237,7 +1452,11 @@ private final class AXSession {
     }
 
     func range(_ element: AXUIElement, _ attribute: String) -> CFRange? {
-        guard let value = copy(element, attribute), CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        Self.range(copy(element, attribute))
+    }
+
+    static func range(_ value: CFTypeRef?) -> CFRange? {
+        guard let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
         let axValue = value as! AXValue
         var range = CFRange()
         guard AXValueGetType(axValue) == .cfRange, AXValueGetValue(axValue, .cfRange, &range) else { return nil }
