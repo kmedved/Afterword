@@ -94,15 +94,31 @@ public struct DictationVocabulary: Codable, Equatable, Sendable {
 
     /// `text` with every usable replacement applied. Longer phrases win over shorter ones that
     /// overlap them ("new york city" before "new york"), and each rule's output is never
-    /// rewritten by a later rule.
+    /// rewritten by a later rule. Personal builds add `provenMishearings`, which a rule of the user's own overrides.
     public func applyingReplacements(to text: String) -> String {
-        guard !replacements.isEmpty, !text.isEmpty else { return text }
+        guard !replacements.isEmpty || !Self.provenMishearings.isEmpty, !text.isEmpty else { return text }
         return Self.replacers.value(for: replacements) {
-            PhraseReplacer(usableReplacements.sorted { Self.wordCount($0.from) > Self.wordCount($1.from) }.map {
+            let own = Set(usableReplacements.map { $0.from.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+            let rules = usableReplacements + Self.provenMishearings.filter { !own.contains($0.from) }
+            return PhraseReplacer(rules.sorted { Self.wordCount($0.from) > Self.wordCount($1.from) }.map {
                 .init(phrase: $0.from, replacement: $0.to.trimmingCharacters(in: .whitespacesAndNewlines))
             }, crossesLines: true)
         }.replacing(in: text)
     }
+
+    #if AFTERWORD_DISTRIBUTION
+    private static let provenMishearings: [DictationReplacement] = []
+    #else
+    /// What Cohere's two models both write for three of the owner's terms (CBT-157's blind listens). None is a word, or
+    /// a phrase they use; whatever could be one ("collabs", "co-ads", "shock lock") is left to the cleanup model.
+    private static let provenMishearings = [
+        DictationReplacement(from: "collats", to: "Collatz"),
+        DictationReplacement(from: "colats", to: "Collatz"),
+        DictationReplacement(from: "shockwalk", to: "shot clock"),
+        DictationReplacement(from: "pvp stats", to: "pbpstats"),
+        DictationReplacement(from: "ppp stats", to: "pbpstats"),
+    ]
+    #endif
 
     private static let replacers = LastBuilt<[DictationReplacement], PhraseReplacer>()
 

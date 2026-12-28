@@ -143,11 +143,12 @@ CONTEXT_PHRASES, CONTEXT_PHRASES_TTL = 40, 900.0
 CONTEXT_PHRASE_DAYS = 21.0
 CONTEXT_PHRASE_MIN = 3  # in this many dictations: said once or twice, it may be one mishearing
 CONTEXT_PHRASE_ORDINARY = 4  # and in this many when no name is in it ("totally understand")
-CONTEXT_AUTO_TERMS, CONTEXT_AUTO_DAYS, CONTEXT_AUTO_MIN = 60, 30.0, 2
+CONTEXT_AUTO_TERMS, CONTEXT_AUTO_DAYS, CONTEXT_AUTO_MIN = 80, 30.0, 2
 # What an old dictionary doesn't know, and numbers and dates, are no vocabulary either.
 CONTEXT_AUTO_NOISE = frozenset("""
 paid said laid made went came got done gone seen been kept felt left held told sold sent spent built meant lent
 gonna wanna kinda sorta gotta alright hmm mhm uhh umm yep nope yada testing test
+dot com gmail email
 offline online verified screenshot screenshots callback callbacks
 zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen
 eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand million billion
@@ -2912,8 +2913,11 @@ def english_words(path=ENGLISH_WORDS):
 
 
 def term_clauses(text):
-    """The words of each clause of `text`, without web or email addresses (emails are harvested intact separately)."""
+    """The words of each clause of `text`, without web or email addresses (emails are harvested intact separately) and
+    words the speaker broke off, which a blind listen writes with a hyphen ("the forec- we", "G-Gemini")."""
     stripped = EMAIL_RE.sub(" ", re.sub(r"\w+://\S+", " ", text))
+    stripped = re.sub(r"[\w'-]*\w-(?![\w-])", "\n", stripped)
+    stripped = re.sub(r"\b(\w+)-(?=\1)", "", stripped, flags=re.I)  # a stutter: "G-Gemini"
     return [TERM_WORD_RE.findall(c) for c in re.split(r"[^\w'\s-]+|\n", stripped)]
 
 
@@ -2942,6 +2946,42 @@ def dictionary_word(low, english):
             if len(stem) >= 3 and stem[-1] == stem[-2] and stem[:-1] in english:
                 return True
     return False
+
+
+def base_form(low, english):
+    """The dictionary word `low` is a form of ("verified" is "verify"), or `low`."""
+    return next((low[:len(low) - len(end)] + rest for end, rest in AUTO_SUFFIXES
+                 if end and low.endswith(end) and low[:len(low) - len(end)] + rest in english), low)
+
+
+def sound_skeleton(word):
+    """`word`'s consonants as they sound, roughly: "briar" and "Brier" are one, and so are "callshe" and "Kalshi"."""
+    word = re.sub(r"[^a-z]", "", word.lower())
+    for written, sound in (("ph", "f"), ("ck", "k"), ("c", "k"), ("q", "k"), ("x", "ks"), ("z", "s")):
+        word = word.replace(written, sound)
+    return re.sub(r"(.)\1+", r"\1", word[:1] + re.sub(r"[aeiouyhw]", "", word[1:]))
+
+
+def heard_as(term, heard):
+    """Whether speech recognition wrote something that sounds like `term` in its place: one of the words `heard`, give or
+    take a consonant inside it ("lemons" for "lemmas"), or two of them together. A term of fewer than five letters
+    sounds like too much."""
+    skeleton = sound_skeleton(term)
+    if len(term) < 5 or len(skeleton) < 2 or "-" in term:
+        return False
+
+    def close(other):
+        if other == skeleton:
+            return True
+        longer, shorter = sorted((other, skeleton), key=len, reverse=True)
+        if len(shorter) < 3 or (longer[0], longer[-1]) != (shorter[0], shorter[-1]) or len(longer) - len(shorter) > 1:
+            return False
+        if len(longer) == len(shorter):
+            return sum(a != b for a, b in zip(longer, shorter)) == 1
+        return any(longer[:i] + longer[i + 1:] == shorter for i in range(len(longer)))
+
+    return (any(close(sound_skeleton(w)) for w in heard)
+            or any(sound_skeleton(a + b) == skeleton for a in heard for b in heard if a != b))
 
 
 def same_term(phrase):
@@ -3065,45 +3105,7 @@ def auto_domain_terms(records, manual=(), english=frozenset(), limit=CONTEXT_AUT
     for e in all_emails:
         known.add(same_term(e))
 
-    # 2. Dictation & fixture terms (original high-precision scoring).
-    parsed = [(term_clauses(said), {w.lower() for w in TERM_WORD_RE.findall(heard)} if isinstance(heard, str) else set())
-              for heard, said in records if isinstance(said, str)]
-    capitalized, lowercase = capital_counts(clauses for clauses, _ in parsed)
-
-    @functools.lru_cache(None)
-    def is_term(word):
-        low = word.lower()
-        if low in ordinary or same_term(low) in known or not 3 <= len(low) <= 40 or re.fullmatch(r"[0-9a-f]{8,}", low):
-            return False
-        return (re.search(r"[a-z][A-Z]", word) is not None or word.isupper()
-                or bool(english) and len(low) >= 4 and not dictionary_word(low, english)
-                or word[0].isupper() and capitalized.get(low, 0) >= max(CONTEXT_AUTO_MIN, lowercase.get(low, 0)))
-
-    counts, misheard, named, spelled = {}, {}, set(), {}
-    for clauses, heard in parsed:
-        found = {}
-        for words in clauses:
-            useful = [len(w) > 1 and "'" not in w and w.lower() not in ordinary for w in words]
-            for i in range(len(words)):
-                for n in (1, 2, 3):
-                    part = words[i:i + n]
-                    if len(part) == n and all(useful[i:i + n]) and (n > 1 or is_term(part[0])):
-                        found.setdefault(" ".join(part).lower(), part)
-        for key, part in found.items():
-            counts[key] = counts.get(key, 0) + 1
-            misheard[key] = misheard.get(key, 0) + bool(heard and any(w.lower() not in heard for w in part))
-            if any(map(is_term, part)) or all(w[0].isupper() and w.lower() in capitalized for w in part):
-                named.add(key)
-            forms = spelled.setdefault(key, {})
-            forms[" ".join(part)] = forms.get(" ".join(part), 0) + 1
-    ranked = sorted((k for k, n in counts.items() if n >= CONTEXT_AUTO_MIN
-                     and (k in named or misheard[k] >= CONTEXT_AUTO_MIN)),
-                    key=lambda k: (-misheard[k], -counts[k], -len(k), k))
-    kept = [k for k in ranked if not any(k != o and counts[o] == counts[k] and f" {k} " in f" {o} " for o in ranked)]
-    vault_misheard = [max(spelled[k], key=lambda p: (spelled[k][p], p)) for k in kept if misheard[k] > 0 and same_term(k) not in known]
-    vault_other = [max(spelled[k], key=lambda p: (spelled[k][p], p)) for k in kept if misheard[k] == 0 and same_term(k) not in known]
-
-    # 3. Recurring terms from owner workspace messages (e.g., T3 messages: "xhigh", "Fable", "T3 Tabs").
+    # 2. Recurring terms from owner workspace messages (e.g., T3 messages: "xhigh", "Fable", "T3 Tabs").
     extra_parsed = [term_clauses(t) for t in extra_texts if isinstance(t, str)]
     extra_cap, extra_low = capital_counts(extra_parsed)
     extra_word_counts = {}
@@ -3129,6 +3131,93 @@ def auto_domain_terms(records, manual=(), english=frozenset(), limit=CONTEXT_AUT
     t3_terms = [max(extra_spelled[k], key=lambda p: (extra_spelled[k][p], p))
                 for k in sorted((k for k, n in extra_word_counts.items() if n >= CONTEXT_T3_TERM_MIN),
                                 key=lambda k: (bool(english) and dictionary_word(k, english), -extra_word_counts[k], -len(k), k))]
+
+    # 3. Dictation & fixture terms. A capital counts wherever the owner's words have it: said, a name mostly opens its
+    # clause ("Sol thought this"), where any word has one; typed in a message, it doesn't.
+    parsed = [(term_clauses(said), {w.lower() for w in TERM_WORD_RE.findall(heard)} if isinstance(heard, str) else set())
+              for heard, said in records if isinstance(said, str)]
+    capitalized, lowercase = capital_counts([*(clauses for clauses, _ in parsed), *extra_parsed])
+
+    @functools.lru_cache(None)
+    def is_term(word):
+        low = word.lower()
+        if low in ordinary or same_term(low) in known or not 3 <= len(low) <= 40 or re.fullmatch(r"[0-9a-f]{8,}", low):
+            return False
+        return (re.search(r"[a-z][A-Z]", word) is not None or word.isupper()
+                or bool(english) and len(low) >= 4 and not dictionary_word(low, english)
+                or word[0].isupper() and capitalized.get(low, 0) >= max(CONTEXT_AUTO_MIN, lowercase.get(low, 0)))
+
+    counts, misheard, named, spelled, sounded, ordinary_uses = {}, {}, set(), {}, set(), {}
+    manual_words = {w.lower() for t in manual if isinstance(t, str) for w in TERM_WORD_RE.findall(t)}
+    for clauses, heard in parsed:
+        found = {}
+        instead = heard - {w.lower() for words in clauses for w in words}
+
+        def sounds_misheard(low):
+            # One that sounds like a dictionary term is more likely the listener's own mishearing ("Afterworld").
+            return (low not in heard and not heard_as(low, manual_words)
+                    and heard_as(low, {w for w in instead if base_form(w, english) != base_form(low, english)}))
+
+        for words in clauses:
+            useful = [len(w) > 1 and "'" not in w and w.lower() not in ordinary for w in words]
+            for i in range(len(words)):
+                for n in (1, 2, 3):
+                    part = words[i:i + n]
+                    if len(part) == n and all(useful[i:i + n]) and (n > 1 or is_term(part[0])):
+                        found.setdefault(" ".join(part).lower(), part)
+        for key, part in found.items():
+            counts[key] = counts.get(key, 0) + 1
+            missed = bool(heard and any(w.lower() not in heard for w in part))
+            misheard[key] = misheard.get(key, 0) + missed
+            if missed and len(part) == 1 and sounds_misheard(key):
+                sounded.add(key)
+            if any(map(is_term, part)) or all(w[0].isupper() and w.lower() in capitalized for w in part):
+                named.add(key)
+            forms = spelled.setdefault(key, {})
+            forms[" ".join(part)] = forms.get(" ".join(part), 0) + 1
+        for word in {w.lower(): w for words in clauses for w in words if len(w) >= 5}.values():
+            low = word.lower()
+            if low not in found and "'" not in low and low not in ordinary and same_term(low) not in known:
+                ordinary_uses.setdefault(low, []).append(word if heard and sounds_misheard(low) else None)
+
+    # An ordinary word ("lemmas", "Brier") is worth a hint when it was heard as another and they never otherwise use it.
+    typed = {w.lower() for clauses in extra_parsed for words in clauses for w in words}
+    for low, uses in ordinary_uses.items():
+        if len(uses) == 1 and uses[0] and low not in typed and low not in counts:
+            counts[low], misheard[low], spelled[low] = 1, 1, {uses[0]: 1}
+            named.add(low)
+            sounded.add(low)
+
+    # An ordinary word that is a name in one use only ("Lean verify", "Lean verified", but "lean on it"): the pair is the
+    # term, while every one of its uses has the capital. Speech recognition misses it when it leaves the capital out.
+    pairs = {}
+    for heard, said in records:
+        as_heard = set(TERM_WORD_RE.findall(heard)) if isinstance(heard, str) else None
+        uses = {}
+        for words in term_clauses(said) if isinstance(said, str) else ():
+            for first, second in zip(words[1:], words[2:]):
+                if second.islower() and second not in CONTEXT_STOPWORDS and len(first) >= 3 and first.lower() not in ordinary:
+                    uses.setdefault((first.lower(), base_form(second, english)), (first, second))
+        for pair, (first, second) in uses.items():
+            pairs.setdefault(pair, []).append((first, second, as_heard is not None and first not in as_heard))
+    for uses in pairs.values():
+        if len(uses) >= CONTEXT_AUTO_MIN and all(first[0].isupper() for first, _, _ in uses) and not is_term(uses[0][0]):
+            term = min((f"{first} {second}" for first, second, _ in uses), key=len)
+            key = term.lower()
+            counts[key], misheard[key], spelled[key] = len(uses), sum(missed for _, _, missed in uses), {term: 1}
+            named.add(key)
+
+    def qualifies(key):
+        if counts[key] >= CONTEXT_AUTO_MIN:
+            return key in named or misheard[key] >= CONTEXT_AUTO_MIN
+        # Said once and misheard: enough when the owner also typed it, or when what was heard instead sounds like it.
+        return bool(misheard[key]) and key in named and (key in sounded or key in extra_word_counts)
+
+    ranked = sorted((k for k in counts if qualifies(k)),
+                    key=lambda k: (-misheard[k], -counts[k], -len(k), k))
+    kept = [k for k in ranked if not any(k != o and counts[o] == counts[k] and f" {k} " in f" {o} " for o in ranked)]
+    vault_misheard = [max(spelled[k], key=lambda p: (spelled[k][p], p)) for k in kept if misheard[k] > 0 and same_term(k) not in known]
+    vault_other = [max(spelled[k], key=lambda p: (spelled[k][p], p)) for k in kept if misheard[k] == 0 and same_term(k) not in known]
 
     # 4. Pulled phone keyboard.learnedWords: filter out ordinary English words and uncorroborated long typos.
     vault_words_lower = {w.lower() for clauses, _ in parsed for words in clauses for w in words}
@@ -6269,6 +6358,32 @@ class TrainingPullTests(unittest.TestCase):
         self.assertNotIn("Check", auto_domain_terms(records * 3, (), english))  # a sentence's first word isn't a name
         many = [(None, f"ZetaTerm{i}") for i in range(90)] * 2
         self.assertEqual(len(auto_domain_terms(many, (), english)), CONTEXT_AUTO_TERMS)
+
+    def test_context_auto_terms_heard_once_or_opening_a_clause(self):
+        english = {"astra", "best", "brier", "call", "contract", "data", "disagree", "evaluated", "events", "ask", "lean", "lemon", "lemma", "evaluate", "grinding", "side", "prove",
+                   "main", "market", "proof", "result", "saul", "score", "sol", "source", "thought", "verify", "check", "wiki"}
+        def terms(records, messages=()):
+            return auto_domain_terms(records, (), english, extra_texts=messages)
+        # A name that only ever opens its clause when it's said has its capital from what the owner typed.
+        sol = [("Saul thought this", "Astra disagrees, Sol thought this."), ("Sol, check", "Sol, check the proof.")]
+        self.assertNotIn("Sol", terms(sol))
+        self.assertEqual(terms(sol, ["Ask the main Sol thread", "check with Sol"])[0], "Sol")
+        # Said once, it takes a mishearing that sounds like it, or the owner having typed it.
+        self.assertEqual(terms([("contract data is spot track", "Contract data is Spotrac.")]), ["Spotrac"])
+        self.assertEqual(terms([("evaluated using briar score", "Evaluated using Brier score.")]), ["Brier"])
+        self.assertEqual(terms([("the market", "The Zorblatt market.")]), [])
+        self.assertEqual(terms([("the market", "The Zorblatt market.")], ["Zorblatt events"]), ["Zorblatt"])
+        # So does an ordinary word they don't otherwise use; one they type, or another form of what was heard, doesn't.
+        self.assertEqual(terms([("grinding on side lemons", "Grinding on side lemmas.")]), ["lemmas"])
+        self.assertEqual(terms([("grinding on side lemons", "Grinding on side lemmas.")], ["Prove the lemmas"]), [])
+        self.assertEqual(terms([("the evaluated data", "The evaluate data.")]), [])
+        self.assertEqual(auto_domain_terms([("on the after word", "On the Afterworld.")], ["Afterword"], english), [])
+        # A word the speaker broke off is none.
+        self.assertEqual(terms([("the forek we", "The forec- we check."), ("the four", "The forec- check.")]), [])
+        # "Lean verify" is a name, "lean on it" isn't.
+        lean = [("trying to lean verify", "Trying to Lean verify."), ("be lean verified", "May be Lean verified.")]
+        self.assertEqual(terms(lean + [("we lean on data", "We lean on data.")] * 3), ["Lean verify"])
+        self.assertEqual(terms(lean + [("we lean on data", "We lean on data.")] * 3 + [("to lean verify", "To lean verify.")]), [])
 
     def test_context_auto_records(self):
         now = round(time.time())  # listen_record checks the window against the wall clock

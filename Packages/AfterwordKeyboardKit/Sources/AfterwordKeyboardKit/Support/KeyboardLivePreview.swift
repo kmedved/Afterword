@@ -9,8 +9,9 @@ import Foundation
 /// memory headroom to start and stops (back to the waveform) the moment headroom runs low.
 public enum KeyboardLivePreviewPolicy {
     public static let megabyte: UInt64 = 1_048_576
-    /// Headroom a preview needs to start.
-    public static let startHeadroom: UInt64 = 96 * megabyte
+    /// Headroom a preview needs to start. 96 MB sent 36 of the Duo's 80 dictations after the `UIInputView` leak fix to
+    /// the waveform; at 88 MB it would have been 20 (CBT-159).
+    public static let startHeadroom: UInt64 = 88 * megabyte
     /// Below this the preview stops, so the dictation keeps its room.
     public static let keepHeadroom: UInt64 = 64 * megabyte
 

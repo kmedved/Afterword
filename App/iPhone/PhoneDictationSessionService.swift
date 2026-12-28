@@ -946,6 +946,7 @@ final class PhoneDictationSessionService {
                     training?.cleanupStatus = cleaned.outcome.rawValue
                     training?.cleanupMs = cleaned.milliseconds
                     training?.cleanupReason = cleaned.reason
+                    training?.cleanupRejectedText = cleaned.rejectedText
                     training?.cleanupEngine = ran.engine
                     training?.cleanupHTTPStatus = ran.httpStatus
                     training?.cleanupProvider = ran.provider?.rawValue

@@ -976,6 +976,79 @@ struct CleanupContextTests {
         #expect(!verdict(heard, "Check the Collatz proof.", topics: ["Collatz", "RealGM"]).accepted)
     }
 
+    @Test("A known address said as \"name at gmail dot com\" is written out before cleanup, whatever cleanup then does")
+    func spokenKnownEmail() async throws {
+        let known = ["kmedvedovsky@gmail.com", "bibigon@gmail.com", "Collatz"]
+        func restored(_ text: String) -> String {
+            SoundAlikeSpelling.restoringEmails(known, in: text, language: nil, isCommonWord: nil)
+        }
+        // The owner's clips of 2026-12-27 and 28 (91CAA0A6, 9F7AEEB6, E379C850), as T3 Code's profile formats them.
+        #expect(restored("The under the Kmedvinovsky at gmail.com account.") == "The under the kmedvedovsky@gmail.com account.")
+        #expect(restored("Kmedvedovsky at gmail.com") == "kmedvedovsky@gmail.com")
+        #expect(restored("I'm at the game at Vadovsky at gmail.com account") == "I'm at the kmedvedovsky@gmail.com account")
+        #expect(restored("Use K Med Vinovsky at Gmail dot com, please.") == "Use kmedvedovsky@gmail.com, please.")
+        #expect(restored("Use the Medvedovsky at gmail.com account and Bibigon at gmail dot com.")
+            == "Use the kmedvedovsky@gmail.com account and bibigon@gmail.com.")
+        // Somebody else's address, another domain, a sentence about a web site, and code stay as they are.
+        for kept in ["Write alice at gmail.com.", "Use Kmedvinovsky at yahoo.com.", "I looked at gmail.com today.", "Write S Medvedovsky at gmail.com.",
+                     "Write Svetlana Medvedovsky at gmail.com.", "Write svetlana dot medvedovsky at gmail dot com.",
+                     "Jmedvedovsky at gmail.com", "It was Medvedovsky. At gmail.com", "Kmedvinovsky at gmail.com/inbox", "`kmedvinovsky` at gmail.com"] {
+            #expect(restored(kept) == kept)
+        }
+
+        // The reply changes a number, so the guard turns all of it down. The address is right all the same, and Training
+        // Capture gets the reply.
+        var input = DictationPipeline.Input(
+            rawText: "I have extra Opus 5.6 usage for the next 40 minutes under the Kmedvinovsky at gmail dot com account.",
+            appBundleID: "com.t3tools.t3code", textBefore: nil, textAfter: nil, preferences: MacDictationPreferences(), applyCleanupGuards: true
+        )
+        input.autoDomainTerms = known
+        let wrong = "I have extra Opus 5.5 usage for the next 40 minutes under the kmedvedovsky@gmail.com account."
+        let refused = await DictationPipeline.process(input, cleanup: Reply(text: wrong))
+        #expect(refused.cleanup == .failed && refused.cleanupReason == "number_dropped" && refused.rejectedCleanup == wrong)
+        #expect(refused.insertionText.contains("Opus 5.6 usage for the next 40 minutes under the kmedvedovsky@gmail.com account"))
+        let applied = await DictationPipeline.process(input, cleanup: Reply(text: wrong.replacingOccurrences(of: "5.5", with: "5.6")))
+        #expect(applied.cleanup == .applied && applied.rejectedCleanup == nil)
+    }
+
+    @Test("Writing \"name at example.com\" as an address isn't changing a web address; whose it is still counts")
+    func spokenEmailIsNoWebAddress() {
+        let email = "kmedvedovsky@gmail.com"
+        #expect(verdict("Kmedvedovsky at gmail.com", email, topics: [email]) == .ok)
+        #expect(verdict("Use the game at Vadovsky at gmail.com account.", "Use the kmedvedovsky@gmail.com account.", topics: [email]) == .ok)
+        #expect(verdict("Email john at example.com about it.", "Email john@example.com about it.") == .ok)
+        #expect(verdict("Email alice at gmail.com about it.", "Email kmedvedovsky@gmail.com about it.", topics: [email]).reason == "email_changed")
+        #expect(verdict("Look at example.com and mail john.", "Look at example.org and mail john.").reason == "url_changed")
+        #expect(verdict("See docs.example.com, then write john at example.com.", "See john@example.com.").reason != nil)
+    }
+
+    @Test("A refused reply travels from the hub to the device's training record")
+    func rejectedReplyIsKept() throws {
+        let refused = HubPipelinedCleanup(formattedText: "Use codecs.", status: .failed, reason: "negation_dropped", rejectedText: "Use Codex.", provider: .google)
+        let sent = try JSONDecoder().decode(HubPipelinedCleanup.self, from: JSONEncoder().encode(refused))
+        let prepared = try #require(sent.prepared(for: .automatic))
+        #expect(prepared.cleaned.text == "Use codecs." && prepared.cleaned.rejectedText == "Use Codex.")
+        var record = TrainingDictationRecord(capturedAt: 1, source: .macPushToTalk, rawText: "use codecs")
+        #expect(try !String(decoding: JSONEncoder().encode(record), as: UTF8.self).contains("cleanupRejectedText"))
+        record.cleanupRejectedText = prepared.cleaned.rejectedText
+        #expect(try JSONDecoder().decode(TrainingDictationRecord.self, from: JSONEncoder().encode(record)) == record)
+    }
+
+    @Test("Three terms both Cohere models mishear the same way are put right before cleanup; look-alikes are left to it")
+    func provenMishearings() {
+        func formatted(_ raw: String, _ vocabulary: DictationVocabulary = DictationVocabulary()) -> String {
+            DictationFormatter.format(raw, style: .clean, vocabulary: vocabulary)
+        }
+        #expect(formatted("working on collats and the Colats track") == "Working on Collatz and the Collatz track.")
+        #expect(formatted("the shockwalk parser into PvP stats") == "The shot clock parser into pbpstats.")
+        #expect(formatted("check PPP Stats today") == "Check pbpstats today.")
+        for kept in ["The collabs work.", "The co-ads work.", "A shock lock.", "PvP is fun.", "The PPP loan stats."] {
+            #expect(formatted(kept) == kept)
+        }
+        let own = DictationVocabulary(replacements: [.init(from: "PVP stats", to: "PvP stats page")])
+        #expect(formatted("open pvp stats", own) == "Open PvP stats page.")
+    }
+
     @Test("Known email addresses repair misheard local parts (d↔n, dropped leading letter) safely on long and short clips")
     func emailRepairAndGuard() {
         let email = "kmedvedovsky@gmail.com"

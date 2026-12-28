@@ -930,8 +930,16 @@ public enum DictationCleanupGuard {
         guard !said.isEmpty else { return true }
         let kept = SoundAlikeSpelling.webAddresses(in: candidate)
         let names = Set(terms.map { $0.lowercased() })
+        let mailDomains = Set(SoundAlikeSpelling.emailAddresses(in: candidate).map { $0.domain.lowercased() })
         return said.allSatisfy { address in
-            kept.contains { other in
+            // "kmedvedovsky at gmail.com" is a spoken email address: written with its "@" it has no web address left.
+            // `keepsEmailAddresses` judges whose it is.
+            if address.prefix.isEmpty, address.path.isEmpty, mailDomains.contains(address.labels.joined(separator: ".")),
+               let start = address.ranges.first?.lowerBound,
+               original[..<start].range(of: #"(?<![\w'’])at\s+$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                return true
+            }
+            return kept.contains { other in
                 other.prefix == address.prefix && other.path == address.path && other.labels.count == address.labels.count
                     && zip(address.labels, other.labels).allSatisfy {
                         $0 == $1 || names.contains($1) && SoundAlikeSpelling.spokenSpanMatches([$0], term: $1)

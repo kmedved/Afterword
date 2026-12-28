@@ -389,7 +389,7 @@ struct HubStreamingTests {
         )
         let cleaned = try #require(await hub.run("i built a shock walk parser into PvP stats", for: wanted))
         #expect(cleaned.status == .applied && cleaned.finalText == "I built a shot clock parser into pbpstats.")
-        #expect(cleaned.formattedText == "I built a shock walk parser into PvP stats.")
+        #expect(cleaned.formattedText == "I built a shock walk parser into pbpstats.")
         #expect(cleaned.engine == "gemini-3.5-flash-lite" && cleaned.provider == .google && cleaned.httpStatus == nil && !cleaned.isPaused)
         let prompt = try #require(asked.bodies.first)
         for part in ["T3 Code", "Research", "Earlier text", "DeviceSymbol", "ShotClockParser", "Said on the hub.", "Said on the laptop.",
