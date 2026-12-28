@@ -232,6 +232,25 @@ LISTEN_OUTPUT_SCHEMA = {"type": "object", "additionalProperties": False,
                         "properties": {"heard": {"type": "boolean"}, "transcript": {"type": "string"},
                                        "defects": {"type": "array", "items": {"type": "string"}},
                                        "notes": {"type": "string"}}}
+# Held-out captures (CBT-167, DEC-121): everything from one source that goes together (a UTC day of dictations, a
+# recording with its other device's copy) lands whole in one split, by a hash of its name, before anything is labeled
+# or learned from. This is the one definition: `asr-bench/bench_vault.py` imports it, and what the hub learns by itself
+# (`learnable`) leaves "eval" out, so an engine or a cleanup prompt is never graded on what it was fed.
+DEFAULT_SPLIT_SEED = 167
+SPLIT_PERCENT = (("train", 70), ("dev", 15), ("eval", 15))
+# Dictations kept past the window (CBT-166, DEC-122), in the permanent corpus `bench_vault.py` works in:
+# `<corpus>/dictation-archive/<deviceID>/<UTC day>/<id>.wav` and `.json`. Off unless `archive-policy --permanent`.
+# The Mac app rewrites settings.json with only the keys it knows, so the choice is kept in ARCHIVE_POLICY too.
+ARCHIVE_POLICY, ARCHIVE_POLICY_SCHEMA = "archive-policy.json", "afterword.training.archive-policy"
+ARCHIVE_DIR, ARCHIVE_SCHEMA, ARCHIVE_STATE = "dictation-archive", "afterword.training.archived-dictation", "state.json"
+CORPUS_DIR, CORPUS_FORGOTTEN, CORPUS_PILOT = "BenchVault", "forgotten.jsonl", "pilot"
+# What a dictation's archived record says of the capture. Never what speech recognition or cleanup wrote.
+ARCHIVE_FIELDS = ("source", "selectedEngine", "actualEngine", "fallbackReason", "audioSeconds", "sampleRate", "chunks",
+                  "droppedChunks", "captureComplete", "zeroSeconds", "missingSeconds", "missingAtStopSeconds", "levels",
+                  "delivery", "fieldTraits", "appBundleID", "appName", "windowTitle", "callBandDropDB", "micReason",
+                  "voiceProcessingRequested", "voiceProcessingApplied", "appBuild", "calibration")
+ARCHIVE_OUTCOME_FIELDS = ("outcome", "observedAt", "method", "trigger", "keyboardEdits", "redictatedBy")
+ARCHIVE_LISTEN_FIELDS = ("listener", "at", "transcript", "defects", "notes", "selection")
 NOTIFY_TITLE = "Afterword Training"
 # Clip-health alerts in T3 Code too (CBT-72, DEC-61): the owner is never at the hub, so each alert is also sent as a
 # message to a T3 Code thread with the `t3` CLI (`t3 thread send`; queued behind a busy turn, nothing interrupted).
@@ -295,11 +314,37 @@ def day_start(name):
     return float(calendar.timegm(time.strptime(name, "%Y-%m-%d")))
 
 
+def eval_cluster_split(cluster_id, seed=DEFAULT_SPLIT_SEED):
+    """"train", "dev" or "eval" for everything captured in `cluster_id`, the same for good."""
+    point = int(hashlib.sha256(f"{seed}:{cluster_id}".encode("utf-8")).hexdigest(), 16) % 100
+    for name, percent in SPLIT_PERCENT:
+        if point < percent:
+            return name
+        point -= percent
+
+
+def dictation_cluster(captured_at):
+    """A day's dictations go together: they are about the same things."""
+    return f"dictation-day:{utc_day(captured_at)}"
+
+
+def is_eval_dictation_day(captured_at, seed=DEFAULT_SPLIT_SEED):
+    return eval_cluster_split(dictation_cluster(captured_at), seed) == "eval"
+
+
 def _mode(path):
     try:
         return os.lstat(path).st_mode
     except OSError:
         return None
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def is_file(path):
@@ -402,6 +447,21 @@ def flocked(path):
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def flocked_if_free(path):
+    """`flocked` without waiting: yields whether it got the lock."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            free = True
+        except BlockingIOError:
+            free = False
+        yield free
     finally:
         os.close(fd)
 
@@ -937,14 +997,15 @@ def sweep_locked(vault, now):
     remove_older(vault.p(REPLAY_DIR), now - REPLAY_STALE)
     vault_floor, _ = vault.floor(now)
     floors = {}
+    held = sweep_corpus(vault, now)  # before anything expires
     for name, dev_dir in vault.devices():
         floor, _ = device_floor(vault, dev_dir, now)
         floors[name] = floor
         with flocked(os.path.join(dev_dir, ".lock")):
             for _, start, path in list_days(dev_dir):
-                if start + DAY <= floor:
+                if start + DAY <= floor and path not in held:
                     shutil.rmtree(path)
-            rewrite_records([d for d in list_days(dev_dir) if d[1] <= floor], lambda kind, o, dropped, floor=floor: "drop" if (
+            rewrite_records([d for d in list_days(dev_dir) if d[1] <= floor and d[2] not in held], lambda kind, o, dropped, floor=floor: "drop" if (
                 not is_num(o.get("capturedAt")) or o["capturedAt"] <= floor
                 or (kind == "outcome" and o.get("id") in dropped)) else None)
             for _, _, day in list_days(dev_dir):
@@ -1062,6 +1123,273 @@ def filter_jsonl(path, keep):
     kept = [raw for raw, o, term in lines if term and o and keep(o)]
     if len(kept) != len(lines):
         rewrite_lines(path, kept)
+
+
+# ---------------------------------------------------------------------------------------------- the permanent corpus
+
+def archive_settings(vault):
+    """(whether dictations are kept past the window, the permanent corpus's folder)."""
+    s = read_json(vault.p("settings.json")) or {}
+    if not isinstance(s.get("archiveDictationsPermanently"), bool):  # never chosen, or the Mac app rewrote the file
+        s = read_json(vault.p(ARCHIVE_POLICY)) or {}
+    folder = s.get("archiveVault")
+    return s.get("archiveDictationsPermanently") is True, (
+        os.path.abspath(os.path.expanduser(folder)) if isinstance(folder, str) and folder
+        else os.path.join(os.path.dirname(vault.root), CORPUS_DIR))
+
+
+def set_archive_policy(vault, permanent, folder=None, now=None):
+    """Turns the permanent archive on, or back to the rolling window. What is archived already stays either way."""
+    if folder is not None:
+        folder = os.path.abspath(os.path.expanduser(folder))
+        if folder == vault.root or folder.startswith(vault.root + os.sep):
+            raise PullError("the archive can't be inside the training vault, which expires what is in it")
+    now = time.time() if now is None else now
+    os.makedirs(vault.root, exist_ok=True)
+    with flocked(vault.p(".lock")), flocked(vault.p(FIXTURES_LOCK)):  # the second is what the Mac app writes under
+        s = read_json(vault.p("settings.json")) or {"schema": "afterword.training.vault-settings", "v": 1,
+                                                    "retentionDays": 21, "fixtureCap": 500, "updatedAt": now}
+        choice = {"archiveDictationsPermanently": permanent}
+        folder = folder or s.get("archiveVault") or (read_json(vault.p(ARCHIVE_POLICY)) or {}).get("archiveVault")
+        if folder:
+            choice["archiveVault"] = folder
+        # `updatedAt` stays: with `purgeBefore` it tells Delete Everything from a shorter window (`follow_deletions`).
+        write_json(vault.p("settings.json"), dict(s, **choice))
+        write_json(vault.p(ARCHIVE_POLICY), dict(choice, schema=ARCHIVE_POLICY_SCHEMA, v=1, updatedAt=now))
+
+
+def archive_status(vault, out=sys.stdout):
+    permanent, corpus = archive_settings(vault)
+    kept = archived_dictations(corpus)
+    size = tree_size(os.path.join(corpus, ARCHIVE_DIR)) / 1e6
+    ret, _, _ = vault.settings()
+    print(f"Dictations are kept {'permanently' if permanent else f'for {ret} days (rolling)'}.\n"
+          f"Archive: {os.path.join(corpus, ARCHIVE_DIR)} ({len(kept)} dictations, {size:.1f} MB)", file=out)
+    if kept and not permanent:
+        print("What was archived before stays until it is forgotten; new dictations expire with the window.", file=out)
+
+
+def archived_dictations(corpus):
+    """{(device, dictation id): its path without the extension}, by file name alone: quick however long the archive."""
+    root, out = os.path.join(corpus, ARCHIVE_DIR), {}
+    for dev in sorted(os.listdir(root)) if is_dir(root) else []:
+        for _, _, day in list_days(os.path.join(root, dev)):
+            for name in sorted(os.listdir(day)):
+                stem, ext = os.path.splitext(name)
+                if ext in (".json", ".wav") and is_uuid(stem):
+                    out[(dev, stem)] = os.path.join(day, stem)
+    return out
+
+
+def archive_dictations(vault, corpus, now):
+    """Copies every dictation still here, with its audio, into the permanent corpus: the WAV, what describes the capture
+    (ARCHIVE_FIELDS), its outcome with the owner's edit, and what a blind listener heard. A later outcome or listen
+    updates the copy. One past the window that no sweep has deleted yet is copied too. Returns (new copies, the day
+    folders with one that couldn't be copied)."""
+    added, held, purged, purge = 0, set(), vault.purged(), vault.settings()[2]
+    for dev, dev_dir in vault.devices():
+        device = read_json(os.path.join(dev_dir, "device.json")) or {}
+        tombs = parse_tombstones(read_bytes(os.path.join(dev_dir, "tombstones.jsonl")))
+        gone, alls = {t["id"] for t in tombs if "id" in t}, [t for t in tombs if t.get("all")]
+        for _, _, day in list_days(dev_dir):
+            outcomes = latest_outcomes(day)
+            for _, o, term in jsonl(read_bytes(os.path.join(day, "dictations.jsonl"))):
+                if not (term and valid_record("dictation", o, now)):
+                    continue
+                current = device["generation"] if is_int(device.get("generation")) else o["generation"]
+                if (o["id"] in gone or (dev, o["id"]) in purged or (purge is not None and o["capturedAt"] <= purge)
+                        or generation_dropped(o["generation"], o["capturedAt"], current, alls)):
+                    continue
+                wav = audio_path(vault, dev, o)
+                try:
+                    if wav and wav_state(wav) == "ok":
+                        added += archive_dictation(corpus, dev, device, day, o, outcomes.get(o["id"]), wav, now)
+                except (OSError, PullError) as e:
+                    held.add(day)
+                    print(f"[archive] {o['id']} stays here: {content_free(e)}", file=sys.stderr)
+    return added, held
+
+
+def archive_dictation(corpus, dev, device, day, o, outcome, wav, now):
+    """One dictation into the corpus, or what changed since. Returns whether it is new there."""
+    os.makedirs(corpus, mode=0o700, exist_ok=True)
+    folder = ensure_dir(corpus, ARCHIVE_DIR, dev, utc_day(o["capturedAt"]))
+    path, audio = (os.path.join(folder, o["id"] + ext) for ext in (".json", ".wav"))
+    before = read_json(path) or {}
+    sha = before.get("audioSHA256")
+    if not (sha and is_file(audio) and os.lstat(audio).st_size == os.lstat(wav).st_size):
+        copy_file(wav, folder, o["id"] + ".wav")  # first: a record never names audio that isn't there
+        sha = file_sha256(audio)
+    record = {"schema": ARCHIVE_SCHEMA, "v": 1, "id": o["id"], "deviceID": dev, "generation": o["generation"],
+              "capturedAt": o["capturedAt"], "archivedAt": before.get("archivedAt", now), "audioSHA256": sha,
+              "device": {k: device[k] for k in ("name", "platform") if isinstance(device.get(k), str)},
+              "capture": {k: o[k] for k in ARCHIVE_FIELDS if o.get(k) is not None}}
+    if outcome:
+        record["outcome"] = {k: outcome[k] for k in ARCHIVE_OUTCOME_FIELDS if outcome.get(k) is not None}
+        if outcome.get("outcome") == "edited" and isinstance(outcome.get("finalText"), str):
+            record["outcome"]["finalText"] = outcome["finalText"]
+    listen = read_json(os.path.join(day, "derived", f"{o['id']}.{LISTEN_SUFFIX}"))
+    if listen and listen.get("generation") == o["generation"] and isinstance(listen.get("transcript"), str):
+        record["listen"] = {k: listen[k] for k in ARCHIVE_LISTEN_FIELDS if listen.get(k) is not None}
+    if record != before:
+        write_json(path, record)
+    return not before
+
+
+def follow_deletions(vault, corpus, now, held=False):
+    """Deletes from the permanent corpus every dictation forgotten since it was archived: by id, by a device's Delete
+    Everything (a new generation), or by Delete Everything on the hub, whether this tool or the Mac app did it. `held`:
+    the caller has the corpus's lock. Returns how many."""
+    archived = archived_dictations(corpus)
+    # The pilot's clips can be of dictations that aren't archived; its manifest says when each was captured.
+    pilot = read_json(os.path.join(corpus, CORPUS_PILOT, "manifest.json")) or {}
+    kept = {(c.get("device_id"), c.get("source_id")): c for c in pilot.get("clips") or []
+            if isinstance(c, dict) and c.get("source_kind") == "dictation" and is_uuid(c.get("device_id"))}
+    kept.update(dict.fromkeys(archived))
+    if not kept:
+        settle_corpus(corpus, held)  # what a command running last time was left to drop
+        return 0
+    state_path = os.path.join(corpus, ARCHIVE_DIR, ARCHIVE_STATE)
+    state = read_json(state_path) or {}
+    seen = {"purgeBefore": state.get("purgeBefore"), "devices": dict(state.get("devices") or {})}
+    gone = set(kept) & vault.purged()
+    settings = read_json(vault.p("settings.json")) or {}
+    purge, updated = settings.get("purgeBefore"), settings.get("updatedAt")
+    everything = -math.inf
+    if is_num(purge) and purge != seen["purgeBefore"]:
+        seen["purgeBefore"] = purge
+        # Delete Everything sets it to that very moment. A shorter Keep For sets it too, to the window's new start, a
+        # week or more back (`MacTrainingCapture.setRetentionDays`): that is the window's business, not the archive's.
+        if not is_num(updated) or updated - purge < DAY:
+            everything = purge
+    for dev in sorted({d for d, _ in kept}):
+        raw = read_bytes(vault.p("devices", dev, "tombstones.jsonl"))
+        tombs = parse_tombstones(raw)
+        generation = (read_json(vault.p("devices", dev, "device.json")) or {}).get("generation")
+        gone |= {(dev, t["id"]) for t in tombs if "id" in t} & set(kept)
+        mark = [generation, hashlib.sha256(raw).hexdigest()]
+        changed = seen["devices"].get(dev) != mark and is_int(generation)
+        if not changed and everything == -math.inf:
+            continue
+        if changed:
+            seen["devices"][dev] = mark
+        alls = [t for t in tombs if t.get("all")]
+        for key in [k for k in kept if k[0] == dev and k not in gone]:
+            if key in archived:
+                o = read_json(archived[key] + ".json") or {}
+                at, made = o.get("capturedAt"), o.get("generation")
+                at = at if is_num(at) else day_start(os.path.basename(os.path.dirname(archived[key])))
+            else:
+                at, made = kept[key].get("captured_at"), kept[key].get("generation")
+            if at <= everything or changed and is_int(made) and generation_dropped(made, at, generation, alls):
+                gone.add(key)
+    if gone:
+        # Written first, so a bench_vault.py running now drops them too instead of writing them back.
+        append_lines(os.path.join(corpus, CORPUS_FORGOTTEN),
+                     [dump_line({"deviceID": dev, "id": rid, "purgedAt": now}) for dev, rid in sorted(gone)])
+        for key in gone & set(archived):
+            remove_path(archived[key] + ".json")
+            remove_path(archived[key] + ".wav")
+    settle_corpus(corpus, held)
+    if seen != {"purgeBefore": state.get("purgeBefore"), "devices": state.get("devices") or {}}:
+        ensure_dir(corpus, ARCHIVE_DIR)
+        write_json(state_path, seen)
+    return len(gone)
+
+
+def corpus_forgotten(corpus):
+    """Ids of the dictations the corpus must not hold any more."""
+    return {o.get("id") for _, o, term in jsonl(read_bytes(os.path.join(corpus, CORPUS_FORGOTTEN))) if term and o}
+
+
+def settle_corpus(corpus, held=False):
+    """Deletes every clip and label made from a forgotten dictation. Cheap when nothing was forgotten since the corpus
+    last changed."""
+    listed = os.path.join(corpus, CORPUS_FORGOTTEN)
+    manifests = [os.path.join(corpus, *root, "manifest.json") for root in ((), (CORPUS_PILOT,))]
+    if not is_file(listed) or not any(is_file(m) and os.lstat(m).st_mtime_ns <= os.lstat(listed).st_mtime_ns for m in manifests):
+        return
+    forgotten = corpus_forgotten(corpus)
+    drop_clips(corpus, lambda clip: clip.get("source_kind") == "dictation" and clip.get("source_id") in forgotten, held)
+
+
+def drop_clips(corpus, gone, held=False):
+    """Deletes every clip of the corpus and its pilot for which `gone(clip)`: the audio, every label, and the suite and
+    reports that quote it. Its manifest entry goes too, unless another bench_vault.py is running: that one drops it as it
+    ends (`forgotten.jsonl`). Returns the ids of the clips dropped."""
+    dropped = set()
+    with contextlib.nullcontext(True) if held else flocked_if_free(os.path.join(corpus, ".lock")) as free:
+        for root in (corpus, os.path.join(corpus, CORPUS_PILOT)):
+            path = os.path.join(root, "manifest.json")
+            manifest = read_json(path)
+            clips = [c for c in (manifest or {}).get("clips") or [] if isinstance(c, dict)]
+            ids = {c["id"] for c in clips if gone(c)}
+            if not ids:
+                continue
+            dropped |= ids
+            quoting = ids | {c["source_id"] for c in clips if c["id"] in ids}  # a recording's Step 2 context is by its id
+            for folder, _, names in [*os.walk(os.path.join(root, "audio")), *os.walk(os.path.join(root, "labels"))]:
+                for name in names:
+                    if name.split(".", 1)[0] in quoting:
+                        os.unlink(os.path.join(folder, name))
+            for name in ("suite.json", "corpus.jsonl", "report.json", "report.md", "pilot-report.json", "pilot-report.md"):
+                remove_path(os.path.join(root, name))
+            if free:
+                sources = {f"{c['source_kind']}:{c['source_id']}" for c in clips if c["id"] in ids}
+                manifest["clips"] = [c for c in clips if c["id"] not in ids]
+                manifest["sources"] = {k: v for k, v in (manifest.get("sources") or {}).items() if k not in sources}
+                write_json(path, manifest, indent=2, ensure_ascii=False)
+    return dropped
+
+
+def sweep_corpus(vault, now):
+    """Before the window's expiry: carries every deletion into the permanent corpus and, while the archive is on, copies
+    what is here into it. Returns the day folders that must wait for a later sweep, holding a dictation that couldn't be
+    copied. Nothing here stops a sweep."""
+    permanent, corpus = archive_settings(vault)
+    chosen = (read_json(vault.p("settings.json")) or {}).get("archiveDictationsPermanently")
+    held = set()
+    try:
+        if isinstance(chosen, bool) and (read_json(vault.p(ARCHIVE_POLICY)) or {}).get("archiveDictationsPermanently") is not chosen:
+            write_json(vault.p(ARCHIVE_POLICY), {"schema": ARCHIVE_POLICY_SCHEMA, "v": 1, "updatedAt": now,
+                                                 "archiveDictationsPermanently": chosen, "archiveVault": corpus})
+        if is_dir(corpus):
+            follow_deletions(vault, corpus, now)
+            filter_jsonl(os.path.join(corpus, CORPUS_FORGOTTEN),
+                         lambda o: is_num(o.get("purgedAt")) and o["purgedAt"] > now - KEEP_PURGED)
+    except OSError as e:
+        print(f"[archive] {content_free(e)}", file=sys.stderr)
+    if permanent:
+        held = archive_dictations(vault, corpus, now)[1]
+    return held
+
+
+def forget_dictation(vault, rid, now=None):
+    """Forgets one dictation on the hub for good: in the window's vault, the permanent archive, and every clip and label
+    made from it. A stale copy a device still has is refused. Returns whether anything was here."""
+    if not is_uuid(rid):
+        raise PullError(f"not a dictation id: {rid}")
+    now = time.time() if now is None else now
+    corpus = archive_settings(vault)[1]
+    os.makedirs(vault.root, exist_ok=True)
+    with flocked(vault.p(".lock")):
+        found = {key for key in archived_dictations(corpus) if key[1].upper() == rid.upper()}  # as the device spelled it
+        for dev, dev_dir in vault.devices():
+            for _, _, day in list_days(dev_dir):
+                ids = {i.decode() for i in ID_IN_LINE.findall(read_bytes(os.path.join(day, "dictations.jsonl")))}
+                found |= {(dev, i) for i in ids if i.upper() == rid.upper()}
+        if not found:
+            return False
+        append_lines(vault.p("ledger.jsonl"), [dump_line({"deviceID": dev, "kind": "dictation", "id": i, "purgedAt": now})
+                                               for dev, i in sorted(found)])
+        for dev, kept in sorted(found):
+            dev_dir = vault.p("devices", dev)
+            if is_dir(dev_dir):
+                with flocked(os.path.join(dev_dir, ".lock")):
+                    rewrite_records(list_days(dev_dir), lambda kind, o, dropped, kept=kept: "purge" if (
+                        kind in ("dictation", "outcome") and o.get("id") == kept) else None)
+        follow_deletions(vault, corpus, now)
+    return True
 
 
 # ---------------------------------------------------------------------------------------------- nightly & test cases
@@ -1898,6 +2226,18 @@ def hear_clip(vault, clip, model, codex, run=subprocess.run, timeout=LISTEN_TIME
         shutil.rmtree(d, ignore_errors=True)
 
 
+def claim_listening(vault):
+    """The lock one run of blind listening holds at a time (`listen-auto` here, `bench_vault.py`), as a file descriptor
+    to close when done; None while another run has it."""
+    fd = os.open(vault.p(".listen.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
 def listen_auto(vault, codex=None, days=LISTEN_DAYS, max_clips=LISTEN_MAX, dry_run=False, now=None,
                 run=subprocess.run, clock=time.time, out=sys.stdout, include_unflagged=False, workers=1):
     """Scheduled blind listening (CBT-69, DEC-56): every eligible clip nobody has heard yet goes to the first
@@ -1914,14 +2254,12 @@ def listen_auto(vault, codex=None, days=LISTEN_DAYS, max_clips=LISTEN_MAX, dry_r
     rec = {"at": now, "listeners": [], "queued": 0, "heard": 0, "failed": 0, "skipped": 0, "outOfUsage": {}}
     codex = codex or shutil.which("codex") or os.path.expanduser("~/.local/bin/codex")
     os.makedirs(vault.root, exist_ok=True)
-    fd = os.open(vault.p(".listen.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    fd = claim_listening(vault)
+    if fd is None:
+        rec["note"] = "another run is listening"
+        print(json.dumps(rec, sort_keys=True), file=out, flush=True)
+        return rec
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            rec["note"] = "another run is listening"
-            print(json.dumps(rec, sort_keys=True), file=out, flush=True)
-            return rec
         state = read_json(vault.p(LISTEN_STATE)) or {}
         blocked = {k: v for k, v in (state.get("outOfUsage") or {}).items()
                    if isinstance(v, dict) and is_num(v.get("until")) and v["until"] > now}
@@ -2060,16 +2398,22 @@ def kept_records(vault, now, since=-math.inf):
                     yield name, day, o
 
 
+def latest_outcomes(day):
+    """{dictation id: its newest outcome} of a day folder."""
+    latest = {}
+    for _, o, term in jsonl(read_bytes(os.path.join(day, "outcomes.jsonl"))):
+        if term and o and is_uuid(o.get("id")) and is_num(o.get("observedAt")):
+            if o["id"] not in latest or o["observedAt"] >= latest[o["id"]]["observedAt"]:
+                latest[o["id"]] = o
+    return latest
+
+
 def kept_dictations(vault, now, since=-math.inf):
     """[(deviceID, record, latest outcome or None)] still kept and inside their window, newest first."""
     out, outcomes = [], {}
     for dev, day, record in kept_records(vault, now, since):
         if day not in outcomes:
-            latest = outcomes[day] = {}
-            for _, o, term in jsonl(read_bytes(os.path.join(day, "outcomes.jsonl"))):
-                if term and o and is_uuid(o.get("id")) and is_num(o.get("observedAt")):
-                    if o["id"] not in latest or o["observedAt"] >= latest[o["id"]]["observedAt"]:
-                        latest[o["id"]] = o
+            outcomes[day] = latest_outcomes(day)
         out.append((dev, record, outcomes[day].get(record["id"])))
     out.sort(key=lambda t: t[1]["capturedAt"], reverse=True)
     return out
@@ -2444,8 +2788,8 @@ def delete_store_in_place(dev_dir, now):
 def delete_hub(vault, now=None):
     """Delete Everything on the hub (the twin of the Mac app's TrainingVault.deleteEverything): refuse everything
     captured until now (written first: if it can't be, nothing is deleted), delete the hub's own capture in place, and
-    every other device's folder, the test cases, the reports, the phones' diagnostics and any leftover copy. Returns
-    purgeBefore. The tailnet pairings (`hub/`) stay: they aren't training data."""
+    every other device's folder, the test cases, the reports, the phones' diagnostics, any leftover copy, and every
+    archived dictation with what was made from it (DEC-122). Returns purgeBefore. The tailnet pairings (`hub/`) stay: they aren't training data."""
     now = time.time() if now is None else now
     os.makedirs(vault.root, exist_ok=True)
     with flocked(vault.p(".lock")):
@@ -2476,6 +2820,7 @@ def delete_hub(vault, now=None):
             remove_path(vault.p(folder))
         with flocked(vault.p(ALERTS_LOCK)):
             remove_path(vault.p(ALERTS))
+        follow_deletions(vault, archive_settings(vault)[1], now)
     return s["purgeBefore"]
 
 
@@ -2876,14 +3221,15 @@ def gitconfig_emails(path=GIT_CONFIG):
     return out
 
 
-def t3_owner_messages(path, limit=CONTEXT_T3_SCAN_MESSAGES):
-    """Recent owner-authored T3 messages (`createdBy='user'`), cleaned of boilerplate/code, read-only with 250 ms timeout."""
+def t3_owner_messages(path, limit=CONTEXT_T3_SCAN_MESSAGES, exclude_eval=True):
+    """Recent owner-authored T3 messages (`createdBy='user'`), cleaned of boilerplate/code, read-only with 250 ms timeout.
+    Many are dictated, so those sent on a held-out day are left out like its dictations (`learnable`)."""
     db = open_t3(path)
     if db is None:
         return []
     with contextlib.closing(db):
         try:
-            rows = db.execute(f"""SELECT json_extract(m.payload_json, '$.text')
+            rows = db.execute(f"""SELECT m.created_at, json_extract(m.payload_json, '$.text')
                 FROM orchestration_v2_projection_messages m
                 JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id
                 WHERE m.role = 'user'
@@ -2896,8 +3242,8 @@ def t3_owner_messages(path, limit=CONTEXT_T3_SCAN_MESSAGES):
         except sqlite3.Error:
             return []
     out = []
-    for (text,) in rows:
-        if not isinstance(text, str):
+    for sent, text in rows:
+        if not isinstance(text, str) or exclude_eval and eval_cluster_split(f"dictation-day:{str(sent)[:10]}") == "eval":
             continue
         scrubbed = T3_BOILERPLATE_RE.sub(" ", text)
         # Preserve line boundaries so Markdown headings stay clause-initial (never fake mid-sentence proper nouns).
@@ -3082,9 +3428,15 @@ def what_was_said(vault, dev, o, outcome):
     return TERM_WORD_RE.sub(lambda m: m.group() if m.group().lower() in heard else "\n", text)
 
 
-def vault_auto_records(vault, now, dictations):
-    """[(what speech recognition heard, what was said)] for the recent `dictations` and the approved fixtures."""
-    return [(o.get("rawText"), what_was_said(vault, dev, o, outcome)) for dev, o, outcome in dictations
+def learnable(dictations, exclude_eval=True):
+    """The dictations the hub may learn words from: none from a held-out day (DEC-121), whose words in cleanup's prompt
+    would have the bench grade what it had been told. Only tests with made-up times pass `exclude_eval=False`."""
+    return [d for d in dictations if not (exclude_eval and is_eval_dictation_day(d[1]["capturedAt"]))]
+
+
+def vault_auto_records(vault, now, dictations, exclude_eval=True):
+    """[(what speech recognition heard, what was said)] for the recent `learnable` dictations and the approved fixtures."""
+    return [(o.get("rawText"), what_was_said(vault, dev, o, outcome)) for dev, o, outcome in learnable(dictations, exclude_eval)
             if o["capturedAt"] > now - CONTEXT_AUTO_DAYS * DAY and not o.get("calibration")
             ] + [(f.get("observed"), f.get("expected")) for f in load_fixtures(vault)]
 
@@ -3289,8 +3641,8 @@ class HubContext:
     are worked out in the background and served as they last were, so a request never waits for the vault."""
 
     def __init__(self, vault, now=None, t3_database=T3_DATABASE, vocabulary=SHARED_VOCABULARY, words=ENGLISH_WORDS,
-                 t3_settings=_UNSET, git_config=_UNSET, learned_words=_UNSET):
-        self.vault, self.fixed_now = vault, now
+                 t3_settings=_UNSET, git_config=_UNSET, learned_words=_UNSET, exclude_eval=True):
+        self.vault, self.fixed_now, self.exclude_eval = vault, now, exclude_eval
         self.t3_database, self.vocabulary, self.words = t3_database, vocabulary, words
         use_local_seeds = t3_database == T3_DATABASE
         self.t3_settings = (T3_SETTINGS if use_local_seeds else None) if t3_settings is _UNSET else t3_settings
@@ -3322,17 +3674,18 @@ class HubContext:
     def refresh_phrases(self):
         try:
             now = self.now()
-            dictations = kept_dictations(self.vault, now, now - max(CONTEXT_PHRASE_DAYS, CONTEXT_AUTO_DAYS) * DAY)
+            dictations = learnable(kept_dictations(self.vault, now, now - max(CONTEXT_PHRASE_DAYS, CONTEXT_AUTO_DAYS) * DAY),
+                                   self.exclude_eval)
             texts = [what_was_said(self.vault, dev, o, outcome) or "" for dev, o, outcome in dictations
                      if o["capturedAt"] > now - CONTEXT_PHRASE_DAYS * DAY and not o.get("calibration")
                      and (outcome or {}).get("outcome") not in ("undone", "redictated")]
             terms = (read_json(os.path.expanduser(self.vocabulary)) or {}).get("terms") if self.vocabulary else None
             terms, english = terms if isinstance(terms, list) else (), english_words(self.words)
             seed_emails = [*t3_settings_emails(self.t3_settings), *gitconfig_emails(self.git_config)]
-            extra_texts = t3_owner_messages(self.t3_database) if self.t3_database else []
+            extra_texts = t3_owner_messages(self.t3_database, exclude_eval=self.exclude_eval) if self.t3_database else []
             learned = vault_learned_words(self.vault) if self.learned_words is None else list(self.learned_words)
             auto_terms = auto_domain_terms(
-                vault_auto_records(self.vault, now, dictations), terms, english,
+                vault_auto_records(self.vault, now, dictations, self.exclude_eval), terms, english,
                 seed_emails=seed_emails, extra_texts=extra_texts, learned_words=learned,
             )
             phrases = domain_phrases(texts, [*terms, *auto_terms], english)
@@ -4453,10 +4806,14 @@ def listener_agent(vault, port):
                  port=port, RunAtLoad=True, KeepAlive=True)
 
 
-def listen_agent(vault, interval, codex, include_unflagged=False):
+def listen_agent(vault, interval, codex, include_unflagged=False, workers=1, max_clips=None):
     args = ["listen-auto", "--vault", vault.root, "--codex", codex]
     if include_unflagged:
         args.append("--all")
+    if workers != 1:
+        args += ["--workers", str(workers)]
+    if max_clips is not None:
+        args += ["--max", str(max_clips)]
     return agent(vault, LISTEN_LABEL, args, "listen.log",
                  EnvironmentVariables={"PATH": f"{os.path.dirname(codex)}:/usr/bin:/bin:/usr/sbin:/sbin"},
                  StartInterval=int(interval), RunAtLoad=True, ProcessType="Background")
@@ -4556,11 +4913,12 @@ def install_agent(vault, device, group, interval, dry_run, out=sys.stdout, night
     return agents
 
 
-def install_listen_agent(vault, interval, codex=None, dry_run=False, out=sys.stdout, include_unflagged=False):
+def install_listen_agent(vault, interval, codex=None, dry_run=False, out=sys.stdout, include_unflagged=False, workers=1,
+                         max_clips=None):
     codex = os.path.abspath(os.path.expanduser(codex or shutil.which("codex") or "~/.local/bin/codex"))
     if not os.access(codex, os.X_OK):
         raise PullError(f"no Codex CLI at {codex} (pass --codex)")
-    install_agents(vault, [listen_agent(vault, interval, codex, include_unflagged=include_unflagged)], dry_run, out)
+    install_agents(vault, [listen_agent(vault, interval, codex, include_unflagged, workers, max_clips)], dry_run, out)
 
 
 # ---------------------------------------------------------------------------------------------- self-test
@@ -6438,7 +6796,7 @@ class TrainingPullTests(unittest.TestCase):
         self.pull(now=now)
         listen_record(self.vault, uid(11), "codex:gpt-6.3-astra",
                       json.dumps({"transcript": "Check [sigh] Collatz.", "defects": []}), now=now)
-        records = vault_auto_records(self.vault, now, kept_dictations(self.vault, now))
+        records = vault_auto_records(self.vault, now, kept_dictations(self.vault, now), exclude_eval=False)
         self.assertEqual([(heard, said and " ".join(said.split())) for heard, said in records], [
             ("check collats", "Check Collatz."), ("typed as heard", "typed as heard"), ("undone text", None)])
 
@@ -6457,7 +6815,7 @@ class TrainingPullTests(unittest.TestCase):
         self.pull(now=now)
         listen_record(self.vault, uid(5), "codex:gpt-6.3-astra",
                       json.dumps({"transcript": "Ask the Zorblatt parser.", "defects": []}), now=now)
-        context = HubContext(self.vault, now, t3_database=None, vocabulary=None, words="")
+        context = HubContext(self.vault, now, t3_database=None, vocabulary=None, words="", exclude_eval=False)
         context.refresh_phrases()
         self.assertEqual((context.phrases, context.auto_terms), ([], ["Zorblatt parser"]))
 
@@ -6519,7 +6877,7 @@ class TrainingPullTests(unittest.TestCase):
             f.write("\n".join(["use", "ask", "run", "check", "with", "again", "default", "power", "record", "going", "forward", "metrics", "review", "fable"]) + "\n")
 
         context = HubContext(self.vault, now, t3_database=t3_path, vocabulary=None, words=words_path,
-                             t3_settings=settings_path, git_config=gitconfig_path)
+                             t3_settings=settings_path, git_config=gitconfig_path, exclude_eval=False)
         context.refresh_phrases()
         terms = context.auto_terms
         # Pinned seed emails come first, followed by repeated T3 emails and kept/T3/corroborated terms.
@@ -6561,7 +6919,7 @@ class TrainingPullTests(unittest.TestCase):
         path = self.t3_database(("orchestration_v2_projection_threads", "payload_json",
                                  [("a", "p1", "Shot Clock Research", "2026-12-26T15:00:00Z", None, None, "{}")]))
         self.t3_messages(path, ("a", "user", "user", 0, "Check pbpstats shot clock"))
-        context = HubContext(self.vault, NOW, t3_database=path, vocabulary=vocabulary, words="")
+        context = HubContext(self.vault, NOW, t3_database=path, vocabulary=vocabulary, words="", exclude_eval=False)
         context.refresh_phrases()
         port = self.hub_server(context=context)
 
@@ -6603,6 +6961,248 @@ class TrainingPullTests(unittest.TestCase):
         for secret in ("Shot", "phone", phone, "nba"):
             self.assertNotIn(secret, log)
         self.assertEqual(self.call(port, "GET", "/v1/ping", token=phone)[1], {"ok": True, "hub": "Test Hub", "deviceID": DEV})
+
+    # held-out days (CBT-167, DEC-121)
+    def test_splits_are_fixed_by_name_alone(self):
+        names = [f"dictation-day:{utc_day(NOW + n * DAY)}" for n in range(2000)]
+        splits = [eval_cluster_split(n) for n in names]
+        self.assertEqual(splits, [eval_cluster_split(n) for n in names])
+        for name, percent in SPLIT_PERCENT:
+            self.assertAlmostEqual(100 * splits.count(name) / len(splits), percent, delta=3)
+        self.assertEqual([eval_cluster_split(f"dictation-day:2026-12-{d}") for d in (13, 22, 23, 26, 28)],
+                         ["train", "train", "eval", "eval", "train"])  # changing these re-splits the owner's corpus
+        self.assertTrue(is_eval_dictation_day(day_start("2026-12-23")) and is_eval_dictation_day(day_start("2026-12-24") - 1))
+        self.assertFalse(is_eval_dictation_day(day_start("2026-12-24")))
+        self.assertNotEqual(splits, [eval_cluster_split(n, seed=1) for n in names])
+
+    def test_nothing_is_learned_from_a_held_out_day(self):
+        now, n = day_start("2026-12-28"), 0
+        by_split = {}
+        for d in range(1, 20):
+            by_split.setdefault(eval_cluster_split(dictation_cluster(now - d * DAY)), []).append(now - d * DAY)
+        for split, term in (("eval", "Zorblatt"), ("dev", "Quuxly"), ("train", "Frobnitz")):
+            for k in range(4):
+                n += 1
+                at = by_split[split][k % len(by_split[split])] + n
+                self.dictation(n, at, extra={"rawText": f"ask the {term} parser", "insertedText": f"Ask the {term} parser"})
+        self.pull(now=now)
+        kept = kept_dictations(self.vault, now)
+        self.assertEqual(len(kept), 12)
+
+        def learned(**options):
+            context = HubContext(self.vault, now, t3_database=None, vocabulary=None, words="", **options)
+            context.refresh_phrases()
+            return " ".join(context.phrases + context.auto_terms)
+        self.assertIn("Quuxly", learned())
+        self.assertIn("Frobnitz", learned())
+        self.assertNotIn("Zorblatt", learned())
+        self.assertIn("Zorblatt", learned(exclude_eval=False))
+        # Nor from T3 messages sent that day: many are dictated.
+        path = self.t3_database(("orchestration_v2_projection_threads", "payload_json",
+                                 [("a", "p1", "Afterword", "2026-12-26T15:00:00Z", None, None, "{}")]))
+        self.t3_messages(path, *[("a", "user", "user", minute, "ask the Wibblex parser") for minute in range(4)])  # 2026-12-26
+        self.assertTrue(is_eval_dictation_day(day_start("2026-12-26")))
+        for exclude_eval in (True, False):
+            context = HubContext(self.vault, now, t3_database=path, vocabulary=None, words="", exclude_eval=exclude_eval)
+            context.refresh_phrases()
+            self.assertEqual("Wibblex" in " ".join(context.auto_terms), not exclude_eval)
+        said = [text for _, text in vault_auto_records(self.vault, now, kept)]
+        self.assertEqual((len(said), any("Zorblatt" in text for text in said)), (8, False))
+
+    # the permanent archive (CBT-166, DEC-122)
+    def corpus(self, *parts):
+        return os.path.join(self.tmp.name, CORPUS_DIR, *parts)
+
+    def archived(self):
+        return sorted(rid for _, rid in archived_dictations(self.corpus()))
+
+    def corpus_text(self):
+        return "".join(read_bytes(os.path.join(folder, name)).decode("utf-8", "replace")
+                       for folder, _, names in os.walk(self.corpus()) for name in names if not name.endswith(".wav"))
+
+    def test_the_archive_is_off_by_default(self):
+        self.vault_dictation(1, NOW - DAY)
+        sweep(self.vault, now=NOW)
+        sweep(self.vault, now=NOW + 30 * DAY)
+        self.assertEqual((self.ids(), os.path.exists(self.corpus())), ([], False))
+
+    def test_permanent_archives_before_expiry_and_flips_back(self):
+        out = io.StringIO()
+        old = self.vault_dictation(1, NOW - 40 * DAY, "edited", "What I meant", raw="SECRET ENGINE WORDS")  # past the window
+        new = self.vault_dictation(2, NOW - DAY, "unchanged", raw="SECRET ENGINE WORDS")
+        derived = ensure_dir(self.vault.p("devices", DEV, utc_day(NOW - DAY)), "derived")
+        self.settings(retentionDays=21, localDeviceID=uid(9), purgeBefore=None)
+        set_archive_policy(self.vault, True, now=NOW)
+        self.assertEqual(read_json(self.vault.p("settings.json"))["localDeviceID"], uid(9))
+        sweep(self.vault, now=NOW)
+        self.assertEqual((self.ids(), self.archived()), ([new], [old, new]))
+        folder = self.corpus(ARCHIVE_DIR, DEV, utc_day(NOW - 40 * DAY))
+        record = read_json(os.path.join(folder, f"{old}.json"))
+        self.assertEqual((record["outcome"]["outcome"], record["outcome"]["finalText"]), ("edited", "What I meant"))
+        self.assertEqual((record["capture"]["source"], record["capturedAt"]), ("ios-keyboard", NOW - 40 * DAY))
+        self.assertEqual(record["audioSHA256"], file_sha256(os.path.join(folder, f"{old}.wav")))
+        self.assertNotIn("SECRET", self.corpus_text())  # never what an engine or cleanup wrote
+        # What was heard, or an outcome, that comes later updates the copy.
+        write_json(os.path.join(derived, f"{new}.{LISTEN_SUFFIX}"),
+                   {"generation": 1, "listener": "codex:gpt-6.3-astra", "transcript": "heard it", "defects": []})
+        sweep(self.vault, now=NOW)
+        copy = os.path.join(self.corpus(ARCHIVE_DIR, DEV, utc_day(NOW - DAY)), f"{new}.json")
+        self.assertEqual(read_json(copy)["listen"]["transcript"], "heard it")
+        stamp = os.stat(copy).st_mtime_ns
+        sweep(self.vault, now=NOW)
+        self.assertEqual(os.stat(copy).st_mtime_ns, stamp, "nothing new, nothing written")
+        # The Mac app rewrites settings.json with only the keys it knows.
+        self.settings(retentionDays=21, localDeviceID=uid(9))
+        self.assertTrue(archive_settings(self.vault)[0])
+        archive_status(self.vault, out)
+        self.assertIn("kept permanently", out.getvalue())
+        set_archive_policy(self.vault, False, now=NOW)
+        late = self.vault_dictation(3, NOW - 60)
+        sweep(self.vault, now=NOW + 30 * DAY)
+        self.assertEqual((self.ids(), self.archived()), ([], [old, new]))
+        self.assertNotIn(late, self.archived())
+        archive_status(self.vault, out)
+        self.assertIn("for 21 days (rolling)", out.getvalue())
+        # An edit of settings.json by hand counts, and outlives the app's next rewrite.
+        self.settings(archiveDictationsPermanently=True)
+        sweep(self.vault, now=NOW)
+        self.settings()
+        self.assertTrue(archive_settings(self.vault)[0])
+        with self.assertRaises(PullError):
+            set_archive_policy(self.vault, True, self.vault.p("devices"))
+
+    def test_what_could_not_be_archived_does_not_expire(self):
+        rid = self.vault_dictation(1, NOW - 40 * DAY)
+        set_archive_policy(self.vault, True, now=NOW)
+        os.makedirs(self.corpus())
+        open(self.corpus(ARCHIVE_DIR), "w").close()  # something in the way
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            sweep(self.vault, now=NOW)
+        self.assertIn("stays here", err.getvalue())
+        self.assertEqual((self.ids(), self.archived()), ([rid], []))
+        os.unlink(self.corpus(ARCHIVE_DIR))
+        sweep(self.vault, now=NOW)
+        self.assertEqual((self.ids(), self.archived()), ([], [rid]))
+
+    def corpus_clips(self, *rids):
+        """Clips and labels as bench_vault.py makes them, in the corpus and its pilot."""
+        clips = [{"id": f"d{rid[-3:]}", "source_kind": "dictation", "source_id": rid} for rid in rids]
+        clips.append({"id": "xrec", "source_kind": "recording", "source_id": "rec"})
+        for root in (self.corpus(), self.corpus(CORPUS_PILOT)):
+            for clip in clips:
+                for path in (f"audio/{clip['id']}.wav", f"labels/step1/{clip['id']}.json", f"labels/step2/{clip['id']}.json",
+                             f"labels/superseded/step1/{clip['id']}.0123.json", "corpus.jsonl", "report.md"):
+                    os.makedirs(os.path.dirname(os.path.join(root, path)), exist_ok=True)
+                    open(os.path.join(root, path), "w").close()
+            write_json(os.path.join(root, "manifest.json"), {"clips": clips, "sources": {
+                f"{c['source_kind']}:{c['source_id']}": {} for c in clips}})
+            os.utime(os.path.join(root, "manifest.json"), (NOW, NOW))
+
+    def corpus_sources(self, root=()):
+        files = {name.split(".")[0] for folder in ("audio", "labels") for _, _, names in os.walk(self.corpus(*root, folder))
+                 for name in names}
+        manifest = read_json(self.corpus(*root, "manifest.json"))
+        self.assertEqual({c["id"] for c in manifest["clips"]}, files)
+        self.assertEqual({f"{c['source_kind']}:{c['source_id']}" for c in manifest["clips"]}, set(manifest["sources"]))
+        return sorted(files)
+
+    def test_forgetting_reaches_the_archive_and_everything_made_from_it(self):
+        set_archive_policy(self.vault, True, now=NOW)
+        ids = [self.dictation(n, NOW - n * DAY) for n in (1, 2, 3, 4)]
+        self.pull()
+        self.pull(now=NOW + 25 * DAY)  # out of the window: only the archive has them
+        self.assertEqual((self.ids(), self.archived()), ([], ids))
+        self.corpus_clips(*ids)
+        self.tomb(NOW + 26 * DAY, n=1)  # Forget Last on the phone
+        self.pull(now=NOW + 26 * DAY)
+        self.assertEqual(self.archived(), ids[1:])
+        for root in ((), (CORPUS_PILOT,)):
+            self.assertEqual(self.corpus_sources(root), ["d002", "d003", "d004", "xrec"])
+        self.assertFalse(os.path.exists(self.corpus("corpus.jsonl")), "the suite quoted it")
+        self.assertTrue(forget_dictation(self.vault, ids[1], now=NOW + 26 * DAY))
+        self.assertFalse(forget_dictation(self.vault, uid(77), now=NOW + 26 * DAY))
+        self.assertEqual((self.archived(), self.corpus_sources()), (ids[2:], ["d003", "d004", "xrec"]))
+        self.pull(now=NOW + 26 * DAY)
+        self.assertEqual(self.archived(), ids[2:], "and stays forgotten")
+        self.device(generation=2)  # Delete Everything on the phone
+        self.pull(now=NOW + 27 * DAY)
+        self.assertEqual((self.archived(), self.corpus_sources()), ([], ["xrec"]))
+        self.assertNotIn("secret", self.corpus_text())
+
+    def test_forgetting_reaches_a_pilot_when_nothing_is_archived(self):
+        ids = [self.dictation(n, NOW - n * DAY) for n in (1, 2, 3)]
+        self.pull()
+        self.corpus_clips(*ids)
+        path = self.corpus(CORPUS_PILOT, "manifest.json")
+        manifest = read_json(path)
+        for n, clip in enumerate(manifest["clips"][:3], 1):
+            clip.update(device_id=DEV, generation=1, captured_at=NOW - n * DAY)
+        write_json(path, manifest)
+        os.utime(path, (NOW, NOW))
+        self.tomb(NOW, n=2)
+        self.pull(now=NOW + 60)
+        self.assertEqual(self.corpus_sources((CORPUS_PILOT,)), ["d001", "d003", "xrec"])
+        self.device(generation=2)
+        self.pull(now=NOW + 120)
+        self.assertEqual(self.corpus_sources((CORPUS_PILOT,)), ["xrec"])
+
+    def test_forgetting_while_bench_vault_runs(self):
+        set_archive_policy(self.vault, True, now=NOW)
+        rid = self.dictation(1, NOW - DAY)
+        self.pull()
+        self.corpus_clips(rid)
+        with flocked(self.corpus(".lock")):
+            forget_dictation(self.vault, rid, now=NOW)
+            self.assertEqual(self.archived(), [])
+            self.assertFalse(os.path.exists(self.corpus("labels/step1/d001.json")))
+            self.assertEqual(len(read_json(self.corpus("manifest.json"))["clips"]), 2, "the running command's to write")
+            self.assertEqual(corpus_forgotten(self.corpus()), {rid})
+        sweep(self.vault, now=NOW)
+        self.assertEqual(self.corpus_sources(), ["xrec"])
+
+    def test_deleting_everything_empties_the_archive_and_a_shorter_window_does_not(self):
+        set_archive_policy(self.vault, True, now=NOW)
+        a, b = self.vault_dictation(1, NOW - 20 * DAY), self.vault_dictation(2, NOW - DAY)
+        sweep(self.vault, now=NOW)
+        policy = {"archiveDictationsPermanently": True}
+        # Keep For 21 -> 7 days in the Mac app: its purge is the window's new start.
+        self.settings(retentionDays=7, purgeBefore=NOW - 7 * DAY, updatedAt=NOW, **policy)
+        sweep(self.vault, now=NOW + 60)
+        self.assertEqual((self.ids(), self.archived()), ([b], [a, b]))
+        self.settings(retentionDays=30, purgeBefore=NOW - 7 * DAY, updatedAt=NOW + 90, **policy)  # and wider again
+        sweep(self.vault, now=NOW + 120)
+        self.assertEqual(self.archived(), [a, b])
+        # Delete Everything in the Mac app: the folders go and the purge is that moment.
+        shutil.rmtree(self.vault.p("devices", DEV))
+        self.settings(retentionDays=30, purgeBefore=NOW + 200, updatedAt=NOW + 200)
+        c = self.vault_dictation(3, NOW + 300)
+        sweep(self.vault, now=NOW + 400)
+        self.assertEqual(self.archived(), [c])
+        self.assertEqual(delete_hub(self.vault, now=NOW + 500), NOW + 500)  # and by this tool, at once
+        self.assertEqual((self.archived(), archive_settings(self.vault)[0]), ([], True))
+
+    def test_listening_is_one_run_at_a_time(self):
+        os.makedirs(self.vault.root)
+        held = claim_listening(self.vault)
+        self.assertIsNone(claim_listening(self.vault))
+        self.assertIn("another run", listen_auto(self.vault, codex="codex", now=NOW, out=io.StringIO())["note"])
+        os.close(held)
+        os.close(claim_listening(self.vault))
+
+    def test_listen_agent_options(self):
+        codex = os.path.join(self.tmp.name, "codex")
+        with open(codex, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(codex, 0o755)
+        base = ["listen-auto", "--vault", self.vault.root, "--codex", codex]
+        self.assertEqual(listen_agent(self.vault, 3600, codex)["plist"]["ProgramArguments"][3:], base)
+        args = parse_args(["install-listen-agent", "--all", "--workers", "4", "--max", "60", "--codex", codex, "--dry-run"])
+        buf = io.StringIO()
+        install_listen_agent(self.vault, args.interval, args.codex, args.dry_run, buf, args.all, args.workers, args.max)
+        plist = plistlib.loads(buf.getvalue().split(".plist:\n", 1)[1].split("\n# would run", 1)[0].encode())
+        self.assertEqual(plist["ProgramArguments"][3:], base + ["--all", "--workers", "4", "--max", "60"])
+        again = parse_args(plist["ProgramArguments"][3:])
+        self.assertEqual((again.workers, again.max, again.all), (4, 60, True))
 
     def test_sweep_expires_diagnostics(self):
         os.makedirs(self.vault.root)
@@ -6975,12 +7575,25 @@ def parse_args(argv):
                          help="listen to clips by themselves: run listen-auto hourly (LaunchAgent)")
     ila.add_argument("--interval", type=interval, default=3600, help="seconds between runs (default 3600)")
     ila.add_argument("--all", action="store_true", help="include unflagged clips too in hourly runs")
+    ila.add_argument("--workers", type=int, choices=range(1, 9), default=1, metavar="N",
+                     help="concurrent Codex listeners in each run (1-8, default 1)")
+    ila.add_argument("--max", type=int, help=f"most clips per run (default {LISTEN_MAX})")
     ila.add_argument("--codex", help="Codex CLI (default: on PATH, else ~/.local/bin/codex)")
     sub.add_parser("uninstall-listen-agent", parents=[dry], help="stop listening by itself (keeps what was heard)")
     cal = sub.add_parser("calibration", parents=[common],
                          help="score Mic Calibration runs against their sentences (hub Cohere 2B re-score included)")
     cal.add_argument("--app", help=f"the Afterword Mac app for the 2B re-score (default: $AFTERWORD_APP or {DEFAULT_APP})")
     cal.add_argument("--no-retranscribe", action="store_true", help="score with the transcripts already on the hub")
+    ar = sub.add_parser("archive-policy", parents=[common],
+                        help="keep dictations for good in the permanent corpus, or only for the rolling window")
+    how = ar.add_mutually_exclusive_group(required=True)
+    how.add_argument("--permanent", action="store_true", help="copy every dictation into the corpus before it expires")
+    how.add_argument("--rolling", action="store_true", help="let them expire with the window again (keeps the archive)")
+    how.add_argument("--status", action="store_true", help="show which it is, and what is archived")
+    ar.add_argument("--archive-vault", help=f"the corpus's folder, with --permanent (default: {CORPUS_DIR} beside the vault)")
+    fg = sub.add_parser("forget", parents=[common],
+                        help="forget one dictation on the hub for good, its archived copy and labels included")
+    fg.add_argument("--id", required=True, help="the dictation's id")
     r = sub.add_parser("report", parents=[common], help="print the newest daily (or weekly) report")
     r.add_argument("--weekly", action="store_true", help="the weekly report")
     c = sub.add_parser("cases", parents=[common], help="list dictations that can become test cases")
@@ -7064,7 +7677,8 @@ def run_command(args):
     elif cmd == "uninstall-listener":
         uninstall_listener(vault, args.https_port, args.dry_run)
     elif cmd == "install-listen-agent":
-        install_listen_agent(vault, args.interval, args.codex, args.dry_run, include_unflagged=args.all)
+        install_listen_agent(vault, args.interval, args.codex, args.dry_run, include_unflagged=args.all,
+                             workers=args.workers, max_clips=args.max)
     elif cmd == "install-agent":
         install_agent(vault, args.device, resolve_app_group(args.app_group), args.interval, args.dry_run,
                       nightly_at=None if args.no_nightly else args.nightly_at, app=args.app)
@@ -7097,6 +7711,19 @@ def run_command(args):
         rec = listen_auto(vault, args.codex, max(0.0, args.days), max(0, args.max), args.dry_run,
                           include_unflagged=args.all, workers=args.workers)
         return 1 if rec["failed"] and not rec["heard"] else 0
+    elif cmd == "archive-policy":
+        if args.archive_vault and not args.permanent:
+            raise PullError("--archive-vault goes with --permanent")
+        if not args.status:
+            set_archive_policy(vault, args.permanent, args.archive_vault)
+        archive_status(vault)
+        if args.permanent:
+            print("Every pull's sweep archives from now on (`sweep` does it at once), once install-agent has put this "
+                  "version in the vault's bin/.")
+    elif cmd == "forget":
+        found = forget_dictation(vault, args.id)
+        print("Forgotten." if found else "Nothing here has that id.")
+        return 0 if found else 1
     elif cmd == "calibration":
         calibration(vault, app=args.app, retranscribe=not args.no_retranscribe)
     elif cmd == "report":

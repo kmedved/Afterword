@@ -14,7 +14,7 @@ in `~/Library/Caches/afterword-bench/`; runs live in `~/Library/Application Supp
 | `scripts/asr-bench/score.py` | Scores a rows file (or re-scores a ledger run) under the bench's rules. |
 | `scripts/asr-bench/compare.py` | Paired cluster-bootstrap comparisons, LocalVQE on/off pairs, and the adoption gate. |
 | `scripts/asr-bench/frontier.py` | Accuracy-vs-speed Pareto frontiers per Mac model, written to `frontier.json`. |
-| `scripts/asr-bench/bench_vault.py` | BenchVault: the owner's own recordings as a suite, with references written by a listening model (hub only). |
+| `scripts/asr-bench/bench_vault.py` | BenchVault: the owner's recordings and dictations as a permanent, machine-labeled corpus and suite (hub only). |
 | `scripts/asr-bench/corpora/prep.py` | Downloads and prepares the public meeting and far-field suites. |
 | `scripts/asr-bench/corpora/keyboard_fixtures.py` | Makes `keyboard-fixtures-v1` from the keyboard bench's clips. |
 | `scripts/asr-bench/asrbench/` | The library: suites, ledger, scoring, alignment, statistics, normalizers. |
@@ -215,39 +215,88 @@ Notes: AMI's 16 meetings are 4 series with the same participants, so AMI alone c
 some rows verbatim within a split; they are kept once. Every WildASR row has the same speaker label, so clusters are
 sentences. NOTSOFAR-1's eval set needs a Hugging Face token (`~/.cache/huggingface/token`).
 
-### BenchVault: the owner's own recordings (CBT-162 / DEC-108)
+### BenchVault: the owner's own speech (CBT-162, CBT-167 / DEC-108, DEC-121, DEC-122)
 
-3-minute excerpts of the library's recordings of at least 3 minutes, with references written by the hub's blind
-listener (`listen-auto`'s, [TRAINING_CAPTURE.md](TRAINING_CAPTURE.md)). Nobody labels anything by hand. On the hub:
+All of the library's live English recordings and the Training Capture dictations, cut into clips and labeled by two
+models in turn. Nobody labels anything by hand. On the hub, with `/usr/bin/python3 -I scripts/asr-bench/bench_vault.py`:
 
 ```bash
-python3 -I scripts/asr-bench/bench_vault.py sample --dry-run     # what it would cut; decodes and writes nothing
-python3 -I scripts/asr-bench/bench_vault.py sample               # 40 excerpts; --count 60 later adds 20
-python3 -I scripts/asr-bench/bench_vault.py label --limit 3      # sends 3 to the Codex listener; check they run to the end
-python3 -I scripts/asr-bench/bench_vault.py label                # the rest
-python3 -I scripts/asr-bench/bench_vault.py run --app $APP       # all five engines, then the report
-python3 -I scripts/asr-bench/bench_vault.py run --app $APP --mode latency --repeats 3 --limit-clusters 10 --require-idle
-python3 -I scripts/asr-bench/bench_vault.py score                # the report again, from the ledger
+bench_vault.py pilot --dry-run          # then `pilot`: about 40 clips through both steps, scored, timed and priced
+bench_vault.py ingest --dry-run         # then `ingest`: archives dictations, cuts recordings (170 MB per hour of speech)
+bench_vault.py label --limit 3          # Step 1; then without --limit. --listener gemini, --workers 4, --max-usd 5
+bench_vault.py step2                    # Step 2, on the sessions whose clips all have Step 1
+bench_vault.py recheck-audio            # optional: settles Step 2's doubtful edits by ear
+bench_vault.py queue --max-clips 60 --step2   # one round of everything that is due, for a scheduled job
+bench_vault.py run --app $APP           # the engines on the eval split, then the report
+bench_vault.py score --split all        # the report again, from the ledger and the labels
+bench_vault.py prune-deleted            # follows every deletion (`ingest` and `queue` do it first too)
 ```
 
-Each command picks up where it stopped. `run` passes any option it doesn't know to `run.py`. Everything is in
-`~/Library/Application Support/Afterword/BenchVault/` (`--vault`): the excerpts and `manifest.json`, one label per
-excerpt, the suite, and `report.md` and `report.json`. The recordings themselves are only read (`--library` reads
-another library).
+Every command picks up where it stopped, and `--dry-run` sends, decodes and writes nothing. `run` passes any option it
+doesn't know to `run.py`. Everything is in `~/Library/Application Support/Afterword/BenchVault/` (`--vault`; its files are
+listed at the top of the script). Recordings are only read.
 
-- **Sampling:** at most one excerpt per recording, taking the sources (capture device and app) in turn, so the small
-  ones are over-represented on purpose. `--seed` fixes the recordings and offsets. Mostly quiet windows are skipped;
-  noisy ones aren't. The manifest has each excerpt's recording ID, offset, SHA-256, device, app, noise floor and SNR.
-- **Labels:** the listener gets the audio and a prompt, nothing else. It has not been tried on 3 minutes yet: the longest
-  clip it had heard by 2026-12-28 was 119 s. A label is reused until its audio, the listener
-  or the prompt changes. When Codex is out of usage or not answering, `label` stops and says so.
-- **Reading the report:** references are `silver`, so WER here is disagreement with the listener, not an engine's true
-  error rate. Use it to compare engines, with `compare.py` (`--incumbent cohere:cohere-2.0@bench-vault`) for which
-  differences are real. A `[word]` the listener wasn't sure of counts as said. Speech it couldn't make out (`[...]`) is
-  left out of the reference, which charges an engine that did hear it, so "Fully heard" shows WER without those
-  excerpts. "References to doubt" lists excerpts where every engine is at least 50% off.
-- **More labels make a new suite version,** and the report shows only runs on the current one, so finish labeling first.
-- **Deleting a recording doesn't delete its excerpt or label.** Delete the BenchVault folder to remove them all.
+**Clips.** Loudness in 100 ms frames, against the room's own quiet tenth over the three minutes around, says where the
+speech is. The library's transcripts add the times of their segments, padded by 0.5 s, and never their words: the parser
+drops everything else as it reads. Dead air over 2.5 s is left out but for 0.4 s at each side. The rest is cut at pauses
+into clips of 30 to 60 s, up to 90 s where there is no pause, then at the quietest moment. A shorter utterance is one clip.
+Every clip is one unbroken piece of its source. A dictation of up to 90 s is one clip, uncut. Up to 50 stretches of
+dead air (10 to 30 s, at most two per recording) become silence controls, whose reference is nothing.
+
+**Splits.** Everything that goes together, a recording with its other device's copy or a UTC day's dictations, lands whole
+in `train` (70%), `dev` (15%) or `eval` (15%) by a hash of its name, before anything is labeled. `eval_cluster_split` in
+`training-pull.py` is the one definition. The manifest keeps the seed and the shares, and a vault split another way is
+refused. `run` and `score` take `--split` (default `eval`). The hub learns no words from held-out days
+([TRAINING_CAPTURE.md](TRAINING_CAPTURE.md#the-permanent-archive-dec-122)).
+
+**Step 1, what it sounds like.** The listener gets the audio and a prompt, nothing else. `--listener codex-astra` (the
+default) is `listen-auto`'s, on the Codex plan. What `listen-auto` already heard in a dictation is used as it is, except in
+one over 90 s, whose pieces are heard again. `--listener gemini` sends the clip itself to Google's `generateContent`, with
+the key from `GEMINI_API_KEY` or `TrainingVault/hub/gemini-api-key` (never the Keychain). `--max-usd` sets each call's worst
+case aside before it goes, so the cap is never passed. Both take the hub's `.listen.lock`, so this and the hourly
+`listen-auto` never run together.
+
+**Step 2, what was meant.** `claude-opus-5-6` (`--step2-model`), through the Claude CLI without tools or this Mac's own
+settings, reads a whole recording or a finished UTC day of dictations, 20 clips at a time. It keeps every word but plain
+mishearings ("Parasky" for "Paramount Skydance") and lists each change with its confidence. It is told a recording's
+title (not one the app generated, which came from an engine's transcript), a dictation's app, the personal dictionary, and
+phrases heard before that session outside the eval split, all fixed in `labels/context/` the first time. It never sees the
+owner's edit of a dictation, which it is later checked against. An answer that adds or drops eight words in a row, or
+rewords the clip, is refused.
+
+**No circles.** Neither step sees what an engine or cleanup wrote. `gemini-3.5-flash-lite`, cleanup's own model, can be
+neither: it is refused by name, by the names Google answers with it (`gemini-2.5-flash` since 2026-12-01), and by the
+`modelVersion` of every answer. **`gemini-2.5-pro`, the default, was shut down the same day and Google answers with
+`gemini-3.8-flash`** ([deprecations](https://aistudio.google.com/docs/deprecations)). Labels and suites name the model that
+answered, and `--gemini-model` takes another.
+
+**Labels are never overwritten.** One made from other audio, with another prompt or by another Step 2 model is replaced, and
+the old one goes to `labels/superseded/`.
+
+**The report** scores every engine on the same clips against each kind of reference, and never pools them:
+- **Step 1 and Step 2 side by side.** `RANK INVERSION` says when two engines change places between them: then the choice
+  depends on which reference is right.
+- **Words Step 2 inferred:** how often each engine had the names the listener missed. An edit Step 2 was unsure of counts only
+  once `recheck-audio` backs it, and one the audio contradicts doesn't.
+- **Words heard in silence:** words per minute on the silence controls.
+- **The owner's edits** (`edited-span`): the engine family whose text the edit started from isn't scored on it (invariant 4).
+- **ASR + cleanup:** what actually went in, for dictations the window still holds, against Step 2's clean text. It is read
+  to be scored and never kept.
+
+References are `silver`, so a WER here is disagreement with a model, not an engine's true error rate. Use it to compare
+engines, with `compare.py` (`--incumbent cohere:cohere-2.0@bench-vault-eval-step1`) for which differences are real. What an
+engine hears in a clip doesn't depend on the reference, so a run counts on every later version of the labels. A `[word]` the
+listener wasn't sure of counts as said. Speech it couldn't make out (`[...]`) is left out of the reference, which charges an
+engine that did hear it, so "Fully heard" shows WER without those clips. "References to doubt" lists clips where every engine
+is at least 50% off.
+
+**Deleting.** `prune-deleted` removes the clips, labels and entries of recordings trashed, deleted or gone and of dictations
+forgotten, the pilot's too. `training-pull.py` does the same for a dictation at the next pull. Runs in the ledger keep what
+engines heard (invariant 2): delete those by hand.
+
+**Not measured yet (2026-12-28).** Neither step has run on the owner's audio through this tool, and nothing here says how good
+the labels are or what the backlog costs. That is what `pilot` is for: WER of both steps against known words, how many of
+Step 2's inferred words are right, seconds and dollars per clip, and the projected backfill and daily cost.
 
 ## Invariants
 

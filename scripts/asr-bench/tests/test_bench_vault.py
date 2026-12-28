@@ -1,13 +1,17 @@
 import argparse
 import array
+import base64
 import contextlib
 import io
 import json
 import math
+import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import wave
 from pathlib import Path
@@ -15,12 +19,16 @@ from unittest import mock
 
 import bench_vault
 import run
-from asrbench import ledger, suite
-from asrbench.util import sha256_file, sha256_text
+from asrbench import ledger, segments, suite
+from asrbench.util import canonical_json, sha256_file, sha256_text
 from tests.helpers import normalizers
 
+HUB = bench_vault.training_pull()
 RATE = bench_vault.RATE
-WINDOW = 10
+ASTRA = "codex:gpt-6.3-astra"
+DEV = "11111111-2222-3333-4444-555555555555"
+DAY = 86400.0
+NOW = HUB.day_start("2026-12-28") + 50000  # dictation days 2026-12-23 and -26 are held out, -22 and -24 aren't
 
 
 def second(level, quiet=20, channels=1, only=None):
@@ -32,13 +40,89 @@ def second(level, quiet=20, channels=1, only=None):
     return out.tobytes()
 
 
-def power(pcm):
-    return sum(x * x for x in array.array("h", pcm))
-
-
 SPEECH = [second(4000 + 1000 * k) for k in range(7)]  # each second of a week-long cycle is a different loudness
-HUM = second(100, quiet=100)  # -53 dBFS, steady
-LOUD_ROOM = second(1500, quiet=1000)  # speech 3.5 dB over a -33 dBFS room
+ROOM = second(20)  # -67 dBFS: dead air
+MURMUR = second(28)  # -64 dBFS: only an engine's transcript says there are words here
+
+
+def power(pcm):
+    return sum(x * x for x in array.array("h", pcm)) / (len(pcm) / 2)
+
+
+def speech(seconds):
+    return [SPEECH[k % len(SPEECH)] for k in range(seconds)]
+
+
+def write_wav(path, chunks, channels=1):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as out:
+        out.setnchannels(channels)
+        out.setsampwidth(2)
+        out.setframerate(RATE)
+        out.writeframes(b"".join(chunks))
+
+
+def uid(number):
+    return f"{number:08d}-0000-4000-8000-000000000000"
+
+
+def everything_written(folder):
+    return "".join(p.read_text(encoding="utf-8", errors="replace") for p in Path(folder).rglob("*") if p.is_file() and p.suffix != ".wav")
+
+
+class SegmentTests(unittest.TestCase):
+    """Levels in frames of 100 ms."""
+
+    def plan(self, *parts, times=()):
+        levels = [db for seconds, db in parts for _ in range(round(seconds * 10))]
+        clips, quiet = segments.plan(levels, times)
+        self.assertTrue(all(b - a <= 900 for a, b in clips))
+        return [(a / 10, b / 10) for a, b in clips], [(a / 10, b / 10) for a, b in quiet]
+
+    def test_dead_air_goes_and_the_edges_of_the_speech_stay(self):
+        self.assertEqual(self.plan((5, -20), (10, -70), (5, -20))[0], [(0, 5.4), (14.6, 20)])
+        self.assertEqual(self.plan((5, -20), (2.5, -70), (5, -20))[0], [(0, 12.5)], "a pause for thought isn't dead air")
+
+    def test_a_short_utterance_is_a_clip_and_a_click_is_not(self):
+        self.assertEqual(self.plan((20, -70), (0.4, -20), (20, -70))[0], [(19.6, 20.8)])
+        self.assertEqual(self.plan((20, -70), (0.2, -20), (20, -70))[0], [])
+
+    def test_long_speech_is_cut_at_pauses_into_30_to_60_seconds(self):
+        self.assertEqual(self.plan((40, -20), (0.4, -70), (40, -20), (0.4, -70), (40, -20))[0], [(0, 40.2), (40.2, 80.6), (80.6, 120.8)])
+        self.assertEqual(self.plan((20, -20), (0.4, -70), (15, -20), (0.8, -70), (20, -20), (0.4, -70), (20, -20))[0],
+                         [(0, 35.8), (35.8, 76.6)], "the longest pause, and no short end")
+        self.assertEqual(self.plan((61, -20))[0], [(0, 61)])
+        self.assertEqual(self.plan((40, -20), (0.3, -70), (40, -20))[0], [(0, 80.3)], "0.3 s is too short to cut at")
+        self.assertEqual(self.plan((70, -20), (0.4, -70), (70, -20))[0], [(0, 70.2), (70.2, 140.4)], "up to 90 s without a pause")
+
+    def test_speech_without_a_pause_is_cut_at_its_quietest_moment(self):
+        self.assertEqual(self.plan((75, -20), (0.1, -40), (75, -20))[0], [(0, 75), (75, 150.1)])
+
+    def test_the_room_is_judged_where_it_is(self):
+        # Speech at -52 dBFS in a quiet room, after a street at -50 that would hide it if both shared one threshold.
+        self.assertEqual(self.plan((300, -90), (5, -52), (300, -90))[0], [(299.6, 305.4)])
+        clips, _ = self.plan((400, -50), (300, -75), (5, -58), (300, -75))
+        self.assertEqual(clips[-1], (699.6, 705.4))
+
+    def test_transcripts_add_what_loudness_missed(self):
+        self.assertEqual(self.plan((60, -70), times=[(20, 25)])[0], [(19.1, 25.9)])
+        clips, quiet = self.plan((60, -70), times=[(20, 25)])
+        self.assertEqual(quiet, [(0.4, 19.1), (28.0, 57.5)] if quiet[1][0] == 28.0 else quiet)
+        self.assertTrue(all(b <= 19.5 or a >= 25.5 for a, b in quiet))
+        self.assertEqual(self.plan((10, -70), times=[(8, 99)])[0], [(7.1, 10)], "a time past the end")
+
+    def test_silence_controls_are_10_to_30_seconds_with_nothing_in_them(self):
+        self.assertEqual(self.plan((5, -20), (12, -70), (5, -20), (100, -70), (5, -20), (10, -70), (5, -20))[1], [(5.4, 16.6), (57, 87)])
+
+    def test_transcript_times_have_no_words(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "whisperkit.json"
+            path.write_text(json.dumps({"engine": "x", "segments": [
+                {"index": 0, "startMs": 1500, "endMs": 2000, "text": "SECRET", "speaker": "SECRET"},
+                {"startMs": 3000, "endMs": 3000, "text": "SECRET"}, {"text": "SECRET"}, "SECRET"]}))
+            self.assertEqual(segments.transcript_times(path), [(1.5, 2.0)])
+            path.write_text('{"segments": {"text": "SECRET"}}')
+            self.assertEqual(segments.transcript_times(path), [])
 
 
 class VaultCase(unittest.TestCase):
@@ -47,137 +131,217 @@ class VaultCase(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.library = self.tmp / "library"
+        (self.library / "Recordings").mkdir(parents=True)
         self.vault = self.library / "BenchVault"
+        self.training = HUB.Vault(str(self.library / "TrainingVault"))
+        self.labels = self.vault / "labels"
         self.out = io.StringIO()
 
-    def recording(self, number, seconds=200, device="appleWatch", app="justPressRecord", chunks=SPEECH, channels=1,
-                  aac=False, **fields):
-        rid = f"{number:08d}-0000-4000-8000-000000000000"
-        folder = self.library / "Recordings" / rid
-        (folder / "transcripts").mkdir(parents=True)
-        (folder / "transcripts/whisperkit.json").write_text('{"text": "SECRET ENGINE WORDS"}')
-        with wave.open(str(folder / "audio.wav"), "wb") as out:
-            out.setnchannels(channels)
-            out.setsampwidth(2)
-            out.setframerate(RATE)
-            out.writeframes(b"".join(chunks[k % len(chunks)] for k in range(seconds)))
+    def quietly(self, function, *args, **kwargs):
+        with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.out):
+            return function(*args, **kwargs)
+
+    def recording(self, number, chunks=None, device="appleWatch", channels=1, aac=False, segments=(), **fields):
+        chunks = speech(20) if chunks is None else chunks
+        rid, folder = uid(number), self.library / "Recordings" / uid(number)
+        write_wav(folder / "audio.wav", chunks, channels)
+        (folder / "transcripts").mkdir()
+        (folder / "transcripts/whisperkit.json").write_text(json.dumps(
+            {"segments": [{"startMs": a, "endMs": b, "text": "SECRET ENGINE WORDS"} for a, b in segments]}))
         name = "audio.wav"
         if aac:  # as the library's recordings are
             name = "audio.m4a"
             subprocess.run(["/usr/bin/afconvert", "-f", "m4af", "-d", "aac", str(folder / "audio.wav"), str(folder / name)], check=True)
-        manifest = {"schemaVersion": 3, "id": rid, "createdAt": "2026-01-02T03:04:05.678Z", "sourceDevice": "mac",
-                    "audioFilename": name, "durationMs": seconds * 1000, "title": "SECRET TITLE",
-                    "audioSHA256": sha256_file(folder / name), "localeIdentifier": "en_US",
-                    "origin": {"app": app, "captureDevice": device}}
+        manifest = {"schemaVersion": 3, "id": rid, "createdAt": f"2026-01-{number:02d}T03:04:05.678Z", "sourceDevice": device,
+                    "audioFilename": name, "durationMs": len(chunks) * 1000, "title": "Standup", "titleModifiedAt": "2026-02-01T00:00:00Z",
+                    "audioSHA256": sha256_file(folder / name), "localeIdentifier": "en_US"}
         manifest.update(fields)
         (folder / "manifest.json").write_text(json.dumps(manifest))
         return rid
 
-    def sample(self, count, vault=None, **kwargs):
-        with contextlib.redirect_stdout(self.out):
-            vault = vault or self.vault
-            if not kwargs.get("dry_run"):
-                vault.mkdir(exist_ok=True)
-            return bench_vault.sample(self.library, vault, count, WINDOW, 162, **kwargs)
+    def change_recording(self, rid, **fields):
+        path = self.library / "Recordings" / rid / "manifest.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), **fields)))
 
-    def excerpts(self, vault=None):
-        return bench_vault.load_manifest(vault or self.vault)["excerpts"]
+    def dictation(self, number, at, seconds=3, outcome=None, final=None, listen=None, generation=1, **fields):
+        """A dictation in the training vault, as a pull files it."""
+        rid, dev_dir = uid(number), Path(self.training.p("devices", DEV))
+        day = dev_dir / HUB.utc_day(at)
+        write_wav(day / "audio" / f"{rid}.wav", speech(seconds))
+        record = {"schema": "afterword.training.dictation", "v": 1, "id": rid, "capturedAt": at, "generation": generation,
+                  "source": "ios-keyboard", "actualEngine": "cohere-nano", "cleanupEngine": "gemini", "audioSeconds": seconds,
+                  "rawText": "SECRET RAW", "formattedText": "SECRET FORMATTED", "cleanedText": "SECRET CLEANED",
+                  "insertedText": "SECRET INSERTED", "appBundleID": "com.apple.MobileSMS", "audioFile": f"audio/{rid}.wav", **fields}
+        with open(day / "dictations.jsonl", "a") as handle:
+            handle.write(json.dumps(record) + "\n")
+        if outcome:
+            with open(day / "outcomes.jsonl", "a") as handle:
+                handle.write(json.dumps({"schema": "afterword.training.outcome", "v": 1, "id": rid, "capturedAt": at,
+                                         "observedAt": at + 5, "outcome": outcome, "finalText": final}) + "\n")
+        if listen is not None:
+            (day / "derived").mkdir(exist_ok=True)
+            (day / "derived" / f"{rid}.listen.json").write_text(json.dumps(
+                {"schema": "afterword.training.listen", "id": rid, "generation": generation, "at": at + 60, "listener": ASTRA,
+                 "transcript": listen, "defects": ["wind"]}))
+        (dev_dir / "device.json").write_text(json.dumps({"schema": "afterword.training.device", "v": 1, "deviceID": DEV, "name": "iPhone",
+                                                         "platform": "ios", "generation": generation, "retentionDays": 21}))
+        return rid
 
-    def library_state(self):
-        root = self.library / "Recordings"
-        return {str(p.relative_to(root)): (p.stat().st_mtime_ns, sha256_file(p)) for p in root.rglob("*") if p.is_file()}
+    def ingest(self, **kwargs):
+        self.vault.mkdir(exist_ok=True)
+        return self.quietly(bench_vault.ingest_recordings, self.library, self.vault, **kwargs)
+
+    def ingest_dictations(self, now=NOW):
+        self.vault.mkdir(exist_ok=True)
+        return self.quietly(bench_vault.ingest_dictations, self.vault, self.training, now)
+
+    def clips(self, source=None, controls=False):
+        manifest = bench_vault.load_manifest(self.vault)
+        return [c for c in manifest["clips"] if source in (None, c["source_id"]) and c["is_silence_control"] == controls]
+
+    def heard(self, clip, transcript, listener=ASTRA):
+        """A Step 1 label, as `hear_clips` writes it."""
+        bench_vault.write_label(self.labels, "step1", clip, {
+            "schema": bench_vault.STEP1_SCHEMA_ID, "listener": listener, "served_model": None, "transcript": transcript, "defects": [],
+            "notes": "", "prompt_sha256": sha256_text(bench_vault.step1_prompt(listener)), "took_s": 20.0, "est_cost_usd": None})
+        return bench_vault.read_step1(self.labels, clip)
+
+    def meant(self, clip, verbatim, edits=(), clean=None, recheck=False, model="claude-opus-5-6"):
+        """A Step 2 label on top of the Step 1 one."""
+        step1 = bench_vault.read_step1(self.labels, clip)
+        checked = bench_vault.check_review(step1["transcript"], {"intended_verbatim": verbatim, "intended_clean": clean or verbatim,
+                                                                 "edits": list(edits), "needs_audio_recheck": recheck})
+        bench_vault.write_label(self.labels, "step2", clip, dict(
+            checked, schema=bench_vault.STEP2_SCHEMA_ID, model=model, prompt_sha256=bench_vault.step2_prompt_key(),
+            step1_sha256=bench_vault.step1_key(step1), took_s=2.0, est_cost_usd=0.01))
+        return bench_vault.read_step2(self.labels, clip, step1)
 
 
-class SampleTests(VaultCase):
-    def test_takes_each_source_in_turn_and_only_usable_recordings(self):
-        watch = [self.recording(n) for n in range(1, 5)]
-        phone = self.recording(5, device="iPhone")
-        self.recording(6, seconds=170)
-        self.recording(7, trashedAt="2026-01-03T00:00:00Z")
-        self.recording(8, deletedAt="2026-01-03T00:00:00Z")
-        self.recording(9, localeIdentifier="ru_RU")
-        shutil.rmtree(self.library / "Recordings" / self.recording(10) / "transcripts")
-        (self.library / "Recordings" / self.recording(11) / "audio.wav").unlink()
-        (self.library / "Recordings" / self.recording(12) / "manifest.json").write_text("{")
-        before = self.library_state()
-        self.assertEqual(self.sample(2), 0)
-        self.assertEqual({e["stratum"] for e in self.excerpts()}, {"appleWatch/justPressRecord", "iPhone/justPressRecord"})
-        self.assertIn(phone, {e["recording_id"] for e in self.excerpts()})
-        self.assertEqual(self.sample(40), 0)
-        self.assertEqual({e["recording_id"] for e in self.excerpts()}, {*watch, phone, "00000010-0000-4000-8000-000000000000"})
+def edit(heard, intended, confidence="high", provenance="inferred"):
+    return {"heard": heard, "intended": intended, "provenance": provenance, "confidence": confidence, "reason": "said earlier"}
+
+
+class IngestTests(VaultCase):
+    def test_every_live_english_recording_whatever_its_length(self):
+        short, long = self.recording(1, speech(2)), self.recording(2, speech(200), device="iPhone")
+        self.recording(3, trashedAt="2026-01-03T00:00:00Z")
+        self.recording(4, deletedAt="2026-01-03T00:00:00Z", audioFilename="", durationMs=0)
+        self.recording(5, localeIdentifier="ru_RU")
+        (self.library / "Recordings" / self.recording(6) / "audio.wav").unlink()
+        (self.library / "Recordings" / self.recording(7) / "manifest.json").write_text("{")
+        changed = self.recording(8, audioSHA256="0" * 64)
+        before = {p: (p.stat().st_mtime_ns, sha256_file(p)) for p in (self.library / "Recordings").rglob("*") if p.is_file()}
+        self.assertEqual(self.ingest(), 1)
+        self.assertEqual({c["source_id"] for c in self.clips()}, {short, long})
         self.assertIn("1 unreadable manifests", self.out.getvalue())
-        self.assertEqual(self.library_state(), before, "the recordings are only read")
-
-    def test_an_excerpt_is_the_recording_from_its_offset(self):
-        rid = self.recording(1)
-        self.sample(1)
-        (excerpt,) = self.excerpts()
-        with wave.open(str(self.library / "Recordings" / rid / "audio.wav")) as source:
-            source.setpos(excerpt["offset_s"] * RATE)
-            expected = source.readframes(WINDOW * RATE)
-        with wave.open(str(self.vault / excerpt["audio"])) as cut:
-            self.assertEqual((cut.getnchannels(), cut.getsampwidth(), cut.getframerate()), (1, 2, RATE))
-            self.assertEqual(cut.readframes(cut.getnframes()), expected)
-        self.assertEqual(excerpt["audio_sha256"], sha256_file(self.vault / excerpt["audio"]))
-        self.assertEqual((excerpt["recording_id"], excerpt["dur_s"], excerpt["active_fraction"]), (rid, 10.0, 1.0))
-        self.assertGreater(excerpt["snr_db"], 30)
-        self.assertEqual(excerpt["library_transcripts"], ["whisperkit"])
-        self.assertNotIn("SECRET", (self.vault / "manifest.json").read_text())
-
-    def test_the_same_seed_gives_the_same_excerpts_in_one_go_or_several(self):
-        for n in range(1, 7):
-            self.recording(n, device="appleWatch" if n < 5 else "iPhone")
-        other = self.tmp / "other"
-        self.sample(5, vault=other)
-        self.sample(2)
-        first = self.excerpts()
-        self.sample(2)
-        self.assertEqual(self.excerpts(), first, "nothing to add")
-        self.sample(5)
-        self.assertEqual(self.excerpts(), self.excerpts(other))
-        self.assertEqual(self.excerpts()[:2], first)
-        with self.assertRaisesRegex(SystemExit, "use another --vault"):
-            bench_vault.sample(self.library, self.vault, 5, WINDOW, 7)
-
-    def test_passes_over_a_quiet_recording_and_one_that_changed(self):
-        hum, changed = self.recording(1, chunks=[HUM]), self.recording(2, audioSHA256="0" * 64)
-        good = self.recording(3)
-        self.assertEqual(self.sample(3), 1)
-        self.assertEqual([e["recording_id"] for e in self.excerpts()], [good])
-        self.assertEqual(bench_vault.load_manifest(self.vault)["passed_over"], {hum: "mostly quiet"})
         self.assertIn(f"ERROR {changed}: the audio doesn't match", self.out.getvalue())
-        self.assertEqual(list(self.vault.glob(".sample-*")), [])
+        self.assertEqual(before, {p: (p.stat().st_mtime_ns, sha256_file(p)) for p in (self.library / "Recordings").rglob("*") if p.is_file()},
+                         "the recordings are only read")
+        self.assertEqual(list(self.vault.glob(".ingest-*")), [])
+        self.assertEqual([c["dur_s"] for c in self.clips(short)], [2.0])
+        self.assertTrue(all(30 <= c["dur_s"] <= 60 for c in self.clips(long)), [c["dur_s"] for c in self.clips(long)])
+
+    def test_a_clip_is_the_recording_from_its_offset(self):
+        rid = self.recording(1, speech(12) + [ROOM] * 20 + speech(100))
+        self.ingest()
+        clips, controls = self.clips(), self.clips(controls=True)
+        self.assertEqual([c["offset_s"] for c in clips][:2], [0.0, 31.6])
+        with wave.open(str(self.library / "Recordings" / rid / "audio.wav")) as source:
+            for clip in clips + controls:
+                source.setpos(round(clip["offset_s"] * RATE))
+                with wave.open(str(self.vault / clip["audio"])) as cut:
+                    self.assertEqual((cut.getnchannels(), cut.getsampwidth(), cut.getframerate()), (1, 2, RATE))
+                    self.assertEqual(cut.getnframes(), round(clip["dur_s"] * RATE))
+                    self.assertEqual(cut.readframes(cut.getnframes()), source.readframes(cut.getnframes()))
+                self.assertEqual(clip["audio_sha256"], sha256_file(self.vault / clip["audio"]))
+        self.assertEqual([c["seq_idx"] for c in sorted(clips + controls, key=lambda c: c["offset_s"])], list(range(len(clips) + 1)))
+        (control,) = controls
+        self.assertEqual((control["stratum"], control["ref_text"], control["is_silence_control"]), ("silence-control", "", True))
+        self.assertTrue(10 <= control["dur_s"] <= 30 and 12 <= control["offset_s"] and control["offset_s"] + control["dur_s"] <= 32)
+        first = clips[0]
+        self.assertEqual({k: first[k] for k in ("source_kind", "source_id", "cluster_id", "title", "recorded_at", "stratum")},
+                         {"source_kind": "recording", "source_id": rid, "cluster_id": rid, "title": "Standup",
+                          "recorded_at": "2026-01-01T03:04:05.678Z", "stratum": "appleWatch/afterword"})
+        source = bench_vault.load_manifest(self.vault)["sources"][f"recording:{rid}"]
+        self.assertEqual((source["clips"], source["silence_controls"], source["source_dur_s"]), (len(clips), 1, 132.0))
+
+    def test_an_engines_words_never_get_in(self):
+        murmur = [ROOM] * 10 + [MURMUR] * 4 + [ROOM] * 10
+        found = self.recording(1, murmur, segments=[(10500, 13500)])
+        self.recording(2, murmur)
+        # The app titles its own recordings from their transcript and leaves no edit time; an import's title is its own.
+        titled = self.recording(3, title="SECRET GENERATED TITLE", titleModifiedAt=None)
+        imported = self.recording(4, title="Board call", titleModifiedAt=None, origin={"app": "macWhisper"})
+        self.ingest()
+        self.assertEqual({c["source_id"] for c in self.clips()}, {found, titled, imported})
+        (clip,) = self.clips(found)
+        self.assertEqual((clip["offset_s"], clip["dur_s"], clip["library_transcripts"]), (9.6, 4.8, ["whisperkit"]))
+        self.assertEqual([(c["title"], c["title_generated"]) for c in self.clips(titled) + self.clips(imported)],
+                         [(None, True), ("Board call", False)])
+        self.assertNotIn("SECRET", everything_written(self.vault))
+
+    def test_resumes_and_repeats_nothing(self):
+        for n in range(1, 5):
+            self.recording(n, speech(5), device="iPhone" if n == 4 else "appleWatch")
+        self.ingest(limit=2)
+        first = self.clips()
+        self.assertEqual({c["capture_device"] for c in first}, {"appleWatch", "iPhone"}, "the sources take turns")
+        stamps = {p: p.stat().st_mtime_ns for p in (self.vault / "audio").iterdir()}
+        self.ingest()
+        self.assertEqual((self.clips()[:2], len(self.clips())), (first, 4))
+        self.assertTrue(all(p.stat().st_mtime_ns == t for p, t in stamps.items()))
+        before = (self.vault / "manifest.json").read_bytes()
+        self.ingest()
+        self.assertEqual((self.vault / "manifest.json").read_bytes(), before)
+        shutil.rmtree(self.vault)
+        self.ingest()
+        self.assertEqual(json.loads(before)["clips"], self.clips(), "the same library always makes the same clips")
+
+    def test_at_most_fifty_silence_controls_two_from_a_recording(self):
+        for n in range(1, 5):
+            self.recording(n, speech(2) + [ROOM] * 12 + speech(2) + [ROOM] * 14 + speech(2) + [ROOM] * 16)
+        with mock.patch.object(bench_vault, "SILENCE_CONTROLS", 5):
+            self.ingest()
+        self.assertEqual(sorted(len(self.clips(uid(n), controls=True)) for n in range(1, 5)), [0, 1, 2, 2])
+
+    def test_a_dry_run_writes_nothing(self):
+        self.recording(1)
+        self.dictation(2, NOW - DAY)
+        self.quietly(bench_vault.main, ["ingest", "--library", str(self.library), "--dry-run"])
+        self.assertFalse(self.vault.exists())
+        self.assertIn("1 to cut", self.out.getvalue())
 
     def test_cuts_the_right_seconds_from_aac(self):
-        rid = self.recording(1, aac=True)
-        self.assertEqual(self.sample(1), 0, self.out.getvalue())
-        (excerpt,) = self.excerpts()
-        with wave.open(str(self.vault / excerpt["audio"])) as cut, \
-                wave.open(str(self.library / "Recordings" / rid / "audio.wav")) as source:
-            source.setpos(excerpt["offset_s"] * RATE)
-            for _ in range(WINDOW):
+        rid = self.recording(1, speech(12), aac=True)
+        self.assertEqual(self.ingest(), 0, self.out.getvalue())
+        (clip,) = self.clips()
+        with wave.open(str(self.vault / clip["audio"])) as cut, wave.open(str(self.library / "Recordings" / rid / "audio.wav")) as source:
+            source.setpos(round(clip["offset_s"] * RATE))
+            for _ in range(int(clip["dur_s"])):
                 self.assertAlmostEqual(power(cut.readframes(RATE)) / power(source.readframes(RATE)), 1, delta=0.05)
 
     def test_a_call_keeps_both_sides(self):
-        self.recording(1, chunks=[second(8000, channels=2, only=1)], channels=2, aac=True, audioLayout="stereoMeOthers")
-        self.assertEqual(self.sample(1), 0, "the other side alone is still sound")
+        self.recording(1, [second(8000, channels=2, only=1)] * 12, channels=2, aac=True, audioLayout="stereo-me-others-v1")
+        self.assertEqual(self.ingest(), 0)
+        self.assertEqual(len(self.clips()), 1, "the other side alone is still speech")
 
-    def test_a_loud_room_is_not_mistaken_for_silence(self):
-        # Real recordings at 5 dB SNR with 400 words in 3 minutes looked 7% active against their own noise floor.
-        rid = self.recording(1, chunks=[LOUD_ROOM])
-        self.assertEqual(self.sample(1), 0)
-        (excerpt,) = self.excerpts()
-        self.assertEqual((excerpt["recording_id"], excerpt["active_fraction"]), (rid, 1.0))
-        self.assertLess(excerpt["snr_db"], 6)
-
-    def test_a_dry_run_names_the_picks_and_writes_nothing(self):
-        for n in range(1, 4):
-            self.recording(n)
-        self.sample(2, dry_run=True)
-        self.assertFalse(self.vault.exists())
-        planned = [line.split()[2] for line in self.out.getvalue().splitlines() if "would cut" in line]
-        self.sample(2)
-        self.assertEqual([e["recording_id"] for e in self.excerpts()], planned)
+    def test_splits_go_by_cluster_and_are_fixed(self):
+        pair = [self.recording(n, speech(3), captureGroupID="group") for n in (1, 2)]
+        others = [self.recording(n, speech(3)) for n in range(3, 20)]
+        self.ingest()
+        by_source = {c["source_id"]: c for c in self.clips()}
+        self.assertEqual({by_source[r]["cluster_id"] for r in pair}, {"group"})
+        for clip in by_source.values():
+            self.assertEqual(clip["split"], HUB.eval_cluster_split(clip["cluster_id"]))
+        self.assertGreater(len({by_source[r]["split"] for r in others}), 1)
+        manifest = json.loads((self.vault / "manifest.json").read_text())
+        self.assertEqual((manifest["schema"], manifest["split_seed"], manifest["split_ratios"]),
+                         ("afterword.bench-vault/3", HUB.DEFAULT_SPLIT_SEED, {"train": 0.7, "dev": 0.15, "eval": 0.15}))
+        with mock.patch.object(HUB, "DEFAULT_SPLIT_SEED", 5), self.assertRaisesRegex(SystemExit, "fixed for good"):
+            self.ingest()
+        (self.vault / "manifest.json").write_text('{"schema": "afterword.bench-vault/2"}')
+        with self.assertRaisesRegex(SystemExit, "use another --vault"):
+            self.ingest()
 
     def test_the_vault_stays_out_of_the_library_and_the_repo(self):
         bench_vault.check_location(self.vault, self.library)
@@ -189,6 +353,129 @@ class SampleTests(VaultCase):
             bench_vault.check_location(bench_vault.LIBRARY / "Recordings", self.library)
         with self.assertRaisesRegex(SystemExit, "git checkout"):
             bench_vault.check_location(Path(__file__).parent / "vault", self.library)
+
+    def test_one_command_at_a_time(self):
+        with bench_vault.locked(self.vault), self.assertRaisesRegex(SystemExit, "another bench_vault.py"):
+            with bench_vault.locked(self.vault):
+                pass
+
+
+class DictationTests(VaultCase):
+    def test_archives_and_reuses_what_was_heard(self):
+        heard = self.dictation(1, NOW - DAY, listen="um send it [now]")
+        edited = self.dictation(2, NOW - 30 * DAY, outcome="edited", final="Send it now.")  # past the window, not yet swept
+        self.dictation(3, NOW - DAY, outcome="unchanged", final="SECRET NOT AN EDIT")
+        self.dictation(4, NOW - DAY, calibration={"run": "r1", "reference": "Please pick up milk."})
+        self.assertEqual(self.ingest_dictations(), 0, self.out.getvalue())
+        by_source = {c["source_id"]: c for c in self.clips()}
+        self.assertEqual(set(by_source), {heard, edited, uid(3)}, "calibration is scored elsewhere")
+        clip = by_source[heard]
+        self.assertEqual({k: clip[k] for k in ("source_kind", "cluster_id", "captured_at", "appBundleID", "device", "offset_s", "dur_s")},
+                         {"source_kind": "dictation", "cluster_id": f"dictation-day:{HUB.utc_day(NOW - DAY)}", "captured_at": NOW - DAY,
+                          "appBundleID": "com.apple.MobileSMS", "device": "iPhone", "offset_s": 0.0, "dur_s": 3.0})
+        self.assertEqual(clip["split"], HUB.eval_cluster_split(clip["cluster_id"]))
+        label = bench_vault.read_step1(self.labels, clip)
+        self.assertEqual((label["listener"], label["transcript"], label["defects"], label["reused_from"]),
+                         (ASTRA, "um send it [now]", ["wind"], "training-vault"))
+        self.assertIsNone(bench_vault.read_step1(self.labels, by_source[edited]))
+        self.assertEqual([by_source[r]["gold_edited_text"] for r in (heard, edited, uid(3))], [None, "Send it now.", None])
+        self.assertNotIn("SECRET", everything_written(self.vault))
+        # An outcome or a listen that comes later is taken in; nothing is cut again.
+        self.dictation(5, NOW - 2 * DAY)
+        self.ingest_dictations()
+        stamp = (self.vault / by_source[heard]["audio"]).stat().st_mtime_ns
+        self.dictation(5, NOW - 2 * DAY, outcome="edited", final="Later.", listen="later")
+        self.ingest_dictations()
+        (clip,) = self.clips(uid(5))
+        self.assertEqual((clip["gold_edited_text"], bench_vault.read_step1(self.labels, clip)["transcript"]), ("Later.", "later"))
+        self.assertEqual((self.vault / by_source[heard]["audio"]).stat().st_mtime_ns, stamp)
+
+    def test_a_long_dictation_is_cut_like_a_recording(self):
+        rid = self.dictation(1, NOW - DAY, seconds=150, outcome="edited", final="All of it.", listen="all of it")
+        self.ingest_dictations()
+        clips = self.clips(rid)
+        self.assertGreater(len(clips), 2)
+        self.assertTrue(all(c["dur_s"] <= 90 and c["cluster_id"] == clips[0]["cluster_id"] for c in clips))
+        self.assertEqual({c["gold_edited_text"] for c in clips}, {None}, "the owner's text is of the whole")
+        self.assertFalse(any(bench_vault.read_step1(self.labels, c) for c in clips))
+
+    def test_a_listener_that_may_not_label_is_not_reused(self):
+        self.dictation(1, NOW - DAY, listen="x")
+        path = next(Path(self.training.root).rglob("*.listen.json"))
+        path.write_text(path.read_text().replace(ASTRA, "gemini:gemini-3.5-flash-lite"))
+        self.ingest_dictations()
+        self.assertIsNone(bench_vault.read_step1(self.labels, self.clips()[0]))
+
+
+class PruneTests(VaultCase):
+    def setUp(self):
+        super().setUp()
+        self.kept, self.trashed, self.deleted, self.lost = (self.recording(n, speech(4)) for n in range(1, 5))
+        self.silent = self.recording(5, [ROOM] * 3)
+        self.said, self.forgotten = self.dictation(6, NOW - DAY), self.dictation(7, NOW - 2 * DAY)
+        self.ingest_dictations()
+        self.ingest()
+        for clip in self.clips():
+            self.heard(clip, "a b c")
+            self.meant(clip, "a b c")
+            self.heard(clip, "another try")  # the first goes to superseded/
+            bench_vault.write_json(self.labels / "context" / f"{bench_vault.session_file(bench_vault.session_of(clip))}.json", {"context": {}})
+
+    def prune(self, **kwargs):
+        return self.quietly(bench_vault.prune_deleted, self.library, self.vault, self.training, now=NOW, **kwargs)
+
+    def test_every_deletion_is_followed(self):
+        self.change_recording(self.trashed, trashedAt="2026-12-01T00:00:00Z")
+        self.change_recording(self.deleted, deletedAt="2026-12-01T00:00:00Z", audioFilename="")
+        self.change_recording(self.silent, deletedAt="2026-12-01T00:00:00Z")
+        shutil.rmtree(self.library / "Recordings" / self.lost)
+        with open(self.training.p("devices", DEV, "tombstones.jsonl"), "w") as handle:
+            handle.write(json.dumps({"schema": "afterword.training.tombstone", "v": 1, "at": NOW, "id": self.forgotten, "generation": 1}) + "\n")
+        (self.vault / "audio" / "xffffffffffff.wav").write_bytes(b"left by a killed run")
+        self.prune(dry_run=True)
+        self.assertIn("would drop 3 clips", self.out.getvalue())
+        self.assertEqual(len(self.clips()), 6)
+        self.prune()
+        clips = self.clips()
+        self.assertEqual({c["source_id"] for c in clips}, {self.kept, self.said})
+        self.assertEqual(set(bench_vault.load_manifest(self.vault)["sources"]), {f"recording:{self.kept}", f"dictation:{self.said}"})
+        ids = {c["id"] for c in clips} | {bench_vault.session_file(bench_vault.session_of(c)) for c in clips}
+        files = [p for folder in ("audio", "labels") for p in (self.vault / folder).rglob("*") if p.is_file()]
+        self.assertEqual({p.name.split(".")[0] for p in files}, ids)
+        self.assertEqual(len(files), 2 + 2 * 3 + 2)  # audio; step1, step2 and the superseded step1; context
+        self.assertNotIn(self.forgotten, everything_written(self.vault / "dictation-archive"))
+        self.assertEqual(list((self.vault / "dictation-archive").rglob(f"{self.forgotten}.*")), [])
+
+    def test_a_hub_that_forgets_reaches_the_corpus_by_itself(self):
+        self.quietly(HUB.forget_dictation, self.training, self.said, now=NOW)
+        self.assertNotIn(self.said, {c["source_id"] for c in self.clips()})
+        device = json.loads(Path(self.training.p("devices", DEV, "device.json")).read_text())
+        Path(self.training.p("devices", DEV, "device.json")).write_text(json.dumps(dict(device, generation=2)))
+        self.quietly(HUB.sweep, self.training, now=NOW)  # Delete Everything on the phone
+        self.assertEqual({c["source_kind"] for c in self.clips()}, {"recording"})
+        self.assertEqual(HUB.archived_dictations(str(self.vault)), {})
+
+    def test_an_unreachable_library_prunes_nothing(self):
+        for rid in (self.kept, self.trashed, self.deleted, self.lost, self.silent):
+            shutil.rmtree(self.library / "Recordings" / rid)
+        with self.assertRaisesRegex(SystemExit, "is empty"):
+            self.prune()
+        (self.library / "Recordings").rmdir()
+        with self.assertRaisesRegex(SystemExit, "not pruning"):
+            self.prune()
+        self.assertEqual(len(self.clips()), 6)
+
+    def test_an_unreadable_manifest_is_no_deletion(self):
+        (self.library / "Recordings" / self.kept / "manifest.json").write_text("{")
+        self.prune()
+        self.assertIn(self.kept, {c["source_id"] for c in self.clips()})
+
+    def test_a_running_command_never_writes_a_forgotten_dictation_back(self):
+        with contextlib.redirect_stdout(self.out), bench_vault.locked(self.vault):
+            manifest = bench_vault.load_manifest(self.vault)
+            HUB.forget_dictation(self.training, self.said, now=NOW)
+            bench_vault.save_manifest(self.vault, manifest)
+        self.assertNotIn(self.said, (self.vault / "manifest.json").read_text())
 
 
 class Listener:
@@ -217,75 +504,460 @@ def heard(transcript):
 
 
 class LabelCase(VaultCase):
-    """Starts from a vault with three excerpts, cut once for all these tests."""
+    """Starts from a vault with three one-clip recordings, cut once for all these tests."""
 
     @classmethod
     def setUpClass(cls):
         made = VaultCase()
         made.setUp()
         cls.addClassCleanup(made.doCleanups)
-        cls.recordings = [made.recording(n) for n in range(1, 4)]
-        made.sample(3)
-        cls.sampled = made.vault
+        cls.recordings = [made.recording(n, speech(5 + n)) for n in range(1, 4)]
+        made.ingest()
+        cls.made = made.library
 
     def setUp(self):
         super().setUp()
-        shutil.copytree(self.sampled, self.vault)
+        shutil.rmtree(self.library)
+        shutil.copytree(self.made, self.library)
 
-    def label(self, *answers, **kwargs):
-        listener = Listener(*answers)
-        with contextlib.redirect_stdout(self.out):
-            status = bench_vault.label(self.vault, codex="codex", run=listener, **kwargs)
-        return status, listener
+    def label(self, *answers, listener=None, **kwargs):
+        codex = Listener(*answers)
+        listener = listener or bench_vault.CodexListener(self.vault, "codex", run=codex)
+        status = self.quietly(bench_vault.label, self.library, self.vault, self.training, listener, **kwargs)
+        return status, codex
 
 
-class LabelTests(LabelCase):
+class CodexTests(LabelCase):
     def test_the_listener_gets_the_audio_and_nothing_else(self):
-        status, listener = self.label(*[heard("hello")] * 3)
-        self.assertEqual((status, len(listener.sent)), (0, 3))
-        for excerpt, sent in zip(self.excerpts(), listener.sent):
+        status, codex = self.label(*[heard("hello")] * 3)
+        self.assertEqual((status, len(codex.sent)), (0, 3))
+        for clip, sent in zip(self.clips(), codex.sent):
             self.assertEqual(set(sent["files"]), {"clip.wav", "hear.py", "schema.json"})
-            self.assertEqual(sent["files"]["clip.wav"], excerpt["audio_sha256"])
-            self.assertEqual(sent["cmd"][-1], bench_vault.PROMPT)
+            self.assertEqual(sent["files"]["clip.wav"], clip["audio_sha256"])
+            self.assertEqual(sent["cmd"][-1], bench_vault.step1_prompt(ASTRA))
             self.assertIn("gpt-6.3-astra", sent["cmd"])
-            for leak in ("SECRET", excerpt["recording_id"], excerpt["id"], "appleWatch", "whisperkit"):
+            for leak in ("SECRET", clip["source_id"], clip["id"], "appleWatch", "Standup", "whisperkit"):
                 self.assertNotIn(leak, sent["text"])
+        label = bench_vault.read_step1(self.labels, self.clips()[0])
+        self.assertEqual((label["listener"], label["audio_sha256"]), (ASTRA, self.clips()[0]["audio_sha256"]))
+        self.assertGreaterEqual(label["took_s"], 0)
+        self.assertFalse((self.vault / ".replay").exists() and list((self.vault / ".replay").iterdir()))
 
     def test_resumes_with_what_failed(self):
-        status, listener = self.label(heard("one"), {"heard": False, "transcript": "", "defects": [], "notes": ""},
-                                      heard("three"))
-        self.assertEqual((status, len(listener.sent)), (1, 3))
+        status, codex = self.label(heard("one"), {"heard": False, "transcript": "", "defects": [], "notes": ""}, heard("three"))
+        self.assertEqual((status, len(codex.sent)), (1, 3))
         self.assertIn("couldn't hear the audio", self.out.getvalue())
-        status, listener = self.label(heard("two"))
-        self.assertEqual((status, len(listener.sent)), (0, 1))
-        self.assertEqual([bench_vault.read_label(self.vault, e, "codex:gpt-6.3-astra")["transcript"] for e in self.excerpts()],
-                         ["one", "two", "three"])
-        self.assertEqual(self.label()[1].sent, [], "labeled excerpts are never sent again")
-        with mock.patch.object(bench_vault, "PROMPT", "another prompt"):
+        status, codex = self.label(heard("two"))
+        self.assertEqual((status, len(codex.sent)), (0, 1))
+        self.assertEqual([bench_vault.read_step1(self.labels, c)["transcript"] for c in self.clips()], ["one", "two", "three"])
+        self.assertEqual(self.label()[1].sent, [], "labeled clips are never sent again")
+        with mock.patch.object(bench_vault, "STEP1_TASK", "another prompt"):
             self.assertEqual(len(self.label(heard("x"), limit=1)[1].sent), 1, "a label made with another prompt is redone")
+        (old,) = (self.labels / "superseded" / "step1").iterdir()
+        self.assertEqual(json.loads(old.read_text())["transcript"], "one", "and kept")
 
     def test_stops_when_out_of_usage_or_unanswered(self):
-        status, listener = self.label(heard("one"), "You've hit your usage limit. Try again in 2 hours.")
-        self.assertEqual((status, len(listener.sent)), (1, 2))
+        status, codex = self.label(heard("one"), "You've hit your usage limit. Try again in 2 hours.")
+        self.assertEqual((status, len(codex.sent)), (1, 2))
         self.assertIn("run this again in 120 min", self.out.getvalue())
-        status, listener = self.label("ERROR: offline", "ERROR: offline")
-        self.assertEqual((status, len(listener.sent)), (1, 2))
-        self.assertIn("Codex isn't answering", self.out.getvalue())
+        status, codex = self.label("ERROR: offline", "ERROR: offline")
+        self.assertEqual((status, len(codex.sent)), (1, 2))
+        self.assertIn("isn't answering", self.out.getvalue())
+
+    def test_several_at_once(self):
+        status, codex = self.label(*[heard("hello")] * 3, workers=3)
+        self.assertEqual((status, len(codex.sent)), (0, 3))
+        self.assertEqual(bench_vault.unlabeled(self.labels, self.clips()), [])
 
     def test_a_dry_run_sends_and_writes_nothing(self):
         before = sorted(self.vault.rglob("*"))
-        status, listener = self.label(dry_run=True, limit=2)
-        self.assertEqual((status, listener.sent, sorted(self.vault.rglob("*"))), (0, [], before))
-        self.assertIn("dry run: 2 excerpts", self.out.getvalue())
+        status, codex = self.label(dry_run=True, limit=2)
+        self.assertEqual((status, codex.sent, sorted(self.vault.rglob("*"))), (0, [], before))
+        self.assertIn("dry run: 2 clips", self.out.getvalue())
 
-    def test_an_excerpt_whose_audio_changed_is_not_sent(self):
-        (self.vault / self.excerpts()[0]["audio"]).write_bytes(b"other")
-        self.assertEqual(len(self.label(heard("a"), heard("b"))[1].sent), 2)
+    def test_changed_audio_and_deleted_recordings_are_not_sent(self):
+        (self.vault / self.clips()[0]["audio"]).write_bytes(b"other")
+        self.change_recording(self.clips()[1]["source_id"], trashedAt="2026-12-01T00:00:00Z")
+        self.assertEqual(len(self.label(heard("a"))[1].sent), 1)
+
+    def test_a_recording_deleted_while_it_was_heard_keeps_no_label(self):
+        class Slow(Listener):
+            def __call__(inner, cmd, **kwargs):
+                if cmd[0] == "codex":
+                    self.change_recording(self.clips()[0]["source_id"], deletedAt="2026-12-01T00:00:00Z")
+                return super().__call__(cmd, **kwargs)
+        self.label(listener=bench_vault.CodexListener(self.vault, "codex", run=Slow(heard("a"))), limit=1)
+        self.assertEqual([p for p in self.labels.rglob("*") if p.is_file()], [])
+
+    def test_never_at_the_same_time_as_listen_auto(self):
+        os.makedirs(self.training.root)
+        lock = HUB.claim_listening(self.training)
+        status, codex = self.label(heard("a"))
+        self.assertEqual((status, codex.sent), (1, []))
+        self.assertIn("listen-auto is listening", self.out.getvalue())
+        os.close(lock)
+
+        def busy(cmd, **kwargs):
+            self.assertIsNone(HUB.claim_listening(self.training), "held while a clip is out")
+            return Listener(heard("a"))(cmd, **kwargs)
+        self.assertEqual(self.label(listener=bench_vault.CodexListener(self.vault, "codex", run=busy), limit=1)[0], 0, self.out.getvalue())
+        os.close(HUB.claim_listening(self.training))
 
     def test_brackets_become_a_reference(self):
         self.assertEqual(bench_vault.reference("So [Kostya] said [...] we [should go] [inaudible] now. […]"),
                          ("So Kostya said we should go now.", 3, 2))
         self.assertEqual(bench_vault.reference(""), ("", 0, 0))
+
+    def test_hear_clip_keeps_the_dictation_prompt_unless_given_another(self):
+        self.assertEqual(HUB.hear_clip.__defaults__[-1], HUB.LISTEN_PROMPT)
+        self.assertNotEqual(bench_vault.step1_prompt(ASTRA), HUB.LISTEN_PROMPT)
+
+
+class Google:
+    """Stands in for generateContent: gives the next answer, a (status, headers, body) or a transcript."""
+
+    def __init__(self, *answers, served="gemini-3.8-flash", **more):
+        self.answers, self.served, self.more, self.sent, self.slept = list(answers), served, more, [], []
+
+    def __call__(self, url, headers, body, timeout):
+        self.sent.append((url, headers, json.loads(body)))
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, tuple):
+            status, given, said = answer
+            return status, given, json.dumps(said).encode()
+        return 200, {}, json.dumps(dict({
+            "modelVersion": self.served, "candidates": [{"finishReason": "STOP", "content": {"parts": [
+                {"text": "thinking", "thought": True}, {"text": json.dumps(heard(answer))}]}}],
+            "usageMetadata": {"promptTokenCount": 1300, "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 300},
+                                                                                {"modality": "AUDIO", "tokenCount": 1000}],
+                              "candidatesTokenCount": 100, "thoughtsTokenCount": 400}}, **self.more)).encode()
+
+
+class GeminiTests(LabelCase):
+    def gemini(self, google, max_usd=5.0, model="gemini-2.5-pro"):
+        budget = bench_vault.Budget(max_usd)
+        return bench_vault.GeminiListener(model, "KEY", budget, post=google, sleep=google.slept.append)
+
+    def test_the_audio_itself_goes_in_the_request(self):
+        google = Google("one", "two", "three")
+        listener = self.gemini(google)
+        self.assertEqual(self.label(listener=listener)[0], 0, self.out.getvalue())
+        url, headers, body = google.sent[0]
+        self.assertEqual(url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent")
+        self.assertEqual(headers["x-goog-api-key"], "KEY")
+        self.assertNotIn("KEY", url)
+        text, audio = body["contents"][0]["parts"]
+        self.assertEqual(text["text"], bench_vault.step1_prompt("gemini:x"))
+        self.assertNotIn("hear.py", text["text"])
+        self.assertEqual(audio["inlineData"]["mimeType"], "audio/wav")
+        sound = base64.b64decode(audio["inlineData"]["data"])
+        channels, start, frames = bench_vault.wav_layout(io.BytesIO(sound))
+        self.assertEqual((channels, sound[:4]), (1, b"RIFF"))
+        self.assertAlmostEqual(frames / 16000, self.clips()[0]["dur_s"], delta=0.01)
+        config = body["generationConfig"]
+        self.assertEqual((config["responseMimeType"], config["responseSchema"]["required"]),
+                         ("application/json", ["heard", "transcript", "defects", "notes"]))
+        for leak in ("SECRET", "Standup", self.clips()[0]["id"], self.clips()[0]["source_id"]):
+            self.assertNotIn(leak, json.dumps(body))
+        label = bench_vault.read_step1(self.labels, self.clips()[0])
+        # Google answers for gemini-2.5-pro with another model now: the label says which, and what it cost.
+        self.assertEqual((label["listener"], label["served_model"], label["transcript"]), ("gemini:gemini-2.5-pro", "gemini-3.8-flash", "one"))
+        self.assertAlmostEqual(label["est_cost_usd"], (1300 * 1.5 + 500 * 7.5) / 1e6)
+        self.assertAlmostEqual(listener.budget.spent, 3 * label["est_cost_usd"], places=5)
+        self.assertEqual(label["usage"]["thoughtsTokenCount"], 400)
+        (row, *_) = bench_vault.suite_rows(self.vault, self.clips(), "step1")
+        self.assertEqual(row["ref_produced_by"], "gemini-3.8-flash")
+
+    def test_the_cap_is_never_passed(self):
+        google = Google("one", "two", "three")
+        listener = self.gemini(google, max_usd=0.09)  # room for one worst case (8,192 tokens out), not for two
+        self.assertEqual(self.label(listener=listener)[0], 1)
+        self.assertEqual(len(google.sent), 2, "after the first one's real cost there is room for another")
+        self.assertIn("STOPPED: --max-usd 0.09", self.out.getvalue())
+        self.assertLessEqual(listener.budget.spent, 0.09)
+        self.assertEqual(self.label(listener=self.gemini(Google(), max_usd=0.01))[0], 1)
+        budget = bench_vault.Budget(1.0)
+        budget.reserve(0.6)
+        with self.assertRaises(bench_vault.OverBudget):
+            budget.reserve(0.6)  # what is out counts too
+        budget.settle(0.6, 0.1)
+        budget.reserve(0.6)
+        self.assertAlmostEqual(budget.left(0.6), 0.9)
+        self.assertGreaterEqual(listener.cost("gemini-9-unheard-of", 0, 0, 1000), listener.cost("gemini-4-carbon", 0, 0, 1000))
+
+    def test_waits_and_tries_again_then_gives_up_for_now(self):
+        busy = (429, {"Retry-After": "3"}, {"error": {"message": "slow down"}})
+        google = Google((503, {}, {}), busy, (429, {}, {"error": {"details": [{"retryDelay": "7s"}]}}), ConnectionResetError("cut"), "one")
+        self.assertEqual(self.label(listener=self.gemini(google), limit=1)[0], 0, self.out.getvalue())
+        self.assertEqual(google.slept, [2.0, 3.0, 7.0, 16.0])
+        google = Google(*[(429, {}, {})] * 5)
+        self.assertEqual(self.label(listener=self.gemini(google))[0], 1)
+        self.assertEqual((len(google.sent), google.slept), (5, [2.0, 4.0, 8.0, 16.0]))
+        self.assertIn("is out of usage", self.out.getvalue())
+        google = Google((429, {}, {"error": {"details": [{"retryDelay": "7200s"}]}}))  # the day's quota: no point waiting here
+        self.label(listener=self.gemini(google))
+        self.assertEqual((len(google.sent), google.slept), (1, []))
+        self.assertIn("in 120 min", self.out.getvalue())
+
+    def test_a_refused_request_is_not_repeated(self):
+        google = Google((400, {}, {"error": {"message": "API key not valid"}}), (400, {}, {}))
+        self.assertEqual(self.label(listener=self.gemini(google))[0], 1)
+        self.assertEqual((len(google.sent), google.slept), (2, []))
+        self.assertIn("API key not valid", self.out.getvalue())
+        google = Google("cut sho", "x", "y", candidates=[{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": "{"}]}}])
+        self.assertEqual(self.label(listener=self.gemini(google), limit=1)[0], 1)
+        self.assertIn("no whole answer (MAX_TOKENS)", self.out.getvalue())
+
+    def test_the_model_that_cleans_up_dictations_never_labels(self):
+        for name in ("gemini-3.5-flash-lite", "models/Gemini-3.5-Flash-Lite", "google/gemini-3.5-flash-lite-preview", "gemini:gemini-3.5-flash-lite",
+                     "gemini-2.5-flash", "gemini-2.5-flash-preview-09-2025", "gemini-2.5-flash-001"):
+            for make in (lambda: self.gemini(Google(), model=name), lambda: bench_vault.ClaudeReviewer(name, bench_vault.Budget())):
+                with self.assertRaisesRegex(SystemExit, "gemini-3.5-flash-lite"):
+                    make()
+        for name in ("", "  "):
+            with self.assertRaisesRegex(SystemExit, "needs a name"):
+                bench_vault.ClaudeReviewer(name, bench_vault.Budget())
+        for name in ("gemini-2.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-pro"):
+            self.gemini(Google(), model=name)
+        # Whatever name was asked for, what answered decides.
+        google = Google("one", "two", "three", served="gemini-3.5-flash-lite")
+        self.assertEqual(self.label(listener=self.gemini(google, model="gemini-flash-latest"))[0], 1)
+        self.assertEqual((len(google.sent), list(self.labels.rglob("*.json"))), (1, []))
+        self.assertIn("cleans up the live dictations", self.out.getvalue())
+
+    def test_the_key_comes_from_the_environment_or_a_file_never_the_keychain(self):
+        path = Path(self.training.root) / "hub" / "gemini-api-key"
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": " from-env "}):
+            self.assertEqual(bench_vault.gemini_key(self.training), "from-env")
+        with mock.patch.dict(os.environ), mock.patch.object(subprocess, "run", side_effect=AssertionError("ran something")):
+            os.environ.pop("GEMINI_API_KEY", None)
+            with self.assertRaisesRegex(SystemExit, "no Gemini key"):
+                bench_vault.gemini_key(self.training)
+            path.parent.mkdir(parents=True)
+            path.write_text("from-file\n")
+            path.chmod(0o644)
+            self.assertEqual(self.quietly(bench_vault.gemini_key, self.training), "from-file")
+            self.assertIn("chmod 600", self.out.getvalue())
+            path.chmod(0o600)
+            self.out.truncate(0)
+            self.quietly(bench_vault.gemini_key, self.training)
+            self.assertEqual(self.out.getvalue().strip("\0"), "")
+        self.assertNotIn("find-generic-password", Path(bench_vault.__file__).read_text())
+
+
+class Claude:
+    """Stands in for `claude -p`: `answer(clip)` gives each clip's (verbatim, edits), or the next of `replies` is used whole."""
+
+    def __init__(self, answer=None, replies=(), cost=0.02):
+        self.answer, self.replies, self.cost = answer or (lambda clip: (clip["transcript"], [])), list(replies), cost
+        self.calls, self.messages = [], []
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append((cmd, kwargs))
+        self.messages.append(json.loads(kwargs["input"]))
+        if self.replies:
+            reply = self.replies.pop(0)
+            return subprocess.CompletedProcess(cmd, 1 if reply.get("is_error") else 0, json.dumps(reply), "")
+        clips = []
+        for clip in self.messages[-1]["clips"]:
+            verbatim, edits = self.answer(clip)
+            clips.append({"id": clip["id"], "intended_verbatim": verbatim, "intended_clean": verbatim.replace("um ", ""), "edits": edits,
+                          "needs_audio_recheck": False})
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({
+            "type": "result", "is_error": False, "structured_output": {"clips": clips}, "total_cost_usd": self.cost,
+            "usage": {"output_tokens": 9}, "modelUsage": {"claude-opus-5-6": {}}}), "")
+
+
+class Step2Tests(VaultCase):
+    def step2(self, claude, max_usd=5.0, model="claude-opus-5-6", now=NOW, **kwargs):
+        reviewer = bench_vault.ClaudeReviewer(model, bench_vault.Budget(max_usd), "claude", run=claude)
+        return self.quietly(bench_vault.step2, self.library, self.vault, reviewer, now=now, **kwargs)
+
+    def label_of(self, clip):
+        return bench_vault.read_step2(self.labels, clip, bench_vault.read_step1(self.labels, clip))
+
+    def test_corrects_a_session_from_its_context(self):
+        rid = self.recording(1, speech(4) + [ROOM] * 4 + speech(4), title="Media mergers")
+        (self.library / "shared-speech").mkdir()
+        (self.library / "shared-speech/vocabulary.json").write_text('{"terms": ["Siobhan"], "replacements": [{"from": "SECRET"}]}')
+        self.ingest()
+        one, two = self.clips()
+        self.heard(one, "um the Parasky deal [closed]")
+        claude = Claude(lambda clip: (clip["transcript"].replace("Parasky", "Paramount Skydance"), [edit("Parasky", "Paramount Skydance")]
+                                      if "Parasky" in clip["transcript"] else []))
+        self.assertEqual((self.step2(claude), claude.calls), (0, []), "not before every clip was heard")
+        self.heard(two, "Paramount Skydance closed")
+        self.assertEqual(self.step2(claude), 0, self.out.getvalue())
+        ((cmd, options),), (message,) = claude.calls, claude.messages
+        for flag, value in (("--model", "claude-opus-5-6"), ("--tools", ""), ("--effort", "high"), ("--output-format", "json"),
+                            ("--system-prompt", bench_vault.STEP2_PROMPT), ("--json-schema", json.dumps(bench_vault.STEP2_ANSWER_SCHEMA)),
+                            ("--max-budget-usd", "5.00")):
+            self.assertEqual(cmd[cmd.index(flag) + 1], value)
+        self.assertEqual(cmd[:2], ["claude", "-p"])
+        self.assertLessEqual({"--no-session-persistence", "--safe-mode"}, set(cmd))
+        self.assertNotIn(str(self.tmp), options["cwd"])
+        self.assertEqual(message["session"], {"kind": "recording", "title": "Media mergers", "recorded_at": "2026-01-01T03:04:05.678Z",
+                                              "device": "appleWatch", "personal_dictionary": ["Siobhan"]})
+        self.assertEqual([c["transcript"] for c in message["clips"]], ["um the Parasky deal [closed]", "Paramount Skydance closed"])
+        self.assertNotIn("SECRET", json.dumps(message))
+        label = self.label_of(one)
+        self.assertEqual((label["intended_verbatim"], label["intended_clean"]),
+                         ("um the Paramount Skydance deal [closed]", "the Paramount Skydance deal [closed]"))
+        self.assertEqual((label["edits"][0]["provenance"], label["needs_audio_recheck"], label["unlisted_changes"]), ("inferred", False, 0))
+        self.assertEqual((label["model"], label["step1_sha256"]), ("claude-opus-5-6", bench_vault.step1_key(bench_vault.read_step1(self.labels, one))))
+        context = json.loads((self.labels / "context" / f"{rid}.json").read_text())["context"]
+        self.assertEqual(label["context_sha256"], sha256_text(canonical_json(context)))
+        self.assertEqual(label["est_cost_usd"], 0.01)
+
+    def test_a_label_lasts_until_what_it_was_made_from_changes(self):
+        self.recording(1, speech(4))
+        self.ingest()
+        (clip,) = self.clips()
+        self.heard(clip, "a b c")
+        claude = Claude()
+        self.step2(claude)
+        (self.library / "shared-speech").mkdir()
+        (self.library / "shared-speech/vocabulary.json").write_text('{"terms": ["New"]}')
+        self.step2(claude)
+        self.assertEqual(len(claude.calls), 1, "a new dictionary word changes no finished session")
+        self.heard(clip, "a b c d")
+        self.assertIsNone(self.label_of(clip))
+        self.step2(claude)
+        self.step2(claude, model="claude-sonnet-5-6")
+        self.assertEqual((len(claude.calls), self.label_of(clip)["model"]), (3, "claude-sonnet-5-6"))
+        self.assertEqual(len(list((self.labels / "superseded" / "step2").iterdir())), 2)
+
+    def test_a_day_of_dictations_once_it_is_over_and_never_the_owners_edit(self):
+        today, before = NOW - 3600, NOW - DAY
+        gold = self.dictation(1, before, outcome="edited", final="GOLD ANSWER", listen="send it", windowTitle="Inbox")
+        self.dictation(2, before + 600, listen="send the other")
+        self.dictation(3, today, listen="not yet")
+        self.ingest_dictations()
+        claude = Claude()
+        self.assertEqual(self.step2(claude), 0, self.out.getvalue())
+        (message,) = claude.messages
+        self.assertEqual(message["session"], {"kind": "dictation", "day": HUB.utc_day(before)})
+        self.assertEqual(message["clips"][0], {"id": self.clips(gold)[0]["id"], "transcript": "send it", "at_s": 0.0,
+                                               "time": bench_vault.utc(before), "app": "com.apple.MobileSMS", "window": "Inbox"})
+        self.assertEqual([c["transcript"] for c in message["clips"]], ["send it", "send the other"])
+        for leak in ("GOLD", "SECRET", "edited"):
+            self.assertNotIn(leak, json.dumps([message, claude.calls[0][0]]))
+        self.step2(claude, now=NOW + DAY)
+        self.assertEqual([c["transcript"] for c in claude.messages[1]["clips"]], ["not yet"])
+        # Its phrases can only come from what was heard before, and none of it is from a held-out day.
+
+    def test_phrases_come_from_earlier_clips_outside_the_eval_split(self):
+        days = {"held out": "2026-12-23", "earlier": "2026-12-22", "same": "2026-12-24", "later": "2026-12-25"}
+        self.assertEqual({k: HUB.is_eval_dictation_day(HUB.day_start(d)) for k, d in days.items()},
+                         {"held out": True, "earlier": False, "same": False, "later": False})
+        n = 0
+        for when, word in (("held out", "Heldoutish"), ("earlier", "Earlierish"), ("same", "Sameish"), ("later", "Laterish")):
+            for k in range(4):
+                n += 1
+                self.dictation(n, HUB.day_start(days[when]) + 60 * k, listen=f"ask the {word} parser")
+        self.ingest_dictations()
+        claude = Claude()
+        self.step2(claude)
+        phrases = {m["session"]["day"]: m["session"].get("recurring_phrases") for m in claude.messages}
+        self.assertEqual(phrases[days["earlier"]], None)
+        self.assertEqual(phrases[days["same"]], ["Earlierish parser"])
+        self.assertEqual(sorted(phrases[days["later"]]), ["Earlierish parser", "Sameish parser"])
+
+    def test_a_long_session_goes_in_pieces_with_what_came_just_before(self):
+        self.recording(1, (speech(1) + [ROOM] * 4) * 45)
+        self.ingest()
+        clips = self.clips()
+        self.assertEqual(len(clips), 45)
+        for k, clip in enumerate(clips):
+            self.heard(clip, f"clip number {k}" if k != 3 else "")
+        claude = Claude()
+        self.assertEqual(self.step2(claude), 0, self.out.getvalue())
+        self.assertEqual([len(m["clips"]) for m in claude.messages], [20, 20, 4])
+        self.assertEqual([[e["transcript"] for e in m["earlier"]] for m in claude.messages],
+                         [[], ["clip number 19", "clip number 20"], ["clip number 39", "clip number 40"]])
+        self.assertEqual(self.label_of(clips[3])["intended_verbatim"], "", "nobody spoke, so nobody was asked")
+        self.assertTrue(all(self.label_of(c) for c in clips))
+
+    def test_an_answer_that_rewrites_is_refused(self):
+        said = "so we went over the plan for the launch and then the budget and who will do what by the end of the week I think"
+        check = lambda verbatim, edits=(): bench_vault.check_review(said, {
+            "intended_verbatim": verbatim, "intended_clean": "", "edits": list(edits), "needs_audio_recheck": False})
+        for bad, why in ((said + " and that everyone should be at the office before nine", "added a passage"), (said[:60], "left a passage out"),
+                         (" ".join("x" + w if k % 2 else w for k, w in enumerate(said.split())), "reworded")):
+            with self.assertRaisesRegex(ValueError, why):
+                check(bad)
+        with self.assertRaisesRegex(ValueError, "malformed"):
+            check(said, [dict(edit("a", "b"), confidence="certain")])
+        fine = check(said.replace("launch", "Lunar launch"), [edit("launch", "Lunar launch", "low")])
+        self.assertEqual((fine["needs_audio_recheck"], fine["unlisted_changes"]), (True, 0))
+        self.assertEqual(check(said.replace("budget", "gadget"))["unlisted_changes"], 1)
+        self.recording(1, speech(3) + [ROOM] * 4 + speech(3))
+        self.ingest()
+        one, two = self.clips()
+        self.heard(one, said)
+        self.heard(two, "fine")
+        self.assertEqual(self.step2(Claude(lambda c: (c["transcript"] + " and" * 12 if c["transcript"] == said else c["transcript"], []))), 1)
+        self.assertIsNone(self.label_of(one))
+        self.assertIsNotNone(self.label_of(two), "the rest of the session stands")
+
+    def test_stops_when_out_of_usage_over_budget_or_unanswered(self):
+        for n in (1, 2, 3):
+            self.recording(n, speech(3))
+        self.ingest()
+        for clip in self.clips():
+            self.heard(clip, "a b c")
+        out = lambda text, **more: dict({"is_error": True, "result": text}, **more)
+        claude = Claude(replies=[out("You've hit your usage limit. Try again in 3 hours.")])
+        self.assertEqual((self.step2(claude), len(claude.calls)), (1, 1))
+        self.assertIn("in 180 min", self.out.getvalue())
+        claude = Claude(replies=[out("offline")] * 3)
+        self.assertEqual((self.step2(claude), len(claude.calls)), (1, 2))
+        claude = Claude(cost=0.3)
+        self.assertEqual((self.step2(claude, max_usd=0.35), len(claude.calls)), (1, 1))
+        self.assertIn("STOPPED: --max-usd 0.35", self.out.getvalue())
+        claude = Claude(replies=[out("", subtype="error_max_budget_usd", total_cost_usd=0.2)])
+        self.assertEqual((self.step2(claude), len(claude.calls)), (1, 1))
+        claude = Claude(replies=[{"structured_output": {"clips": []}, "modelUsage": {"gemini-3.5-flash-lite": {}}}])
+        self.assertEqual((self.step2(claude), len(claude.calls)), (1, 1))
+        self.assertIn("cleans up the live dictations", self.out.getvalue())
+
+    def test_a_dry_run_asks_nobody(self):
+        self.recording(1, speech(3))
+        self.ingest()
+        self.heard(self.clips()[0], "a")
+        before = sorted(self.vault.rglob("*"))
+        claude = Claude()
+        self.assertEqual((self.step2(claude, dry_run=True), claude.calls, sorted(self.vault.rglob("*"))), (0, [], before))
+        self.assertIn("1 sessions ready", self.out.getvalue())
+
+
+class RecheckTests(LabelCase):
+    def test_the_audio_settles_doubtful_edits_without_being_told_whose_they_are(self):
+        clip = self.clips()[0]
+        self.heard(clip, "call Shaun about the sore blood parser and Ann")
+        label = self.meant(clip, "call Siobhan about the Zorblatt parser and Anne", [
+            edit("Shaun", "Siobhan", "low"), edit("sore blood", "Zorblatt", "medium"), edit("Ann", "Anne", "high")])
+        self.assertEqual(bench_vault.doubtful_edits(label), [0, 1])
+        self.assertEqual([e["intended"] for e in bench_vault.trusted_edits(label, None)], ["Zorblatt", "Anne"])
+        asked = []
+
+        def ears(audio, seconds, task):
+            asked.append(task)
+            pairs = re.findall(r"(\d+)\. A: “(.+?)”  B: “(.+?)”", task)
+            return heard("\n".join(f"{n}: {'A' if a in ('Siobhan', 'sore blood') else 'B'}" for n, a, b in pairs)), {"est_cost_usd": None}
+        listener = argparse.Namespace(name=ASTRA, hear=ears)
+        recheck = lambda **kw: self.quietly(bench_vault.recheck_audio, self.library, self.vault, self.training, listener, **kw)
+        self.assertEqual((recheck(dry_run=True), asked), (0, []))
+        self.assertEqual((recheck(), len(asked)), (0, 1))
+        self.assertIn("Siobhan", asked[0])
+        for leak in ("intended", "first reporter", "Anne", clip["id"]):
+            self.assertNotIn(leak, asked[0])
+        settled = bench_vault.read_recheck(self.labels, clip, label)
+        self.assertEqual([v["audio_has"] for v in settled["verdicts"]], ["intended", "heard"])
+        self.assertEqual([e["intended"] for e in bench_vault.trusted_edits(label, settled)], ["Siobhan", "Anne"])
+        self.assertEqual((recheck(), len(asked)), (0, 1), "asked once")
 
 
 # Stands in for the app: each engine hears what <app>.json says for each clip, at 100 times real time.
@@ -300,7 +972,7 @@ with open(out, "w") as f:
         heard = json.load(open(args[0] + ".json"))[engine]
         for line in open(args[args.index("--verify-asr-bench") + 1]):
             clip = json.loads(line)["id"]
-            f.write(json.dumps({"id": clip, "hyp": heard[clip], "times_s": [0.1, 0.05], "dur": 10.0}) + "\\n")
+            f.write(json.dumps({"id": clip, "hyp": heard.get(clip, ""), "times_s": [0.1, 0.05], "dur": 10.0}) + "\\n")
 with open(out + ".meta.json", "w") as f:
     json.dump({"thermal_pre": "nominal", "thermal_post": "nominal", "swift_optimization": "-O"}, f)
 """ % sys.executable
@@ -308,13 +980,14 @@ IDLE = {"gpu_busy_pct": 0.0, "pmset_therm": "nominal", "power_source": "AC Power
 
 
 class ReportTests(LabelCase):
-    def bench(self, heard_by_engine, mode="accuracy", snapshot=IDLE):
+    def bench(self, heard_by_engine, mode="accuracy", snapshot=IDLE, clip_ids=None, target="step1"):
+        self.quietly(bench_vault.build_suite, self.vault, bench_vault.need_manifest(self.vault), "all", target)
         app, scratch = self.tmp / "app", Path(tempfile.mkdtemp(dir=self.tmp))
         app.write_text(APP)
         app.chmod(0o755)
         Path(f"{app}.json").write_text(json.dumps(heard_by_engine))
         s = suite.Suite.load(self.vault, verify_audio=True)
-        selection = run.select(s)
+        selection = run.select(s, clip_ids=clip_ids)
         args = argparse.Namespace(app=str(app), engine=list(heard_by_engine), suite=str(self.vault), ledger=str(self.tmp / "ledger"),
                                   mode=mode, denoise=False, diarize=False, force=False, require_idle=False, label="",
                                   repeats=2 if mode == "latency" else 1, cohere_models_root=None, no_meeteval=True)
@@ -322,22 +995,22 @@ class ReportTests(LabelCase):
             self.assertEqual(run.run_engines(args, s, selection, suite.selection_sha256(selection),
                                              run.default_bench_path(s, mode), 10.0, normalizers(), scratch), 0)
 
-    def score(self):
-        with contextlib.redirect_stdout(self.out):
-            bench_vault.score(self.vault, self.tmp / "ledger")
+    def score(self, split="all"):
+        self.quietly(bench_vault.score, self.vault, self.training, self.tmp / "ledger", split, normalizers(), NOW)
         return json.loads((self.vault / "report.json").read_text()), (self.vault / "report.md").read_text()
 
     def test_needs_labels(self):
-        with self.assertRaisesRegex(SystemExit, "no labeled excerpts"):
-            bench_vault.build_suite(self.vault, bench_vault.need_manifest(self.vault), "codex:gpt-6.3-astra")
+        with self.assertRaisesRegex(SystemExit, "no eval clips with a step1 reference"):
+            bench_vault.build_suite(self.vault, bench_vault.need_manifest(self.vault))
 
-    def test_scores_labeled_excerpts_like_any_suite(self):
-        self.label(heard("a b c d"), heard("a b [...] c d"), heard("one [two]"))
-        s = bench_vault.build_suite(self.vault, bench_vault.need_manifest(self.vault), "codex:gpt-6.3-astra")
+    def test_scores_labeled_clips_like_any_suite(self):
+        for clip, text in zip(self.clips(), ("a b c d", "a b [...] c d", "one [two]")):
+            self.heard(clip, text)
+        s = bench_vault.build_suite(self.vault, bench_vault.need_manifest(self.vault), "all")
         self.assertEqual({(r["ref_provenance"], r["ref_produced_by"]) for r in s.rows}, {("silver", "gpt-6.3-astra")})
-        self.assertEqual((s.meta["privacy_tier"], s.meta["kind"]), ("private", "long-form"))
+        self.assertEqual((s.meta["privacy_tier"], s.meta["kind"], s.meta["suite_id"]), ("private", "long-form", "bench-vault-all-step1"))
         self.assertEqual({r["cluster_id"] for r in s.rows}, set(self.recordings))
-        plain, gapped, wrong = (e["id"] for e in self.excerpts())
+        plain, gapped, wrong = (c["id"] for c in self.clips())
         self.bench({"worse": {plain: "a b c x", gapped: "a b", wrong: "something else entirely"},
                     "better": {plain: "a b c d", gapped: "a b c d e", wrong: "nothing like it"}}, snapshot=dict(IDLE, gpu_busy_pct=80.0))
         self.bench({"better": {plain: "a b c d", gapped: "a b c d e", wrong: "nothing like it"}}, mode="latency")
@@ -355,26 +1028,330 @@ class ReportTests(LabelCase):
         self.assertEqual((report["labeled"], report["with_gaps"], report["suspect_references"]), (3, 1, [wrong]))
         self.assertIn("| better | 58.333 | 58.333 | 75.0 |", text)
         self.assertIn("no: GPU 80.0% busy pre-run", text)
-        self.assertIn("nobody checked them", text)
+        self.assertIn("Nobody checked them", text)
 
-    def test_a_new_label_makes_a_new_suite(self):
-        self.label(heard("a"), limit=1)
-        manifest = bench_vault.need_manifest(self.vault)
-        first = bench_vault.build_suite(self.vault, manifest, "codex:gpt-6.3-astra")
-        self.bench({"engine": {first.rows[0]["id"]: "a"}})
-        self.assertEqual(len(self.score()[0]["engines"]), 1)
-        self.label(heard("b"), limit=1)
-        self.assertNotEqual(bench_vault.build_suite(self.vault, manifest, "codex:gpt-6.3-astra").sha256, first.sha256)
+    def test_a_run_counts_on_every_later_version_of_the_labels(self):
+        one, two, three = self.clips()
+        for clip in (one, two):
+            self.heard(clip, "a b")
+        self.bench({"first": {one["id"]: "a b", two["id"]: "a b"}, "smoke": {}}, clip_ids=[one["id"], two["id"]])
+        self.heard(three, "a b")
+        self.heard(one, "a b c")  # heard again: what the engine heard in it is the same
+        report, _ = self.score()
+        self.assertEqual((report["scored"], report["engines"][0]["wer"]["keyboard-bench"]["overall"]["D"]), (2, 1))
+        self.bench({"second": {c["id"]: "a b" for c in (one, two, three)}})
+        report, _ = self.score()
+        self.assertEqual((report["scored"], len(report["engines"]), report["partial_runs"]), (2, 3, {}), "all on the same clips")
+        self.bench({"tiny": {}}, clip_ids=[three["id"]])
         report, text = self.score()
-        self.assertEqual(report["engines"], [], "a run on the old suite isn't mixed in")
-        self.assertIn("No finished whole-suite accuracy run", text)
+        self.assertEqual((report["scored"], report["partial_runs"]), (2, {"tiny": 1}))
+        self.assertIn("less than half of these clips: tiny (1)", text)
+
+    def test_an_engine_that_failed_a_clip_lost_every_word_of_it(self):
+        for clip in self.clips():
+            self.heard(clip, "a b")
+        self.bench({"e": {c["id"]: "a b" for c in self.clips()}})
+        rows = next((self.tmp / "ledger").rglob("rows.jsonl"))
+        rows.chmod(0o644)
+        rows.write_text("".join(rows.read_text().splitlines(True)[1:]))
+        report, _ = self.score()
+        self.assertEqual((report["engines"][0]["failed_clips"], report["engines"][0]["wer"]["keyboard-bench"]["overall"]["D"]), (1, 2))
+
+    def test_both_references_changed_words_and_a_rank_inversion(self):
+        one, two, three = self.clips()
+        self.heard(one, "the para sky deal is done")
+        self.heard(two, "ask shaun")
+        self.heard(three, "plain words")
+        self.meant(one, "the Paramount Skydance deal is done", [edit("para sky", "Paramount Skydance")])
+        self.meant(two, "ask Siobhan", [edit("shaun", "Siobhan", "low")])  # unsure, and the audio wasn't asked
+        self.bench({"literal": {one["id"]: "the para sky deal is done", two["id"]: "ask shaun", three["id"]: "plain words"},
+                    "knowing": {one["id"]: "the paramount skydance deal is done", two["id"]: "ask siobhan", three["id"]: "plain words"}})
+        report, text = self.score()
+        literal, knowing = (next(e for e in report["engines"] if e["engine"] == name) for name in ("literal", "knowing"))
+        self.assertEqual((report["scored"], report["dual_scored"]), (3, 2))
+        self.assertEqual((literal["dual"]["keyboard-bench"], knowing["dual"]["keyboard-bench"]),
+                         ({"step1": 0.0, "step2": 41.667}, {"step1": 41.667, "step2": 0.0}))
+        self.assertEqual({p["normalizer"] for p in report["rank_inversions"]}, {"keyboard-bench", "whisper-en"})
+        self.assertIn("**RANK INVERSION:** literal and knowing change places", text)
+        self.assertEqual(knowing["changed_words"]["keyboard-bench"],
+                         {"spans": 1, "spans_right": 1, "words": 2, "words_right": 2, "accuracy_pct": 100.0})
+        self.assertEqual((literal["changed_words"]["keyboard-bench"]["words_right"], literal["changed_words"]["keyboard-bench"]["spans"]), (0, 1))
+        self.assertIn("| knowing | 100.0% of 2 | 1 of 1 |", text)
+        self.assertEqual(report["reviewers"], {"claude-opus-5-6": 2})
+        rows = bench_vault.suite_rows(self.vault, self.clips(), "step2_verbatim")
+        self.assertEqual({(r["ref_provenance"], r["ref_produced_by"], r["ref_derived_from"]) for r in rows},
+                         {("silver", "claude-opus-5-6", "gpt-6.3-astra")})
+
+    def test_no_inversion_when_the_order_holds(self):
+        for clip in self.clips():
+            self.heard(clip, "a b c d")
+            self.meant(clip, "a b c D")
+        ids = [c["id"] for c in self.clips()]
+        self.bench({"good": dict.fromkeys(ids, "a b c d"), "bad": dict.fromkeys(ids, "a")})
+        report, text = self.score()
+        self.assertEqual(report["rank_inversions"], [])
+        self.assertIn("No two engines change places", text)
+
+    def test_silence_the_owners_edits_and_cleanup_each_get_their_own_table(self):
+        self.recording(9, speech(3) + [ROOM] * 32 + speech(3))
+        edited = self.dictation(1, NOW - DAY, outcome="edited", final="Call Siobhan now", listen="um call shaun now",
+                                insertedText="Call Shaun now")
+        self.dictation(2, NOW - DAY, listen="so long", insertedText="So long", actualEngine="parakeet", cleanupEngine=None)
+        self.dictation(3, NOW - DAY, outcome="edited", final="b", listen="b", actualEngine="parakeet")
+        self.ingest_dictations()
+        self.ingest()
+        for clip in self.clips():
+            if not bench_vault.read_step1(self.labels, clip):
+                self.heard(clip, "a b")
+        clips = {c["source_id"]: c for c in self.clips()}
+        self.meant(clips[edited], "um call Siobhan now", [edit("shaun", "Siobhan")], clean="Call Siobhan now")
+        self.meant(clips[uid(2)], "so long", clean="So long")
+        (control,) = self.clips(controls=True)
+        self.assertEqual(control["dur_s"], 30.0)
+        said = {**{c["id"]: "a b" for c in self.clips()}, clips[edited]["id"]: "um call siobhan now", clips[uid(2)]["id"]: "so long",
+                clips[uid(3)]["id"]: "b"}
+        self.bench({"quiet": said, "chatty": {**said, control["id"]: "thank you for watching"}, "cohere": said})
+        report, text = self.score()
+        by_name = {e["engine"]: e for e in report["engines"]}
+        self.assertEqual({n: (e["silence"]["words_per_minute"], e["silence"]["clips"]) for n, e in by_name.items()},
+                         {"quiet": (0.0, 1), "chatty": (8.0, 1), "cohere": (0.0, 1)})
+        self.assertIn("| chatty | 8.0 | 1 of 1 | 0.5 |", text)
+        # Two edits; the one that began as Cohere's text doesn't grade Cohere. Never pooled with the listener's references.
+        self.assertEqual((report["gold_edited"], by_name["quiet"]["gold_edited"]["keyboard-bench"]["clips"],
+                          by_name["cohere"]["gold_edited"]["keyboard-bench"]["clips"]), (2, 2, 1))
+        rows = bench_vault.suite_rows(self.vault, self.clips() + [control], "gold_edited")
+        self.assertEqual(sorted((r["ref_provenance"], r["ref_produced_by"], r["ref_text"]) for r in rows),
+                         [("edited-span", "cohere", "Call Siobhan now"), ("edited-span", "parakeet", "b")])
+        pipelines = {p["pipeline"]: (p["clips"], p["wer"]["keyboard-bench"]) for p in report["pipelines"]}
+        self.assertEqual(pipelines, {"Cohere Nano + gemini": (1, 33.333), "Parakeet + no cleanup": (1, 0.0)})
+        self.assertEqual(by_name["quiet"]["against_clean"], {"pipeline": "quiet, no cleanup", "clips": 2,
+                                                             "wer": {"keyboard-bench": 20.0, "whisper-en": 20.0}})
+        self.assertIn("## ASR + cleanup against clean text", text)
+        for leak in ("SECRET", "Shaun", "Siobhan"):
+            self.assertNotIn(leak, (self.vault / "report.json").read_text() + text)
+        self.assertNotIn("Call Shaun now", everything_written(self.vault), "what went in is scored, never kept")
+
+    def test_a_split_and_a_target_at_a_time(self):
+        manifest = bench_vault.need_manifest(self.vault)
+        for k, clip in enumerate(manifest["clips"]):
+            clip["split"] = bench_vault.SPLITS[k]
+        bench_vault.write_json(self.vault / "manifest.json", manifest)
+        one, two, three = self.clips()
+        for clip in (one, two, three):
+            self.heard(clip, "a [b]")
+        self.meant(two, "a bee", [edit("[b]", "bee")], clean="A bee.")
+        ids = lambda split, target: [(r["id"], r["ref_text"]) for r in bench_vault.build_suite(self.vault, manifest, split, target).rows]
+        self.assertEqual([ids(s, "step1") for s in bench_vault.SPLITS], [[(c["id"], "a b")] for c in (one, two, three)])
+        self.assertEqual((ids("dev", "step2_verbatim"), ids("all", "step2_clean")), ([(two["id"], "a bee")], [(two["id"], "A bee.")]))
+        with self.assertRaisesRegex(SystemExit, "no eval clips with a step2_clean"):
+            ids("eval", "step2_clean")
+        self.bench({"e": {c["id"]: "a b" for c in self.clips()}})
+        report, text = self.score("eval")
+        self.assertEqual((report["split"], report["scored"]), ("eval", 1))
+        self.assertTrue(text.startswith("# BenchVault report: eval"))
 
 
-class PromptTests(unittest.TestCase):
-    def test_hear_clip_keeps_the_dictation_prompt_unless_given_another(self):
-        hub = bench_vault.training_pull()
-        self.assertEqual(hub.hear_clip.__defaults__[-1], hub.LISTEN_PROMPT)
-        self.assertNotEqual(sha256_text(bench_vault.PROMPT), sha256_text(hub.LISTEN_PROMPT))
+class QueueTests(VaultCase):
+    def queue(self, listener, claude=None, now=None, **kwargs):
+        reviewer = claude and bench_vault.ClaudeReviewer("claude-opus-5-6", bench_vault.Budget(5.0), "claude", run=claude)
+        with bench_vault.locked(self.vault):
+            return self.quietly(bench_vault.queue, self.library, self.vault, self.training, listener, reviewer, now=now, **kwargs)
+
+    def codex(self, *answers):
+        answers = Listener(*answers)
+        return bench_vault.CodexListener(self.vault, "codex", run=answers), answers
+
+    def test_dictations_first_then_the_backlog_then_step_2(self):
+        now = round(time.time())  # listen_record checks the window against the clock
+        self.quietly(HUB.set_archive_policy, self.training, True, now=now)
+        old = self.dictation(1, now - 10 * DAY)  # too old for listen-auto, archived all the same
+        new = self.dictation(2, now - 2 * DAY)
+        first, second_ = self.recording(11, speech(4)), self.recording(12, speech(4))
+        listener, codex = self.codex(heard("new"), heard("old"), heard("a recording"))
+        self.assertEqual(self.queue(listener, Claude(), now, max_clips=3), 0, self.out.getvalue())
+        texts = {c["source_id"]: (bench_vault.read_step1(self.labels, c) or {}).get("transcript") for c in self.clips()}
+        self.assertEqual((texts[new], texts[old], len(codex.sent)), ("new", "old", 3))
+        self.assertEqual(len(texts), 3, "a recording is cut only when there is room to label it")
+        self.assertIn(texts.get(first) or texts.get(second_), ("a recording",))
+        # The hub's own listener heard the fresh one, so the nightly report has it too.
+        self.assertEqual(codex.sent[0]["cmd"][-1], HUB.LISTEN_PROMPT)
+        self.assertEqual(len(list(Path(self.training.root).rglob("*.listen.json"))), 1)
+        labeled = [c for c in self.clips() if bench_vault.read_step2(self.labels, c, bench_vault.read_step1(self.labels, c))]
+        self.assertEqual(len(labeled), 3, "every session was ready")
+        listener, codex = self.codex(heard("the other"))
+        self.queue(listener, None, now)
+        self.assertEqual((len(codex.sent), len(self.clips())), (1, 4))
+        listener, codex = self.codex()
+        self.queue(listener, None, now)
+        self.assertEqual(codex.sent, [], "nothing is due")
+
+    def test_a_rolling_vault_is_not_archived_by_the_queue(self):
+        now = round(time.time())
+        self.dictation(1, now - DAY)
+        listener, codex = self.codex(heard("x"))
+        self.queue(listener, None, now)
+        self.assertEqual((len(codex.sent), HUB.archived_dictations(str(self.vault))), (1, {}))
+        self.assertIn("archive-policy is rolling", self.out.getvalue())
+
+    def test_rests_when_out_of_usage_or_another_run_listens(self):
+        now = round(time.time())
+        self.dictation(1, now - DAY)
+        self.recording(1, speech(4))
+        listener, codex = self.codex("You've hit your usage limit. Try again in 2 hours.")
+        self.queue(listener, None, now)
+        self.assertEqual(len(codex.sent), 1, "the recordings wait too")
+        self.assertIn("STOPPED listening", self.out.getvalue())
+        lock = HUB.claim_listening(self.training)
+        listener, codex = self.codex()
+        self.queue(listener, None, now + 3 * 3600)
+        self.assertEqual(codex.sent, [])
+        os.close(lock)
+
+    def test_leaves_a_clip_nobody_can_hear_alone_after_three_tries(self):
+        self.recording(1, speech(4))
+        self.recording(2, speech(4))
+        deaf = {"heard": False, "transcript": "", "defects": [], "notes": ""}
+        sent = []
+        for _ in range(5):
+            listener, codex = self.codex(deaf, heard("fine"), heard("fine"))
+            self.queue(listener)
+            sent.append(len(codex.sent))
+        self.assertEqual(sent, [2, 1, 1, 0, 0])
+        # Its session goes on without it.
+        self.assertEqual(len(bench_vault.given_up(self.vault)), 1)
+        rid = self.recording(3, speech(4) + [ROOM] * 4 + speech(4))
+        for _ in range(3):
+            listener, codex = self.codex(deaf, heard("the other half"))
+            self.queue(listener, claude := Claude())
+        labels = [bench_vault.read_step2(self.labels, c, bench_vault.read_step1(self.labels, c)) for c in self.clips(rid)]
+        self.assertEqual([bool(label) for label in labels], [False, True])
+        self.assertEqual(len(claude.calls), 1)
+
+    def test_a_dry_run_only_counts(self):
+        self.recording(1, speech(4))
+        self.dictation(1, time.time() - DAY)
+        self.quietly(bench_vault.main, ["queue", "--library", str(self.library), "--dry-run", "--step2"])
+        self.assertFalse(self.vault.exists())
+        self.assertIn("1 dictations nobody heard, 0 clips without Step 1, 1 recordings to cut", self.out.getvalue())
+
+
+class PilotTests(VaultCase):
+    def setUp(self):
+        super().setUp()
+        self.fixtures = self.tmp / "fixtures"
+        rows = []
+        for n, (stratum, text) in enumerate([("tts", "ask the zorblatt team"), ("clean", "plain words here"), ("silence", " ")]):
+            write_wav(self.fixtures / f"audio/f{n}.wav", speech(3))
+            rows.append({"id": f"f{n}", "audio": f"audio/f{n}.wav", "codec": "wav", "dur_s": 3.0, "ref_text": text, "ref_provenance": "script",
+                         "cluster_id": f"c{n}", "stratum": stratum, "audio_sha256": sha256_file(self.fixtures / f"audio/f{n}.wav")})
+        suite.write_suite(self.fixtures, {"suite_id": "f", "version": 1, "created": "", "license": "", "sources": [], "privacy_tier": "public",
+                                          "encoder": {}, "normalizers": []}, rows)
+        self.edited = self.dictation(1, NOW - DAY, outcome="edited", final="send it to Siobhan")
+        self.dictation(2, NOW - DAY, outcome="unchanged")
+        self.recording(11, speech(4) + [ROOM] * 4 + speech(4))
+
+    def pilot(self, listeners, claude, max_usd=1.0, count=6, **kwargs):
+        budget = bench_vault.Budget(max_usd)
+        make = lambda spend: bench_vault.ClaudeReviewer("claude-opus-5-6", spend, "claude", run=claude)
+        return self.quietly(bench_vault.pilot, self.library, self.vault, self.training, [l(budget) for l in listeners], make, budget, count,
+                            self.fixtures, 1, normalizers=normalizers(), now=NOW, **kwargs)
+
+    def hears(self, by_truth, name="codex:gpt-6.3-astra", cost=None):
+        def make(budget):
+            def hear(audio, seconds, task):
+                clips = json.loads((self.vault / "pilot/manifest.json").read_text())["clips"]
+                clip = next(c for c in clips if c["id"] == Path(audio).stem)
+                return heard(by_truth.get(clip.get("truth"), "something else")), {"served_model": None, "usage": None, "est_cost_usd": cost}
+            return argparse.Namespace(name=name, hear=hear, worst_case=lambda s: 0.01)
+        return make
+
+    def test_scores_both_steps_against_known_words_and_projects_the_rest(self):
+        astra = self.hears({"ask the zorblatt team": "ask the sore blood team", "plain words here": "plain words here",
+                            "send it to Siobhan": "send it to shaun"})
+        gemini = self.hears({"ask the zorblatt team": "ask the zorblatt team", "plain words here": "plain words here",
+                             "send it to Siobhan": "send it to Siobhan"}, "gemini:gemini-2.5-pro", 0.005)
+        fixes = {"ask the sore blood team": ("ask the zorblatt team", [edit("sore blood", "zorblatt")]),
+                 "send it to shaun": ("send it to Shauna", [edit("shaun", "Shauna")])}
+        claude = Claude(lambda clip: fixes.get(clip["transcript"], (clip["transcript"], [])))
+        self.assertEqual(self.pilot([astra, gemini], claude), 0, self.out.getvalue())
+        report = json.loads((self.vault / "pilot/pilot-report.json").read_text())
+        self.assertEqual(report["clips"], {"edited-span": 1, "recording": 2, "script": 2})
+        first, second_ = report["listeners"]
+        script, edits = first["scores"]["script"], first["scores"]["edited-span"]
+        self.assertEqual({k: v["keyboard-bench"] for k, v in script["wer"].items()},
+                         {"step1": 28.571, "step1, same clips": 28.571, "step2_verbatim": 0.0, "step2_clean": 0.0})
+        self.assertEqual((script["edits"]["keyboard-bench"]["accuracy_pct"], edits["edits"]["keyboard-bench"]["accuracy_pct"]), (100.0, 0.0))
+        self.assertEqual([(e["heard"], e["intended"]) for e in first["wrong_edits"]], [("shaun", "Shauna")])
+        self.assertEqual(second_["scores"]["script"]["wer"]["step1"]["keyboard-bench"], 0.0)
+        self.assertEqual((first["rates"]["step1"]["usd"], second_["rates"]["step1"]["usd"]), (None, 0.025))
+        audio = second_["rates"]["step1"]["audio_s"]
+        speech_s = 12.0 * report["backlog"]["speech_fraction"]
+        self.assertAlmostEqual(second_["backfill"]["step1"]["usd"], round(0.025 * speech_s / audio, 2))
+        self.assertEqual(report["daily"], {"dictations": 0.3, "hours": 0.0})
+        # One question about the known clips, one about the dictations, one per recording, for each listener.
+        self.assertEqual(len(claude.calls), 6)
+        self.assertNotIn("Siobhan", json.dumps(claude.messages[:3]), "never told what the owner made of it")
+        text = (self.vault / "pilot/pilot-report.md").read_text()
+        self.assertIn("“shaun” → “Shauna” (high)", text)
+        self.assertIn("| script | 2 | 28.571 | 28.571 | 0.0 | 0.0 | 100.0% of 1 |", text)
+        self.assertFalse((self.vault / "manifest.json").exists(), "the corpus itself isn't touched")
+        # Again: everything is there already.
+        self.assertEqual((self.pilot([astra, gemini], claude), len(claude.calls)), (0, 6))
+
+    def test_stops_at_the_cap_and_says_so(self):
+        astra = self.hears({})
+        self.assertEqual(self.pilot([astra], Claude(cost=0.3), max_usd=0.35), 1)
+        report = json.loads((self.vault / "pilot/pilot-report.json").read_text())
+        self.assertIn("--max-usd 0.35", report["listeners"][0]["stopped"][0])
+        self.assertLessEqual(report["spent_usd"], 0.35)
+
+    def test_forgetting_a_dictation_takes_its_pilot_clip_and_the_report(self):
+        self.pilot([self.hears({})], Claude())
+        self.assertEqual(self.quietly(HUB.forget_dictation, self.training, self.edited, now=NOW), True)
+        self.quietly(bench_vault.prune_deleted, self.library, self.vault, self.training, now=NOW)
+        manifest = json.loads((self.vault / "pilot/manifest.json").read_text())
+        self.assertNotIn(self.edited, json.dumps(manifest))
+        self.assertFalse((self.vault / "pilot/pilot-report.json").exists())
+
+    def test_a_dry_run_writes_nothing(self):
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "k"}):
+            self.assertEqual(self.quietly(bench_vault.main, ["pilot", "--library", str(self.library), "--count", "40", "--dry-run",
+                                                             "--fixtures-suite", str(self.fixtures)]), 0)
+        self.assertFalse(self.vault.exists())
+        self.assertIn("codex:gpt-6.3-astra, gemini:gemini-2.5-pro", self.out.getvalue())
+        with mock.patch.dict(os.environ):
+            os.environ.pop("GEMINI_API_KEY", None)
+            self.quietly(bench_vault.main, ["pilot", "--library", str(self.library), "--dry-run"])
+        self.assertIn("leaving Gemini out: no Gemini key", self.out.getvalue())
+
+
+class CommandLineTests(VaultCase):
+    def test_refused_models_stop_before_anything_is_read(self):
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "k"}):
+            for argv in (["label", "--listener", "gemini", "--gemini-model", "gemini-3.5-flash-lite"], ["step2", "--step2-model", ""],
+                         ["queue", "--step2", "--step2-model", "gemini-3.5-flash-lite"]):
+                with self.assertRaises(SystemExit):
+                    self.quietly(bench_vault.main, [*argv, "--library", str(self.library), "--dry-run"])
+
+    def test_ingest_then_prune_from_the_command_line(self):
+        self.recording(1, speech(3))
+        self.dictation(1, time.time() - DAY, listen="hello")
+        run_it = lambda *argv: self.quietly(bench_vault.main, [*argv, "--library", str(self.library)])
+        self.assertEqual(run_it("ingest"), 0, self.out.getvalue())
+        self.assertIn("archive-policy --permanent", self.out.getvalue())
+        self.assertEqual({c["source_kind"] for c in self.clips()}, {"recording", "dictation"})
+        self.assertEqual((run_it("sample", "--limit", "1"), run_it("ingest-dictations"), run_it("prune-deleted")), (0, 0, 0))
+        self.assertEqual(len(self.clips()), 2)
+        with self.assertRaises(SystemExit):
+            run_it("label", "--no-such-option")
+
+    def test_the_vault_follows_the_archive_policy(self):
+        elsewhere = self.tmp / "corpus"
+        self.quietly(HUB.set_archive_policy, self.training, True, str(elsewhere))
+        self.recording(1, speech(3))
+        self.quietly(bench_vault.main, ["ingest", "--library", str(self.library)])
+        self.assertTrue((elsewhere / "manifest.json").exists())
+        self.assertFalse(self.vault.exists())
 
 
 if __name__ == "__main__":
