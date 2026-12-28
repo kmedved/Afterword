@@ -2954,6 +2954,7 @@ def base_form(low, english):
                  if end and low.endswith(end) and low[:len(low) - len(end)] + rest in english), low)
 
 
+@functools.lru_cache(1 << 16)
 def sound_skeleton(word):
     """`word`'s consonants as they sound, roughly: "briar" and "Brier" are one, and so are "callshe" and "Kalshi"."""
     word = re.sub(r"[^a-z]", "", word.lower())
@@ -2962,26 +2963,30 @@ def sound_skeleton(word):
     return re.sub(r"(.)\1+", r"\1", word[:1] + re.sub(r"[aeiouyhw]", "", word[1:]))
 
 
-def heard_as(term, heard):
-    """Whether speech recognition wrote something that sounds like `term` in its place: one of the words `heard`, give or
-    take a consonant inside it ("lemons" for "lemmas"), or two of them together. A term of fewer than five letters
-    sounds like too much."""
-    skeleton = sound_skeleton(term)
+def sounds_like(term, word):
+    """Whether `word` sounds like `term`, give or take a consonant inside it ("lemons" for "lemmas"). A term of fewer than
+    five letters sounds like too much."""
+    skeleton, other = sound_skeleton(term), sound_skeleton(word)
     if len(term) < 5 or len(skeleton) < 2 or "-" in term:
         return False
+    if other == skeleton:
+        return True
+    longer, shorter = sorted((other, skeleton), key=len, reverse=True)
+    if len(shorter) < 3 or (longer[0], longer[-1]) != (shorter[0], shorter[-1]) or len(longer) - len(shorter) > 1:
+        return False
+    if len(longer) == len(shorter):
+        return sum(a != b for a, b in zip(longer, shorter)) == 1
+    return any(longer[:i] + longer[i + 1:] == shorter for i in range(len(longer)))
 
-    def close(other):
-        if other == skeleton:
-            return True
-        longer, shorter = sorted((other, skeleton), key=len, reverse=True)
-        if len(shorter) < 3 or (longer[0], longer[-1]) != (shorter[0], shorter[-1]) or len(longer) - len(shorter) > 1:
-            return False
-        if len(longer) == len(shorter):
-            return sum(a != b for a, b in zip(longer, shorter)) == 1
-        return any(longer[:i] + longer[i + 1:] == shorter for i in range(len(longer)))
 
-    return (any(close(sound_skeleton(w)) for w in heard)
-            or any(sound_skeleton(a + b) == skeleton for a in heard for b in heard if a != b))
+def heard_as(term, heard):
+    """Whether speech recognition wrote something that sounds like `term` in its place: one of the words `heard`, or two of
+    them together, which must sound just like it ("call she" for "Kalshi")."""
+    if any(sounds_like(term, w) for w in heard):
+        return True
+    skeleton = sound_skeleton(term)
+    return (len(term) >= 5 and len(skeleton) >= 2 and "-" not in term
+            and any(sound_skeleton(a + b) == skeleton for a in heard for b in heard if a != b))
 
 
 def same_term(phrase):
@@ -3155,7 +3160,7 @@ def auto_domain_terms(records, manual=(), english=frozenset(), limit=CONTEXT_AUT
 
         def sounds_misheard(low):
             # One that sounds like a dictionary term is more likely the listener's own mishearing ("Afterworld").
-            return (low not in heard and not heard_as(low, manual_words)
+            return (low not in heard and not any(sounds_like(low, w) for w in manual_words)
                     and heard_as(low, {w for w in instead if base_form(w, english) != base_form(low, english)}))
 
         for words in clauses:
@@ -6378,6 +6383,7 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(terms([("grinding on side lemons", "Grinding on side lemmas.")], ["Prove the lemmas"]), [])
         self.assertEqual(terms([("the evaluated data", "The evaluate data.")]), [])
         self.assertEqual(auto_domain_terms([("on the after word", "On the Afterworld.")], ["Afterword"], english), [])
+        self.assertEqual(auto_domain_terms([("on spot track", "On Spotrac.")], ["SSH", "PyTorch"], english), ["Spotrac"])
         # A word the speaker broke off is none.
         self.assertEqual(terms([("the forek we", "The forec- we check."), ("the four", "The forec- check.")]), [])
         # "Lean verify" is a name, "lean on it" isn't.
