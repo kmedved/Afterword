@@ -14,6 +14,7 @@ in `~/Library/Caches/afterword-bench/`; runs live in `~/Library/Application Supp
 | `scripts/asr-bench/score.py` | Scores a rows file (or re-scores a ledger run) under the bench's rules. |
 | `scripts/asr-bench/compare.py` | Paired cluster-bootstrap comparisons, LocalVQE on/off pairs, and the adoption gate. |
 | `scripts/asr-bench/frontier.py` | Accuracy-vs-speed Pareto frontiers per Mac model, written to `frontier.json`. |
+| `scripts/asr-bench/bench_vault.py` | BenchVault: the owner's own recordings as a suite, with references written by a listening model (hub only). |
 | `scripts/asr-bench/corpora/prep.py` | Downloads and prepares the public meeting and far-field suites. |
 | `scripts/asr-bench/corpora/keyboard_fixtures.py` | Makes `keyboard-fixtures-v1` from the keyboard bench's clips. |
 | `scripts/asr-bench/asrbench/` | The library: suites, ledger, scoring, alignment, statistics, normalizers. |
@@ -213,6 +214,40 @@ would leave less than 50 GB free is refused. `--limit N` writes a `-smoke` suite
 Notes: AMI's 16 meetings are 4 series with the same participants, so AMI alone can't rank engines. WildASR repeats
 some rows verbatim within a split; they are kept once. Every WildASR row has the same speaker label, so clusters are
 sentences. NOTSOFAR-1's eval set needs a Hugging Face token (`~/.cache/huggingface/token`).
+
+### BenchVault: the owner's own recordings (CBT-162 / DEC-108)
+
+3-minute excerpts of the library's recordings of at least 3 minutes, with references written by the hub's blind
+listener (`listen-auto`'s, [TRAINING_CAPTURE.md](TRAINING_CAPTURE.md)). Nobody labels anything by hand. On the hub:
+
+```bash
+python3 -I scripts/asr-bench/bench_vault.py sample --dry-run     # what it would cut; decodes and writes nothing
+python3 -I scripts/asr-bench/bench_vault.py sample               # 40 excerpts; --count 60 later adds 20
+python3 -I scripts/asr-bench/bench_vault.py label --limit 3      # sends 3 to the Codex listener; check they run to the end
+python3 -I scripts/asr-bench/bench_vault.py label                # the rest
+python3 -I scripts/asr-bench/bench_vault.py run --app $APP       # all five engines, then the report
+python3 -I scripts/asr-bench/bench_vault.py run --app $APP --mode latency --repeats 3 --limit-clusters 10 --require-idle
+python3 -I scripts/asr-bench/bench_vault.py score                # the report again, from the ledger
+```
+
+Each command picks up where it stopped. `run` passes any option it doesn't know to `run.py`. Everything is in
+`~/Library/Application Support/Afterword/BenchVault/` (`--vault`): the excerpts and `manifest.json`, one label per
+excerpt, the suite, and `report.md` and `report.json`. The recordings themselves are only read (`--library` reads
+another library).
+
+- **Sampling:** at most one excerpt per recording, taking the sources (capture device and app) in turn, so the small
+  ones are over-represented on purpose. `--seed` fixes the recordings and offsets. Mostly quiet windows are skipped;
+  noisy ones aren't. The manifest has each excerpt's recording ID, offset, SHA-256, device, app, noise floor and SNR.
+- **Labels:** the listener gets the audio and a prompt, nothing else. It has not been tried on 3 minutes yet: the longest
+  clip it had heard by 2026-12-28 was 119 s. A label is reused until its audio, the listener
+  or the prompt changes. When Codex is out of usage or not answering, `label` stops and says so.
+- **Reading the report:** references are `silver`, so WER here is disagreement with the listener, not an engine's true
+  error rate. Use it to compare engines, with `compare.py` (`--incumbent cohere:cohere-2.0@bench-vault`) for which
+  differences are real. A `[word]` the listener wasn't sure of counts as said. Speech it couldn't make out (`[...]`) is
+  left out of the reference, which charges an engine that did hear it, so "Fully heard" shows WER without those
+  excerpts. "References to doubt" lists excerpts where every engine is at least 50% off.
+- **More labels make a new suite version,** and the report shows only runs on the current one, so finish labeling first.
+- **Deleting a recording doesn't delete its excerpt or label.** Delete the BenchVault folder to remove them all.
 
 ## Invariants
 

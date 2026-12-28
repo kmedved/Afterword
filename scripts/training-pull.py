@@ -1864,10 +1864,10 @@ class OutOfUsage(PullError):
     pass
 
 
-def hear_clip(vault, clip, model, codex, run=subprocess.run, timeout=LISTEN_TIMEOUT):
+def hear_clip(vault, clip, model, codex, run=subprocess.run, timeout=LISTEN_TIMEOUT, prompt=LISTEN_PROMPT):
     """One flagged clip to a Codex model, blind: a 24 kHz copy under a neutral name in a scratch folder under
     `.replay` (removed here, else by the next sweep or Delete Everything). Returns the answer's JSON (None when it
-    can't be read)."""
+    can't be read). `asr-bench/bench_vault.py` hears its excerpts through this with its own `prompt`."""
     d = tempfile.mkdtemp(prefix="listen-", dir=ensure_dir(vault.root, REPLAY_DIR))
     try:
         wav, out = os.path.join(d, "clip.wav"), os.path.join(d, "heard.json")
@@ -1880,7 +1880,7 @@ def hear_clip(vault, clip, model, codex, run=subprocess.run, timeout=LISTEN_TIME
         with open(os.path.join(d, "schema.json"), "w") as f:
             json.dump(LISTEN_OUTPUT_SCHEMA, f)
         cmd = [codex, "exec", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "-s", "read-only",
-               "-C", d, "-m", model, "--output-schema", os.path.join(d, "schema.json"), "-o", out, LISTEN_PROMPT]
+               "-C", d, "-m", model, "--output-schema", os.path.join(d, "schema.json"), "-o", out, prompt]
         try:
             p = run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
