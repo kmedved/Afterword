@@ -201,6 +201,27 @@ public enum HandheldAudio {
     }
 }
 
+/// The T3 draft at the press. Accessibility reports the caret in UTF-16 units.
+/// A selection would replace existing words, so it cannot be submitted by a hold.
+public struct HandheldDraft: Equatable, Sendable {
+    public let text: String
+    private let caret: String.Index
+
+    public init?(text: String, selection: NSRange?) {
+        let range = selection ?? NSRange(location: 0, length: 0)
+        guard selection != nil || text.isEmpty, range.length == 0,
+              (0...text.utf16.count).contains(range.location),
+              let index = Range(range, in: text)?.lowerBound else { return nil }
+        self.text = text
+        self.caret = index
+    }
+
+    /// Use the exact insertion, including the spacing Afterword chose at the cursor.
+    public func inserting(_ words: String) -> String {
+        String(text[..<caret]) + words + text[caret...]
+    }
+}
+
 /// Whether a dictation that reached the Mac some time after the button was let go may still be typed.
 ///
 /// Sent as it is spoken, it gets here a fraction of a second after the release and goes in like the hotkey's. After a

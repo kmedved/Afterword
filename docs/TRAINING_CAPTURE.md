@@ -48,6 +48,11 @@ from home send to the hub too, over HTTPS on the tailnet, with the home pull kep
 | Keyboard keystrokes | `TypingKeystrokeRecorder` (`keystrokes.jsonl`) | every event the typing log sees, in stretches of one field's typing: the key map, each touch (position, time, radius, key, the key under it), every edit, what the strip showed, each word's decision with the text before the cursor, the field's text when the stretch began, whenever it changed, and as it was left, and the field's traits; in **every** field the keys type in, passwords and keys included (DEC-22) |
 | Mac push-to-talk | `MacDictationController`, inserted into the target it started in | 16 kHz WAV, raw → formatted → cleaned → inserted text, engine, app bundle ID (no outcome: the Mac can't see later edits) |
 
+Rabbit R1 insertions use this same Mac path and privacy checks with `source: "mac-ptt"` and `micReason: "rabbit-r1"`.
+The inserted text contains the dictated addition only, even when the composer already had pasted material.
+Earlier R1 records did not have this microphone label. Library notes, clipboard-only copies and held-back dictations
+do not count as inserted dictations.
+
 **Typing is never filtered** (owner builds, DEC-22): the keyboard keeps everything typed with its
 keys in every field it types in, including literal, search and code fields, and passwords or API
 keys typed into ordinary fields. (iOS hands secure text entry to the system keyboard, so the keys

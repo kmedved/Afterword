@@ -1212,7 +1212,7 @@ private enum AXWorker {
 
 
 #if AFTERWORD_OWNER_BUILD
-/// An empty T3 Tabs composer seen while the gray button was held. T3 can reuse an editor when
+/// A T3 Tabs composer and its draft when the gray button went down. T3 can reuse an editor when
 /// changing threads, so both its accessible thread name and the web area's route must still match.
 struct T3HandheldComposer: @unchecked Sendable {
     private let field: AXUIElement
@@ -1222,6 +1222,7 @@ struct T3HandheldComposer: @unchecked Sendable {
     private let route: URL
     private let label: String
     private let pid: pid_t
+    private let draft: HandheldDraft
 
     private static let sendActions = ["Submit message", "Queue message", "Steer message"]
 
@@ -1236,8 +1237,8 @@ struct T3HandheldComposer: @unchecked Sendable {
                 log.info("R1 send: the focused field is not a named T3 message editor")
                 return nil
             }
-            guard Self.value(field, ax) == "" else {
-                log.info("R1 send: an existing draft or an unreadable field")
+            guard let draft = Self.readDraft(field, ax) else {
+                log.info("R1 send: unreadable draft or selected text")
                 return nil
             }
             var parent = field
@@ -1257,7 +1258,8 @@ struct T3HandheldComposer: @unchecked Sendable {
                         log.info("R1 send: cannot confirm the thread route")
                         return nil
                     }
-                    return Self(field: field, window: window, group: group, page: parent, route: route, label: label, pid: pid)
+                    return Self(field: field, window: window, group: group, page: parent, route: route,
+                                label: label, pid: pid, draft: draft)
                 }
                 if group == nil, depth < 9 {
                     // Chromium adds transparent accessibility groups around the editor and footer.
@@ -1266,11 +1268,13 @@ struct T3HandheldComposer: @unchecked Sendable {
                     checked += buttons.count
                     guard buttons.contains(where: { $0.name.hasPrefix("Attach files") || $0.name == "Start voice input" })
                     else { continue }
-                    // A pre-existing upload or attachment can make an apparently empty draft sendable.
+                    // Pasted text can already enable Submit. An enabled button without any readable
+                    // words might instead send an attachment that the text check cannot verify.
                     let primary = buttons.filter { sendActions.contains($0.name) }
-                    guard primary.count == 1 && !primary[0].enabled
+                    let hasText = !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    guard primary.count == 1 && (hasText || !primary[0].enabled)
                         || primary.isEmpty && buttons.contains(where: { $0.name == "Stop generation" }) else {
-                        log.info("R1 send: existing content or a special prompt (\(buttons.count) controls, \(primary.count) primary)")
+                        log.info("R1 send: cannot identify a regular text prompt (\(buttons.count) controls, \(primary.count) primary)")
                         return nil
                     }
                     group = parent
@@ -1310,6 +1314,14 @@ struct T3HandheldComposer: @unchecked Sendable {
         return found
     }
 
+    private static func readDraft(_ field: AXUIElement, _ ax: AXSession) -> HandheldDraft? {
+        guard let text = ax.string(field, kAXValueAttribute) else { return nil }
+        let selection = ax.range(field, kAXSelectedTextRangeAttribute).map {
+            NSRange(location: $0.location, length: $0.length)
+        }
+        return HandheldDraft(text: text, selection: selection)
+    }
+
     private static func value(_ field: AXUIElement, _ ax: AXSession) -> String? {
         ax.string(field, kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -1323,26 +1335,28 @@ struct T3HandheldComposer: @unchecked Sendable {
         return true
     }
 
-    @MainActor func stillEmpty() async -> Bool {
+    @MainActor func stillUnchanged() async -> Bool {
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
         return await AXWorker.run {
             let ax = AXSession()
-            return matches(ax) && Self.value(field, ax) == ""
+            return matches(ax) && Self.readDraft(field, ax) == draft
         }
     }
 
     /// Wait for Electron to reflect this paste. Press the composer button at most once, never Return.
     /// A missing receipt after pressing is inconclusive and must not cause an automatic retry.
     @MainActor func submit(_ text: String) async -> HandheldOutcome? {
-        let expected = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !expected.isEmpty else { return nil }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let original = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expected = draft.inserting(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard expected != original else { return nil }
         for delay in [0, 20, 45, 85, 150] {
             if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
             let attempt = await AXWorker.run { () -> AXError? in
                 let ax = AXSession()
                 guard matches(ax), let actual = Self.value(field, ax) else { return .failure }
-                if actual.isEmpty { return nil }
+                if actual == original { return nil } // Electron has not applied the paste yet.
                 guard actual == expected else { return .failure }
                 let primary = Self.controls(group, ax).filter { Self.sendActions.contains($0.name) && $0.enabled }
                 guard primary.count == 1 else { return nil }

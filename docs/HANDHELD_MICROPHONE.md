@@ -36,10 +36,15 @@ An offline recording can go to history but never overwrites a later clipboard.
 R1 Mic 1.7.1 remembers the last address that passed the Studio's TLS checks. A fresh lookup follows a failed connection. Both routes check the same local hostname and paired certificate. If local discovery repeatedly fails, recordings whose first connection takes over 1.5 seconds go to history.
 
 **Dictate** is the default. Tapping it checks the current editor and sends no audio or text. A hold of 300 ms or longer requests a single submission only
-on the initial live connection and only in T3 Tabs. The same empty named composer, window, thread route and field
-must stay focused through release. Afterword checks for input on the Mac, inserts the words, verifies the exact draft
-and activates that composer's Submit, Queue or Steer button. It never presses Return. A changed target keeps the
+on the initial live connection and only in T3 Tabs. You may paste first. Put the caret where you want to dictate and leave
+the selection collapsed. The same named composer, window, thread route, text and caret must remain in place through release.
+Afterword checks for input on the Mac, inserts the dictated words, reads back the complete draft and verifies it against the
+original with exactly that insertion before it activates Submit, Queue or Steer. It never presses Return. A changed target keeps the
 dictation for Paste Last. If T3 does not clear the draft after a press, the R1 says to check T3 and does not retry.
+
+With Training Capture enabled, eligible R1 insertions follow the [Mac push-to-talk capture policy](TRAINING_CAPTURE.md).
+The training record identifies the microphone with `micReason: "rabbit-r1"`. The record includes only the dictated addition
+as inserted text. The original composer draft is used in memory to check the send. Notes go to the library.
 
 ## Rules
 

@@ -1330,7 +1330,7 @@ final class MacDictationController: ObservableObject {
             #if AFTERWORD_OWNER_BUILD
             if let handheld = dictation.handheld, handheld.sendToT3, self.capturing === dictation {
                 handheld.composer = await T3HandheldComposer.capture(target, log: self.log)
-                self.log.info(handheld.composer == nil ? "R1 send: no empty T3 composer" : "R1 send: captured T3 composer")
+                self.log.info(handheld.composer == nil ? "R1 send: could not verify T3 draft" : "R1 send: captured T3 composer")
             }
             #endif
             if self.capturing === dictation {
@@ -1505,7 +1505,7 @@ final class MacDictationController: ObservableObject {
         guard preferences.isEnabled, lockDescriptor >= 0, capturing == nil else { return false }
         let target = await inserter.currentTarget(contextLength: 0)
         guard let composer = await T3HandheldComposer.capture(target, log: log) else { return false }
-        return await composer.stillEmpty()
+        return await composer.stillUnchanged()
     }
 
     /// A handheld's button went down `pressed` seconds ago. False when this Mac is busy with another dictation, or
@@ -1872,13 +1872,13 @@ final class MacDictationController: ObservableObject {
         }
         if keptFor == nil, let handheld = dictation.handheld, handheld.sendToT3 {
             if let composer = handheld.composer, let pressed = dictation.timings.keyDown, !output.isSelectionRewrite,
-               await composer.stillEmpty(), lastAppSwitch <= pressed {
+               await composer.stillUnchanged(), lastAppSwitch <= pressed {
                 let age = ProcessInfo.processInfo.systemUptime - pressed
                 if [CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown].contains(where: {
                     CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < age
                 }) { keptFor = "The Mac was in use" }
             } else {
-                keptFor = "Focus an empty T3 chat"
+                keptFor = "Check the T3 draft and cursor"
             }
         }
         var copied = false
@@ -2051,7 +2051,10 @@ final class MacDictationController: ObservableObject {
         // started in, outside the privacy deny list.
         if MacTrainingCapture.shared.isCapturing, !isPrivacyBlocked, sameTarget, !keyDownTarget.isSecure,
            insertion != .notInserted {
-            MacTrainingCapture.shared.keep(finished.trainingRecord(delivery: insertion.rawValue), samples: samples)
+            var record = finished.trainingRecord(delivery: insertion.rawValue)
+            // Keep the Mac training pipeline. Only the dictated insertion belongs in its transcript.
+            if dictation.handheld?.deviceName == "Rabbit R1" { record.micReason = "rabbit-r1" }
+            MacTrainingCapture.shared.keep(record, samples: samples)
         }
         #endif
         if diagnostics.isActive, !isPrivacyBlocked {

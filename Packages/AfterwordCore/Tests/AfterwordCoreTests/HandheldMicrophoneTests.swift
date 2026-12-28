@@ -120,6 +120,23 @@ struct HandheldMicrophoneTests {
         #expect(history.last?.text == "newest")
     }
 
+    @Test func aHoldKeepsTheExistingDraftAndInsertsOnlyAtTheOriginalCaret() throws {
+        let empty = try #require(HandheldDraft(text: "", selection: nil))
+        #expect(empty.inserting("Hello") == "Hello")
+        let plus = try #require(HandheldDraft(text: "+", selection: NSRange(location: 1, length: 0)))
+        #expect(plus.inserting(" One more") == "+ One more")
+
+        let pasted = "Notes 🐇\nhttps://example.org/1+2\n"
+        let original = pasted + "Keep this ending"
+        let caret = NSRange(location: pasted.utf16.count, length: 0)
+        let draft = try #require(HandheldDraft(text: original, selection: caret))
+        #expect(draft.inserting("Check this. ") == pasted + "Check this. Keep this ending")
+        #expect(draft != HandheldDraft(text: original + "!", selection: caret))
+        #expect(draft != HandheldDraft(text: original, selection: NSRange(location: 0, length: 0)))
+        #expect(HandheldDraft(text: original, selection: NSRange(location: 0, length: 5)) == nil)
+        #expect(HandheldDraft(text: original, selection: nil) == nil)
+    }
+
     @Test func onlyThePairedTokenGetsIn() throws {
         // printf secret | shasum -a 256
         let hash = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"
