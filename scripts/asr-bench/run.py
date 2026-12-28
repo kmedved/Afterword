@@ -154,7 +154,8 @@ def main():
     selection_hash = selection_sha256(selection)
     check_options(bench_path, args.denoise, args.diarize, args.ledger)
     max_clip_s = max((suite.by_id[i]["dur_s"] for i in selection), default=0.0)
-    normalizers = textnorm.load([n for n in args.normalizers.split(",") if n])
+    normalizers = textnorm.load([n for n in args.normalizers.split(",") if n],
+                                persist_cache=suite.meta.get("privacy_tier") != "private")
     if set(normalizers) != set(textnorm.DEFAULT):
         print(f"note: scoring under {sorted(normalizers)} only; a win needs both {list(textnorm.DEFAULT)}")
     work = CACHE / "work"

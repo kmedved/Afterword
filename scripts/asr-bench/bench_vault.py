@@ -48,6 +48,7 @@ import functools
 import http.client
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -284,9 +285,17 @@ def need_manifest(vault):
 
 
 def save_manifest(vault, manifest):
-    """Never writes back a dictation forgotten while this command ran."""
+    """Never writes back a dictation forgotten while this command ran, and cleans up any files already written for it."""
     forgotten = training_pull().corpus_forgotten(str(vault))
-    manifest["clips"] = [c for c in manifest["clips"] if not (c["source_kind"] == "dictation" and c["source_id"] in forgotten)]
+    kept = []
+    for c in manifest["clips"]:
+        if c["source_kind"] == "dictation" and c["source_id"] in forgotten:
+            with contextlib.suppress(OSError):
+                (vault / c["audio"]).unlink()
+            drop_labels(vault / "labels", c)
+            continue
+        kept.append(c)
+    manifest["clips"] = kept
     for rid in forgotten:
         manifest["sources"].pop(f"dictation:{rid}", None)
     write_json(vault / "manifest.json", manifest)
@@ -428,13 +437,19 @@ def scan_library(library):
         app = origin.get("app") or "afterword"
         # Watch and iPhone copies of one event share a group, so they aren't independent.
         cluster = m.get("captureGroupID") or path.parent.name
-        # The app titles its own new recordings from their first transcript, and leaves no edit time when it does. Such
-        # a title is an engine's words: it is noted, never kept.
-        written = bool(m.get("titleModifiedAt") or origin)
+        # The app saves AI-generated titles via `updateTitle` (which sets `titleModifiedAt`), so `titleModifiedAt` alone
+        # does not prove human authorship. Require explicit user provenance (`titleSource == "user"`) or an imported
+        # non-generic original filename matching the title; exclude ambiguous titles from Step 2 context.
+        raw_title = (m.get("title") or "").strip()
+        orig_stem = Path(origin.get("originalFilename") or "").stem.strip()
+        generic = {"", "new recording", "voice memo", "recording", "untitled"}
+        written = bool(raw_title) and (
+            m.get("titleSource") == "user"
+            or (bool(origin) and orig_stem.lower() not in generic and raw_title.lower() == orig_stem.lower()))
         found.append((audio, {
             "source_kind": "recording", "source_id": path.parent.name, "source_audio_sha256": m.get("audioSHA256"),
             "source_dur_s": round(duration, 3), "recorded_at": m.get("createdAt"), "locale": locale,
-            "title": m.get("title") if written else None, "title_generated": bool(m.get("title")) and not written,
+            "title": raw_title if written else None, "title_generated": bool(raw_title) and not written,
             "capture_device": device or "unknown", "source_device": m.get("sourceDevice"), "origin_app": app,
             "origin_via": origin.get("via"), "audio_layout": m.get("audioLayout"),
             "library_transcripts": sorted(p.stem for p in (path.parent / "transcripts").glob("*.json")),
@@ -526,8 +541,10 @@ def cut_dictation(wav, source, vault):
     with decoded(wav, vault) as pcm:
         whole = pcm.seconds <= segments.MAX_S
         clips, entry = cut_source(vault, pcm, source, whole=whole)
-    if len(clips) > 1:
-        for clip in clips:
+    entry["whole_source"] = whole
+    for clip in clips:
+        clip["whole_source"] = whole
+        if not whole:
             clip["gold_edited_text"] = None
     return clips, entry
 
@@ -538,6 +555,7 @@ def ingest_dictations(vault, training_vault, now=None):
     its Step 1 label. Returns how many failed."""
     hub, now = training_pull(), time.time() if now is None else now
     if Path(training_vault.root).is_dir():
+        hub.register_archive_vault(training_vault, str(vault), now)
         with hub.flocked(training_vault.p(".lock")):
             hub.follow_deletions(training_vault, str(vault), now, held=True)
             new, _ = hub.archive_dictations(training_vault, str(vault), now)
@@ -567,12 +585,15 @@ def ingest_dictations(vault, training_vault, now=None):
             if cut % 50 == 0:
                 save_manifest(vault, manifest)
         clips = by_source.get(rid) or []
-        latest = dictation_outcome(record, whole=len(clips) == 1)  # an outcome can come after the audio
+        src_entry = manifest["sources"].get(key) or {}
+        is_whole = bool(src_entry.get("whole_source")) if "whole_source" in src_entry else (
+            len(clips) == 1 and clips[0].get("offset_s", 0) == 0 and clips[0].get("whole_source", True))
+        latest = dictation_outcome(record, whole=is_whole)  # an outcome can come after the audio
         for clip in clips:
             if any(clip.get(k) != v for k, v in latest.items()):
                 clip.update(latest)
                 dirty = True
-        reused += len(clips) == 1 and reuse_listen(vault / "labels", clips[0], record.get("listen"))
+        reused += is_whole and len(clips) == 1 and reuse_listen(vault / "labels", clips[0], record.get("listen"))
     if dirty:
         save_manifest(vault, manifest)
     print(f"dictations: {cut} made into clips, {reused} labels reused, {errors} failed")
@@ -621,6 +642,17 @@ def still_here(library, vault):
     return check
 
 
+def sweep_orphans(root, clips):
+    """Removes any audio or label file under `root` not belonging to `clips`."""
+    known = {c["id"] for c in clips} | {session_file(session_of(c)) for c in clips}
+    removed = 0
+    for path in [*(root / "audio").glob("*"), *(p for p in (root / "labels").rglob("*") if p.is_file())]:
+        if path.name.split(".", 1)[0] not in known:
+            path.unlink()
+            removed += 1
+    return removed
+
+
 def prune_deleted(library, vault, training_vault, dry_run=False, now=None):
     """Removes the audio, labels and entries of everything deleted at its source: recordings trashed, deleted or gone, and
     dictations forgotten or no longer kept anywhere; then any file no clip answers for."""
@@ -629,13 +661,16 @@ def prune_deleted(library, vault, training_vault, dry_run=False, now=None):
     pilot = read_json(vault / "pilot" / "manifest.json") or {}
     if not (library / "Recordings").is_dir():
         raise SystemExit(f"no Recordings folder in {library}: not pruning")
-    kept = set()
+    kept, pending_gone = set(), set()
     if Path(training_vault.root).is_dir():
         with contextlib.nullcontext() if dry_run else hub.flocked(training_vault.p(".lock")):
-            if not dry_run:
+            if dry_run:
+                pending_gone = {rid for _, rid in hub.pending_deletions(training_vault, str(vault), now)[0]}
+            else:
                 hub.follow_deletions(training_vault, str(vault), now, held=True)
             kept = {o["id"] for _, o, _ in hub.kept_dictations(training_vault, now)}
     kept |= {rid for _, rid in hub.archived_dictations(str(vault))}
+    kept -= pending_gone
     clips = [*(manifest or {}).get("clips", ()), *pilot.get("clips", ())]
     recordings = {c["source_id"] for c in clips if c["source_kind"] == "recording"}
     recordings |= {k.split(":", 1)[1] for k in (manifest or {}).get("sources", ()) if k.startswith("recording:")}
@@ -657,11 +692,10 @@ def prune_deleted(library, vault, training_vault, dry_run=False, now=None):
         if len(left) != len(manifest["sources"]):  # a deleted recording with no speech in it
             manifest["sources"] = left
             save_manifest(vault, manifest)
-        known = {c["id"] for c in manifest["clips"]} | {session_file(session_of(c)) for c in manifest["clips"]}
-        for path in [*(vault / "audio").glob("*"), *(p for p in (vault / "labels").rglob("*") if p.is_file())]:
-            if path.name.split(".", 1)[0] not in known:
-                path.unlink()
-                orphans += 1
+        orphans += sweep_orphans(vault, manifest["clips"])
+    pilot_after = read_json(vault / "pilot" / "manifest.json")
+    if pilot_after and isinstance(pilot_after.get("clips"), list):
+        orphans += sweep_orphans(vault / "pilot", pilot_after["clips"])
     print(f"prune: {len(dropped)} clips of deleted sources dropped, {orphans} files without a clip removed")
     return 0
 
@@ -682,8 +716,12 @@ def refuse_model(name):
 
 def check_served(names):
     for name in names:
-        if name and name.lower().rsplit("/", 1)[-1].startswith(REFUSED):
-            raise Circular(f"the answer came from {name}, which cleans up the live dictations")
+        if not name:
+            continue
+        try:
+            refuse_model(str(name))
+        except SystemExit as error:
+            raise Circular(f"the answer came from {name}: {error}") from None
 
 
 def write_label(labels, step, clip, value):
@@ -844,17 +882,11 @@ class GeminiListener:
                                                     {"inlineData": {"mimeType": "audio/wav", "data": sound}}]}],
             "generationConfig": {"maxOutputTokens": GEMINI_MAX_OUTPUT, "responseMimeType": "application/json",
                                  "responseSchema": GEMINI_ANSWER_SCHEMA}}).encode("utf-8")
-        reserved, cost = self.worst_case(seconds), 0.0
-        self.budget.reserve(reserved)
-        try:
-            reply = self.ask(body)
-            usage = reply.get("usageMetadata") or {}
-            served = reply.get("modelVersion") or self.model
-            spoken = sum(d.get("tokenCount", 0) for d in usage.get("promptTokensDetails") or [] if d.get("modality") == "AUDIO")
-            cost = self.cost(served, usage.get("promptTokenCount", 0) - spoken, spoken,
-                             usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0))
-        finally:
-            self.budget.settle(reserved, cost)
+        reply, cost = self.ask(body, seconds)
+        usage = reply.get("usageMetadata") or {}
+        served = (reply.get("modelVersion") or "").strip()
+        if not served:
+            raise Circular("Gemini answer omitted modelVersion: cannot verify it is not the live cleanup model")
         check_served([served])
         candidate = (reply.get("candidates") or [{}])[0]
         if candidate.get("finishReason") != "STOP":
@@ -863,17 +895,32 @@ class GeminiListener:
         text = "".join(part.get("text", "") for part in (candidate.get("content") or {}).get("parts") or [] if not part.get("thought"))
         return json.loads(text), {"served_model": served, "usage": usage, "est_cost_usd": round(cost, 6)}
 
-    def ask(self, body):
-        """The reply, trying again on 429 and 5xx: after the time it gives, else twice as long each time."""
+    def ask(self, body, seconds=60.0):
+        """(reply dict, actual cost), reserving each billable attempt separately so lost responses after server
+        processing never silently bypass `--max-usd`."""
         hub, url = training_pull(), GEMINI_URL.format(urllib.parse.quote(self.model, safe=""))
         headers = {"Content-Type": "application/json", "x-goog-api-key": self.key}  # never in the URL, which gets logged
+        attempt_worst = self.worst_case(seconds)
         for attempt in range(GEMINI_TRIES):
+            self.budget.reserve(attempt_worst)
+            charge = attempt_worst  # retain worst case on ambiguous post-send timeouts/disconnects
             try:
-                status, given, raw = self.post(url, headers, body, GEMINI_TIMEOUT)
-            except (OSError, http.client.HTTPException) as error:  # offline, cut off, or no answer in time
-                status, given, raw = 0, {}, str(error).encode()
-            if status == 200:
-                return json.loads(raw)
+                try:
+                    status, given, raw = self.post(url, headers, body, GEMINI_TIMEOUT)
+                except (OSError, http.client.HTTPException) as error:  # offline, cut off, or no answer in time
+                    status, given, raw = 0, {}, str(error).encode()
+                if status == 200:
+                    reply = json.loads(raw)
+                    usage = reply.get("usageMetadata") or {}
+                    served = (reply.get("modelVersion") or self.model).strip()
+                    spoken = sum(d.get("tokenCount", 0) for d in usage.get("promptTokensDetails") or [] if d.get("modality") == "AUDIO")
+                    charge = self.cost(served, usage.get("promptTokenCount", 0) - spoken, spoken,
+                                       usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0))
+                    return reply, charge
+                if status in (400, 401, 403, 404, 429, 503):
+                    charge = 0.0  # rejected before billable generation
+            finally:
+                self.budget.settle(attempt_worst, charge)
             said = raw.decode("utf-8", "replace")
             if status not in (0, 408, 429) and status < 500:
                 raise hub.CodexFailed(f"Gemini answered HTTP {status}: {' '.join(said.split())[:200]}")
@@ -1099,26 +1146,33 @@ class ClaudeReviewer:
 
     def review(self, message):
         """(the answer's clips, {"served_models", "usage", "est_cost_usd"})."""
-        hub, reserved, cost = training_pull(), self.worst_case(message), 0.0
+        hub, reserved = training_pull(), self.worst_case(message)
         self.budget.reserve(reserved)
         left = self.budget.left(reserved)
+        floor_left = None if left is None else math.floor(max(0.0, left) * 100) / 100
+        if floor_left is not None and floor_left <= 0:
+            self.budget.settle(reserved, 0.0)
+            raise OverBudget(f"--max-usd {self.budget.max_usd:.2f}: remaining allowance rounds below $0.01")
+        cost = reserved  # retain worst case if Claude times out or exits with unreadable output
         try:
             with tempfile.TemporaryDirectory(prefix="step2-") as empty:
                 try:
                     done = self.run([
                         self.claude, "-p", "--model", self.model, "--no-session-persistence", "--tools", "", "--effort", "high",
                         "--output-format", "json", "--json-schema", json.dumps(STEP2_ANSWER_SCHEMA), "--safe-mode",
-                        *([] if left is None else ["--max-budget-usd", f"{left:.2f}"]), "--system-prompt", STEP2_PROMPT], input=message, capture_output=True, text=True, timeout=self.timeout, cwd=empty)
+                        *([] if floor_left is None else ["--max-budget-usd", f"{floor_left:.2f}"]), "--system-prompt", STEP2_PROMPT], input=message, capture_output=True, text=True, timeout=self.timeout, cwd=empty)
                 except subprocess.TimeoutExpired:
                     raise hub.CodexFailed(f"no answer from Claude in {self.timeout} s") from None
                 except OSError as error:
+                    cost = 0.0  # never launched
                     raise hub.CodexFailed(f"couldn't start {self.claude}: {error.strerror}") from None
             try:
                 reply = json.loads(done.stdout)
             except ValueError:
                 reply = None
             reply = reply if isinstance(reply, dict) else {}
-            cost = reply.get("total_cost_usd") or 0.0
+            if isinstance(reply.get("total_cost_usd"), (int, float)):
+                cost = float(reply["total_cost_usd"])
         finally:
             self.budget.settle(reserved, cost)
         if done.returncode != 0 or reply.get("is_error") or not reply:
@@ -1158,17 +1212,30 @@ def check_review(transcript, answer):
         raise ValueError("it left a passage out")
     if len(before) >= 20 and ops.count("S") > 0.4 * len(before):
         raise ValueError("it reworded the clip")
-    edits, covered = [], set()
+    edits, covered_after, covered_before = [], set(), set()
     for edit in answer["edits"]:
         if not (isinstance(edit, dict) and all(isinstance(edit.get(k), str) for k in EDIT_SCHEMA["required"])
                 and all(edit[k] in EDIT_SCHEMA["properties"][k]["enum"] for k in ("provenance", "confidence"))):
             raise ValueError("an edit is malformed")
         edits.append({k: edit[k] for k in EDIT_SCHEMA["required"]})
-        covered.update(plain_words(edit["intended"]))
+        if edit["provenance"] == "inferred" and edit["intended"] != edit["heard"]:
+            covered_after.update(plain_words(edit["intended"]))
+            covered_before.update(plain_words(edit["heard"]))
+    # Also reject unsupported rewrites on short clips where `len(before) < 20` (e.g. "send it now" -> "please cancel
+    # everything" with an empty edits list) using the aligned edit list.
+    unlisted_after = sum(after[i] not in covered_after for i in changed)
+    deleted_before, bpos = set(), 0
+    for op in ops:
+        if op == "D":
+            deleted_before.add(bpos)
+        bpos += op != "I"
+    unlisted_deleted = sum(before[i] not in covered_before for i in deleted_before)
+    if before and (unlisted_after + unlisted_deleted) >= max(2, 0.4 * len(before)):
+        raise ValueError("it reworded the clip without listing edits")
     doubtful = any(e["provenance"] == "inferred" and e["confidence"] == "low" for e in edits)
     return {"intended_verbatim": answer["intended_verbatim"], "intended_clean": answer["intended_clean"], "edits": edits,
             "needs_audio_recheck": bool(answer.get("needs_audio_recheck")) or doubtful,
-            "unlisted_changes": sum(after[i] not in covered for i in changed)}
+            "unlisted_changes": unlisted_after + unlisted_deleted}
 
 
 def given_up(vault):
@@ -1216,8 +1283,10 @@ def review_sessions(library, base, labels, clips, reviewer, today=None, limit=No
             todo.remove(clip)
             result["labeled"] += 1
         for start in range(0, len(todo), STEP2_CHUNK):
-            chunk = todo[start:start + STEP2_CHUNK]
-            before = members[:members.index(chunk[0])][-STEP2_EARLIER:]
+            chunk = [c for c in todo[start:start + STEP2_CHUNK] if here(c)]
+            if not chunk:
+                continue
+            before = [c for c in members[:members.index(chunk[0])] if here(c)][-STEP2_EARLIER:]
             started = time.time()
             try:
                 answers, made = reviewer.review(step2_input(context, before, chunk, heard))
@@ -1345,11 +1414,12 @@ def recheck_audio(library, vault, training_vault, listener, limit=None, dry_run=
 
 
 def trusted_edits(label, recheck):
-    """What Step 2 inferred that may count as the truth: not an edit it was unsure of unless the audio backs it, and none
-    the audio contradicts."""
+    """What Step 2 inferred that may count as the truth: any edit selected for audio recheck stays excluded until the
+    audio verdict explicitly supports it, and any edit contradicted by audio is excluded."""
     heard = {v["edit"]: v["audio_has"] for v in (recheck or {}).get("verdicts", ())}
-    return [e for i, e in enumerate(label["edits"]) if e["provenance"] == "inferred" and heard.get(i, "intended") == "intended"
-            and (e["confidence"] != "low" or i in heard)]
+    doubtful = set(doubtful_edits(label))
+    return [e for i, e in enumerate(label["edits"]) if e["provenance"] == "inferred"
+            and (heard.get(i) == "intended" if i in doubtful else heard.get(i, "intended") == "intended")]
 
 
 # ------------------------------------------------------------------------------------------------ suites
@@ -1361,8 +1431,12 @@ def model_name(listener):
 
 def engine_family(engine):
     """The model family that wrote the text an owner's edit started from: the bench never grades it on that."""
-    name = (engine or "").lower()
-    return next((family for family in ("cohere", "parakeet", "whisper", "apple-speech") if family in name), None)
+    compact = re.sub(r"[^a-z0-9]+", "", (engine or "").lower())
+    for needle, family in (("cohere", "cohere"), ("parakeet", "parakeet"), ("whisper", "whisper"),
+                           ("applespeech", "apple-speech")):
+        if needle in compact:
+            return family
+    return None
 
 
 def suite_rows(vault, clips, target):
@@ -1455,14 +1529,45 @@ def group(scores, provenance, norm):
     return ((scores or {}).get("groups", {}).get(provenance) or {}).get(norm)
 
 
-def inferred_spans(before, after, phrases):
-    """[positions in `after`] of each phrase where `after` differs from `before`: what Step 2 worked out."""
-    changed, spans = changed_words(before, after)[1], set()
-    for phrase in filter(None, phrases):
-        for k in range(len(after) - len(phrase) + 1):
-            if after[k:k + len(phrase)] == phrase and changed & set(range(k, k + len(phrase))):
-                spans.add(tuple(range(k, k + len(phrase))))
-    return sorted(spans)
+def inferred_spans(before, after, edit_pairs):
+    """([(full_span, changed_only_positions)]) matching each trusted (heard, intended) edit 1-to-1 in order against
+    actually changed positions in `after`. Unchanged words inside a phrase are excluded from changed_only_positions."""
+    ops, changed = changed_words(before, after)
+    # Build per-`after`-position mapping to aligned `before` words so duplicate phrases prefer their aligned slot.
+    ref1_at = {}
+    bpos = apos = 0
+    for op in ops:
+        if op in "CS":
+            ref1_at[apos] = before[bpos]
+            bpos += 1
+            apos += 1
+        elif op == "I":
+            apos += 1
+        elif op == "D":
+            bpos += 1
+    used, matched = set(), []
+    for pair in edit_pairs:
+        heard_w, intended_w = pair if isinstance(pair, tuple) else ([], pair)
+        if not intended_w:
+            continue
+        cands = []
+        for k in range(len(after) - len(intended_w) + 1):
+            span = range(k, k + len(intended_w))
+            if after[k:k + len(intended_w)] != intended_w or any(p in used for p in span):
+                continue
+            diff_pos = tuple(p for p in span if p in changed)
+            if not diff_pos:
+                continue
+            aligned_heard = {ref1_at[p] for p in span if p in ref1_at}
+            heard_hit = bool(heard_w) and bool(aligned_heard & set(heard_w))
+            cands.append((0 if heard_hit else 1, k, tuple(span), diff_pos))
+        if not cands:
+            continue
+        cands.sort(key=lambda item: (item[0], item[1]))
+        _, _, full_span, diff_pos = cands[0]
+        used.update(full_span)
+        matched.append((full_span, diff_pos))
+    return matched
 
 
 def words_right(ref, hyp):
@@ -1476,16 +1581,29 @@ def words_right(ref, hyp):
 
 
 def score_changed(texts, normalizer):
-    """How often a transcript has the words Step 2 inferred, over [(Step 1, Step 2, the inferred phrases, transcript)]."""
+    """How often a transcript has the words Step 2 inferred, over [(Step 1, Step 2, trusted edits, transcript)].
+    `trusted edits` may be Edit dicts (`heard`/`intended`) or plain intended strings."""
     out = {"spans": 0, "spans_right": 0, "words": 0, "words_right": 0}
     if texts:
         before, after, hyps = (normalizer.normalize_many([t[k] for t in texts]) for k in (0, 1, 3))
-        phrases = iter(normalizer.normalize_many([phrase for t in texts for phrase in t[2]]))
+        flat_heard, flat_intended = [], []
+        for t in texts:
+            for e in t[2]:
+                if isinstance(e, dict):
+                    flat_heard.append(e.get("heard") or "")
+                    flat_intended.append(e.get("intended") or "")
+                else:
+                    flat_heard.append("")
+                    flat_intended.append(e or "")
+        heard_iter = iter(normalizer.normalize_many(flat_heard)) if flat_heard else iter(())
+        intended_iter = iter(normalizer.normalize_many(flat_intended)) if flat_intended else iter(())
         for ref1, ref2, hyp, text in zip(before, after, hyps, texts):
-            spans, right = inferred_spans(ref1, ref2, [next(phrases) for _ in text[2]]), words_right(ref2, hyp)
-            words = {i for span in spans for i in span}
-            out["spans"] += len(spans)
-            out["spans_right"] += sum(right.issuperset(span) for span in spans)
+            pairs = [(next(heard_iter), next(intended_iter)) for _ in text[2]]
+            matched = inferred_spans(ref1, ref2, pairs)
+            right = words_right(ref2, hyp)
+            words = {i for _, diff_pos in matched for i in diff_pos}
+            out["spans"] += len(matched)
+            out["spans_right"] += sum(right.issuperset(full) for full, _ in matched)
             out["words"] += len(words)
             out["words_right"] += len(words & right)
     out["accuracy_pct"] = round(100 * out["words_right"] / out["words"], 1) if out["words"] else None
@@ -1510,7 +1628,11 @@ def live_dictations(training_vault, now=None):
     if Path(training_vault.root).is_dir():
         for _, o, _ in hub.kept_dictations(training_vault, time.time() if now is None else now):
             if isinstance(o.get("insertedText"), str):
-                out[o["id"]] = (f"{hub.engine_name(o.get('actualEngine'))} + {o.get('cleanupEngine') or 'no cleanup'}", o["insertedText"])
+                if o.get("cleanupStatus") == "applied":
+                    cleaner = o.get("cleanupEngine") or o.get("cleanupProvider") or "cleanup"
+                else:
+                    cleaner = "no cleanup"
+                out[o["id"]] = (f"{hub.engine_name(o.get('actualEngine'))} + {cleaner}", o["insertedText"])
     return out
 
 
@@ -1520,27 +1642,32 @@ def clip_wer(counts):
 
 def build_report(vault, manifest, training_vault, ledger_root, split="eval", normalizers=None, now=None):
     """Every engine that ran on this vault, against each kind of reference, always on the same clips for all of them."""
-    normalizers = normalizers or textnorm.load()
+    normalizers = normalizers or textnorm.load(persist_cache=False)
     labels, clips = vault / "labels", {c["id"]: c for c in in_split(manifest["clips"], split)}
     step1_rows = {r["id"]: r for r in suite_rows(vault, clips.values(), "step1") if not clips[r["id"]]["is_silence_control"]}
     verbatim, clean, gold = ({r["id"]: r for r in suite_rows(vault, clips.values(), target) if not clips[r["id"]]["is_silence_control"]}
                              for target in ("step2_verbatim", "step2_clean", "gold_edited"))
     controls = {i for i, c in clips.items() if c["is_silence_control"]}
     runs = [r for r in ledger.list_runs(ledger_root) if str(r.get("suite_id")).startswith("bench-vault") and r.get("app_exit", 0) == 0]
-    best = best_runs(runs, set(step1_rows) | controls)
+    best = best_runs(runs, set(step1_rows) | set(gold) | controls)
     most = max((len(given) for _, given, _ in best.values()), default=0)
     partial = {config_name(c): len(given) for c, (_, given, _) in best.items() if 2 * len(given) < most}
     best = {c: entry for c, entry in best.items() if config_name(c) not in partial}
     common = set.intersection(*(given for _, given, _ in best.values())) if best else set()
-    latency = {(run_config(r), r["weights_sha256"]): r for r in runs if r["mode"] == "latency" and r["timing_valid"]}
+    latency = {}
+    for r in runs:
+        if r["mode"] == "latency" and r["timing_valid"]:
+            latency[(run_config(r), r["weights_sha256"], r.get("selection_sha256"))] = r
     dual = [i for i in verbatim if i in common]
-    edited = {i: [e["intended"] for e in trusted_edits(review, read_recheck(labels, clips[i], review))]
+    edited = {i: trusted_edits(review, read_recheck(labels, clips[i], review))
               for i in dual for review in [read_step2(labels, clips[i], read_step1(labels, clips[i]))]}
     live = live_dictations(training_vault, now)
     went_in = {i: live[clips[i]["source_id"]] for i in clean if clips[i]["source_kind"] == "dictation"
-               and clips[i]["source_id"] in live and manifest["sources"].get(f"dictation:{clips[i]['source_id']}", {}).get("clips") == 1}
+               and clips[i]["source_id"] in live
+               and (manifest["sources"].get(f"dictation:{clips[i]['source_id']}", {}).get("whole_source",
+                    manifest["sources"].get(f"dictation:{clips[i]['source_id']}", {}).get("clips") == 1))}
     engines, all_clips = [], []
-    for config, (run, _, heard) in best.items():
+    for config, (run, given, heard) in best.items():
         family = run["engine_id"]
         blind = score_rows(vault, [r for i, r in step1_rows.items() if i in common], heard, normalizers, family)
         entry = {"engine": config_name(config), "run_id": run["run_id"], "created": run["created"], "wer": {}, "dual": {},
@@ -1562,16 +1689,21 @@ def build_report(vault, manifest, training_vault, ledger_root, split="eval", nor
             edits = group(on_gold, "edited-span", norm)
             entry["gold_edited"][norm] = {k: edits["overall"][k] for k in ("wer", "clips", "ref_words")} if edits else None
         quiet = [i for i in controls & common]
-        minutes = sum(clips[i]["dur_s"] for i in quiet) / 60
-        said = [(heard.get(i) or {}).get("hyp") or "" for i in quiet]
-        counts = [len(w) for w in normalizers[textnorm.KEYBOARD].normalize_many(said)] if quiet else []
-        entry["silence"] = {"clips": len(quiet), "clips_with_words": sum(n > 0 for n in counts), "minutes": round(minutes, 2),
+        ok_quiet = [i for i in quiet if isinstance((heard.get(i) or {}).get("hyp"), str) and (heard.get(i) or {}).get("status", "ok") == "ok"]
+        failed_quiet = len(quiet) - len(ok_quiet)
+        minutes = sum(clips[i]["dur_s"] for i in ok_quiet) / 60
+        said = [heard[i]["hyp"] for i in ok_quiet]
+        counts = [len(w) for w in normalizers[textnorm.KEYBOARD].normalize_many(said)] if ok_quiet else []
+        entry["silence"] = {"clips": len(ok_quiet), "failed_clips": failed_quiet,
+                            "clips_with_words": sum(n > 0 for n in counts), "minutes": round(minutes, 2),
                             "words_per_minute": round(sum(counts) / minutes, 2) if minutes else None}
         ran = [i for i in went_in if i in common]
         entry["against_clean"] = pipeline_wer(vault, entry["engine"] + ", no cleanup", {i: clean[i] for i in ran}, heard, normalizers)
-        entry["timing"] = timing_of(latency.get((config, run["weights_sha256"]), run))
+        timed = latency.get((config, run["weights_sha256"], run.get("selection_sha256")))
+        entry["timing"] = timing_of(timed) if timed else None
         engines.append(entry)
-    engines.sort(key=lambda e: [block["overall"]["mean_cluster_wer"] or 0 for _, block in sorted(e["wer"].items())])
+    engines.sort(key=lambda e: [block["overall"]["mean_cluster_wer"] or 0 for _, block in sorted(e["wer"].items())]
+                 or [g["wer"] for _, g in sorted(e["gold_edited"].items()) if g] or [0])
     pipelines = {}
     for i, (name, text) in went_in.items():
         pipelines.setdefault(name, {})[i] = {"id": i, "hyp": text}
@@ -1626,24 +1758,25 @@ def report_markdown(report):
            f"{report['step2']} a Step 2 label. Step 1 was written from the audio alone by {listed(report['listeners'])}, Step 2 from "
            f"Step 1 by {listed(report['reviewers'])}. Nobody checked them: a WER here is disagreement with the reference, good for "
            "comparing engines, not an engine's true error rate."]
-    if not engines or not engines[0]["wer"]:
+    if not engines or (not engines[0]["wer"] and not any(e["gold_edited"].values() for e in engines)):
         return "\n\n".join(out + ["No finished accuracy run on these clips yet."]) + "\n"
-    norms = sorted(engines[0]["wer"])
-    out += ["## Accuracy against what was heard (Step 1)",
-            f"On the {report['scored']} clips every engine ran on. WER % per cluster (a recording or a day of dictations, each "
-            f"counting once), then over all words. \"Fully heard\" leaves out the {report['with_gaps']} clips where the listener "
-            "couldn't make out some speech, which count against an engine that could.",
-            markdown_table(
-                ["Engine", *(f"Per cluster, {n}" for n in norms), *(f"Fully heard, {n}" for n in norms),
-                 *(f"All words, {n}" for n in norms), f"S / D / I, {norms[0]}", "Failed"],
-                [[e["engine"], *(e["wer"][n]["overall"]["mean_cluster_wer"] for n in norms),
-                  *(e["wer"][n]["fully_heard"]["mean_cluster_wer"] for n in norms),
-                  *(e["wer"][n]["overall"]["wer"] for n in norms),
-                  " / ".join(str(e["wer"][norms[0]]["overall"][k]) for k in "SDI"), e["failed_clips"]] for e in engines]),
-            f"By source, WER % per cluster ({norms[0]}):",
-            markdown_table(["Engine", *(f"{s} ({n})" for s, n in report["strata"].items())],
-                           [[e["engine"], *((e["wer"][norms[0]]["strata"].get(s) or {}).get("mean_cluster_wer")
-                                            for s in report["strata"])] for e in engines])]
+    norms = sorted(engines[0]["wer"]) or sorted(engines[0]["gold_edited"])
+    if engines[0]["wer"]:
+        out += ["## Accuracy against what was heard (Step 1)",
+                f"On the {report['scored']} clips every engine ran on. WER % per cluster (a recording or a day of dictations, each "
+                f"counting once), then over all words. \"Fully heard\" leaves out the {report['with_gaps']} clips where the listener "
+                "couldn't make out some speech, which count against an engine that could.",
+                markdown_table(
+                    ["Engine", *(f"Per cluster, {n}" for n in norms), *(f"Fully heard, {n}" for n in norms),
+                     *(f"All words, {n}" for n in norms), f"S / D / I, {norms[0]}", "Failed"],
+                    [[e["engine"], *(e["wer"][n]["overall"]["mean_cluster_wer"] for n in norms),
+                      *(e["wer"][n]["fully_heard"]["mean_cluster_wer"] for n in norms),
+                      *(e["wer"][n]["overall"]["wer"] for n in norms),
+                      " / ".join(str(e["wer"][norms[0]]["overall"][k]) for k in "SDI"), e["failed_clips"]] for e in engines]),
+                f"By source, WER % per cluster ({norms[0]}):",
+                markdown_table(["Engine", *(f"{s} ({n})" for s, n in report["strata"].items())],
+                               [[e["engine"], *((e["wer"][norms[0]]["strata"].get(s) or {}).get("mean_cluster_wer")
+                                                for s in report["strata"])] for e in engines])]
     if report["partial_runs"]:
         out += ["Left out, having run on less than half of these clips: "
                 + ", ".join(f"{name} ({n})" for name, n in report["partial_runs"].items()) + "."]
@@ -1663,12 +1796,12 @@ def report_markdown(report):
                                [[e["engine"], *(cell for n in norms for c in [e["changed_words"][n]] for cell in (
                                    f"{c['accuracy_pct']}% of {c['words']}" if c["words"] else None,
                                    f"{c['spans_right']} of {c['spans']}" if c["spans"] else None))] for e in engines])]
-    if any(e["silence"]["clips"] for e in engines):
+    if any(e["silence"]["clips"] or e["silence"].get("failed_clips") for e in engines):
         out += ["## Words heard in silence",
                 f"Stretches of {segments.QUIET_MIN_S} to {segments.QUIET_MAX_S} s of real rooms with nobody speaking.",
-                markdown_table(["Engine", "Words per minute", "Clips with words", "Minutes"],
+                markdown_table(["Engine", "Words per minute", "Clips with words", "Minutes", "Failed"],
                                [[e["engine"], e["silence"]["words_per_minute"], f"{e['silence']['clips_with_words']} of {e['silence']['clips']}",
-                                 e["silence"]["minutes"]] for e in engines])]
+                                 e["silence"]["minutes"], e["silence"].get("failed_clips", 0)] for e in engines])]
     if report["gold_edited"]:
         out += ["## Against the owner's own edits",
                 f"WER % on {report['gold_edited']} dictations the owner corrected in the field. Each edit started from one engine's text, so "
@@ -1731,16 +1864,28 @@ def queue(library, vault, training_vault, listener, reviewer=None, max_clips=60,
         unheard = hub.listen_queue(training_vault, hub.LISTEN_DAYS, now, include_unflagged=True) if trains else []
         waiting = unlabeled(labels, manifest["clips"])
         todo = [rec for _, rec in scan_library(library)[0] if f"recording:{rec['source_id']}" not in manifest["sources"]]
+        uncut_cap = sum(max(1, math.ceil(rec["source_dur_s"] / segments.TARGET_S)) for rec in todo)
+        step1_clips = min(max_clips, len(waiting) + uncut_cap)
+        already_cost = sum(listener.worst_case(c["dur_s"]) for c in waiting[:max_clips])
+        uncut_n = max(0, step1_clips - len(waiting[:max_clips]))
+        step1_cost = already_cost + uncut_n * listener.worst_case(float(segments.MAX_S))
+        step2_note = ""
+        if reviewer:
+            due, _ = due_sessions(labels, manifest["clips"], reviewer.model, hub.utc_day(now), given_up(vault))
+            step2_cost = sum(reviewer.worst_case(step2_input({}, [], t[k:k + STEP2_CHUNK], h))
+                             for _, _, h, t in due for k in range(0, len(t), STEP2_CHUNK))
+            step2_note = f"; Step 2 ({reviewer.model}): {len(due)} ready sessions, at most about ${step2_cost:.2f}"
         print(f"dry run: {len(unheard)} dictations nobody heard, {len(waiting)} clips without Step 1, {len(todo)} recordings to cut "
-              f"({sum(r['source_dur_s'] for r in todo) / 3600:.1f} h); at most {max_clips} clips would go to {listener.name}, for at most "
-              f"${sum(listener.worst_case(c['dur_s']) for c in waiting[:max_clips]):.2f}; nothing sent or written")
+              f"({sum(r['source_dur_s'] for r in todo) / 3600:.1f} h); at most {step1_clips} clips would go to {listener.name}, for at most "
+              f"${step1_cost:.2f}{step2_note}; nothing sent or written")
         return 0
     prune_deleted(library, vault, training_vault, now=now)
     state = read_json(vault / "queue-state.json") or {}
     tries = {step: dict(state.get(step) or {}) for step in ("step1", "step2")}
     problems, left, rest = [], max_clips, None
     if permanent:
-        ingest_dictations(vault, training_vault, now)
+        if ingest_dictations(vault, training_vault, now):
+            problems.append("some dictations couldn't be ingested")
     elif trains:
         print("dictations are not archived: training-pull.py archive-policy is rolling")
     if trains and isinstance(listener, CodexListener):
@@ -1749,10 +1894,15 @@ def queue(library, vault, training_vault, listener, reviewer=None, max_clips=60,
         heard = hub.listen_auto(training_vault, listener.codex, max_clips=left, now=now, run=listener.run, out=sys.stdout,
                                 include_unflagged=True, workers=workers)
         left -= heard["heard"] + heard["failed"]
+        if heard["failed"]:
+            problems.append(f"listen-auto failed on {heard['failed']} dictations")
         if heard["outOfUsage"] or heard.get("note"):
             rest = heard.get("note") or f"{listener.name} is out of usage"
+            if heard["outOfUsage"]:
+                problems.append(rest)
         if permanent and heard["heard"]:
-            ingest_dictations(vault, training_vault, now)
+            if ingest_dictations(vault, training_vault, now):
+                problems.append("some dictations couldn't be ingested after listening")
     if left > 0 and not rest:
         def due(manifest):
             return [c for c in unlabeled(labels, manifest["clips"]) if tries["step1"].get(c["id"], 0) < CLIP_TRIES]
@@ -1764,6 +1914,10 @@ def queue(library, vault, training_vault, listener, reviewer=None, max_clips=60,
                 result = hear_clips(vault, labels, due(open_manifest(vault))[:left], listener, workers, still_here(library, vault), tries["step1"])
                 print(f"label: {result['labeled']} labeled, {result['failed']} failed")
                 rest = result["stopped"]
+                if result["failed"]:
+                    problems.append(f"Step 1 failed on {result['failed']} clips")
+                if rest:
+                    problems.append(f"Step 1 stopped: {rest}")
             else:
                 rest = "listen-auto is listening"
     if rest:
@@ -1774,6 +1928,10 @@ def queue(library, vault, training_vault, listener, reviewer=None, max_clips=60,
                                  here=still_here(library, vault), tries=tries["step2"], without=lost)
         print(f"step2: {result['labeled']} labeled, {result['failed']} failed, {result['waiting']} sessions waiting"
               + (f"\nSTOPPED Step 2: {result['stopped']}" if result["stopped"] else ""))
+        if result["failed"]:
+            problems.append(f"Step 2 failed on {result['failed']} clips")
+        if result["stopped"]:
+            problems.append(f"Step 2 stopped: {result['stopped']}")
     known = {c["id"] for c in open_manifest(vault)["clips"]}
     write_json(vault / "queue-state.json", {step: {k: n for k, n in counts.items() if k in known} for step, counts in tries.items()})
     for problem in problems:
@@ -1822,7 +1980,7 @@ def pilot_edited(training_vault, count, folder, now):
                 found.append((sha256_text(f"{PILOT_SEED}:{o['id']}"), audio, record))
     out = []
     for _, audio, record in sorted(found, key=lambda item: item[0])[:count]:
-        source = dict(dictation_source(record), session="dictations", truth=record["outcome"]["finalText"], truth_kind="edited-span")
+        source = dict(dictation_source(record), truth=record["outcome"]["finalText"], truth_kind="edited-span")
         out += pilot_clip(audio, source, folder)
     return out
 
@@ -1873,7 +2031,7 @@ def pilot_score(clips, labels, normalizers):
         for norm, normalizer in normalizers.items():
             # What was really said stands where an engine's transcript would: an inferred word that isn't in it is wrong.
             entry["edits"][norm] = score_changed([(reference(h["transcript"])[0], reference(r["intended_verbatim"])[0],
-                                                   [e["intended"] for e in trusted_edits(r, None)], c["truth"]) for c, h, r in both], normalizer)
+                                                   trusted_edits(r, None), c["truth"]) for c, h, r in both], normalizer)
         for clip, _, review in both:
             truth = " ".join(plain_words(clip["truth"]))
             wrong += [{"clip": clip["id"], "heard": e["heard"], "intended": e["intended"], "confidence": e["confidence"]}
@@ -1917,11 +2075,16 @@ def pilot(library, vault, training_vault, listeners, reviewer_of, budget, count=
     recent = [o for _, o, _ in hub.kept_dictations(training_vault, now, now - 7 * 86400) if o["capturedAt"] > now - 7 * 86400]
     daily = {"dictations": round(len(recent) / 7, 1), "hours": round(sum(o.get("audioSeconds") or 0 for o in recent) / 7 / 3600, 3)}
     if dry_run:
-        most = sum(listener.worst_case(60.0) for listener in listeners) * count
+        most = sum(listener.worst_case(float(segments.MAX_S)) for listener in listeners) * count
+        rev = reviewer_of(None)
+        step2_est = rev.worst_case("x" * (count * 600)) * len(listeners)
         print(f"dry run: up to {known} known-text clips, {edited} edited dictations and {count - known - edited} clips of recordings, through "
-              f"{', '.join(l.name for l in listeners)} (at most ${most:.2f}) and {reviewer_of(None).model}, within ${budget.max_usd:.2f}. Backlog: "
+              f"{', '.join(l.name for l in listeners)} (Step 1 at most ${most:.2f} at {segments.MAX_S} s/clip) and {rev.model} "
+              f"(Step 2 est. ${step2_est:.2f}), within ${budget.max_usd:.2f}. Backlog: "
               f"{len(recordings)} recordings, {hours:.1f} h; {daily['dictations']} dictations a day. Nothing decoded, sent or written")
         return 0
+    if Path(training_vault.root).is_dir():
+        hub.register_archive_vault(training_vault, str(vault), now)
     manifest = read_json(folder / "manifest.json")
     if not manifest or manifest.get("count") != count:
         folder.mkdir(parents=True, exist_ok=True)
@@ -1930,9 +2093,10 @@ def pilot(library, vault, training_vault, listeners, reviewer_of, budget, count=
         clips = pilot_known(fixtures, count - len(clips) - len(spoken), folder) + clips + spoken  # known text fills any gap
         manifest = {"schema": PILOT_SCHEMA, "created": ledger.utc_now(), "count": count, "speech_fraction": fraction, "clips": clips, "sources": {}}
         write_json(folder / "manifest.json", manifest)
+        sweep_orphans(folder, clips)
     clips, here = manifest["clips"], still_here(library, vault)
     print(f"pilot: {len(clips)} clips: " + listed(count_kinds(clips)))
-    normalizers, results = normalizers or textnorm.load(), []
+    normalizers, results = normalizers or textnorm.load(persist_cache=False), []
     for listener in listeners:
         print(f"{listener.name}:")
         labels, before = folder / "labels" / session_file(listener.name), budget.spent

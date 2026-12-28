@@ -1130,12 +1130,50 @@ def filter_jsonl(path, keep):
 def archive_settings(vault):
     """(whether dictations are kept past the window, the permanent corpus's folder)."""
     s = read_json(vault.p("settings.json")) or {}
+    policy = read_json(vault.p(ARCHIVE_POLICY)) or {}
     if not isinstance(s.get("archiveDictationsPermanently"), bool):  # never chosen, or the Mac app rewrote the file
-        s = read_json(vault.p(ARCHIVE_POLICY)) or {}
-    folder = s.get("archiveVault")
+        s = policy
+    folder = s.get("archiveVault") or policy.get("archiveVault")
     return s.get("archiveDictationsPermanently") is True, (
         os.path.abspath(os.path.expanduser(folder)) if isinstance(folder, str) and folder
         else os.path.join(os.path.dirname(vault.root), CORPUS_DIR))
+
+
+def known_archive_vaults(vault, extra=None):
+    """Every permanent corpus folder that has ever been registered for `vault`, including the active one."""
+    policy = read_json(vault.p(ARCHIVE_POLICY)) or {}
+    seen, out = set(), []
+    for raw in [archive_settings(vault)[1], policy.get("archiveVault"), *(policy.get("knownArchiveVaults") or ()), extra]:
+        if isinstance(raw, str) and raw:
+            norm = os.path.abspath(os.path.expanduser(raw))
+            if norm not in seen:
+                seen.add(norm)
+                out.append(norm)
+    return out
+
+
+def register_archive_vault(vault, folder, now=None):
+    """Remembers `folder` in `archive-policy.json` so deletions and Forget cascade there even after moving `--vault`."""
+    folder = os.path.abspath(os.path.expanduser(folder))
+    if folder == vault.root or folder.startswith(vault.root + os.sep):
+        return
+    if not is_dir(vault.root):
+        return
+    now = time.time() if now is None else now
+    with flocked(vault.p(FIXTURES_LOCK)):
+        policy = read_json(vault.p(ARCHIVE_POLICY)) or {"schema": ARCHIVE_POLICY_SCHEMA, "v": 1,
+                                                        "archiveDictationsPermanently": archive_settings(vault)[0],
+                                                        "archiveVault": archive_settings(vault)[1]}
+        known = [os.path.abspath(os.path.expanduser(p)) for p in policy.get("knownArchiveVaults") or () if isinstance(p, str) and p]
+        for cand in (policy.get("archiveVault"), folder):
+            if isinstance(cand, str) and cand:
+                norm = os.path.abspath(os.path.expanduser(cand))
+                if norm not in known:
+                    known.append(norm)
+        if known != policy.get("knownArchiveVaults"):
+            policy["knownArchiveVaults"] = known
+            policy["updatedAt"] = now
+            write_json(vault.p(ARCHIVE_POLICY), policy)
 
 
 def set_archive_policy(vault, permanent, folder=None, now=None):
@@ -1149,13 +1187,22 @@ def set_archive_policy(vault, permanent, folder=None, now=None):
     with flocked(vault.p(".lock")), flocked(vault.p(FIXTURES_LOCK)):  # the second is what the Mac app writes under
         s = read_json(vault.p("settings.json")) or {"schema": "afterword.training.vault-settings", "v": 1,
                                                     "retentionDays": 21, "fixtureCap": 500, "updatedAt": now}
+        prev_policy = read_json(vault.p(ARCHIVE_POLICY)) or {}
         choice = {"archiveDictationsPermanently": permanent}
-        folder = folder or s.get("archiveVault") or (read_json(vault.p(ARCHIVE_POLICY)) or {}).get("archiveVault")
+        prev_folder = s.get("archiveVault") or prev_policy.get("archiveVault")
+        folder = folder or prev_folder
         if folder:
             choice["archiveVault"] = folder
+        known = [os.path.abspath(os.path.expanduser(p)) for p in prev_policy.get("knownArchiveVaults") or () if isinstance(p, str) and p]
+        for cand in (prev_folder, folder, os.path.join(os.path.dirname(vault.root), CORPUS_DIR)):
+            if isinstance(cand, str) and cand:
+                norm = os.path.abspath(os.path.expanduser(cand))
+                if norm not in known and (norm == folder or is_dir(norm)):
+                    known.append(norm)
         # `updatedAt` stays: with `purgeBefore` it tells Delete Everything from a shorter window (`follow_deletions`).
         write_json(vault.p("settings.json"), dict(s, **choice))
-        write_json(vault.p(ARCHIVE_POLICY), dict(choice, schema=ARCHIVE_POLICY_SCHEMA, v=1, updatedAt=now))
+        write_json(vault.p(ARCHIVE_POLICY), dict(choice, schema=ARCHIVE_POLICY_SCHEMA, v=1, updatedAt=now,
+                                                 knownArchiveVaults=known))
 
 
 def archive_status(vault, out=sys.stdout):
@@ -1236,32 +1283,48 @@ def archive_dictation(corpus, dev, device, day, o, outcome, wav, now):
     return not before
 
 
-def follow_deletions(vault, corpus, now, held=False):
-    """Deletes from the permanent corpus every dictation forgotten since it was archived: by id, by a device's Delete
-    Everything (a new generation), or by Delete Everything on the hub, whether this tool or the Mac app did it. `held`:
-    the caller has the corpus's lock. Returns how many."""
+def pending_deletions(vault, corpus, now=None):
+    """Read-only calculation of (gone {(dev, rid)}, archived dict, new archive-state dict, old archive-state dict) for
+    `corpus`. Shared by `follow_deletions` and `prune_deleted --dry-run` so previews match actual deletions exactly."""
+    now = time.time() if now is None else now
     archived = archived_dictations(corpus)
     # The pilot's clips can be of dictations that aren't archived; its manifest says when each was captured.
     pilot = read_json(os.path.join(corpus, CORPUS_PILOT, "manifest.json")) or {}
     kept = {(c.get("device_id"), c.get("source_id")): c for c in pilot.get("clips") or []
             if isinstance(c, dict) and c.get("source_kind") == "dictation" and is_uuid(c.get("device_id"))}
     kept.update(dict.fromkeys(archived))
-    if not kept:
-        settle_corpus(corpus, held)  # what a command running last time was left to drop
-        return 0
     state_path = os.path.join(corpus, ARCHIVE_DIR, ARCHIVE_STATE)
     state = read_json(state_path) or {}
-    seen = {"purgeBefore": state.get("purgeBefore"), "devices": dict(state.get("devices") or {})}
-    gone = set(kept) & vault.purged()
     settings = read_json(vault.p("settings.json")) or {}
+    ret = settings.get("retentionDays")
+    seen = {"purgeBefore": state.get("purgeBefore"),
+            "retentionDays": state.get("retentionDays"),
+            "deletedEverythingAt": state.get("deletedEverythingAt"),
+            "devices": dict(state.get("devices") or {})}
+    if not kept:
+        if is_int(ret) and seen["retentionDays"] is None:
+            seen["retentionDays"] = ret
+        return set(), archived, seen, state
+    gone = set(kept) & vault.purged()
     purge, updated = settings.get("purgeBefore"), settings.get("updatedAt")
-    everything = -math.inf
+    everything = seen["deletedEverythingAt"] if is_num(seen["deletedEverythingAt"]) else -math.inf
     if is_num(purge) and purge != seen["purgeBefore"]:
+        prev_ret = seen["retentionDays"]
         seen["purgeBefore"] = purge
-        # Delete Everything sets it to that very moment. A shorter Keep For sets it too, to the window's new start, a
-        # week or more back (`MacTrainingCapture.setRetentionDays`): that is the window's business, not the archive's.
-        if not is_num(updated) or updated - purge < DAY:
-            everything = purge
+        # MacTrainingCapture.setRetentionDays only advances `purgeBefore` when `retentionDays` strictly shrinks, setting
+        # `purgeBefore = now - retentionDays * DAY` (so `updatedAt - purgeBefore >= retentionDays * DAY`, and on first
+        # observation `now - purgeBefore >= retentionDays * DAY`). Delete Everything sets `purgeBefore = now` without
+        # shrinking `retentionDays`, so even if another setting updates `updatedAt` days later before pulls resume,
+        # `retentionDays` did not shrink and/or `updatedAt - purgeBefore < retentionDays * DAY`.
+        shrank = is_int(ret) and ret >= 1 and (
+            (is_int(prev_ret) and ret < prev_ret)
+            or (prev_ret is None and (not is_num(updated) or updated - purge >= ret * DAY - 300)
+                and (now - purge >= ret * DAY - 300)))
+        if not (shrank and is_num(updated) and updated - purge >= ret * DAY - 300):
+            everything = max(everything, purge)
+            seen["deletedEverythingAt"] = everything
+    if is_int(ret):
+        seen["retentionDays"] = ret
     for dev in sorted({d for d, _ in kept}):
         raw = read_bytes(vault.p("devices", dev, "tombstones.jsonl"))
         tombs = parse_tombstones(raw)
@@ -1283,6 +1346,14 @@ def follow_deletions(vault, corpus, now, held=False):
                 at, made = kept[key].get("captured_at"), kept[key].get("generation")
             if at <= everything or changed and is_int(made) and generation_dropped(made, at, generation, alls):
                 gone.add(key)
+    return gone, archived, seen, state
+
+
+def follow_deletions(vault, corpus, now, held=False):
+    """Deletes from the permanent corpus every dictation forgotten since it was archived: by id, by a device's Delete
+    Everything (a new generation), or by Delete Everything on the hub, whether this tool or the Mac app did it. `held`:
+    the caller has the corpus's lock. Returns how many."""
+    gone, archived, seen, state = pending_deletions(vault, corpus, now)
     if gone:
         # Written first, so a bench_vault.py running now drops them too instead of writing them back.
         append_lines(os.path.join(corpus, CORPUS_FORGOTTEN),
@@ -1291,7 +1362,10 @@ def follow_deletions(vault, corpus, now, held=False):
             remove_path(archived[key] + ".json")
             remove_path(archived[key] + ".wav")
     settle_corpus(corpus, held)
-    if seen != {"purgeBefore": state.get("purgeBefore"), "devices": state.get("devices") or {}}:
+    state_path = os.path.join(corpus, ARCHIVE_DIR, ARCHIVE_STATE)
+    old = {"purgeBefore": state.get("purgeBefore"), "retentionDays": state.get("retentionDays"),
+           "deletedEverythingAt": state.get("deletedEverythingAt"), "devices": state.get("devices") or {}}
+    if seen != old and (archived or is_file(state_path) or is_dir(os.path.join(corpus, ARCHIVE_DIR))):
         ensure_dir(corpus, ARCHIVE_DIR)
         write_json(state_path, seen)
     return len(gone)
@@ -1343,20 +1417,24 @@ def drop_clips(corpus, gone, held=False):
 
 
 def sweep_corpus(vault, now):
-    """Before the window's expiry: carries every deletion into the permanent corpus and, while the archive is on, copies
-    what is here into it. Returns the day folders that must wait for a later sweep, holding a dictation that couldn't be
-    copied. Nothing here stops a sweep."""
+    """Before the window's expiry: carries every deletion into every registered permanent corpus and, while the archive
+    is on, copies what is here into the active one. Returns the day folders that must wait for a later sweep, holding a
+    dictation that couldn't be copied. Nothing here stops a sweep."""
     permanent, corpus = archive_settings(vault)
     chosen = (read_json(vault.p("settings.json")) or {}).get("archiveDictationsPermanently")
     held = set()
     try:
-        if isinstance(chosen, bool) and (read_json(vault.p(ARCHIVE_POLICY)) or {}).get("archiveDictationsPermanently") is not chosen:
-            write_json(vault.p(ARCHIVE_POLICY), {"schema": ARCHIVE_POLICY_SCHEMA, "v": 1, "updatedAt": now,
-                                                 "archiveDictationsPermanently": chosen, "archiveVault": corpus})
-        if is_dir(corpus):
-            follow_deletions(vault, corpus, now)
-            filter_jsonl(os.path.join(corpus, CORPUS_FORGOTTEN),
-                         lambda o: is_num(o.get("purgedAt")) and o["purgedAt"] > now - KEEP_PURGED)
+        prev_policy = read_json(vault.p(ARCHIVE_POLICY)) or {}
+        if isinstance(chosen, bool) and prev_policy.get("archiveDictationsPermanently") is not chosen:
+            write_json(vault.p(ARCHIVE_POLICY), {
+                "schema": ARCHIVE_POLICY_SCHEMA, "v": 1, "updatedAt": now,
+                "archiveDictationsPermanently": chosen, "archiveVault": corpus,
+                "knownArchiveVaults": known_archive_vaults(vault, corpus)})
+        for target in known_archive_vaults(vault, corpus):
+            if is_dir(target):
+                follow_deletions(vault, target, now)
+                filter_jsonl(os.path.join(target, CORPUS_FORGOTTEN),
+                             lambda o: is_num(o.get("purgedAt")) and o["purgedAt"] > now - KEEP_PURGED)
     except OSError as e:
         print(f"[archive] {content_free(e)}", file=sys.stderr)
     if permanent:
@@ -1365,15 +1443,24 @@ def sweep_corpus(vault, now):
 
 
 def forget_dictation(vault, rid, now=None):
-    """Forgets one dictation on the hub for good: in the window's vault, the permanent archive, and every clip and label
-    made from it. A stale copy a device still has is refused. Returns whether anything was here."""
+    """Forgets one dictation on the hub for good: in the window's vault, every registered permanent archive and pilot,
+    and every clip and label made from it. A stale copy a device still has is refused. Returns whether anything was here."""
     if not is_uuid(rid):
         raise PullError(f"not a dictation id: {rid}")
     now = time.time() if now is None else now
-    corpus = archive_settings(vault)[1]
+    targets = known_archive_vaults(vault)
     os.makedirs(vault.root, exist_ok=True)
     with flocked(vault.p(".lock")):
-        found = {key for key in archived_dictations(corpus) if key[1].upper() == rid.upper()}  # as the device spelled it
+        found = set()
+        for target in targets:
+            found |= {key for key in archived_dictations(target) if key[1].upper() == rid.upper()}
+            for root in (target, os.path.join(target, CORPUS_PILOT)):
+                m = read_json(os.path.join(root, "manifest.json")) or {}
+                for c in m.get("clips") or []:
+                    if (isinstance(c, dict) and c.get("source_kind") == "dictation"
+                            and isinstance(c.get("source_id"), str) and c["source_id"].upper() == rid.upper()
+                            and is_uuid(c.get("device_id"))):
+                        found.add((c["device_id"], c["source_id"]))
         for dev, dev_dir in vault.devices():
             for _, _, day in list_days(dev_dir):
                 ids = {i.decode() for i in ID_IN_LINE.findall(read_bytes(os.path.join(day, "dictations.jsonl")))}
@@ -1388,7 +1475,9 @@ def forget_dictation(vault, rid, now=None):
                 with flocked(os.path.join(dev_dir, ".lock")):
                     rewrite_records(list_days(dev_dir), lambda kind, o, dropped, kept=kept: "purge" if (
                         kind in ("dictation", "outcome") and o.get("id") == kept) else None)
-        follow_deletions(vault, corpus, now)
+        for target in targets:
+            if is_dir(target):
+                follow_deletions(vault, target, now)
     return True
 
 
@@ -2820,7 +2909,9 @@ def delete_hub(vault, now=None):
             remove_path(vault.p(folder))
         with flocked(vault.p(ALERTS_LOCK)):
             remove_path(vault.p(ALERTS))
-        follow_deletions(vault, archive_settings(vault)[1], now)
+        for target in known_archive_vaults(vault):
+            if is_dir(target):
+                follow_deletions(vault, target, now)
     return s["purgeBefore"]
 
 
@@ -7180,6 +7271,28 @@ class TrainingPullTests(unittest.TestCase):
         self.assertEqual(self.archived(), [c])
         self.assertEqual(delete_hub(self.vault, now=NOW + 500), NOW + 500)  # and by this tool, at once
         self.assertEqual((self.archived(), archive_settings(self.vault)[0]), ([], True))
+
+    def test_delete_everything_followed_by_later_settings_edit_still_clears_archive(self):
+        set_archive_policy(self.vault, True, now=NOW)
+        a = self.vault_dictation(1, NOW - DAY)
+        sweep(self.vault, now=NOW)
+        self.assertEqual(self.archived(), [a])
+        # Delete Everything happens at NOW+200, then owner edits fixtureCap 2 days later before sweep runs.
+        shutil.rmtree(self.vault.p("devices", DEV))
+        self.settings(retentionDays=21, purgeBefore=NOW + 200, updatedAt=NOW + 2 * DAY + 200, fixtureCap=400)
+        sweep(self.vault, now=NOW + 2 * DAY + 300)
+        self.assertEqual(self.archived(), [])
+
+    def test_changing_archive_vault_still_cascades_forget_and_delete_to_previous_vault(self):
+        first = os.path.join(self.tmp.name, "corpus-first")
+        second = os.path.join(self.tmp.name, "corpus-second")
+        set_archive_policy(self.vault, True, first, now=NOW)
+        a = self.vault_dictation(1, NOW - DAY)
+        sweep(self.vault, now=NOW)
+        self.assertEqual([rid for _, rid in archived_dictations(first)], [a])
+        set_archive_policy(self.vault, True, second, now=NOW + 10)
+        self.assertTrue(forget_dictation(self.vault, a, now=NOW + 20))
+        self.assertEqual(archived_dictations(first), {})
 
     def test_listening_is_one_run_at_a_time(self):
         os.makedirs(self.vault.root)

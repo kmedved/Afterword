@@ -153,7 +153,8 @@ class VaultCase(unittest.TestCase):
             name = "audio.m4a"
             subprocess.run(["/usr/bin/afconvert", "-f", "m4af", "-d", "aac", str(folder / "audio.wav"), str(folder / name)], check=True)
         manifest = {"schemaVersion": 3, "id": rid, "createdAt": f"2026-01-{number:02d}T03:04:05.678Z", "sourceDevice": device,
-                    "audioFilename": name, "durationMs": len(chunks) * 1000, "title": "Standup", "titleModifiedAt": "2026-02-01T00:00:00Z",
+                    "audioFilename": name, "durationMs": len(chunks) * 1000, "title": "Standup", "titleSource": "user",
+                    "titleModifiedAt": "2026-02-01T00:00:00Z",
                     "audioSHA256": sha256_file(folder / name), "localeIdentifier": "en_US"}
         manifest.update(fields)
         (folder / "manifest.json").write_text(json.dumps(manifest))
@@ -169,9 +170,12 @@ class VaultCase(unittest.TestCase):
         day = dev_dir / HUB.utc_day(at)
         write_wav(day / "audio" / f"{rid}.wav", speech(seconds))
         record = {"schema": "afterword.training.dictation", "v": 1, "id": rid, "capturedAt": at, "generation": generation,
-                  "source": "ios-keyboard", "actualEngine": "cohere-nano", "cleanupEngine": "gemini", "audioSeconds": seconds,
+                  "source": "ios-keyboard", "actualEngine": "cohere-nano", "cleanupEngine": "gemini",
+                  "cleanupStatus": "applied", "audioSeconds": seconds,
                   "rawText": "SECRET RAW", "formattedText": "SECRET FORMATTED", "cleanedText": "SECRET CLEANED",
                   "insertedText": "SECRET INSERTED", "appBundleID": "com.apple.MobileSMS", "audioFile": f"audio/{rid}.wav", **fields}
+        if record.get("cleanupEngine") is None and "cleanupStatus" not in fields:
+            record["cleanupStatus"] = "skipped"
         with open(day / "dictations.jsonl", "a") as handle:
             handle.write(json.dumps(record) + "\n")
         if outcome:
@@ -269,9 +273,11 @@ class IngestTests(VaultCase):
         murmur = [ROOM] * 10 + [MURMUR] * 4 + [ROOM] * 10
         found = self.recording(1, murmur, segments=[(10500, 13500)])
         self.recording(2, murmur)
-        # The app titles its own recordings from their transcript and leaves no edit time; an import's title is its own.
-        titled = self.recording(3, title="SECRET GENERATED TITLE", titleModifiedAt=None)
-        imported = self.recording(4, title="Board call", titleModifiedAt=None, origin={"app": "macWhisper"})
+        # The app saves AI-generated titles via updateTitle (which sets titleModifiedAt), so titleModifiedAt alone is
+        # not human provenance; only titleSource=="user" or an imported non-generic originalFilename carries through.
+        titled = self.recording(3, title="SECRET GENERATED TITLE", titleSource=None, titleModifiedAt="2026-02-01T00:00:00Z")
+        imported = self.recording(4, title="Board call", titleSource=None, titleModifiedAt=None,
+                                  origin={"app": "macWhisper", "originalFilename": "Board call.m4a"})
         self.ingest()
         self.assertEqual({c["source_id"] for c in self.clips()}, {found, titled, imported})
         (clip,) = self.clips(found)
@@ -433,7 +439,7 @@ class PruneTests(VaultCase):
             handle.write(json.dumps({"schema": "afterword.training.tombstone", "v": 1, "at": NOW, "id": self.forgotten, "generation": 1}) + "\n")
         (self.vault / "audio" / "xffffffffffff.wav").write_bytes(b"left by a killed run")
         self.prune(dry_run=True)
-        self.assertIn("would drop 3 clips", self.out.getvalue())
+        self.assertIn("would drop 4 clips", self.out.getvalue())
         self.assertEqual(len(self.clips()), 6)
         self.prune()
         clips = self.clips()
@@ -940,7 +946,7 @@ class RecheckTests(LabelCase):
         label = self.meant(clip, "call Siobhan about the Zorblatt parser and Anne", [
             edit("Shaun", "Siobhan", "low"), edit("sore blood", "Zorblatt", "medium"), edit("Ann", "Anne", "high")])
         self.assertEqual(bench_vault.doubtful_edits(label), [0, 1])
-        self.assertEqual([e["intended"] for e in bench_vault.trusted_edits(label, None)], ["Zorblatt", "Anne"])
+        self.assertEqual([e["intended"] for e in bench_vault.trusted_edits(label, None)], ["Anne"])
         asked = []
 
         def ears(audio, seconds, task):
@@ -1024,10 +1030,9 @@ class ReportTests(LabelCase):
         self.assertEqual(worse["wer"]["whisper-en"]["overall"]["mean_cluster_wer"], 75.0)
         self.assertEqual((better["timing"]["mode"], better["timing"]["valid"], better["timing"]["rtf"], better["timing"]["p95_ms"]),
                          ("latency", True, 0.005, 50.0))
-        self.assertEqual((worse["timing"]["mode"], worse["timing"]["valid"], worse["timing"]["rtf"]), ("accuracy", False, 0.01))
+        self.assertIsNone(worse["timing"])
         self.assertEqual((report["labeled"], report["with_gaps"], report["suspect_references"]), (3, 1, [wrong]))
         self.assertIn("| better | 58.333 | 58.333 | 75.0 |", text)
-        self.assertIn("no: GPU 80.0% busy pre-run", text)
         self.assertIn("Nobody checked them", text)
 
     def test_a_run_counts_on_every_later_version_of_the_labels(self):
@@ -1352,6 +1357,112 @@ class CommandLineTests(VaultCase):
         self.quietly(bench_vault.main, ["ingest", "--library", str(self.library)])
         self.assertTrue((elsewhere / "manifest.json").exists())
         self.assertFalse(self.vault.exists())
+
+
+class AstraReviewRegressionTests(VaultCase):
+    def test_concurrent_forget_removes_written_files_on_save_manifest(self):
+        rid = self.dictation(1, NOW - DAY, listen="hello")
+        self.ingest_dictations()
+        (clip,) = self.clips(rid)
+        audio_path = self.vault / clip["audio"]
+        self.assertTrue(audio_path.exists())
+        manifest = bench_vault.load_manifest(self.vault)
+        HUB.append_lines(str(self.vault / HUB.CORPUS_FORGOTTEN), [HUB.dump_line({"deviceID": DEV, "id": rid, "purgedAt": NOW})])
+        bench_vault.save_manifest(self.vault, manifest)
+        self.assertFalse(audio_path.exists())
+        self.assertIsNone(bench_vault.read_step1(self.labels, clip))
+
+    def test_long_dictation_single_trimmed_clip_never_inherits_whole_references(self):
+        rid = self.dictation(1, NOW - DAY, seconds=10, outcome="edited", final="Full edit text", listen="whole listen")
+        # Rewrite WAV to 100 s with central speech only (produces 1 trimmed clip, not whole source)
+        day = Path(self.training.p("devices", DEV)) / HUB.utc_day(NOW - DAY)
+        write_wav(day / "audio" / f"{rid}.wav", [ROOM] * 25 + speech(50) + [ROOM] * 25)
+        self.ingest_dictations()
+        (clip,) = self.clips(rid)
+        src = bench_vault.load_manifest(self.vault)["sources"][f"dictation:{rid}"]
+        self.assertFalse(src["whole_source"])
+        self.assertIsNone(clip["gold_edited_text"])
+        self.assertIsNone(bench_vault.read_step1(self.labels, clip))
+
+    def test_served_model_validation_and_gemini_budget_retention(self):
+        with self.assertRaises(bench_vault.Circular):
+            bench_vault.check_served(["gemini:gemini-2.5-flash"])
+        with self.assertRaises(bench_vault.Circular):
+            bench_vault.check_served(["models/gemini-3.5-flash-lite"])
+        self.recording(1, speech(4))
+        self.ingest()
+        (clip,) = self.clips()
+        # Missing modelVersion must be refused
+        bad_post = lambda *a: (200, {}, json.dumps({
+            "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(heard("ok"))}]}}],
+            "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 10}}).encode())
+        listener = bench_vault.GeminiListener("gemini-2.5-pro", "k", bench_vault.Budget(5.0), post=bad_post, sleep=lambda s: None)
+        with self.assertRaises(bench_vault.Circular):
+            listener.hear(self.vault / clip["audio"], clip["dur_s"], bench_vault.STEP1_TASK)
+        # Post-send timeout retains reservation and caps retries within --max-usd
+        calls = []
+        def flakey(*a):
+            calls.append(1)
+            raise OSError("timed out after upload")
+        budget = bench_vault.Budget(listener.worst_case(clip["dur_s"]) * 1.5)
+        listener2 = bench_vault.GeminiListener("gemini-2.5-pro", "k", budget, post=flakey, sleep=lambda s: None)
+        with self.assertRaises(bench_vault.OverBudget):
+            listener2.hear(self.vault / clip["audio"], clip["dur_s"], bench_vault.STEP1_TASK)
+        self.assertEqual(len(calls), 1)
+        self.assertGreater(budget.spent, 0.0)
+
+    def test_short_wholesale_rewrite_rejected_and_1_to_1_changed_words(self):
+        with self.assertRaisesRegex(ValueError, "reworded"):
+            bench_vault.check_review("send it now", {"intended_verbatim": "please cancel everything",
+                                                     "intended_clean": "Please cancel everything.", "edits": [], "needs_audio_recheck": False})
+        norm = bench_vault.textnorm.load([bench_vault.textnorm.KEYBOARD], persist_cache=False)[bench_vault.textnorm.KEYBOARD]
+        # Duplicate target where only the first edit is trusted, plus phrase containing unchanged context word "launch"
+        scored = bench_vault.score_changed([
+            ("call shaun then shaun for the launch", "call siobhan then siobhan for the lunar launch",
+             [edit("shaun", "siobhan"), edit("launch", "lunar launch")],
+             "call siobhan then shaun for the launch")], norm)
+        self.assertEqual((scored["spans"], scored["spans_right"], scored["words"], scored["words_right"]), (2, 1, 2, 1))
+
+    def test_engine_family_apple_speech_and_mac_cleanup_status(self):
+        self.assertEqual(bench_vault.engine_family("appleSpeech"), "apple-speech")
+        self.assertEqual(bench_vault.engine_family("apple-speech"), "apple-speech")
+        mac = self.dictation(1, NOW - DAY, actualEngine="cohere-2.0", cleanupEngine=None, cleanupProvider="google",
+                             cleanupStatus="applied", insertedText="Hello.")
+        failed = self.dictation(2, NOW - DAY, actualEngine="cohere-nano", cleanupEngine="gemini",
+                                cleanupStatus="failed", insertedText="hello")
+        live = bench_vault.live_dictations(self.training, NOW)
+        self.assertEqual(live[mac][0], "Cohere 2.0 (2B) + google")
+        self.assertEqual(live[failed][0], "Cohere Nano + no cleanup")
+
+    def test_gold_only_report_and_failed_silence_controls(self):
+        self.recording(1, speech(3) + [ROOM] * 25 + speech(3))
+        self.dictation(2, NOW - DAY, outcome="edited", final="call siobhan", actualEngine="appleSpeech")
+        self.ingest_dictations()
+        self.ingest()
+        (control,) = self.clips(controls=True)
+        (dclip,) = self.clips(uid(2))
+        ledger_dir = self.tmp / "ledger"
+        run_dir = ledger_dir / "runs" / "20260101_r1"
+        run_dir.mkdir(parents=True)
+        # Write minimal ledger run with gold clip ok + failed silence control
+        rows = [{"id": dclip["id"], "status": "ok", "hyp": "call siobhan"},
+                {"id": control["id"], "status": "error", "error": "boom"}]
+        (run_dir / "rows.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        (run_dir / "scores.json").write_text(json.dumps({"clips": {dclip["id"]: {}, control["id"]: {}}}))
+        (run_dir / "run.json").write_text(json.dumps({
+            "run_id": "r1", "created": "2026-01-01T00:00:00Z", "suite_id": "bench-vault-all-gold-edited",
+            "mode": "accuracy", "app_exit": 0, "canonical_engine": "cohere-2b", "engine_id": "cohere",
+            "bench_path": "recording", "weights_sha256": "0" * 64, "selection_sha256": "1" * 64,
+            "timing_valid": False, "timing_problems": [], "device": {"model": "Mac"}}))
+        norms = bench_vault.textnorm.load([bench_vault.textnorm.KEYBOARD], persist_cache=False)
+        report = bench_vault.build_report(self.vault, bench_vault.need_manifest(self.vault), self.training, ledger_dir, "all", norms, NOW)
+        self.assertEqual(len(report["engines"]), 1)
+        eng = report["engines"][0]
+        self.assertEqual(eng["gold_edited"][bench_vault.textnorm.KEYBOARD]["wer"], 0.0)
+        self.assertEqual((eng["silence"]["clips"], eng["silence"]["failed_clips"], eng["silence"]["words_per_minute"]), (0, 1, None))
+        md = bench_vault.report_markdown(report)
+        self.assertIn("Against the owner's own edits", md)
+        self.assertNotIn("No finished accuracy run", md)
 
 
 if __name__ == "__main__":

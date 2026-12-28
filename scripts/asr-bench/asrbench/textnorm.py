@@ -89,9 +89,9 @@ class WhisperEnglishNormalizer:
         self.python = str(python)
         self.folder = str(folder)
         self.version = f"{WHISPER}/{WHISPER_PACKAGE}/{WHISPER_FILES['english.py'][:12]}"
-        self.cache_path = Path(cache_dir) / f"{sha256_text(self.version)[:16]}.jsonl"
+        self.cache_path = (Path(cache_dir) / f"{sha256_text(self.version)[:16]}.jsonl") if cache_dir is not None else None
         self._cache = {}
-        if self.cache_path.exists():
+        if self.cache_path is not None and self.cache_path.exists():
             for line in self.cache_path.read_text(encoding="utf-8").splitlines():
                 if line:
                     key, value = json.loads(line)
@@ -111,21 +111,25 @@ class WhisperEnglishNormalizer:
             if proc.returncode != 0:
                 raise NormalizerUnavailable(f"whisper-en worker failed: {proc.stderr[-2000:]}")
             normalized = json.loads(proc.stdout)
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.cache_path, "a", encoding="utf-8") as handle:
+            if self.cache_path is not None:
+                self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.cache_path, "a", encoding="utf-8") as handle:
+                    for key, value in zip(missing, normalized):
+                        self._cache[key] = value
+                        handle.write(json.dumps([key, value], ensure_ascii=False) + "\n")
+            else:
                 for key, value in zip(missing, normalized):
                     self._cache[key] = value
-                    handle.write(json.dumps([key, value], ensure_ascii=False) + "\n")
         return [self._cache[key].split() for key in keys]
 
 
-def load(names=DEFAULT):
+def load(names=DEFAULT, persist_cache=True):
     out = {}
     for name in names:
         if name == KEYBOARD:
             out[name] = KeyboardBenchNormalizer()
         elif name == WHISPER:
-            out[name] = WhisperEnglishNormalizer()
+            out[name] = WhisperEnglishNormalizer(cache_dir=CACHE_DIR if persist_cache else None)
         else:
             raise ValueError(f"unknown normalizer {name}")
     return out
