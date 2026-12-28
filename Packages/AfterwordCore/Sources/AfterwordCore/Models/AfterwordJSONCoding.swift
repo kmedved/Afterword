@@ -43,12 +43,18 @@ public enum AfterwordJSONCoding {
         Date(timeIntervalSince1970: (date.timeIntervalSince1970 * 1_000.0).rounded() / 1_000.0)
     }
 
+    /// Whole milliseconds since 1970, to compare dates by: two `Date`s of one millisecond can still differ in their last
+    /// bit after a trip through CloudKit or JSON.
+    public static func milliseconds(_ date: Date) -> Int64 {
+        Int64((date.timeIntervalSince1970 * 1_000.0).rounded())
+    }
+
     /// ISO-8601 UTC timestamp with exactly three fractional digits, rounded to the nearest millisecond.
     ///
     /// Built from integer milliseconds: formatting a `Date` directly truncates, and binary floating point
     /// makes e.g. `.334` read back as `.33399…`, so every decode/encode round trip could lose 1 ms.
     public static func formatMillisecondTimestamp(_ date: Date) -> String {
-        let totalMs = Int64((date.timeIntervalSince1970 * 1_000.0).rounded())
+        let totalMs = milliseconds(date)
         var wholeSeconds = totalMs / 1_000
         var fraction = totalMs % 1_000
         if fraction < 0 {

@@ -454,6 +454,28 @@ struct CleanupContextTests {
         #expect(mac.pending?.cleanupTier == .rulesOnly && mac.pending?.cloudModel == .sonnet55)
     }
 
+    @Test("A cleanup-settings date that came back a floating-point step off is still the same edit")
+    func cloudSettingsCompareWholeMilliseconds() throws {
+        var ledger = DictationCloudSettingsLedger()
+        let isEdited = ledger.reconcileForSync(DictationCloudSettings(sendSurroundingContext: false), now: Date(timeIntervalSince1970: 1_800_000_000.123))
+        #expect(isEdited)
+        let mine = try #require(ledger.current)
+        for step in [mine.modifiedAt.timeIntervalSinceReferenceDate.nextUp, mine.modifiedAt.timeIntervalSinceReferenceDate.nextDown] {
+            var saved = mine
+            saved.modifiedAt = Date(timeIntervalSinceReferenceDate: step)
+            #expect(saved.modifiedAt != mine.modifiedAt)
+            #expect(ledger.acknowledgesCurrentEdit(saved))
+            var other = ledger
+            let isTaken = other.merge(saved) // a tie settles on the server's copy, so nothing goes up again
+            #expect(isTaken)
+        }
+        var earlier = mine
+        earlier.modifiedAt = mine.modifiedAt.addingTimeInterval(-0.001)
+        #expect(!ledger.acknowledgesCurrentEdit(earlier))
+        let isTaken = ledger.merge(earlier)
+        #expect(!isTaken)
+    }
+
     @Test("Mac and keyboard preferences carry the same shared settings, on by default and tolerant of older files")
     func preferencesCarryCloudSettings() throws {
         #expect(MacDictationPreferences().cloudSettings == DictationCloudSettings())

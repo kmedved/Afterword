@@ -110,14 +110,16 @@ public struct DictationCloudSettingsLedger: Codable, Equatable, Sendable {
     /// Takes on a fetched record. Returns whether it won (also a tie, so both devices settle on the server's copy).
     @discardableResult
     public mutating func merge(_ remote: DictationCloudSettings) -> Bool {
-        guard current.map({ remote.modifiedAt >= $0.modifiedAt }) ?? true else { return false }
+        guard current.map({
+            AfterwordJSONCoding.milliseconds(remote.modifiedAt) >= AfterwordJSONCoding.milliseconds($0.modifiedAt)
+        }) ?? true else { return false }
         current = remote
         return true
     }
 
     /// A save clears the pending upload only if it acknowledges the edit still held here.
     public func acknowledgesCurrentEdit(_ saved: DictationCloudSettings) -> Bool {
-        current?.modifiedAt == saved.modifiedAt
+        current.map { AfterwordJSONCoding.milliseconds($0.modifiedAt) } == AfterwordJSONCoding.milliseconds(saved.modifiedAt)
     }
 
     /// What the preferences still have to take on, or nil when they are in step. Ask right after `reconcileLocal`.

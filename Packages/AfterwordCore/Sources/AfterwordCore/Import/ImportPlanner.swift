@@ -389,6 +389,12 @@ public struct ImportPlanner {
                 return action(.suppressed, id)
             }
         }
+        // Or as one saved, then trashed or deleted, before its batch could finalize it.
+        for id in ledger.reservations(forHashes: hashes).sorted(by: { $0.uuidString < $1.uuidString }) {
+            if let state = libraryState(id), !state.isLive {
+                return action(.suppressed, id)
+            }
+        }
         return nil
     }
 }

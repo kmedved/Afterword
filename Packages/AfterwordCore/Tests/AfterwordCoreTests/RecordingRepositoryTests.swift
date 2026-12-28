@@ -263,6 +263,43 @@ struct RecordingRepositoryTests {
         await #expect(throws: (any Error).self) { try await repo.listRecordings() }
     }
 
+    @Test("An edit made while another process deletes the recording waits for it, then can't undo the deletion")
+    func editNeverOverwritesAnotherProcessTombstone() async throws {
+        let importer = FileRecordingRepository(rootURL: root)
+        let id = UUID()
+        let live = RecordingManifest.sample(of: Data("audio".utf8), id: id)
+        try await importer.saveManifestOnly(live)
+        _ = try await importer.loadRecording(id: id) // cached as live
+
+        // The app, in the middle of a permanent deletion: it holds the lock and hasn't written the tombstone yet.
+        var app: ExclusiveFileLock?
+        if case .held(let lock) = ExclusiveFileLock.claim(importer.layout.recordingLockURL(for: id)) { app = lock }
+        try #require(app != nil)
+
+        let edits: [@Sendable () async throws -> Void] = [
+            { _ = try await importer.addOriginDonations(id: id, alsoIn: [.macWhisper], alternateTitles: []) },
+            { try await importer.saveManifestOnly(live.withTitle("Late")) },
+            { _ = try await importer.mergeRemoteManifest(live.withTitle("Late")) },
+            { try await importer.saveTranscript(.sample("Late", of: id, at: Date(), endMs: 1_000)) },
+        ]
+        let manifestURL = importer.layout.manifestURL(for: id)
+        let before = try Data(contentsOf: manifestURL)
+        let running = edits.map { edit in Task { try await edit() } }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(try Data(contentsOf: manifestURL) == before) // none went ahead
+        let tombstone = live.strippedTombstone(deletedAt: Date())
+        try AfterwordJSONCoding.makeEncoder().encode(tombstone).write(to: manifestURL, options: .atomic)
+        app = nil
+
+        for task in running { _ = await task.result }
+        let stored = try #require(try await importer.loadRecording(id: id))
+        #expect(stored.manifest.isTombstoned && stored.manifest.title == nil && stored.manifest.origin == nil)
+        #expect(!FileManager.default.fileExists(atPath: importer.layout.transcriptsDirectoryURL(for: id).path))
+        await #expect(throws: RecordingRepositoryError.recordingNotLive(id)) {
+            try await importer.addOriginDonations(id: id, alsoIn: [.macWhisper], alternateTitles: [])
+        }
+    }
+
     @Test("One holder at a time owns a library; a lock that can't be opened is not mistaken for another copy")
     func exclusiveFileLock() throws {
         let root = try makeTempDir()

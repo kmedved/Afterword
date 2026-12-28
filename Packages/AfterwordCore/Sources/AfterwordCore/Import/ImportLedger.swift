@@ -161,8 +161,11 @@ public struct ImportLedgerIndex: Sendable {
 
     public private(set) var bySource: [String: SourceState] = [:]
     /// Every recording a hash (original file, coded payload, or decoded audio) was finally committed, merged, or
-    /// suppressed into. Reservations are excluded: an in-flight identity that was never saved is not a deletion.
+    /// suppressed into. Reservations are apart: an in-flight identity that was never saved is not a deletion.
     public private(set) var recordingsByHash: [String: Set<UUID>] = [:]
+    /// The identity a hash was reserved for. A batch can stop after it saved the recording and before it said so here, so
+    /// one of these whose manifest is trashed or deleted counts as a deletion too.
+    private var reservationsByHash: [String: Set<UUID>] = [:]
     public private(set) var reservedBatchBySource: [String: String] = [:]
 
     public init(entries: [ImportLedgerEntry]) {
@@ -183,9 +186,13 @@ public struct ImportLedgerIndex: Sendable {
             case .suppressed:
                 bySource[entry.sourceKey] = .suppressed(entry.recordingID)
             }
-            if let id = entry.recordingID, entry.event != .reserved {
+            if let id = entry.recordingID {
                 for hash in [entry.originalSHA256, entry.payloadSHA256, entry.pcmSHA256].compactMap({ $0 }) where !hash.isEmpty {
-                    recordingsByHash[hash, default: []].insert(id)
+                    if entry.event == .reserved {
+                        reservationsByHash[hash, default: []].insert(id)
+                    } else {
+                        recordingsByHash[hash, default: []].insert(id)
+                    }
                 }
             }
         }
@@ -203,5 +210,10 @@ public struct ImportLedgerIndex: Sendable {
 
     public func recordings(forHashes hashes: [String?]) -> Set<UUID> {
         hashes.compactMap { $0 }.reduce(into: Set<UUID>()) { $0.formUnion(recordingsByHash[$1] ?? []) }
+    }
+
+    /// The identities reserved for a file with any of these hashes, saved or not.
+    public func reservations(forHashes hashes: [String?]) -> Set<UUID> {
+        hashes.compactMap { $0 }.reduce(into: Set<UUID>()) { $0.formUnion(reservationsByHash[$1] ?? []) }
     }
 }
