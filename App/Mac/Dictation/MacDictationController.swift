@@ -1592,7 +1592,11 @@ final class MacDictationController: ObservableObject {
                 sharedSessionLock.release(token)
             }
         }
+        #if AFTERWORD_OWNER_BUILD
+        var prefs = dictation.preferences
+        #else
         let prefs = dictation.preferences
+        #endif
         // The insertion target is wherever focus is at release (toggle users may click into the
         // target after starting); read it while the tail and the engine run.
         #if AFTERWORD_OWNER_BUILD
@@ -1681,6 +1685,9 @@ final class MacDictationController: ObservableObject {
         let blocksCleanup = destination.blocksCleanup
         let selection = destination.selection
         let hasSelection = destination.hasSelection
+        #if AFTERWORD_OWNER_BUILD
+        prefs = dictation.formattingPreferences(for: destination)
+        #endif
         let startedAsEdit = Self.allowsEditMode(
             prefs, bundleID: keyDownTarget.appBundleID, isSecure: keyDownTarget.isSecure || keyDownTarget.isSearchOrURLField
         ) && DictationPipeline.isSelectionToRewrite(keyDownTarget.selectedText, length: keyDownTarget.selectionLength)
@@ -2044,7 +2051,7 @@ final class MacDictationController: ObservableObject {
     /// What the hub needs to clean up a dictation into `destination` as this Mac would, or nil when that isn't a cloud
     /// model's work (Edit Mode, a password or search field, another cleanup chosen).
     private func hubCleanupRequest(for dictation: Dictation, into destination: Destination) -> HubCleanupRequest? {
-        let prefs = dictation.preferences
+        let prefs = dictation.formattingPreferences(for: destination)
         let profile = prefs.resolvedProfile(forBundleID: destination.bundleID)
         guard !destination.hasSelection, !destination.blocksCleanup, profile.style != .verbatim,
               // The hub has the keys.
@@ -2873,6 +2880,17 @@ private final class Dictation {
     var keyDownTarget: Task<MacDictationTarget, Never>?
     #if AFTERWORD_OWNER_BUILD
     var hubEndpoint: Task<TrainingHubEndpoint?, Never>?
+    /// Keep the local formatter, dictionary and project terms, without a model round trip on ordinary R1 holds.
+    /// Explicit cleanup choices, custom modes, edits, and the Mac hotkey keep their usual behavior.
+    func formattingPreferences(for destination: Destination) -> MacDictationPreferences {
+        var current = preferences
+        if handheld != nil, !destination.hasSelection, current.activeCustomMode == nil,
+           current.cleanupTier == .automatic {
+            current.cleanupTier = .rulesOnly
+        }
+        return current
+    }
+
     /// The hub's model is better than the one this Mac dictates with, so they race.
     var mayRaceHub = false
     /// The audio on its way to the hub, once its address and the target are known; nil when the hub may not hear it.
