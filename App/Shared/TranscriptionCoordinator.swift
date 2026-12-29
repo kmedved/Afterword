@@ -185,6 +185,9 @@ final class TranscriptionCoordinator {
     private let diarizerService: SpeakerDiarizationService
     private let log: AppLog
     private let supportsAutomaticQueue: Bool
+    /// Where the Private section's recordings are opened while they are worked on. Nil in the library's own coordinator.
+    private let openedFiles: URL?
+    private var isPrivate: Bool { openedFiles != nil }
     private let onTranscriptSaved: @MainActor (UUID, String, TranscriptSaveReason) async -> Void
 
     private var registry = TranscriptionEngineRegistry()
@@ -214,6 +217,13 @@ final class TranscriptionCoordinator {
     private var denoiseAutoDownloadFailedAt: [DenoiseQuality: Date] = [:]
     private static let denoiseDownloadRetryInterval: TimeInterval = 10 * 60
     private var cancellables: Set<AnyCancellable> = []
+    /// The library's coordinator and the Private section's share the models. They take turns, one job each: an iPhone keeps
+    /// one model resident at a time, and on a Mac neither should wait for all of the other's work.
+    @ObservationIgnored private weak var neighbour: TranscriptionCoordinator?
+    /// The queue is working through its jobs.
+    private var hasTurn = false
+    /// The other one stood aside and goes on when this one is done with its model.
+    private var neighbourWaits = false
 
     /// Without a `stateFileURL` the queue lives in memory and nothing is drained, until `openQueue` and `startup()`.
     init(
@@ -251,6 +261,7 @@ final class TranscriptionCoordinator {
         self.diarizerService = SpeakerDiarizationService(modelsRootURL: diarizerModelsRootURL, log: log)
         self.settings = settings
         self.supportsAutomaticQueue = supportsAutomaticQueue
+        self.openedFiles = nil
         self.log = log
         self.onTranscriptSaved = onTranscriptSaved
         // Seed installed Parakeet variants synchronously from disk so cold-launch keyboard warm
@@ -270,9 +281,51 @@ final class TranscriptionCoordinator {
         #endif
     }
 
+    /// The Private section's, for as long as it is unlocked: a queue of its own over the library's models and settings. On
+    /// every device it transcribes by itself what has no transcript yet.
+    init(
+        privateRecordings: FileRecordingRepository,
+        stateFileURL: URL,
+        openedFiles: URL,
+        beside library: TranscriptionCoordinator,
+        onTranscriptSaved: @escaping @MainActor (UUID, String, TranscriptSaveReason) async -> Void
+    ) throws {
+        repository = privateRecordings
+        queue = try TranscriptionQueuePlanner(stateFileURL: stateFileURL)
+        modelStore = library.modelStore
+        parakeetStore = library.parakeetStore
+        #if os(macOS)
+        cohereStore = library.cohereStore
+        #endif
+        denoiseService = library.denoiseService
+        diarizerService = library.diarizerService
+        settings = library.settings
+        supportsAutomaticQueue = true
+        self.openedFiles = openedFiles
+        log = library.log
+        self.onTranscriptSaved = onTranscriptSaved
+        installedModels = library.installedModels
+        neighbour = library
+        library.neighbour = self
+    }
+
     deinit {
         activeCancel?()
         activeDiarizationCancel?()
+    }
+
+    /// This one is using a model, or is about to: the other waits.
+    private var isBusyWithModel: Bool {
+        #if os(iOS)
+        if isWarmDictationRunning || activeDiarizationRecordingID != nil || isDownloadingAnyModel { return true }
+        #endif
+        return hasTurn
+    }
+
+    private func wakeNeighbour() {
+        guard neighbourWaits, !isBusyWithModel else { return }
+        neighbourWaits = false
+        neighbour?.scheduleDrain()
     }
 
     #if os(iOS)
@@ -305,6 +358,7 @@ final class TranscriptionCoordinator {
     /// time, so nothing else may load or download one now.
     private var isModelInUse: Bool {
         activeAttempt != nil || isWorkerRunning || activeDiarizationRecordingID != nil || isWarmDictationRunning
+            || neighbour?.isBusyWithModel == true
     }
 
     /// Runs a warm-session dictation, admitted like any other model use on iPhone: it fails fast (never queues) while
@@ -318,6 +372,7 @@ final class TranscriptionCoordinator {
                 drainDeferredForWarmDictation = false
                 scheduleDrain()
             }
+            wakeNeighbour()
         }
         return try await transcribe()
     }
@@ -524,6 +579,7 @@ final class TranscriptionCoordinator {
             downloadingModel = nil
             downloadProgress = 0
             // Jobs wait while a Settings download runs (iPhone); resume the queue now.
+            wakeNeighbour()
             scheduleDrain()
         }
         await prepareMemory(for: model.family)
@@ -894,7 +950,7 @@ final class TranscriptionCoordinator {
         #if os(iOS)
         // iPhone keeps one model resident at a time; never load the diarizer next to an active ASR model or a
         // model being downloaded (and loaded) from Settings.
-        guard activeAttempt == nil, !isWarmDictationRunning else {
+        guard activeAttempt == nil, !isWarmDictationRunning, neighbour?.isBusyWithModel != true else {
             throw SpeakerIdentificationError.transcriptionInProgress
         }
         guard !isDownloadingAnyModel else {
@@ -911,6 +967,8 @@ final class TranscriptionCoordinator {
         // In a call only the others are told apart: which words are Me's is already known.
         let isPerChannel = existingTranscript.audioLayout == .stereoMeOthers
         let diarizeTask = Task<[DiarizedTurn], any Error> {
+            let audioURL = try await openedAudio(of: recordingID, at: audioURL)
+            defer { close(audioURL) }
             guard isPerChannel else { return try await diarize(audioURL, stage: stage) }
             let channels = try await splitCall(audioURL)
             defer { channels.delete() }
@@ -924,6 +982,7 @@ final class TranscriptionCoordinator {
             activeDiarizationCancel = nil
             clearStage(ifToken: stage)
             // iPhone holds the queue while the diarizer is resident; resume it now.
+            wakeNeighbour()
             scheduleDrain()
         }
 
@@ -987,6 +1046,8 @@ final class TranscriptionCoordinator {
             if activeDiarizationRecordingID == nil {
                 clearStage()
             }
+            hasTurn = false
+            wakeNeighbour()
             // A request that arrived while this loop finished its last awaits would otherwise be lost. After a
             // background-expiry stop, only restart if the app is already back in the foreground.
             if needsAnotherDrain && !isTerminating && (!stoppedForBackgroundExpiry || Self.isAppInForeground) {
@@ -997,6 +1058,16 @@ final class TranscriptionCoordinator {
         drain: while needsAnotherDrain && !Task.isCancelled && !isTerminating {
             needsAnotherDrain = false
             while !Task.isCancelled && !isTerminating {
+                if let neighbour, !hasTurn, neighbour.isBusyWithModel {
+                    neighbour.neighbourWaits = true
+                    break drain
+                }
+                if hasTurn, neighbourWaits {
+                    // One job was done: the other goes first now, and then this queue goes on.
+                    needsAnotherDrain = true
+                    break drain
+                }
+                hasTurn = true
                 #if os(iOS)
                 // iPhone keeps one ML model resident: never start a job while speaker identification or a Settings
                 // model download runs. Both reschedule the queue when they finish.
@@ -1015,7 +1086,10 @@ final class TranscriptionCoordinator {
                     // failures, and crash counts here, so they can't linger as "queued" or "failed".
                     try await queue.reconcileRemovedRecordings(liveIDs: Set(recordings.map(\.id)))
                     let defaultID = resolvedDefaultEngineID
-                    let allowAuto = supportsAutomaticQueue && settings.autoTranscribeOnThisMac
+                    // The Private section has no other device to wait for, but downloads no model unasked.
+                    let allowAuto = isPrivate
+                        ? defaultID == AfterwordFormatters.appleSpeechEngineID || !installedVariants(defaultID).isEmpty
+                        : supportsAutomaticQueue && settings.autoTranscribeOnThisMac
                     // Bulk imports only ever run in the opt-in backfill lane, after every new recording.
                     let backfill = ImportBackfillPolicy(
                         enabled: allowAuto && settings.importBackfillEnabled,
@@ -1027,7 +1101,8 @@ final class TranscriptionCoordinator {
                         defaultEngineID: defaultID,
                         includeAutomatic: allowAuto,
                         // The hub upgrades transcripts from weaker models.
-                        preferredModel: allowAuto ? modelInUse(defaultID).variant : nil,
+                        preferredModel: allowAuto && !isPrivate ? modelInUse(defaultID).variant : nil,
+                        onlyUntranscribed: isPrivate,
                         importBackfill: backfill
                     ) else {
                         break
@@ -1191,10 +1266,12 @@ final class TranscriptionCoordinator {
                 shouldDiarize: diarize, choices: choices
             )
         }
+        let audio = try await openedAudio(of: attempt.key.recordingId, at: attempt.audioURL)
+        defer { close(audio) }
         guard manifest?.isCall == true else {
-            return try await transcript(of: attempt.audioURL, diarize: shouldDiarize)
+            return try await transcript(of: audio, diarize: shouldDiarize)
         }
-        let channels = try await splitCall(attempt.audioURL)
+        let channels = try await splitCall(audio)
         defer { channels.delete() }
         var me: Transcript?
         var others: Transcript?
@@ -1207,10 +1284,27 @@ final class TranscriptionCoordinator {
         )
     }
 
+    /// Where files that are only needed during a job go.
+    private var temporaryFolder: URL { openedFiles ?? FileManager.default.temporaryDirectory }
+
+    /// A recording's audio as it can be read: the file itself, or, from the Private section, an opened copy to `close`.
+    private func openedAudio(of recordingID: UUID, at audioURL: URL) async throws -> URL {
+        guard let openedFiles else { return audioURL }
+        guard let recording = try await repository.loadRecording(id: recordingID) else {
+            throw RecordingRepositoryError.recordingNotFound(recordingID)
+        }
+        let repository = repository
+        return try await Task.detached(priority: .userInitiated) { try repository.openAudio(of: recording, in: openedFiles) }.value
+    }
+
+    private func close(_ audio: URL) {
+        if isPrivate { try? FileManager.default.removeItem(at: audio) }
+    }
+
     /// A call's two sides as temporary files, for the caller to delete.
     private func splitCall(_ recording: URL) async throws -> CallChannels {
         // With the noise cleaner's prefix, what a crash leaves behind is swept at a later launch.
-        let folder = FileManager.default.temporaryDirectory
+        let folder = temporaryFolder
             .appendingPathComponent("\(AudioDenoiseService.temporaryDirectoryPrefix)call-\(UUID().uuidString)", isDirectory: true)
         let split = Task.detached(priority: .userInitiated) { try CallChannels.split(recording, into: folder) }
         return try await withTaskCancellationHandler { try await split.value } onCancel: { split.cancel() }
@@ -1264,6 +1358,7 @@ final class TranscriptionCoordinator {
                 let cleaned = try await denoiseService.denoiseToTemporaryWAV(
                     from: audioURL,
                     quality: denoiseQuality,
+                    in: temporaryFolder,
                     downloadProgressHandler: stageDownloadHandler(token, label: "noise cleaner"),
                     processingProgressHandler: stageProgressHandler(token)
                 )

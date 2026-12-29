@@ -74,7 +74,18 @@ final class AfterwordStore {
     var recordingToShow: UUID?
     let playback: AudioPlaybackService
     private(set) var transcription: TranscriptionCoordinator?
-    private var cloudSync: AfterwordCloudSync?
+    private(set) var cloudSync: AfterwordCloudSync?
+    #if os(iOS) || os(macOS)
+    /// The Private section's way to iCloud, in its own store. Only the library's store has a `cloudSync`.
+    @ObservationIgnored private let privateSync: PrivateLibrarySync?
+    private var librarySync: (any LibrarySync)? { (privateSync as (any LibrarySync)?) ?? cloudSync }
+    /// This is the Private section's store, which is there only while the section is unlocked.
+    var isPrivate: Bool { privateSync != nil }
+    /// The library's Private section. The section's own store has the same one.
+    @ObservationIgnored private(set) lazy var privateSection = PrivateSection(library: self)
+    /// Where files go that are only needed for a moment.
+    @ObservationIgnored let temporaryFolder: URL
+    #endif
     #endif
 
     #if os(iOS) || os(watchOS)
@@ -208,6 +219,8 @@ final class AfterwordStore {
         self.speakerNameHistory = SpeakerNameHistory.load(
             from: baseRoot.appendingPathComponent("SpeakerNameHistory.json")
         )
+        self.privateSync = nil
+        self.temporaryFolder = FileManager.default.temporaryDirectory
         #endif
 
         #if os(iOS)
@@ -221,7 +234,79 @@ final class AfterwordStore {
         bindSubservices()
     }
 
-    private static var isDemoMode: Bool {
+    #if os(iOS) || os(macOS)
+    /// The Private section's recordings and notes, over their sealed files. It shares the library's microphone, player and
+    /// settings. `openedFiles` is where files are opened that can't be read from memory; it goes when the section locks.
+    init(privateStores stores: PrivateStores, openedFiles: URL, beside library: AfterwordStore, section: PrivateSection) {
+        rootURL = stores.recordings.layout.rootURL
+        (log, defaults, settings) = (library.log, library.defaults, library.settings)
+        (capture, playback) = (library.capture, library.playback)
+        repository = stores.recordings
+        notes = NotesStore(repository: stores.notes, settings: library.notes.settings, openedFiles: openedFiles, log: library.log)
+        // The names typed in the library are suggested here too. The other way around they never are.
+        speakerNameHistory = library.speakerNameHistory
+        let sync = PrivateLibrarySync(cloud: library.cloudSync, stores: stores)
+        privateSync = sync
+        temporaryFolder = openedFiles
+        #if os(iOS)
+        (audioCache, recordingActivity) = (library.audioCache, library.recordingActivity)
+        dictationSession = library.dictationSession
+        #else
+        dictation = library.dictation
+        #endif
+        didStart = true
+        privateSection = section
+        notes.askToMove = { section.ask(.outOfPrivate, notes: $0) }
+        notes.onChange = { noteIDs, topicIDs in
+            Task { await sync.cloud?.markPrivateChanged(noteIDs.map { .note($0) } + topicIDs.map { .topic($0) }) }
+        }
+        notes.download = { attachmentID, noteID in
+            guard let cloud = sync.cloud else { throw StoreError.noCloudSync }
+            try await cloud.downloadPrivateAsset(.attachment(attachmentID, of: noteID))
+            guard let note = try stores.notes.loadNote(noteID) else { throw NoteRepositoryError.noteNotFound(noteID) }
+            return note
+        }
+        guard let models = library.transcription else { return }
+        do {
+            transcription = try TranscriptionCoordinator(
+                privateRecordings: repository, stateFileURL: transcriptionQueueURL, openedFiles: openedFiles, beside: models,
+                onTranscriptSaved: { [weak self] recordingID, engineID, reason in
+                    await sync.recordTranscriptCreated(recordingID: recordingID, engineID: engineID)
+                    await self?.refreshLibrary()
+                    if reason == .firstTranscription { self?.maybeAutoTitle(recordingID: recordingID, engineID: engineID) }
+                }
+            )
+        } catch {
+            log.error("Couldn't open the Private section's transcription queue: \(error)")
+        }
+    }
+
+    /// The section is locking: what was typed is saved, and nothing of it goes on.
+    func closePrivate() {
+        notes.saveTyping()
+        playbackRequestGeneration += 1
+        playback.stopIfPlaying(under: rootURL)
+        summaryTasks.values.forEach { $0.cancel() }
+        titleTasks.values.forEach { $0.cancel() }
+        customSummaryTasks.values.forEach { $0.cancel() }
+    }
+
+    /// One of its recordings, or a sound attached to one of its notes, is playing.
+    var isPlayingPrivate: Bool { playback.isPlaying && playback.isLoaded(under: rootURL) }
+
+    /// Deletes for good what has been in the Private section's Recently Deleted for 30 days, once this device knows what
+    /// was restored elsewhere.
+    func purgeExpiredPrivateItems() async {
+        guard let librarySync, await librarySync.syncNow(userInitiated: false) else { return }
+        for item in (try? await repository.expiredTrashedRecordings()) ?? [] {
+            _ = await librarySync.requestPermanentPurge(recordingID: item.id, isAutoExpiry: true, syncImmediately: false)
+        }
+        notes.eraseExpired()
+        await refreshLibrary()
+    }
+    #endif
+
+    static var isDemoMode: Bool {
         ProcessInfo.processInfo.arguments.contains("--seed-demo")
     }
 
@@ -267,6 +352,7 @@ final class AfterwordStore {
                 try? self.notes.repository.signalChange()
             }
         }
+        notes.askToMove = { [weak self] in self?.privateSection.ask(.intoPrivate, notes: $0) }
         notes.download = { [weak self] attachmentID, noteID in
             guard let sync = self?.cloudSync else { throw StoreError.noCloudSync }
             return try await sync.downloadNoteAttachment(attachmentID, of: noteID)
@@ -338,7 +424,10 @@ final class AfterwordStore {
         #endif
 
         #if os(iOS) || os(macOS)
-        if ownsLibrary { startCloudSync() }
+        if ownsLibrary {
+            PrivateSection.removeOpenedFiles(libraryRoot: rootURL)
+            startCloudSync()
+        }
         #endif
         #if os(macOS)
         notesWatcher = FolderWatcher(notes.repository.layout.notesDirectoryURL) { [weak self] in
@@ -557,6 +646,7 @@ final class AfterwordStore {
         libraryLock = lock
         ownsLibrary = true
         log.info("This copy now owns the library; starting recovery, transcription and iCloud sync")
+        PrivateSection.removeOpenedFiles(libraryRoot: rootURL)
         startCloudSync()
         transcription?.openQueue(at: transcriptionQueueURL)
         // What this Mac's pinned projects hold now, for the other Macs.
@@ -573,7 +663,7 @@ final class AfterwordStore {
 
     /// Edits and on-demand work are refused while another copy owns the library: that copy wouldn't see them, and
     /// only it sends changes to iCloud.
-    private func requireLibrary() -> Bool {
+    func requireLibrary() -> Bool {
         if !ownsLibrary {
             bannerMessage = "Another copy of Afterword has this library open. Quit it, then try again."
         }
@@ -615,7 +705,7 @@ final class AfterwordStore {
                     DispatchQueue.main.async { MainActor.assumeIsolated { self?.syncStatus = status } }
                 },
                 onRecordingsRemoved: { [weak self] recordingIDs in
-                    Task.detached { [weak self] in await self?.handleRemoteRemoval(of: recordingIDs) }
+                    Task.detached { [weak self] in await self?.stopUsing(recordingIDs) }
                 },
                 onDictationLedgerChanged: { [weak self] in
                     Task.detached { [weak self] in await self?.syncDictation(applyingLedger: true) }
@@ -626,6 +716,9 @@ final class AfterwordStore {
                 },
                 onNotesChanged: { [weak self] in
                     Task.detached { [weak self] in await self?.notes.reload() }
+                },
+                onPrivateChanged: { [weak self] in
+                    Task.detached { [weak self] in await self?.privateSection.refresh() }
                 }
             )
             cloudSync = sync
@@ -1120,8 +1213,9 @@ final class AfterwordStore {
         #endif
     }
 
-    /// A remote change (another device) trashed, deleted, or tombstoned these recordings.
-    private func handleRemoteRemoval(of recordingIDs: Set<UUID>) async {
+    /// These recordings were trashed or deleted on another device, or are about to move into the Private section or out
+    /// of it: nothing here goes on using them.
+    func stopUsing(_ recordingIDs: Set<UUID>) async {
         if let pending = pendingPlaybackRecordingID, recordingIDs.contains(pending) {
             // A playback request still waiting on this recording's download must not start afterwards.
             playbackRequestGeneration += 1
@@ -1273,7 +1367,10 @@ final class AfterwordStore {
         if liveRecordings.contains(where: { $0.id == id }) {
             recordingToShow = id
         } else {
-            notes.alert = AlertMessage(title: "Recording Not Found", message: "It was deleted, or it isn’t on this device yet.")
+            notes.alert = AlertMessage(
+                title: "Recording Not Found",
+                message: isPrivate ? "It was deleted, or it isn’t in Private." : "It was deleted, or it isn’t on this device yet."
+            )
         }
     }
 
@@ -1312,7 +1409,7 @@ final class AfterwordStore {
             }
         }
         await refreshLibrary()
-        await cloudSync?.markManifestsUpdated(ids: changed)
+        await librarySync?.markManifestsUpdated(ids: changed)
     }
 
     /// Adds and removes tags on each recording (one last-writer-wins tag set per recording, synced via `Library`).
@@ -1356,7 +1453,7 @@ final class AfterwordStore {
     private func loadLibrary() async {
         do {
             let all = try await repository.listRecordings(includeTrashed: true, includeTombstones: false)
-            let purging = (await cloudSync?.pendingPurgeIDs() ?? []).union(locallyDeletingIDs)
+            let purging = (await librarySync?.pendingPurgeIDs() ?? []).union(locallyDeletingIDs)
             let live = all.filter { $0.manifest.isLive && !purging.contains($0.id) }
             let trashed = all.filter { $0.manifest.isTrashed && !purging.contains($0.id) }
             // Setting an unchanged list would still drop the search result.
@@ -1386,7 +1483,7 @@ final class AfterwordStore {
     /// Returns whether iCloud was reached.
     @discardableResult
     private func sync(userInitiated: Bool = false) async -> Bool {
-        let succeeded = await cloudSync?.syncNow(userInitiated: userInitiated) ?? false
+        let succeeded = await librarySync?.syncNow(userInitiated: userInitiated) ?? false
         await refreshLibrary()
         return succeeded
     }
@@ -1484,8 +1581,17 @@ final class AfterwordStore {
         target = latest
 
         guard let audioURL = target.audioURL else { return }
+        var contents: Data?
+        if isPrivate, playback.loadedRecordingID != target.id {
+            do {
+                contents = try await Task.detached(priority: .userInitiated) { [repository, target] in try repository.audioData(of: target) }.value
+            } catch {
+                bannerMessage = "Couldn’t open the audio: \(error.localizedDescription)"
+                return
+            }
+        }
         #if os(iOS)
-        await audioCache.markAccessed(recordingID: target.id)
+        await markAudioAccessed(target.id)
         #endif
         // Last check right before the playback audio session is activated: nothing may have started recording
         // (or superseded this request) during the awaits above.
@@ -1506,6 +1612,7 @@ final class AfterwordStore {
                 toMilliseconds: ms,
                 recordingID: target.id,
                 audioURL: audioURL,
+                contents: contents,
                 knownDurationMs: target.manifest.durationMs,
                 autoPlay: autoPlay
             )
@@ -1513,6 +1620,7 @@ final class AfterwordStore {
             playback.togglePlayPause(
                 recordingID: target.id,
                 audioURL: audioURL,
+                contents: contents,
                 knownDurationMs: target.manifest.durationMs
             )
         }
@@ -1566,7 +1674,7 @@ final class AfterwordStore {
     func ensureLocalAudioDownloaded(for recordingID: UUID) async -> StoredRecording? {
         if let existing = try? await repository.loadRecording(id: recordingID), existing.hasLocalAudio {
             #if os(iOS)
-            await audioCache.markAccessed(recordingID: recordingID)
+            await markAudioAccessed(recordingID)
             #endif
             return existing
         }
@@ -1589,13 +1697,13 @@ final class AfterwordStore {
         defer { downloadingAudioIDs.remove(recordingID) }
 
         do {
-            guard let cloudSync else {
+            guard let librarySync else {
                 bannerMessage = "Audio is stored in iCloud. Sign in to download it."
                 return nil
             }
-            let downloaded = try await cloudSync.downloadAudioOnDemand(recordingID: recordingID)
+            let downloaded = try await librarySync.downloadAudioOnDemand(recordingID: recordingID)
             #if os(iOS)
-            await audioCache.markAccessed(recordingID: recordingID)
+            await markAudioAccessed(recordingID)
             await enforcePhoneAudioCacheLimit(additionalProtectedIDs: [recordingID])
             #endif
             await refreshLibrary()
@@ -1607,7 +1715,19 @@ final class AfterwordStore {
         }
     }
 
+    /// A recording's audio on this device as a file others can read: a private one is opened for it, until the section locks.
+    func readableAudio(of recording: StoredRecording) async throws -> URL {
+        try await Task.detached(priority: .userInitiated) { [repository, temporaryFolder] in
+            try repository.openAudio(of: recording, in: temporaryFolder)
+        }.value
+    }
+
     #if os(iOS)
+    /// The cache only ever removes the library's own audio.
+    private func markAudioAccessed(_ id: UUID) async {
+        if !isPrivate { await audioCache.markAccessed(recordingID: id) }
+    }
+
     func setAudioCacheLimit(megabytes: Int) async {
         settings.iPhoneAudioCacheLimitMB = megabytes
         await audioCache.updateMaxCacheBytes(settings.iPhoneAudioCacheLimitBytes)
@@ -1719,7 +1839,7 @@ final class AfterwordStore {
             cancelSummaries(of: id)
             await transcription?.handleRecordingRemoved(recordingID: id)
         }
-        guard let cloudSync else {
+        guard let librarySync else {
             for id in ids { _ = try? await repository.purgeToTombstone(id: id) }
             return await refreshLibrary()
         }
@@ -1732,7 +1852,7 @@ final class AfterwordStore {
         // and child deletes follow whenever sync resumes.
         let isOffline = [.noAccount, .accountChanged, .pausedAfterUserPurge].contains(syncStatus)
         for id in ids {
-            let isRecorded = await cloudSync.requestPermanentPurge(recordingID: id, syncImmediately: false)
+            let isRecorded = await librarySync.requestPermanentPurge(recordingID: id, isAutoExpiry: false, syncImmediately: false)
             guard isOffline else { continue }
             if isRecorded {
                 _ = try? await repository.purgeToTombstone(id: id)
@@ -1744,7 +1864,7 @@ final class AfterwordStore {
         }
         // Ordered purge: confirms `deletedAt` on server BEFORE deleting AudioFile/Transcripts and local files.
         Task {
-            await cloudSync.syncNow()
+            await librarySync.syncNow(userInitiated: false)
             locallyDeletingIDs.subtract(ids)
             await refreshLibrary()
         }
@@ -1754,6 +1874,8 @@ final class AfterwordStore {
         #if os(macOS)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+        // Clipboard histories leave it out, and so does dictation, whose cleanup can read what was just copied.
+        if isPrivate { NSPasteboard.general.setString("", forType: .init("org.nspasteboard.ConcealedType")) }
         #elseif os(iOS)
         UIPasteboard.general.string = text
         #endif
@@ -1883,6 +2005,7 @@ final class AfterwordStore {
     }
 
     private func persistSpeakerNameHistory() {
+        guard !isPrivate else { return }
         do {
             try speakerNameHistory.save(to: speakerNameHistoryURL)
         } catch {
@@ -1980,7 +2103,7 @@ final class AfterwordStore {
             let updated = change(transcript)
             guard updated != transcript else { return false }
             try await repository.saveTranscript(updated, allowTrashed: recording.manifest.isTrashed)
-            await cloudSync?.recordTranscriptCreated(recordingID: recordingID, engineID: updated.engine)
+            await librarySync?.recordTranscriptCreated(recordingID: recordingID, engineID: updated.engine)
             await refreshLibrary()
             syncInBackground()
             return true
@@ -1993,6 +2116,9 @@ final class AfterwordStore {
 
     // MARK: - Summaries
 
+    /// The model that summarizes, titles and answers here. Private recordings never leave the device for it.
+    var summaryProvider: SummaryProvider { isPrivate ? .appleIntelligence : settings.summaryProvider }
+
     /// The summary being made (or that last failed) for one recording and preset.
     func summaryJob(for recordingID: UUID, preset: SummaryPreset) -> SummaryJob? {
         summaryJobs[Self.summaryJobKey(recordingID, preset)]
@@ -2004,7 +2130,7 @@ final class AfterwordStore {
     func generateSummary(recordingID: UUID, preset: SummaryPreset, engineID: String) {
         let key = Self.summaryJobKey(recordingID, preset)
         guard summaryTasks[key] == nil, requireLibrary() else { return }
-        let provider = settings.summaryProvider
+        let provider = summaryProvider
         summaryJobs[key] = SummaryJob(providerName: provider.displayName, isRunning: true)
         summaryTasks[key] = Task { [weak self] in
             await self?.runSummary(recordingID: recordingID, preset: preset, engineID: engineID, provider: provider)
@@ -2044,7 +2170,7 @@ final class AfterwordStore {
     func askAboutRecording(recordingID: UUID, engineID: String, prompt: String) {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, customSummaryTasks[recordingID] == nil, requireLibrary() else { return }
-        let provider = settings.summaryProvider
+        let provider = summaryProvider
         customSummaryJobs[recordingID] = SummaryJob(providerName: provider.displayName, isRunning: true)
         customSummaryTasks[recordingID] = Task { [weak self] in
             await self?.runCustomSummary(recordingID: recordingID, engineID: engineID, prompt: trimmed, provider: provider)
@@ -2127,7 +2253,7 @@ final class AfterwordStore {
     /// On-demand "Generate Title" action from recording detail views (uses the selected summary provider).
     func generateTitle(recordingID: UUID, engineID: String) {
         guard titleTasks[recordingID] == nil, requireLibrary() else { return }
-        let provider = settings.summaryProvider
+        let provider = summaryProvider
         titleJobs[recordingID] = SummaryJob(providerName: provider.displayName, isRunning: true)
         titleTasks[recordingID] = Task { [weak self] in
             await self?.runTitleGeneration(recordingID: recordingID, engineID: engineID, provider: provider)
@@ -2150,7 +2276,7 @@ final class AfterwordStore {
     private func maybeAutoTitle(recordingID: UUID, engineID: String) {
         guard !Self.isDemoMode, ownsLibrary, settings.autoTitleNewRecordings,
               titleTasks[recordingID] == nil else { return }
-        let provider = settings.summaryProvider
+        let provider = summaryProvider
         let enabledSince = settings.autoTitleEnabledSince
         titleTasks[recordingID] = Task { [weak self] in
             await self?.runTitleGeneration(
@@ -2198,7 +2324,7 @@ final class AfterwordStore {
                 log.info("Generated title for \(recordingID) with \(provider.id)")
             }
             await refreshLibrary()
-            await cloudSync?.markManifestsUpdated(ids: [recordingID])
+            await librarySync?.markManifestsUpdated(ids: [recordingID])
         } catch {
             if error is CancellationError || Task.isCancelled {
                 titleJobs[recordingID] = nil
@@ -2246,8 +2372,8 @@ final class AfterwordStore {
                 sourceEngine: transcript.engine, sourceHash: SummaryInput.hash(of: transcript)
             )
             // Refused for a recording moved to Trash or deleted meanwhile.
-            if let cloudSync {
-                try await cloudSync.saveSummary(summary)
+            if let librarySync {
+                try await librarySync.saveSummary(summary)
             } else {
                 try await repository.saveSummary(summary)
             }

@@ -33,8 +33,10 @@ private extension LibraryScope {
 }
 
 struct MacRootView: View {
-    @Bindable var store: AfterwordStore
+    let library: AfterwordStore
 
+    /// The Private section shows, in place of the library.
+    @State private var isPrivate = false
     @State private var scope: LibraryScope = .all
     /// What shows of the notes, or nil while the recordings are shown.
     @State private var notesPlace: MacNotesPlace?
@@ -46,6 +48,10 @@ struct MacRootView: View {
     @State private var lastSelected: UUID?
     @State private var showsAudioImporter = false
     @State private var tagTarget: MacTagTarget?
+
+    private var section: PrivateSection { library.privateSection }
+    /// Whose recordings and notes show.
+    private var store: AfterwordStore { isPrivate ? section.store ?? library : library }
 
     /// Everything in the current scope (before search), including captures folded under a paired row.
     private var scopeRecordings: [StoredRecording] {
@@ -66,6 +72,7 @@ struct MacRootView: View {
 
     /// What the list shows: a change to it moves the selection along (`followSelection`).
     private struct Listing: Equatable {
+        let isPrivate: Bool
         let scope: LibraryScope
         let query: String
         let recordings: [UUID]
@@ -80,23 +87,25 @@ struct MacRootView: View {
         let selected = visible.filter { actionable.contains($0.id) }
         let sections = LibraryGrouping.byMonth(visible) { $0.manifest }
         let listing = Listing(
-            scope: scope, query: store.searchQuery,
+            isPrivate: isPrivate, scope: scope, query: store.searchQuery,
             recordings: visible.map(\.id), rows: sections.flatMap { $0.rows.map(\.id) }
         )
         NavigationSplitView {
             MacLibrarySidebar(
-                store: store,
+                store: library,
                 selection: Binding(
-                    get: { notesPlace.map { .notes($0) } ?? .recordings(scope) },
+                    get: { MacSidebarItem(place: notesPlace.map { .notes($0) } ?? .recordings(scope), isPrivate: isPrivate) },
                     set: { item in
-                        switch item {
+                        isPrivate = item.isPrivate
+                        switch item.place {
                         case .recordings(let value): (scope, notesPlace) = (value, nil)
                         case .notes(let place): notesPlace = place
                         }
                     }
                 ),
-                canTag: notesPlace == nil && !selected.isEmpty && !scope.isTrash,
-                onAddTag: { presentTagSheet() }
+                canTag: !isPrivate && notesPlace == nil && !selected.isEmpty && !scope.isTrash,
+                onAddTag: { presentTagSheet() },
+                showPrivate: { Task { if await section.unlock() { (isPrivate, scope, notesPlace) = (true, .all, nil) } } }
             )
             .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 280)
         } content: {
@@ -116,12 +125,12 @@ struct MacRootView: View {
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                MacSidebarFooter(store: store, onImportAudio: { showsAudioImporter = true })
+                MacSidebarFooter(store: library, onImportAudio: { showsAudioImporter = true })
             }
             .navigationSplitViewColumnWidth(min: 300, ideal: 350, max: 520)
         } detail: {
             VStack(spacing: 0) {
-                MacBannerStack(store: store)
+                MacBannerStack(store: library, section: isPrivate ? section : nil)
                 Group {
                     if notesPlace == nil {
                         detailContent(visible: visible, selected: selected)
@@ -143,8 +152,8 @@ struct MacRootView: View {
         }
         .environment(store.notes)
         .searchable(
-            text: $store.searchQuery,
-            prompt: notesPlace == nil ? "Search, or source:jpr tag:meetings" : "Search notes and recordings"
+            text: Binding(get: { store.searchQuery }, set: { store.searchQuery = $0 }),
+            prompt: isPrivate ? "Search Private" : notesPlace == nil ? "Search, or source:jpr tag:meetings" : "Search notes and recordings"
         )
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -162,7 +171,10 @@ struct MacRootView: View {
                     .disabled(selected.isEmpty || scope.isTrash)
                     .keyboardShortcut("t", modifiers: [.command, .shift])
                     .help("Tag the selected recordings (⇧⌘T)")
-
+                }
+            }
+            if notesPlace == nil, !isPrivate {
+                ToolbarItemGroup(placement: .primaryAction) {
                     let allMarked = !selected.isEmpty && selected.allSatisfy(\.manifest.isMarkedForTesting)
                     Button {
                         let ids = actionableSelection
@@ -188,21 +200,36 @@ struct MacRootView: View {
                 }
             }
         }
-        .mediaImporter(isPresented: $showsAudioImporter, store: store, show: showInLibrary)
+        .mediaImporter(isPresented: $showsAudioImporter, store: library) { show($0, inPrivate: false) }
+        .privateSection(section, isInside: isPrivate)
+        .onChange(of: isPrivate) { section.isShowing = isPrivate }
+        .onChange(of: section.store == nil) { _, isLocked in
+            if isLocked, isPrivate { (isPrivate, scope, notesPlace, openNote) = (false, .all, nil, nil) }
+        }
         .onAppear(perform: ensureValidSelection)
         .onChange(of: selection) { _, new in
             if new.count == 1 { lastSelected = new.first }
         }
         .onChange(of: listing, followSelection)
-        .onChange(of: store.recordingToShow) { _, id in
+        .onChange(of: library.recordingToShow) { _, id in
             guard let id else { return }
-            store.recordingToShow = nil
-            showInLibrary(id)
+            library.recordingToShow = nil
+            show(id, inPrivate: false)
         }
-        .onChange(of: store.notes.noteToShow) { _, id in
+        .onChange(of: section.store?.recordingToShow) { _, id in
             guard let id else { return }
-            store.notes.noteToShow = nil
-            showNote(id)
+            section.store?.recordingToShow = nil
+            show(id, inPrivate: true)
+        }
+        .onChange(of: library.notes.noteToShow) { _, id in
+            guard let id else { return }
+            library.notes.noteToShow = nil
+            showNote(id, inPrivate: false)
+        }
+        .onChange(of: section.store?.notes.noteToShow) { _, id in
+            guard let id else { return }
+            section.store?.notes.noteToShow = nil
+            showNote(id, inPrivate: true)
         }
         .notesAlert(store.notes)
         .sheet(item: $renameTarget) { recording in
@@ -259,7 +286,8 @@ struct MacRootView: View {
                 .id(recording.id)
             } else if selected.count > 1 {
                 MacMultipleSelectionView(
-                    count: selected.count,
+                    store: store,
+                    recordings: Set(selected.map(\.id)),
                     isTrash: scope.isTrash,
                     onTag: { presentTagSheet() },
                     onTesting: { marked in
@@ -274,6 +302,12 @@ struct MacRootView: View {
                 )
             } else if scopeRecordings.isEmpty {
                 switch scope {
+                case .all where isPrivate:
+                    ContentUnavailableView(
+                        "No Private Recordings",
+                        systemImage: "lock",
+                        description: Text("Control-click a recording in your library, then choose Move to Private.")
+                    )
                 case .all:
                     ContentUnavailableView {
                         Label("No Recordings Yet", systemImage: "waveform")
@@ -334,7 +368,7 @@ struct MacRootView: View {
             requestPermanentDelete: { pendingPermanentDelete = $0 },
             select: { id in
                 if !store.liveRecordings.contains(where: { $0.id == id }) { return }
-                showInLibrary(id)
+                show(id, inPrivate: isPrivate)
             },
             tag: { ids in tagTarget = MacTagTarget(ids: ids) }
         )
@@ -360,7 +394,7 @@ struct MacRootView: View {
     /// a second click never acts on a recording far away from it. Any other change keeps what is still shown (also a
     /// selection made together with the scope change: Follow-up link, import).
     private func followSelection(from old: Listing, to new: Listing) {
-        guard old.scope == new.scope, old.query == new.query, selection.count <= 1,
+        guard old.isPrivate == new.isPrivate, old.scope == new.scope, old.query == new.query, selection.count <= 1,
               let gone = selection.first ?? lastSelected, !new.recordings.contains(gone),
               let index = old.rows.firstIndex(of: gone), let last = new.rows.indices.last else {
             return ensureValidSelection()
@@ -368,8 +402,9 @@ struct MacRootView: View {
         selection = [new.rows[min(index, last)]]
     }
 
-    /// Explicit navigation to a library recording: clear a search that would hide it, then select it.
-    private func showInLibrary(_ id: UUID) {
+    /// Explicit navigation to a recording: clear a search that would hide it, then select it.
+    private func show(_ id: UUID, inPrivate: Bool) {
+        isPrivate = inPrivate
         if !store.searchQuery.isEmpty {
             store.searchQuery = ""
         }
@@ -379,7 +414,8 @@ struct MacRootView: View {
     }
 
     /// Opens a note, in the list that shows if it is there too, else in All Notes.
-    private func showNote(_ id: UUID) {
+    private func showNote(_ id: UUID, inPrivate: Bool) {
+        if isPrivate != inPrivate { (isPrivate, notesPlace) = (inPrivate, nil) }
         let binder = store.notes.binder
         if !store.searchQuery.isEmpty, !binder.search(store.searchQuery).contains(where: { $0.id == id }) {
             store.searchQuery = ""
@@ -419,6 +455,7 @@ private struct MacLibrarySidebar: View {
     @Binding var selection: MacSidebarItem
     let canTag: Bool
     let onAddTag: () -> Void
+    let showPrivate: () -> Void
 
     var body: some View {
         let counts = store.libraryCounts
@@ -453,6 +490,7 @@ private struct MacLibrarySidebar: View {
                 row(.trash, count: store.trashedRecordings.count)
             }
             MacNotesSidebarSection(notes: store.notes)
+            MacPrivateSidebarSection(section: store.privateSection, show: showPrivate)
         }
         .listStyle(.sidebar)
     }
@@ -460,7 +498,7 @@ private struct MacLibrarySidebar: View {
     private func row(_ value: LibraryScope, count: Int) -> some View {
         Label(value.title, systemImage: value.symbol)
             .badge(count)
-            .tag(MacSidebarItem.recordings(value))
+            .tag(MacSidebarItem(place: .recordings(value)))
             .accessibilityLabel("\(value.title), \(count) recordings")
     }
 }
@@ -502,7 +540,7 @@ private struct MacRecordingList: View {
             MacNoteResults(notes: store.notes, found: foundNotes, query: query)
         }
         .listStyle(.inset)
-        .navigationTitle(scope.title)
+        .navigationTitle(!store.isPrivate ? scope.title : scope.isTrash ? "Deleted Private Recordings" : "Private Recordings")
         .overlay {
             if recordings.isEmpty, foundNotes.isEmpty {
                 emptyState
@@ -553,13 +591,15 @@ private struct MacRecordingList: View {
                 .disabled(store.titleJob(for: recording.id)?.isRunning == true)
             }
             Button("Tag…", systemImage: "number") { actions.tag(targets(recording)) }
-            Button(
-                recording.manifest.isMarkedForTesting ? "Don’t Use for Testing" : "Use for Testing",
-                systemImage: "flask"
-            ) {
-                let ids = targets(recording)
-                let mark = !recording.manifest.isMarkedForTesting
-                Task { await store.setTesting(ids: ids, marked: mark) }
+            if !store.isPrivate {
+                Button(
+                    recording.manifest.isMarkedForTesting ? "Don’t Use for Testing" : "Use for Testing",
+                    systemImage: "flask"
+                ) {
+                    let ids = targets(recording)
+                    let mark = !recording.manifest.isMarkedForTesting
+                    Task { await store.setTesting(ids: ids, marked: mark) }
+                }
             }
             ForEach(paired) { other in
                 Button("Show Paired Capture (\(other.manifest.captureDevice.displayName))", systemImage: "rectangle.on.rectangle") {
@@ -568,6 +608,7 @@ private struct MacRecordingList: View {
             }
             copyTranscript
             Divider()
+            MoveAcrossButton(store: store, recordings: targets(recording))
             Button("Move to Trash", systemImage: "trash", role: .destructive) {
                 let ids = targets(recording)
                 Task { await store.trashRecordings(ids: ids) }
@@ -588,7 +629,8 @@ private struct MacRecordingList: View {
 }
 
 private struct MacMultipleSelectionView: View {
-    let count: Int
+    let store: AfterwordStore
+    let recordings: Set<UUID>
     let isTrash: Bool
     let onTag: () -> Void
     let onTesting: (Bool) -> Void
@@ -596,15 +638,18 @@ private struct MacMultipleSelectionView: View {
 
     var body: some View {
         ContentUnavailableView {
-            Label("\(count) Recordings Selected", systemImage: "square.stack")
+            Label("\(recordings.count) Recordings Selected", systemImage: "square.stack")
         } description: {
-            Text(isTrash ? "Restore or delete them from the list’s context menu." : "Tag them, mark them for testing, or move them to Trash.")
+            Text(isTrash ? "Restore or delete them from the list’s context menu." : "Tag them, or move them.")
         } actions: {
             if !isTrash {
                 HStack(spacing: 10) {
                     Button("Tag…", systemImage: "number", action: onTag)
-                    Button("Use for Testing", systemImage: "flask") { onTesting(true) }
-                    Button("Don’t Use for Testing") { onTesting(false) }
+                    if !store.isPrivate {
+                        Button("Use for Testing", systemImage: "flask") { onTesting(true) }
+                        Button("Don’t Use for Testing") { onTesting(false) }
+                    }
+                    MoveAcrossButton(store: store, recordings: recordings)
                     Button("Move to Trash", systemImage: "trash", role: .destructive, action: onTrash)
                 }
             }
@@ -950,12 +995,14 @@ private struct MacSidebarFooter: View {
 
 private struct MacBannerStack: View {
     let store: AfterwordStore
+    /// The Private section, while it shows.
+    let section: PrivateSection?
     @State private var confirmsResumeSync = false
 
     var body: some View {
         let notices = store.notices(resumeSync: { confirmsResumeSync = true }) {
             Task { await store.startFollowUpAfterInterruption() }
-        }
+        } + (section?.notices ?? [])
         VStack(spacing: 8) {
             ForEach(notices) { MacBanner(notice: $0) }
         }

@@ -1,1 +1,450 @@
-import Foundation
+#if os(iOS) || os(macOS)
+import AfterwordCore
+import LocalAuthentication
+import Observation
+import SwiftUI
+
+/// The library's Private section: recordings and notes that show only after Face ID, Touch ID or the passcode, and one
+/// state for both. Unlocked, it has a store like the library's own; locking lets go of that store, and with it of the key
+/// and of everything read with it. It locks by itself (`PrivateLockTimer`) and when a Mac's screen locks.
+@MainActor @Observable
+final class PrivateSection {
+    /// What is in it. Nil while it is locked.
+    private(set) var store: AfterwordStore?
+    private(set) var isUnlocking = false
+    /// Recordings or notes are on their way in or out.
+    private(set) var isMoving = false
+    /// The user deleted the section's iCloud data: nothing is sent until they say so.
+    private(set) var isSyncPaused = false
+    /// How many recordings and notes here couldn't be read, most likely for want of their key.
+    private(set) var unreadableCount = 0
+    var alert: AlertMessage?
+    /// One of its screens is showing. Only what is done there keeps it unlocked.
+    var isShowing = false
+    /// A move that waits for a yes.
+    var request: MoveRequest?
+
+    struct MoveRequest: Equatable {
+        var direction: PrivateMove.Direction
+        var recordings: Set<UUID> = []
+        var notes: Set<UUID> = []
+        /// Notes made from those recordings, which can come along.
+        var notesOfRecordings: Set<UUID> = []
+    }
+
+    @ObservationIgnored private unowned let library: AfterwordStore
+    @ObservationIgnored private var session: (stores: PrivateStores, openedFiles: URL)?
+    @ObservationIgnored private var timer: PrivateLockTimer?
+    @ObservationIgnored private var lockTask: Task<Void, Never>?
+    /// The last lock, until everything of it has stopped.
+    @ObservationIgnored private var locking: Task<Void, Never>?
+    @ObservationIgnored private var locksAfterMove = false
+    #if os(iOS)
+    @ObservationIgnored private var cover: UIWindow?
+    #else
+    @ObservationIgnored private var inputMonitor: Any?
+    #endif
+
+    private enum Problem: LocalizedError {
+        case noPasscode, keyIsElsewhere
+
+        var errorDescription: String? {
+            switch self {
+            case .noPasscode:
+                #if os(iOS)
+                "Set a passcode for this iPhone in Settings to use Private."
+                #else
+                "Set a password for your account on this Mac to use Private."
+                #endif
+            case .keyIsElsewhere:
+                "Private was set up on another device, and its key hasn’t arrived here yet. It comes with iCloud Keychain: turn on Passwords in iCloud settings on both devices, then try again."
+            }
+        }
+    }
+
+    init(library: AfterwordStore) {
+        self.library = library
+        observeDevice()
+    }
+
+    private var replica: PrivateReplica { PrivateReplica(libraryRoot: library.rootURL) }
+    private var journal: PrivateMoveJournal { PrivateMoveJournal(libraryRoot: library.rootURL) }
+
+    /// Where the files are that had to be opened, a folder for each time it was unlocked.
+    private static func openedFilesFolder(libraryRoot: URL) -> URL {
+        PrivateReplica(libraryRoot: libraryRoot).rootURL.appendingPathComponent("Open", isDirectory: true)
+    }
+
+    /// Deletes what a crash or a kill left open. Only the copy of Afterword that owns the library may call this.
+    static func removeOpenedFiles(libraryRoot: URL) {
+        try? FileManager.default.removeItem(at: openedFilesFolder(libraryRoot: libraryRoot))
+    }
+
+    // MARK: - Unlocking
+
+    /// Asks who it is, and opens the section for them. False when it stays locked.
+    @discardableResult
+    func unlock() async -> Bool {
+        if store != nil { return true }
+        guard !isUnlocking, library.requireLibrary() else { return false }
+        isUnlocking = true
+        defer { isUnlocking = false }
+        await locking?.value
+        do {
+            guard try await authenticate() else { return false }
+            try await open(with: keys())
+            return true
+        } catch {
+            library.log.error("Private: couldn't be unlocked: \(error)")
+            alert = AlertMessage(title: "Couldn’t Open Private", message: error.localizedDescription)
+            return false
+        }
+    }
+
+    private func authenticate() async throws -> Bool {
+        if AfterwordStore.isDemoMode { return true }
+        #if os(iOS)
+        let reason = "Open your private recordings and notes."
+        #else
+        let reason = "open your private recordings and notes"
+        #endif
+        do {
+            return try await LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+        } catch let error as LAError {
+            switch error.code {
+            case .userCancel, .appCancel, .systemCancel: return false
+            case .passcodeNotSet: throw Problem.noPasscode
+            default: throw error
+            }
+        }
+    }
+
+    private func keys() async throws -> PrivateKeyRing {
+        if AfterwordStore.isDemoMode, let key = PrivateKey(keychainData: Data(count: 40)), let ring = PrivateKeyRing([key]) { return ring }
+        let keychain = PrivateKeychain()
+        if let ring = PrivateKeyRing(try keychain.keys()) { return ring }
+        // No key yet. Before one is made, find out whether another device has a section already.
+        _ = await library.cloudSync?.syncNow()
+        if let ring = PrivateKeyRing(try keychain.keys()) { return ring }
+        let replica = replica
+        let isSetUp = await Task.detached { replica.items().contains { !replica.isDeleted($0) } }.value
+        guard !isSetUp else { throw Problem.keyIsElsewhere }
+        let key = PrivateKey()
+        try keychain.add(key)
+        library.log.info("Private: made its key")
+        guard let ring = PrivateKeyRing([key]) else { throw Problem.keyIsElsewhere }
+        return ring
+    }
+
+    private func open(with keys: PrivateKeyRing) async throws {
+        let openedFiles = Self.openedFilesFolder(libraryRoot: library.rootURL).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try openedFiles.createBackupExcludedDirectory()
+        var attributes: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+        #if os(iOS)
+        // What is written in it can't be read while the iPhone is locked.
+        attributes[.protectionKey] = FileProtectionType.complete
+        #endif
+        try FileManager.default.setAttributes(attributes, ofItemAtPath: openedFiles.path)
+
+        let stores = PrivateStores(libraryRoot: library.rootURL, keys: keys)
+        let store = AfterwordStore(privateStores: stores, openedFiles: openedFiles, beside: library, section: self)
+        await store.notes.reload()
+        await store.refreshLibrary()
+        session = (stores, openedFiles)
+        self.store = store
+        library.log.info("Private: unlocked")
+        timer = PrivateLockTimer(unlockedAt: .now)
+        #if os(macOS)
+        inputMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel, .mouseMoved]
+        ) { [weak self] event in
+            self?.used()
+            return event
+        }
+        if !NSApplication.shared.isActive { timer?.leave(at: .now) }
+        #else
+        TouchObserver.watch { [weak self] in self?.used() }
+        #endif
+        scheduleLock()
+
+        Task {
+            await library.cloudSync?.setPrivateStores(stores)
+            await countUnreadable()
+            await finishMoves()
+            await store.transcription?.startup()
+            await store.purgeExpiredPrivateItems()
+        }
+    }
+
+    /// Shows what sync or a move changed.
+    func refresh() async {
+        isSyncPaused = await library.cloudSync?.isPrivateSyncPaused() ?? false
+        guard let store else { return }
+        await store.notes.reload()
+        await store.refreshLibrary()
+        store.transcription?.scheduleDrain()
+        await countUnreadable()
+    }
+
+    private func countUnreadable() async {
+        guard let session else { return }
+        let replica = replica
+        unreadableCount = await Task.detached {
+            var there = 0
+            for item in replica.items() where !replica.isDeleted(item) {
+                switch item {
+                case .recording, .note: there += 1
+                default: break
+                }
+            }
+            let recordings = (try? await session.stores.recordings.listRecordings(includeTrashed: true, includeTombstones: false).count) ?? 0
+            let notes = (try? session.stores.notes.listNotes(includeTrashed: true).count) ?? 0
+            return max(0, there - recordings - notes)
+        }.value
+    }
+
+    /// Sends the section to iCloud again after its data there was deleted.
+    func resumeSync() async {
+        await library.cloudSync?.resumeAfterUserPurge()
+        await refresh()
+    }
+
+    // MARK: - Locking
+
+    /// Locks it. What the task does goes on after nothing is shown anymore: stopping work, and deleting opened files.
+    @discardableResult
+    func lock() -> Task<Void, Never>? {
+        guard let store, let session else { return locking }
+        guard !isMoving else {
+            locksAfterMove = true
+            return nil
+        }
+        store.closePrivate()
+        self.store = nil
+        self.session = nil
+        timer = nil
+        unreadableCount = 0
+        lockTask?.cancel()
+        #if os(macOS)
+        if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
+        inputMonitor = nil
+        #else
+        TouchObserver.stopWatching()
+        cover = nil
+        #endif
+        library.log.info("Private: locked")
+        let task = Task { [library] in
+            await library.cloudSync?.setPrivateStores(nil)
+            await store.transcription?.prepareForGracefulTermination()
+            try? FileManager.default.removeItem(at: session.openedFiles)
+        }
+        locking = task
+        return task
+    }
+
+    private func used() {
+        if isShowing { timer?.use(at: .now) }
+    }
+
+    /// It is played or worked on without a hand being laid on it. That keeps it unlocked while Afterword is in front.
+    private var isBusy: Bool {
+        guard let store else { return false }
+        return isMoving || store.isPlayingPrivate || store.transcription?.hasActiveWorkForTermination == true
+    }
+
+    private func scheduleLock() {
+        lockTask?.cancel()
+        lockTask = Task { [weak self] in
+            while let deadline = self?.timer?.deadline {
+                try? await Task.sleep(until: deadline, clock: .continuous)
+                guard !Task.isCancelled, let self else { return }
+                if isBusy { timer?.use(at: .now) }
+                if timer?.isOver(at: .now) == true {
+                    lock()
+                    return
+                }
+            }
+        }
+    }
+
+    /// Another app came to the front.
+    private func leave() {
+        guard let store else { return }
+        store.notes.saveTyping()
+        timer?.leave(at: .now)
+        scheduleLock()
+    }
+
+    private func comeBack() {
+        guard let timer else { return }
+        if timer.isOver(at: .now) {
+            lock()
+        } else {
+            self.timer?.comeBack(at: .now)
+            scheduleLock()
+        }
+    }
+
+    /// Never removed: the section lives as long as the app.
+    private func observeDevice() {
+        func on(_ name: Notification.Name, in center: NotificationCenter = .default, _ action: @escaping @MainActor (PrivateSection) -> Void) {
+            _ = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { if let self { action(self) } }
+            }
+        }
+        #if os(iOS)
+        on(UIApplication.didEnterBackgroundNotification) { $0.leave() }
+        on(UIApplication.willEnterForegroundNotification) { $0.comeBack() }
+        on(UIApplication.willTerminateNotification) { $0.store?.notes.saveTyping() }
+        // The app switcher shows a picture of the screen as it was.
+        on(UIApplication.willResignActiveNotification) { $0.coverUp() }
+        on(UIApplication.didBecomeActiveNotification) { $0.cover = nil }
+        for name in [UITextView.textDidChangeNotification, UITextField.textDidChangeNotification] { on(name) { $0.used() } }
+        #else
+        on(NSApplication.didResignActiveNotification) { $0.leave() }
+        on(NSApplication.didBecomeActiveNotification) { $0.comeBack() }
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            on(name, in: workspace) { $0.lock() }
+        }
+        on(Notification.Name("com.apple.screenIsLocked"), in: DistributedNotificationCenter.default()) { $0.lock() }
+        #endif
+    }
+
+    #if os(iOS)
+    private func coverUp() {
+        guard store != nil, isShowing, cover == nil,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
+        let window = UIWindow(windowScene: scene)
+        window.windowLevel = .alert + 1
+        window.rootViewController = UIHostingController(rootView: PrivateCover())
+        window.isHidden = false
+        cover = window
+    }
+    #endif
+
+    // MARK: - Moving
+
+    /// Asks before anything is moved.
+    func ask(_ direction: PrivateMove.Direction, recordings: Set<UUID> = [], notes: Set<UUID> = []) {
+        let source = direction == .intoPrivate ? library : store
+        let made = source?.notes.binder.notes.values.filter { $0.manifest.recordingID.map(recordings.contains) == true }.map(\.id) ?? []
+        request = MoveRequest(direction: direction, recordings: recordings, notes: notes, notesOfRecordings: Set(made))
+    }
+
+    /// Moves recordings and notes into the section or out of it. A recording takes along every other capture of the same
+    /// event, and a note its sub-notes.
+    func move(_ direction: PrivateMove.Direction, recordings: Set<UUID> = [], notes: Set<UUID> = []) async {
+        guard !isMoving, await unlock(), let store, !isMoving else { return }
+        isMoving = true
+        defer { finishMoving() }
+        let source = direction == .intoPrivate ? library : store
+        do {
+            let manifests = try await source.repository.listRecordings(includeTrashed: true, includeTombstones: false).map(\.manifest)
+            let recordingIDs = PrivateMover.wholeGroups(of: recordings, in: manifests)
+            source.notes.saveTyping()
+            let movedNotes = try source.notes.repository.listNotes(includeTrashed: true)
+                .filter { notes.contains($0.id) || $0.parentID.map(notes.contains) == true }
+            guard !recordingIDs.isEmpty || !movedNotes.isEmpty else { return }
+            // Everything has to be on this device first. A download that fails says so itself.
+            for id in recordingIDs where await source.ensureLocalAudioDownloaded(for: id) == nil { return }
+            for note in movedNotes {
+                for attachment in note.attachments where !note.localAttachmentIDs.contains(attachment.id) {
+                    _ = try await source.notes.download(attachment.id, note.id)
+                }
+            }
+            await source.stopUsing(Set(recordingIDs))
+            guard let mover else { return }
+            try await carryOut(mover.begin(direction, recordings: recordingIDs, notes: movedNotes.map(\.id)), with: mover)
+        } catch {
+            library.log.error("Private: a move stopped: \(error)")
+            alert = AlertMessage(title: "Couldn’t Move Everything", message: Self.message(for: error))
+        }
+    }
+
+    private var mover: PrivateMover? {
+        session.map {
+            PrivateMover(
+                libraryRoot: library.rootURL, recordings: library.repository, notes: library.notes.repository, stores: $0.stores,
+                scratch: $0.openedFiles
+            )
+        }
+    }
+
+    /// Goes on with moves that were interrupted.
+    private func finishMoves() async {
+        let unfinished = journal.moves().filter { $0.step != .waitingForCloud }
+        guard !unfinished.isEmpty, !isMoving, let mover else { return }
+        isMoving = true
+        defer { finishMoving() }
+        for move in unfinished {
+            do { try await carryOut(move, with: mover) } catch {
+                library.log.error("Private: an interrupted move couldn't be finished: \(error)")
+            }
+        }
+    }
+
+    private func carryOut(_ move: PrivateMove, with mover: PrivateMover) async throws {
+        #if os(iOS)
+        let done = try await UIApplication.shared.withBackgroundTask("Afterword Private Move") { try await mover.run(move) }
+        #else
+        let done = try await mover.run(move)
+        #endif
+        library.log.info("Private: moved \(done.recordings.count) recording(s) and \(done.notes.count) note(s), \(done.direction.rawValue)")
+        if let cloud = library.cloudSync {
+            // The upload can take a while. Nothing here waits for it.
+            Task.detached { await cloud.didMove(done) }
+        } else {
+            try journal.finish(done)
+        }
+        await library.notes.reload()
+        await library.refreshLibrary()
+        await refresh()
+    }
+
+    private func finishMoving() {
+        isMoving = false
+        guard locksAfterMove else { return }
+        locksAfterMove = false
+        lock()
+    }
+
+    private static func message(for error: any Error) -> String {
+        switch error as? PrivateMoveError {
+        case .fileNotHere: "One of its files isn’t on this device. Nothing was moved."
+        case .copyDoesNotMatch: "The copy didn’t match the original, which was kept."
+        case .stillChanging: "It kept changing. Afterword finishes the move the next time Private is unlocked."
+        case nil: error.localizedDescription
+        }
+    }
+}
+
+#if os(iOS)
+/// Notices every touch in Afterword's windows, and takes none.
+private final class TouchObserver: UIGestureRecognizer {
+    private static var observers: [TouchObserver] = []
+    private var onTouch: () -> Void = {}
+
+    static func watch(_ onTouch: @escaping () -> Void) {
+        stopWatching()
+        for window in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).flatMap(\.windows) {
+            let observer = TouchObserver(target: nil, action: nil)
+            observer.onTouch = onTouch
+            observer.cancelsTouchesInView = false
+            window.addGestureRecognizer(observer)
+            observers.append(observer)
+        }
+    }
+
+    static func stopWatching() {
+        for observer in observers { observer.view?.removeGestureRecognizer(observer) }
+        observers = []
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        onTouch()
+        state = .failed
+    }
+}
+#endif
+#endif

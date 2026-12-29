@@ -397,7 +397,7 @@ final class WatchTransferService: NSObject, WCSessionDelegate {
 #if os(iOS)
 extension UIApplication {
     /// Runs `work` with time from iOS to finish it when the app leaves the screen meanwhile.
-    func withBackgroundTask<Result>(_ name: String, _ work: () async -> Result) async -> Result {
+    func withBackgroundTask<Result>(_ name: String, _ work: () async throws -> Result) async rethrows -> Result {
         var id = UIBackgroundTaskIdentifier.invalid
         func end() {
             if id != .invalid { endBackgroundTask(id) }
@@ -405,7 +405,7 @@ extension UIApplication {
         }
         id = beginBackgroundTask(withName: name) { end() }
         defer { end() }
-        return await work()
+        return try await work()
     }
 }
 #endif

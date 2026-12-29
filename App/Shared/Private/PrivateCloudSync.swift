@@ -78,12 +78,72 @@ extension CloudKitSchema {
     }
 }
 
+// MARK: - For a library
+
+/// What a library asks of iCloud. The open library asks `AfterwordCloudSync` itself, the Private section by way of
+/// `PrivateLibrarySync`.
+protocol LibrarySync: Sendable {
+    /// Recordings being deleted for good, already gone for the user.
+    func pendingPurgeIDs() async -> Set<UUID>
+    func markManifestsUpdated(ids: [UUID]) async
+    func recordTranscriptCreated(recordingID: UUID, engineID: String) async
+    /// Saves a summary here too.
+    func saveSummary(_ summary: RecordingSummary) async throws
+    func downloadAudioOnDemand(recordingID: UUID) async throws -> StoredRecording
+    func requestPermanentPurge(recordingID: UUID, isAutoExpiry: Bool, syncImmediately: Bool) async -> Bool
+    @discardableResult func syncNow(userInitiated: Bool) async -> Bool
+}
+
+extension AfterwordCloudSync: LibrarySync {}
+
+struct PrivateLibrarySync: LibrarySync {
+    /// Nil in the demo, which has no iCloud.
+    let cloud: AfterwordCloudSync?
+    let stores: PrivateStores
+
+    func pendingPurgeIDs() -> Set<UUID> { [] }
+
+    func markManifestsUpdated(ids: [UUID]) async { await cloud?.markPrivateChanged(ids.map { .recording($0) }) }
+
+    func recordTranscriptCreated(recordingID: UUID, engineID: String) async {
+        await cloud?.markPrivateChanged([.transcript(recordingID, engineKey: RecordingStoreLayout.sanitizeEngineKey(engineID))])
+    }
+
+    func saveSummary(_ summary: RecordingSummary) async throws {
+        try await stores.recordings.saveSummary(summary)
+        await cloud?.markPrivateChanged([.summary(summary.recordingId, summary.preset)])
+    }
+
+    func downloadAudioOnDemand(recordingID: UUID) async throws -> StoredRecording {
+        try await cloud?.downloadPrivateAsset(.audio(recordingID))
+        guard let recording = try await stores.recordings.loadRecording(id: recordingID), recording.hasLocalAudio else {
+            throw RecordingRepositoryError.recordingNotFound(recordingID)
+        }
+        return recording
+    }
+
+    /// Everything of it goes here at once, and from iCloud after its tombstone is there.
+    func requestPermanentPurge(recordingID: UUID, isAutoExpiry: Bool, syncImmediately: Bool) async -> Bool {
+        guard (try? await stores.recordings.purgeToTombstone(id: recordingID)) != nil else { return false }
+        await cloud?.markPrivateChanged([.recording(recordingID)])
+        return true
+    }
+
+    func syncNow(userInitiated: Bool) async -> Bool { await cloud?.syncNow(userInitiated: userInitiated) ?? true }
+}
+
 // MARK: - From the app
 
 extension AfterwordCloudSync {
-    /// This device changed these items. `CKSyncEngine` sends them by itself in a moment.
-    func markPrivateChanged(_ items: some Sequence<PrivateItem>) {
-        privateUploads.formUnion(items)
+    /// This device changed these items. `CKSyncEngine` sends them by itself in a moment. A note brings the files that were
+    /// attached to it.
+    func markPrivateChanged(_ items: some Sequence<PrivateItem> & Sendable) {
+        for item in items {
+            privateUploads.insert(item)
+            guard case .note(let id) = item else { continue }
+            // A file never changes: one that is there already stays as it is.
+            privateUploads.formUnion(replica.items(ofNote: id).filter { $0.isAsset && !hasCachedServerRecord(.privateItem($0)) })
+        }
         queueForAutomaticSync()
     }
 
@@ -100,13 +160,6 @@ extension AfterwordCloudSync {
         // It is in iCloud, so it never goes back up from here.
         queueServerRecordCache(record)
         persistStateAndFlushServerRecords()
-    }
-
-    /// Whether iCloud has this file right now, so that the copy here can go.
-    func isPrivateAssetInCloud(_ item: PrivateItem) async -> Bool {
-        let recordID = CloudKitSchema.RecordKind.privateItem(item).recordID
-        guard !privateUploads.contains(item), !isPrivateSyncPaused(), (try? requireNotPaused()) != nil else { return false }
-        return (try? await fetchRecords([recordID], keys: ["ext"]).found[recordID]) != nil
     }
 }
 

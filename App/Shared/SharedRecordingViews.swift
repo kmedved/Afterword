@@ -329,7 +329,8 @@ struct RecordingSummaryCard: View {
                 Label("Summary", systemImage: "sparkles")
                     .font(.headline)
                 Spacer(minLength: 8)
-                providerMenu
+                // Private recordings are summarized on this device, whatever is chosen for the others.
+                if !store.isPrivate { providerMenu }
             }
             Picker("Summary preset", selection: $preset) {
                 ForEach(SummaryPreset.allCases) { Text($0.title).tag($0) }
@@ -412,8 +413,8 @@ struct RecordingSummaryCard: View {
                 customPromptSection(canGenerate: canGenerate, job: customJob, answer: customAnswer)
             }
 
-            if store.settings.summaryProvider.isCloud, canGenerate {
-                Text("Sends this transcript's text (never audio) to \(store.settings.summaryProvider.displayName) with your API key.")
+            if store.summaryProvider.isCloud, canGenerate {
+                Text("Sends this transcript's text (never audio) to \(store.summaryProvider.displayName) with your API key.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

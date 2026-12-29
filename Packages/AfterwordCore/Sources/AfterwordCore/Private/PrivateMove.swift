@@ -201,7 +201,8 @@ public struct PrivateMover: Sendable {
         var manifest = NoteManifest(id: id, createdAt: note.createdAt)
         manifest.modifiedAt = note.modifiedAt
         manifest.topicIDs = try note.topicIDs.compactMap { try topic($0, from: source, to: destination, move) }
-        manifest.parentID = note.parentID.map { move.notes[$0] ?? $0 }
+        // Without its parent, a sub-note is a note of its own.
+        manifest.parentID = note.parentID.flatMap { move.notes[$0] }
         manifest.fields = note.fields
         manifest.isPinned = note.isPinned
         manifest.recordingID = note.manifest.recordingID.map { move.recordings[$0] ?? $0 }

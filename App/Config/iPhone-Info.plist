@@ -10,10 +10,14 @@
 	<string>$(AFTERWORD_CLOUDKIT_CONTAINER)</string>
 	<key>AfterwordCloudKitEnvironment</key>
 	<string>$(AFTERWORD_CLOUDKIT_ENVIRONMENT)</string>
+	<key>AfterwordPrivateKeychainGroup</key>
+	<string>$(AppIdentifierPrefix)$(AFTERWORD_BUNDLE_ID).private</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSCameraUsageDescription</key>
 	<string>Afterword uses the camera when you add a photo to a note.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Afterword uses Face ID to open your private recordings and notes.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Afterword transcribes recordings and dictation with Apple's on-device speech recognition. Audio stays on your iPhone.</string>
 	<key>NSSupportsLiveActivities</key>

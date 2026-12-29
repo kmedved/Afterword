@@ -221,7 +221,7 @@ extension View {
     }
 }
 
-/// Pin and delete, on a row's swipe and in its menu.
+/// Pin, move and delete, on a row's swipe and in its menu.
 struct NoteActionButtons: View {
     @Environment(NotesStore.self) private var model
     let note: StoredNote
@@ -231,6 +231,12 @@ struct NoteActionButtons: View {
         Button(note.isPinned ? "Unpin" : "Pin", systemImage: note.isPinned ? "pin.slash" : "pin") {
             model.togglePinned(note.id)
             Haptics.tap()
+        }
+        // A sub-note goes with its parent.
+        if model.note(note.parentID) == nil {
+            Button(model.isPrivate ? "Move Out of Private…" : "Move to Private…", systemImage: model.isPrivate ? "lock.open" : "lock") {
+                model.askToMove([note.id])
+            }
         }
         Button("Delete", systemImage: "trash", role: .destructive) { deleting = note.id }
     }

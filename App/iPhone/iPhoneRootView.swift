@@ -47,37 +47,6 @@ struct iPhoneRootView: View {
         LibraryGrouping.byMonth(recordings) { $0.manifest }
     }
 
-    @ViewBuilder
-    private func recordingRow(_ recording: StoredRecording, paired: [StoredRecording]) -> some View {
-        NavigationLink(value: recording.id) {
-            PhoneRecordingRow(
-                recording: recording,
-                status: store.status(for: recording),
-                isDownloading: store.downloadingAudioIDs.contains(recording.id),
-                isQueued: store.transcription?.pendingManualRetries
-                    .contains { $0.key.recordingId == recording.id } ?? false,
-                preferredEngineID: store.resolvedDefaultEngineID,
-                paired: paired,
-                search: TranscriptSearch(query: store.searchQuery)
-            )
-        }
-        .swipeActions(edge: .trailing, allowsFullSwipe: !showsTrash) {
-            if showsTrash {
-                Button("Delete Permanently", systemImage: "trash.slash", role: .destructive) {
-                    pendingDeletion = recording
-                }
-                Button("Restore", systemImage: "arrow.uturn.backward") {
-                    Task { await store.restoreRecordings(ids: [recording.id]) }
-                }
-                .tint(libraryTint)
-            } else {
-                Button("Move to Trash", systemImage: "trash", role: .destructive) {
-                    Task { await store.trashRecordings(ids: [recording.id]) }
-                }
-            }
-        }
-    }
-
     private var isImportingMedia: Bool {
         store.isImportingAudio || isPreparingPhotoVideo
     }
@@ -135,7 +104,7 @@ struct iPhoneRootView: View {
                 ForEach(sections) { section in
                     Section {
                         ForEach(section.rows) { row in
-                            recordingRow(row.primary, paired: row.paired)
+                            PhoneRecordingLink(store: store, recording: row.primary, paired: row.paired, pendingDeletion: $pendingDeletion)
                         }
                     } header: {
                         Text(section.monthStart.formatted(.dateTime.month(.wide).year()))
@@ -150,6 +119,9 @@ struct iPhoneRootView: View {
                         }
                     }
                     .environment(store.notes)
+                }
+                if !showsTrash, !libraryFilter.isActive, store.searchQuery.allSatisfy(\.isWhitespace) {
+                    Section { PrivateRow(section: store.privateSection, page: .recordings) }
                 }
             }
             .listStyle(.insetGrouped)
@@ -383,6 +355,48 @@ struct iPhoneRootView: View {
         Task {
             await action()
             captureActionInProgress = false
+        }
+    }
+}
+
+/// A recording's row, with what a swipe and a long press offer.
+struct PhoneRecordingLink: View {
+    let store: AfterwordStore
+    let recording: StoredRecording
+    let paired: [StoredRecording]
+    @Binding var pendingDeletion: StoredRecording?
+
+    var body: some View {
+        let isTrashed = recording.manifest.isTrashed
+        NavigationLink(value: recording.id) {
+            PhoneRecordingRow(
+                recording: recording,
+                status: store.status(for: recording),
+                isDownloading: store.downloadingAudioIDs.contains(recording.id),
+                isQueued: store.transcription?.pendingManualRetries
+                    .contains { $0.key.recordingId == recording.id } ?? false,
+                preferredEngineID: store.resolvedDefaultEngineID,
+                paired: paired,
+                search: TranscriptSearch(query: store.searchQuery)
+            )
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: !isTrashed) {
+            if isTrashed {
+                Button("Delete Permanently", systemImage: "trash.slash", role: .destructive) {
+                    pendingDeletion = recording
+                }
+                Button("Restore", systemImage: "arrow.uturn.backward") {
+                    Task { await store.restoreRecordings(ids: [recording.id]) }
+                }
+                .tint(libraryTint)
+            } else {
+                Button("Move to Trash", systemImage: "trash", role: .destructive) {
+                    Task { await store.trashRecordings(ids: [recording.id]) }
+                }
+            }
+        }
+        .contextMenu {
+            if !isTrashed { MoveAcrossButton(store: store, recordings: [recording.id]) }
         }
     }
 }
@@ -667,7 +681,7 @@ private struct PhoneRecordDock: View {
     }
 }
 
-private struct PhoneRecordingDetail: View {
+struct PhoneRecordingDetail: View {
     let store: AfterwordStore
     let id: UUID
 
@@ -1162,7 +1176,9 @@ private struct PhoneRecordingDetail: View {
 
             Menu {
                 ForEach(TranscriptExportFormat.allCases, id: \.self) { format in
-                    let file = ExportedTranscriptFile(format: format, transcript: transcript, manifest: recording.manifest)
+                    let file = ExportedTranscriptFile(
+                        format: format, transcript: transcript, manifest: recording.manifest, folder: store.temporaryFolder
+                    )
                     ShareLink(
                         item: file, subject: Text(AfterwordFormatters.displayTitle(for: recording.manifest)),
                         preview: SharePreview(file.filename)
@@ -1198,7 +1214,7 @@ private struct PhoneRecordingDetail: View {
                 )
             }
         }
-        if let audio = ExportedAudioFile(recording) {
+        if let audio = ExportedAudioFile(recording, in: store) {
             ShareLink(item: audio, subject: Text(audio.title), preview: SharePreview(audio.filename)) {
                 Label("Share Audio", systemImage: "square.and.arrow.up")
             }
@@ -1215,6 +1231,7 @@ private struct PhoneRecordingDetail: View {
                 pendingDeletion = recording
             }
         } else {
+            MoveAcrossButton(store: store, recordings: [id])
             Button("Move to Trash", systemImage: "trash", role: .destructive) {
                 Task { await store.trashRecordings(ids: [id]) }
             }
@@ -1547,7 +1564,7 @@ private struct PhoneAudioPlayer: View {
                     .font(.headline)
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
-                if let audio = ExportedAudioFile(recording) {
+                if let audio = ExportedAudioFile(recording, in: store) {
                     ShareLink(item: audio, subject: Text(audio.title), preview: SharePreview(audio.filename)) {
                         Label("Share audio", systemImage: "square.and.arrow.up").iconButton()
                     }
@@ -1673,18 +1690,12 @@ private struct PhoneAudioPlayer: View {
     }
 
     private func seek(to seconds: TimeInterval) {
-        guard !store.capture.isRecording, let audioURL = recording.audioURL else { return }
+        guard !store.capture.isRecording else { return }
         let clampedTime = min(max(0, seconds), duration)
         if isLoaded {
             playback.seek(toSeconds: clampedTime)
         } else {
-            playback.seek(
-                toMilliseconds: Int((clampedTime * 1_000).rounded()),
-                recordingID: recording.id,
-                audioURL: audioURL,
-                knownDurationMs: recording.manifest.durationMs,
-                autoPlay: false
-            )
+            Task { await store.seek(recording: recording, toMilliseconds: Int((clampedTime * 1_000).rounded())) }
         }
     }
 }
@@ -1761,6 +1772,8 @@ private struct ExportedTranscriptFile: Transferable {
     let format: TranscriptExportFormat
     let transcript: Transcript
     let manifest: RecordingManifest
+    /// Where the copy is made.
+    let folder: URL
 
     var filename: String { format.filename(for: manifest) }
 
@@ -1769,7 +1782,7 @@ private struct ExportedTranscriptFile: Transferable {
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(exportedContentType: .plainText) { file in
             let text = try file.format.text(of: file.transcript, manifest: file.manifest)
-            return try SentTransferredFile(temporaryExport(named: file.filename) { url in
+            return try SentTransferredFile(temporaryExport(named: file.filename, in: file.folder) { url in
                 try text.write(to: url, atomically: true, encoding: .utf8)
             })
         }
@@ -1779,12 +1792,17 @@ private struct ExportedTranscriptFile: Transferable {
 private struct ExportedAudioFile: Transferable {
     let title: String
     let sourceURL: URL
+    private let recording: StoredRecording
+    private let repository: FileRecordingRepository
+    /// Where the copy is made.
+    private let folder: URL
 
     /// nil unless the audio is on this iPhone.
-    init?(_ recording: StoredRecording) {
+    init?(_ recording: StoredRecording, in store: AfterwordStore) {
         guard recording.hasLocalAudio, let audioURL = recording.audioURL else { return nil }
         title = AfterwordFormatters.displayTitle(for: recording.manifest)
         sourceURL = audioURL
+        (self.recording, repository, folder) = (recording, store.repository, store.temporaryFolder)
     }
 
     var filename: String {
@@ -1794,8 +1812,13 @@ private struct ExportedAudioFile: Transferable {
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(exportedContentType: .audio) { file in
-            try SentTransferredFile(temporaryExport(named: file.filename) { url in
-                try FileManager.default.copyItem(at: file.sourceURL, to: url)
+            try SentTransferredFile(temporaryExport(named: file.filename, in: file.folder) { url in
+                let audio = try file.repository.openAudio(of: file.recording, in: file.folder)
+                if audio == file.sourceURL {
+                    try FileManager.default.copyItem(at: audio, to: url)
+                } else {
+                    try FileManager.default.moveItem(at: audio, to: url)
+                }
             })
         }
     }
@@ -1803,21 +1826,21 @@ private struct ExportedAudioFile: Transferable {
 
 /// A file for the share sheet, in a folder of its own that goes away when writing fails. Exported copies are only needed
 /// while a share is in progress, so ones older than an hour go too.
-private func temporaryExport(named filename: String, write: (URL) throws -> Void) throws -> URL {
+private func temporaryExport(named filename: String, in folder: URL, write: (URL) throws -> Void) throws -> URL {
     let fm = FileManager.default
-    let root = fm.temporaryDirectory.appendingPathComponent("AfterwordExports", isDirectory: true)
+    let root = folder.appendingPathComponent("AfterwordExports", isDirectory: true)
     let cutoff = Date().addingTimeInterval(-3_600)
     for entry in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] {
         let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
         if modified < cutoff { try? fm.removeItem(at: entry) }
     }
-    let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
-    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-    let url = folder.appendingPathComponent(filename)
+    let export = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try fm.createDirectory(at: export, withIntermediateDirectories: true)
+    let url = export.appendingPathComponent(filename)
     do {
         try write(url)
     } catch {
-        try? fm.removeItem(at: folder)
+        try? fm.removeItem(at: export)
         throw error
     }
     return url
@@ -2122,7 +2145,7 @@ private struct PhoneSyncButton: View {
     }
 }
 
-private struct PhoneNotice: View {
+struct PhoneNotice: View {
     let notice: AppNotice
 
     init(_ notice: AppNotice) { self.notice = notice }
@@ -2270,7 +2293,7 @@ struct FitStack<Content: View>: View {
     }
 }
 
-private extension View {
+extension View {
     /// A 44-point square around an icon that a button or menu shows alone.
     func iconButton() -> some View {
         labelStyle(.iconOnly)

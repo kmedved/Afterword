@@ -2,6 +2,7 @@
 import AfterwordCore
 import AVFAudio
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// App-scoped audio playback service supporting accurate seeking, transcript-segment tracking,
 /// and safe AVAudioSession coordination on iOS.
@@ -51,14 +52,20 @@ final class AudioPlaybackService: NSObject, AVAudioPlayerDelegate {
         return nil
     }
 
-    func loadIfNeeded(recordingID: UUID, audioURL: URL, knownDurationMs: Int? = nil) throws {
+    /// `contents` is the audio itself, for a file that can't be played as it lies on disk.
+    func loadIfNeeded(recordingID: UUID, audioURL: URL, contents: Data? = nil, knownDurationMs: Int? = nil) throws {
         if loadedRecordingID == recordingID, loadedURL == audioURL, player != nil {
             return
         }
         stop()
         // Open the file before touching the session: one that can't be opened must not stop the user's music,
         // close a warm dictation's microphone, or leave the session active.
-        let audioPlayer = try AVAudioPlayer(contentsOf: audioURL)
+        let audioPlayer = if let contents {
+            // Raw AAC isn't recognized without being told what it is.
+            try AVAudioPlayer(data: contents, fileTypeHint: UTType(filenameExtension: audioURL.pathExtension)?.identifier)
+        } else {
+            try AVAudioPlayer(contentsOf: audioURL)
+        }
         #if os(iOS)
         onWillActivatePlayback()
         let session = AVAudioSession.sharedInstance()
@@ -85,10 +92,10 @@ final class AudioPlaybackService: NSObject, AVAudioPlayerDelegate {
         lastError = nil
     }
 
-    func togglePlayPause(recordingID: UUID, audioURL: URL, knownDurationMs: Int? = nil) {
+    func togglePlayPause(recordingID: UUID, audioURL: URL, contents: Data? = nil, knownDurationMs: Int? = nil) {
         lastError = nil
         do {
-            try loadIfNeeded(recordingID: recordingID, audioURL: audioURL, knownDurationMs: knownDurationMs)
+            try loadIfNeeded(recordingID: recordingID, audioURL: audioURL, contents: contents, knownDurationMs: knownDurationMs)
             if isPlaying {
                 pause()
             } else {
@@ -139,10 +146,12 @@ final class AudioPlaybackService: NSObject, AVAudioPlayerDelegate {
         deactivateSessionIfAllowed()
     }
 
-    func seek(toMilliseconds ms: Int, recordingID: UUID, audioURL: URL, knownDurationMs: Int? = nil, autoPlay: Bool = true) {
+    func seek(
+        toMilliseconds ms: Int, recordingID: UUID, audioURL: URL, contents: Data? = nil, knownDurationMs: Int? = nil, autoPlay: Bool = true
+    ) {
         lastError = nil
         do {
-            try loadIfNeeded(recordingID: recordingID, audioURL: audioURL, knownDurationMs: knownDurationMs)
+            try loadIfNeeded(recordingID: recordingID, audioURL: audioURL, contents: contents, knownDurationMs: knownDurationMs)
             let seconds = clampTime(TimeInterval(max(0, ms)) / 1_000.0)
             player?.currentTime = seconds
             currentTimeSeconds = seconds
@@ -192,6 +201,13 @@ final class AudioPlaybackService: NSObject, AVAudioPlayerDelegate {
         if loadedRecordingID == recordingID {
             stop()
         }
+    }
+
+    /// Whether what is loaded comes from a file in `folder`.
+    func isLoaded(under folder: URL) -> Bool { loadedURL?.path.hasPrefix(folder.path + "/") == true }
+
+    func stopIfPlaying(under folder: URL) {
+        if isLoaded(under: folder) { stop() }
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {

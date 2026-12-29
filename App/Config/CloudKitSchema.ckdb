@@ -1,11 +1,13 @@
 // Afterword Private CloudKit Schema (iCloud.com.kmedved.afterword)
 //
 // Authoritative declarative schema matching App/Shared/CloudKitSchema.swift,
-// App/Shared/CloudSyncEngine.swift and App/Shared/Notes/NotesCloudSync.swift. All records live exclusively in the user's
-// Private Database across two custom zones:
+// App/Shared/CloudSyncEngine.swift, App/Shared/Notes/NotesCloudSync.swift and App/Shared/Private/PrivateCloudSync.swift.
+// All records live exclusively in the user's Private Database across four custom zones:
 //   - Library zone: Recording, Transcript, Summary, DictationTerm, DictationReplacement,
 //                   DictationProfile, DictationProjectSymbols, DictationCloudSettings, Note, NoteTopic
 //   - Audio zone:   AudioFile, NoteAttachment
+//   - Private zone:       PrivateItem   (sealed on the device before it is sent)
+//   - PrivateAssets zone: PrivateAsset  (the same)
 //
 // Why this file exists: CloudKit Development creates fields lazily (JIT) only when
 // a non-nil value is written, whereas Production forbids JIT schema creation.
@@ -213,6 +215,36 @@ DEFINE SCHEMA
         file   ASSET,
         noteID STRING,
         sha256 STRING,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );
+
+    RECORD TYPE PrivateItem (
+        "___createTime" TIMESTAMP,
+        "___createdBy"  REFERENCE,
+        "___etag"       STRING,
+        "___modTime"    TIMESTAMP,
+        "___modifiedBy" REFERENCE,
+        "___recordID"   REFERENCE QUERYABLE,
+        digest    STRING,
+        isDeleted INT64,
+        main      BYTES,
+        mainFile  ASSET,
+        text      BYTES,
+        textFile  ASSET,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );
+
+    RECORD TYPE PrivateAsset (
+        "___createTime" TIMESTAMP,
+        "___createdBy"  REFERENCE,
+        "___etag"       STRING,
+        "___modTime"    TIMESTAMP,
+        "___modifiedBy" REFERENCE,
+        "___recordID"   REFERENCE QUERYABLE,
+        ext  STRING,
+        file ASSET,
         GRANT WRITE TO "_creator",
         GRANT CREATE TO "_icloud"
     );

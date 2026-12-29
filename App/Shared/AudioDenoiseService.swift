@@ -227,6 +227,7 @@ actor AudioDenoiseService {
     func denoiseToTemporaryWAV(
         from sourceURL: URL,
         quality: DenoiseQuality,
+        in folder: URL = FileManager.default.temporaryDirectory,
         downloadProgressHandler: (@Sendable (Double) -> Void)? = nil,
         processingProgressHandler: (@Sendable (Double) -> Void)? = nil
     ) async throws -> DenoiseResult {
@@ -238,7 +239,7 @@ actor AudioDenoiseService {
         try Task.checkCancellation()
 
         let fm = FileManager.default
-        let tempDir = fm.temporaryDirectory
+        let tempDir = folder
             .appendingPathComponent("\(Self.temporaryDirectoryPrefix)\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
         let outputURL = tempDir.appendingPathComponent("cleaned.wav")
@@ -254,7 +255,7 @@ actor AudioDenoiseService {
 
             // 16-bit mono 16 kHz WAV = 32 KB/s (budget 2× for optional peak-safe normalization pass).
             let estimatedOutputBytes = Int64(reader.duration * Self.targetSampleRate * 2) + 1_048_576
-            if let available = PinnedModelInstaller.freeBytes(at: fm.temporaryDirectory), available < (estimatedOutputBytes * 2) + 50 * 1_048_576 {
+            if let available = PinnedModelInstaller.freeBytes(at: folder), available < (estimatedOutputBytes * 2) + 50 * 1_048_576 {
                 throw DenoiseError.insufficientDiskSpace(neededBytes: estimatedOutputBytes * 2)
             }
 
