@@ -55,6 +55,8 @@ struct PrivateTabs: View {
                 }
             }
         }
+        // Locked with a file open in Quick Look, the page would show what lies under it.
+        .background(Color(.systemBackground).ignoresSafeArea())
         .tint(libraryTint)
         .privateSection(section, isInside: true)
     }
