@@ -605,8 +605,8 @@ private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandl
         let requestedTier = context.preferences.requestedCleanupTier(forBundleID: context.bundleID)
         // Asking a provider again right after the hub did (or after a cleanup-bearing /finish already left this Mac)
         // would risk double-charging and add another cleanup wait.
-        let hubTriedCloud = heard.hubCleanup?.triedCloud == true || heard.hubDispatchedCleanup
-        let prepared = heard.hubCleanup?.prepared(for: requestedTier)
+        let hubTriedCloud = heard.hubCleanup?.triedCloud(deviceHasKey: context.hasCloudKey) == true || heard.hubDispatchedCleanup
+        let prepared = heard.hubCleanup?.prepared(for: requestedTier, deviceHasKey: context.hasCloudKey)
         #else
         let hubTriedCloud = false
         let prepared: DictationPipeline.Prepared? = nil

@@ -1735,8 +1735,9 @@ final class MacDictationController: ObservableObject {
         let requestedTier = prefs.requestedCleanupTier(forBundleID: targetBundleID)
         #if AFTERWORD_OWNER_BUILD
         let cleanupModel = OSAllocatedUnfairLock<CloudTextModel?>(initialState: nil)
-        let hubTriedCloud = hubCleanup?.triedCloud == true
-        let prepared = hubCleanup?.prepared(for: requestedTier)
+        let deviceHasKey = hasCloudKey(for: requestedTier)
+        let hubTriedCloud = hubCleanup?.triedCloud(deviceHasKey: deviceHasKey) == true
+        let prepared = hubCleanup?.prepared(for: requestedTier, deviceHasKey: deviceHasKey)
         if let hubCleanup, let provider = hubCleanup.provider {
             cloudAsked.withLock { $0 = (provider, hubCleanup.httpStatus, nil) }
         }

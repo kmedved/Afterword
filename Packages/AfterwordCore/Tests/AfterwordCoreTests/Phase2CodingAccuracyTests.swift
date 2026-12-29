@@ -400,6 +400,31 @@ struct DictationSyncLedgerTests {
         #expect(phone.projectedAppProfiles().overrides["com.example.ide"] == .prompt)
     }
 
+    @Test("Entries saved at the same moment settle on the same one on both devices, whatever kind they are")
+    func equalTimestampsConverge() {
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        let rule = SyncedDictationEntry.replacementID(UUID()), app = SyncedDictationEntry.profileID("com.example.chat")
+        func profile(_ profile: DictationAppProfile, _ bundleID: String = "com.example.chat") -> DictationValue { .profile(bundleID: bundleID, profile) }
+        let ties: [(id: String, values: [DictationValue?])] = [
+            (SyncedDictationEntry.termID("swiftui"), [.term("SwiftUI"), .term("swiftui"), nil]),
+            (rule, [.replacement(from: "after word", to: "Afterword"), .replacement(from: "after word", to: "afterword"),
+                    .replacement(from: "afterward", to: "Afterword"), nil]),
+            (app, [profile(.prompt), profile(DictationAppProfile(style: .casual)), profile(DictationAppProfile(style: .casual, endsWithPeriod: false)),
+                   profile(.prompt, "com.Example.Chat"), nil]),
+        ]
+        for (id, values) in ties {
+            let entries = values.map { SyncedDictationEntry(id: id, value: $0, modifiedAt: at) }
+                + (id == app ? [SyncedDictationEntry(id: id, value: nil, modifiedAt: at, bundleID: "com.example.chat")] : [])
+            for a in entries {
+                for b in entries {
+                    #expect(a.merged(with: b) == b.merged(with: a))
+                    if a.value == nil || b.value == nil { #expect(a.merged(with: b).value == nil) }
+                    for c in entries { #expect(a.merged(with: b).merged(with: c) == a.merged(with: b.merged(with: c))) }
+                }
+            }
+        }
+    }
+
     @Test("Applying synced vocabulary to KeyboardPreferences uses targeted updates and keeps unrelated settings")
     func targetedKeyboardProjection() {
         let repID = UUID()

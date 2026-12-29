@@ -110,6 +110,8 @@ public actor TranscriptionQueuePlanner {
     public let maxCrashAttempts: Int
 
     private var inFlightAttempt: TranscriptionAttempt?
+    /// The attempt the last run left in flight, until `recoverFromInterruptedLaunch` has saved that it crashed.
+    private var uncountedCrash: UUID?
     private var failuresByKey: [TranscriptionJobKey: TranscriptionFailureRecord] = [:]
     private var crashCountsByKey: [TranscriptionJobKey: Int] = [:]
     private var manualRetryQueue: [PendingManualRetry] = []
@@ -132,6 +134,7 @@ public actor TranscriptionQueuePlanner {
                         from: data
                     )
                     self.inFlightAttempt = snapshot.inFlightAttempt
+                    self.uncountedCrash = snapshot.inFlightAttempt?.attemptId
                     self.failuresByKey = Dictionary(snapshot.failures.map { ($0.key, $0) }, uniquingKeysWith: { _, last in last })
                     self.crashCountsByKey = Dictionary(snapshot.crashCounts.map { ($0.key, $0.count) }, uniquingKeysWith: { _, last in last })
                     self.manualRetryQueue = snapshot.manualRetries
@@ -175,13 +178,14 @@ public actor TranscriptionQueuePlanner {
 
     /// Call on app launch before starting the worker. If a previous run left an `inFlightAttempt`
     /// on disk, records an interrupted crash attempt; once `maxCrashAttempts` is reached, marks
-    /// the job failed until an explicit manual retry to prevent crash loops.
+    /// the job failed until an explicit manual retry to prevent crash loops. If that can't be saved it throws, and the
+    /// attempt stays in flight, so nothing else starts: call it again. An attempt started in this run isn't touched.
     @discardableResult
     public func recoverFromInterruptedLaunch(now: Date = Date()) throws -> TranscriptionAttempt? {
-        guard let interrupted = inFlightAttempt else {
+        guard let interrupted = inFlightAttempt, interrupted.attemptId == uncountedCrash else {
             return nil
         }
-        return try transact {
+        try transact {
             inFlightAttempt = nil
 
             let updatedCount = (crashCountsByKey[interrupted.key] ?? 0) + 1
@@ -199,8 +203,9 @@ public actor TranscriptionQueuePlanner {
             } else if interrupted.isManualRetry {
                 requeueAtFront(interrupted)
             }
-            return interrupted
         }
+        uncountedCrash = nil
+        return interrupted
     }
 
     /// Puts a released or interrupted manual attempt back at the front of the queue, unless the same job is
@@ -338,9 +343,13 @@ public actor TranscriptionQueuePlanner {
     }
 
     /// Releases any active in-flight attempt during a graceful app termination or explicit cancellation
-    /// without penalizing the job's crash counter.
+    /// without penalizing the job's crash counter. One the last run left behind did crash, so it is counted.
     public func releaseActiveAttemptForGracefulShutdown() throws {
         guard let active = inFlightAttempt else { return }
+        guard active.attemptId != uncountedCrash else {
+            try recoverFromInterruptedLaunch()
+            return
+        }
         _ = try releaseActiveAttempt(attemptId: active.attemptId, preserveManualRetry: true)
     }
 

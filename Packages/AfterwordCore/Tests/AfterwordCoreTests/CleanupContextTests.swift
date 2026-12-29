@@ -1026,7 +1026,7 @@ struct CleanupContextTests {
     func rejectedReplyIsKept() throws {
         let refused = HubPipelinedCleanup(formattedText: "Use codecs.", status: .failed, reason: "negation_dropped", rejectedText: "Use Codex.", provider: .google)
         let sent = try JSONDecoder().decode(HubPipelinedCleanup.self, from: JSONEncoder().encode(refused))
-        let prepared = try #require(sent.prepared(for: .automatic))
+        let prepared = try #require(sent.prepared(for: .automatic, deviceHasKey: true))
         #expect(prepared.cleaned.text == "Use codecs." && prepared.cleaned.rejectedText == "Use Codex.")
         var record = TrainingDictationRecord(capturedAt: 1, source: .macPushToTalk, rawText: "use codecs")
         #expect(try !String(decoding: JSONEncoder().encode(record), as: UTF8.self).contains("cleanupRejectedText"))

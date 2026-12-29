@@ -369,11 +369,13 @@ public enum DictationCleanupGuard {
         "actually", "sorry", "wait no", "no wait", "i mean",
         "scratch that", "make that", "or rather",
     ]
+    /// Cues that take back what was said without a word for what replaces it.
+    private static let retractions: Set<String> = ["scratch that", "wait no", "no wait", "or rather"]
+    private static let clockWords: Set<String> = ["noon", "midnight", "half", "quarter"]
     /// What "make it" corrects to: "at 3, make it 4", never "I'll make it to dinner".
-    private static let correctedTimes: Set<String> = [
-        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
-        "today", "tomorrow", "tonight", "noon", "midnight", "half", "quarter",
-    ]
+    private static let correctedTimes: Set<String> = clockWords.union([
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "today", "tomorrow", "tonight",
+    ])
 
     private static let profanityWords: Set<String> = [
         "fuck", "fucking", "fucked", "fucker", "shit", "shitty", "bullshit",
@@ -513,11 +515,7 @@ public enum DictationCleanupGuard {
             if spoken.count * 2 < reply.count { return .reject("not_said") }
         }
 
-        if hasSelfCorrection {
-            // A correction drops what it replaces, not most of the dictation.
-            let kept = origContent.filter { tokenMatches($0, in: candExpanded) }.count
-            if origContent.count >= 6, Double(kept) < Double(origContent.count) * 0.45 { return .reject("clause_dropped") }
-        } else {
+        if !hasSelfCorrection {
             // Never silently flip sentence polarity when the speaker did not self-correct
             // (counted so a multi-clause dictation can't drop a second negation, while a stuttered
             // repeat like "I can't I can't come" collapses to one).
@@ -529,43 +527,21 @@ public enum DictationCleanupGuard {
             if candidateNegations > originalNegations {
                 return .reject("negation_added")
             }
+        }
 
-            // Preserve explicit numeric values when the speaker did not self-correct.
-            let origDigits = Set(origWords.filter { $0.contains(where: \.isNumber) })
-            let candNumeric = Set(candWords.map { numberWords[$0] ?? $0 })
-            for num in origDigits {
-                let digitRun = num.filter(\.isNumber)
-                let kept = candNumeric.contains(num)
-                    || (!digitRun.isEmpty && candNumeric.contains { $0.filter(\.isNumber) == digitRun })
-                if !kept {
-                    return .reject("number_dropped")
-                }
-            }
+        // Numbers, flags, paths and addresses stay. A self-correction may drop only the one it replaced: "actually" or
+        // "sorry" somewhere in a dictation says nothing about the others.
+        let terms = glossaryTerms + topicPhrases
+        if let change = literalChange(original, trimmed, candWords: candWords, terms: terms),
+           !hasSelfCorrection || literalChange(withoutCorrectedValues(original), trimmed, candWords: candWords, terms: terms) != nil {
+            return .reject(change)
+        }
 
-            // Preserve literal CLI flags (--dry-run, -f) and filesystem paths when the speaker did not self-correct.
-            let origFlags = cliFlags(original)
-            let candFlags = cliFlags(trimmed)
-            if !origFlags.isSubset(of: candFlags) {
-                return .reject("flag_dropped")
-            }
-            let addedFlags = candFlags.subtracting(origFlags)
-            if !addedFlags.isEmpty {
-                let origWordSet = Set(origWords)
-                let spokeFlagCue = origWordSet.contains("dash") || origWordSet.contains("flag") || origWordSet.contains("option")
-                for flag in addedFlags {
-                    let parts = normalizedTokens(flag)
-                    guard spokeFlagCue, !parts.isEmpty, parts.allSatisfy({ origWordSet.contains($0) }) else {
-                        return .reject("flag_added")
-                    }
-                }
-            }
-            let origPaths = literalPaths(original)
-            if !origPaths.isEmpty, !origPaths.isSubset(of: literalPaths(trimmed)) {
-                return .reject("path_changed")
-            }
-            if !keepsEmailAddresses(original, trimmed, terms: glossaryTerms + topicPhrases) { return .reject("email_changed") }
-            if !keepsWebAddresses(original, trimmed, terms: glossaryTerms + topicPhrases) { return .reject("url_changed") }
-
+        if hasSelfCorrection {
+            // A correction drops what it replaces, not most of the dictation.
+            let kept = origContent.filter { tokenMatches($0, in: candExpanded) }.count
+            if origContent.count >= 6, Double(kept) < Double(origContent.count) * 0.45 { return .reject("clause_dropped") }
+        } else {
             // Guard against clause dropping / accidental summarization on non-trivial utterances.
             if origContent.count >= 6 {
                 var kept = 0
@@ -612,10 +588,198 @@ public enum DictationCleanupGuard {
         // their spelling, names and wording.
         let settled = hasSelfCorrection ? settledTextForWordingChecks(original, candidate: trimmed) : original
         if !keepsSpelledLetters(settled, in: trimmed) { return .reject("spelling_changed") }
-        if !keepsRepeatedNames(settled, candWords: candWords, terms: glossaryTerms) { return .reject("name_dropped") }
+        if !droppedNames(settled, candWords: candWords, terms: glossaryTerms).isEmpty { return .reject("name_dropped") }
         if !keepsBluntWords(settled, candWords: candWords) { return .reject("wording_softened") }
         if origContent.count >= 6, addsUnspokenWord(origWords: origWords, candWords: candWords, knownEmailLocals: knownEmailLocals) { return .reject("not_said") }
         return .ok
+    }
+
+    /// `candidate` with only the sentences the guard turns down put back as they were said. Nil when `reason` is about the
+    /// whole reply (a refusal, a preamble, a text that grew), when nothing it cleaned up is left, or when the result still
+    /// doesn't pass the guard as one text.
+    public static func recover(
+        original: String,
+        candidate: String,
+        refusedFor reason: String?,
+        style: DictationStyle,
+        glossaryTerms: [String] = [],
+        topicPhrases: [String] = [],
+        isCommonWord: (@Sendable (String) -> Bool)? = nil
+    ) -> String? {
+        guard let reason, !["empty", "empty_tokens", "preamble_or_refusal", "expanded"].contains(reason) else { return nil }
+        func isAccepted(_ original: String, _ candidate: String) -> Bool {
+            accepts(
+                original: original, candidate: candidate, style: style, glossaryTerms: glossaryTerms,
+                topicPhrases: topicPhrases, isCommonWord: isCommonWord
+            ).accepted
+        }
+        // What the guard sees only in a longer text: a name gone from every sentence that had it, and a word nobody said.
+        let missingNames = droppedNames(original, candWords: normalizedTokens(candidate), terms: glossaryTerms)
+        let emailLocals = matchingEmailLocals(in: glossaryTerms + topicPhrases, candidate: candidate)
+        func isCleanup(_ said: String, _ cleaned: String) -> Bool {
+            let words = normalizedTokens(said)
+            return isAccepted(said, cleaned) && missingNames.isDisjoint(with: words.map(nameStem))
+                && !addsUnspokenWord(origWords: words, candWords: normalizedTokens(cleaned), knownEmailLocals: emailLocals)
+        }
+        var recovered = ""
+        var keepsCleanup = false
+        for (said, cleaned) in alignedSentences(original, candidate) {
+            let saidText = said.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanedText = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+            if saidText == cleanedText || isCleanup(saidText, cleanedText) {
+                keepsCleanup = keepsCleanup || saidText != cleanedText
+                recovered += cleaned
+            } else {
+                // Its own words, with the paragraph break either text had after it.
+                let gaps = [cleaned, said].map { String($0.reversed().prefix(while: \.isWhitespace).reversed()) }
+                recovered += saidText + (gaps.first { $0.contains(where: \.isNewline) } ?? gaps[1])
+            }
+        }
+        recovered = recovered.trimmingCharacters(in: .whitespacesAndNewlines)
+        return keepsCleanup && isAccepted(original, recovered) ? recovered : nil
+    }
+
+    /// Both texts cut at the sentence ends they share, so each piece of `candidate` is the cleanup of the piece of
+    /// `original` beside it. Sentences the model joined, split or left out stay in one piece with their neighbour.
+    private static func alignedSentences(_ original: String, _ candidate: String) -> [(said: String, cleaned: String)] {
+        let said = sentences(original), cleaned = sentences(candidate)
+        let saidWords = said.map(normalizedTokens), cleanedWords = cleaned.map(normalizedTokens)
+        let origWords = Array(saidWords.joined())
+        let saidOf = saidWords.enumerated().flatMap { index, words in words.map { _ in index } }
+        let cleanedOf = cleanedWords.enumerated().flatMap { index, words in words.map { _ in index } }
+        // The sentence each kept word was in, and the one it's in now.
+        let links = tokenLCSAnchors(origWords: origWords, candWords: Array(cleanedWords.joined())).map {
+            (said: saidOf[$0.0], cleaned: cleanedOf[$0.1], isContent: !isFunctionWord(origWords[$0.0]))
+        }
+
+        var pieces: [(said: String, cleaned: String)] = []
+        var from = (said: 0, cleaned: 0)
+        for end in said.indices.dropLast() {
+            // No content word may cross the cut; of the ends that leaves, the one the fewest small words cross.
+            let first = links.last { $0.isContent && $0.said <= end }?.cleaned ?? 0
+            let next = links.first { $0.isContent && $0.said > end }?.cleaned ?? cleaned.count
+            let ends = max(first, from.cleaned)..<max(first, from.cleaned, min(next, cleaned.count - 1))
+            guard let cut = ends.min(by: { a, b in
+                func crossing(_ cut: Int) -> Int { links.count { ($0.said <= end) != ($0.cleaned <= cut) } }
+                return crossing(a) < crossing(b)
+            }) else { continue }
+            pieces.append((said[from.said...end].joined(), cleaned[from.cleaned...cut].joined()))
+            from = (end + 1, cut + 1)
+        }
+        return pieces + [(said[from.said...].joined(), cleaned[from.cleaned...].joined())]
+    }
+
+    /// `text` cut after each line and each sentence, with the space that follows it. "10 p.m. is fine" is one sentence.
+    private static func sentences(_ text: String) -> [String] {
+        var sentences: [String] = []
+        var start = text.startIndex
+        for end in text.ranges(of: #/\n\s*|[.!?…]+["'”’)\]]*\s+(?=[^\p{Ll}\s])/#).map(\.upperBound) {
+            sentences.append(String(text[start..<end]))
+            start = end
+        }
+        return start < text.endIndex || sentences.isEmpty ? sentences + [String(text[start...])] : sentences
+    }
+
+    /// The first number, CLI flag, path, email or web address of `original` that `candidate` lacks or changed (or a flag
+    /// it made up), as the guard's reason.
+    private static func literalChange(_ original: String, _ candidate: String, candWords: [String], terms: [String]) -> String? {
+        let origWords = normalizedTokens(original)
+        let candNumeric = Set(candWords.map { numberWords[$0] ?? $0 })
+        for num in Set(origWords.filter { $0.contains(where: \.isNumber) }) {
+            let digitRun = num.filter(\.isNumber)
+            let kept = candNumeric.contains(num)
+                || (!digitRun.isEmpty && candNumeric.contains { $0.filter(\.isNumber) == digitRun })
+            if !kept { return "number_dropped" }
+        }
+
+        let origFlags = cliFlags(original)
+        let candFlags = cliFlags(candidate)
+        if !origFlags.isSubset(of: candFlags) { return "flag_dropped" }
+        let addedFlags = candFlags.subtracting(origFlags)
+        if !addedFlags.isEmpty {
+            let origWordSet = Set(origWords)
+            let spokeFlagCue = !origWordSet.isDisjoint(with: ["dash", "flag", "option"])
+            for flag in addedFlags {
+                let parts = normalizedTokens(flag)
+                guard spokeFlagCue, !parts.isEmpty, parts.allSatisfy(origWordSet.contains) else { return "flag_added" }
+            }
+        }
+        if !literalPaths(original).isSubset(of: literalPaths(candidate)) { return "path_changed" }
+        if !keepsEmailAddresses(original, candidate, terms: terms) { return "email_changed" }
+        if !keepsWebAddresses(original, candidate, terms: terms) { return "url_changed" }
+        return nil
+    }
+
+    private enum LiteralKind { case number, day, flag, path, address }
+
+    private static func literalKind(_ raw: String) -> LiteralKind? {
+        let word = raw.lowercased().trimmingCharacters(in: .alphanumerics.inverted)
+        if !cliFlags(raw).isEmpty { return .flag }
+        if !literalPaths(raw).isEmpty { return .path }
+        if !SoundAlikeSpelling.emailAddresses(in: raw).isEmpty || !SoundAlikeSpelling.webAddresses(in: raw).isEmpty { return .address }
+        if word.contains(where: \.isNumber) || numberWords[word] != nil || clockWords.contains(word) { return .number }
+        return correctedTimes.contains(word) ? .day : nil
+    }
+
+    /// `text` without the values a self-correction replaced: "meet at 3, actually 4" loses the "3". A cue takes back the
+    /// nearest value before it, and only when one of the same kind follows it at once, so both stay in "You should actually
+    /// start an Astra 6.3 worker" and "Astra 6.3 is actually good". "Scratch that" and its like need no new value, and
+    /// then take back every one in the sentence.
+    private static func withoutCorrectedValues(_ text: String) -> String {
+        let raw = text.split(whereSeparator: \.isWhitespace)
+        let words = raw.map { $0.lowercased().trimmingCharacters(in: .alphanumerics.inverted) }
+        let kinds = raw.map { literalKind(String($0)) }
+        func endsSentence(_ index: Int) -> Bool {
+            guard raw[index].range(of: #"[.!?…]["'”’)\]]*$"#, options: .regularExpression) != nil else { return false }
+            return index + 1 == raw.count || raw[index + 1].first?.isLowercase != true
+        }
+        // "Seven thirty" is one value; "3, 4" is two.
+        func continuesValue(_ index: Int) -> Bool {
+            index > 0 && kinds[index - 1] == kinds[index] && raw[index - 1].last?.isPunctuation == false
+        }
+        let cues = raw.indices.compactMap { start in
+            (correctionCues + ["make it"]).lazy.map { $0.split(separator: " ") }.first {
+                words[start...].starts(with: $0) { $0 == $1 }
+            }.map { (words: start..<(start + $0.count), takesBackSentence: retractions.contains($0.joined(separator: " "))) }
+        }
+
+        var corrected = Set<Int>()
+        for cue in cues {
+            // What it corrects: its sentence so far, or the one before when it opens its own ("Meet at 3. Oh, actually, 4.").
+            var start = cue.words.lowerBound
+            while start > 0, !endsSentence(start - 1) || words[start..<cue.words.lowerBound].allSatisfy(isFunctionWord) {
+                start -= 1
+            }
+            let before = start..<cue.words.lowerBound
+            // The new values: right after the cue, past small words and words said again ("Opus 5.6, sorry, Opus 6.1").
+            var values: [LiteralKind] = []
+            var index = cue.words.upperBound
+            while index < raw.count, !endsSentence(index - 1), !cues.contains(where: { $0.words.lowerBound == index }) {
+                if let kind = kinds[index] {
+                    if !continuesValue(index) { values.append(kind) }
+                } else if !isFunctionWord(words[index]), !["make", "meant", "say"].contains(words[index]),
+                          !(values.isEmpty && words[before].contains(words[index])) {
+                    break
+                }
+                index += 1
+            }
+            if values.isEmpty, cue.takesBackSentence {
+                corrected.formUnion(before)
+            }
+            for value in values {
+                // "On the 3rd, actually Friday": a day replaces a date.
+                let kind = value == .day && !before.contains { kinds[$0] == .day } ? .number : value
+                guard var last = before.last(where: { kinds[$0] == kind && !corrected.contains($0) }) else { continue }
+                corrected.insert(last)
+                while last > start, continuesValue(last) {
+                    last -= 1
+                    corrected.insert(last)
+                }
+            }
+        }
+        var kept = text
+        for index in corrected.sorted(by: >) { kept.removeSubrange(raw[index].startIndex..<raw[index].endIndex) }
+        return kept
     }
 
     /// Portions of `original` that are NOT superseded by a self-correction cue.
@@ -691,10 +855,10 @@ public enum DictationCleanupGuard {
         }
     }
 
-    /// A name said more than once ("the Fable review … the Fable review") is still there at least once, or a word that
-    /// sounds like it is. Dropping it from each phrase keeps most of the words, so the share of the dictation kept
+    /// The names said more than once ("the Fable review … the Fable review") that aren't there even once, nor a word that
+    /// sounds like them. Dropping one from each phrase keeps most of the words, so the share of the dictation kept
     /// doesn't show it. A name is capitalized in the middle of a sentence, or a word of the personal dictionary.
-    private static func keepsRepeatedNames(_ original: String, candWords: [String], terms: [String]) -> Bool {
+    private static func droppedNames(_ original: String, candWords: [String], terms: [String]) -> Set<String> {
         let listed = Set(terms.map(normalizedTokens).filter { $0.count == 1 }.joined())
         var words: [String] = []
         var said: [String: Int] = [:]
@@ -717,7 +881,7 @@ public enum DictationCleanupGuard {
             }
         }
         let repeated = names.filter { said[$0, default: 0] > 1 }
-        guard !repeated.isEmpty else { return true }
+        guard !repeated.isEmpty else { return [] }
 
         let kept = Set(candWords.map(nameStem))
         func spans(_ words: [String], _ lengths: ClosedRange<Int>) -> [[String]] {
@@ -726,7 +890,7 @@ public enum DictationCleanupGuard {
             }
         }
         lazy var replies = spans(candWords, 1...3)
-        return repeated.allSatisfy { name in
+        func isKept(_ name: String) -> Bool {
             if tokenMatches(name, in: kept) { return true }
             if name.count >= 3, kept.contains(where: { $0.hasPrefix(name) || $0.hasSuffix(name) }) { return true }
             // "US" → "U.S.", "Shockwalk" → "shot clock", "Base Camp" → "Basecamp".
@@ -736,6 +900,7 @@ public enum DictationCleanupGuard {
                 phrases.contains { SoundAlikeSpelling.spokenSpanMatches($0, term: reply.joined()) }
             }
         }
+        return repeated.filter { !isKept($0) }
     }
 
     /// A word without a possessive's ending: "Fable's" is "fable".

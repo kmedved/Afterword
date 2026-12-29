@@ -13,7 +13,7 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
     public var status: DictationCleanupOutcome
     public var ms: Int
     public var reason: String?
-    /// The reply a guard turned down, for the device's Training Capture.
+    /// The reply a guard turned down, whole or in some sentences, for the device's Training Capture.
     public var rejectedText: String?
     public var provider: DictationCloudProvider?
     public var httpStatus: Int?
@@ -62,23 +62,25 @@ public struct HubPipelinedCleanup: Codable, Equatable, Sendable {
         return cleanedText
     }
 
-    /// The hub has no cleaned text although it could ask a provider: asking again from here would only take longer. A
-    /// hub with no key leaves the cloud to the device.
-    public var triedCloud: Bool {
-        finalText == nil && reason != CloudTextError.label(for: CloudTextError.missingAPIKey)
+    /// The hub has no cleaned text although it could ask a provider: asking again from here would only take longer, and
+    /// could be charged twice. A hub with no key, or whose keys are all paused, got nothing from the cloud and leaves it
+    /// to a device that has a key of its own (`deviceHasKey`). Without one, the hub's pause is why there's no cleanup.
+    public func triedCloud(deviceHasKey: Bool) -> Bool {
+        guard finalText == nil, reason != CloudTextError.label(for: CloudTextError.missingAPIKey) else { return false }
+        return !(isPaused && deviceHasKey)
     }
 
     /// The hub's text in place of the device's own formatter and cleanup. Nil when the device still has a cleanup of
-    /// its own to run: its cloud model (hub had no key), or in Automatic on-device fallback when the hub's cloud
+    /// its own to run: its cloud model (`triedCloud`), or in Automatic on-device fallback when the hub's cloud
     /// provider was unavailable. A guard rejection, refusal, or named-model failure keeps `formattedText` directly.
-    public func prepared(for tier: DictationCleanupTier) -> DictationPipeline.Prepared? {
+    public func prepared(for tier: DictationCleanupTier, deviceHasKey: Bool) -> DictationPipeline.Prepared? {
         guard let formattedText else { return nil }
         if let finalText {
-            return DictationPipeline.Prepared(formattedText: formattedText, cleaned: DictationCleanupResult(
-                text: finalText, outcome: status, milliseconds: ms, reason: reason
-            ))
+            var cleaned = DictationCleanupResult(text: finalText, outcome: status, milliseconds: ms, reason: reason)
+            cleaned.rejectedText = rejectedText
+            return DictationPipeline.Prepared(formattedText: formattedText, cleaned: cleaned)
         }
-        guard triedCloud else { return nil }
+        guard triedCloud(deviceHasKey: deviceHasKey) else { return nil }
         if tier == .automatic, fallbackToLocal { return nil }
         var cleaned = DictationCleanupResult(text: formattedText, outcome: status, milliseconds: ms, reason: reason)
         cleaned.rejectedText = rejectedText

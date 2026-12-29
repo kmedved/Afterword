@@ -204,7 +204,8 @@ in, and the hub drops every record from an older generation once it sees a newer
 `delivery`: `typed` (went into the field) on the iPhone, `accessibility` or `paste` on the Mac.
 `insertedText` is what actually went into the field after contextual spacing and casing.
 `cleanupRejectedText` (optional; CBT-163) is the reply the cleanup guard turned down, with why in
-`cleanupReason`; what went in is `formattedText`.
+`cleanupReason`; what went in is `formattedText`. With `cleanupStatus` `applied` (CBT-174), the guard put back only the
+sentences it turned down, and what went in is `cleanedText`.
 `audioFile` is null when no audio was kept.
 `zeroSeconds` and `missingSeconds` (absent when the capture didn't measure them) are the audio the
 capture lost to an interruption, such as another app taking the audio session: seconds of exact-zero
@@ -652,7 +653,7 @@ Connected Macs receive their own `hub.json` token over their existing restricted
 | Mac | 1.2 s | 350 ms |
 
 - **The hub also cleans up**, when the device's cleanup is a cloud model's: `cleanup` carries the device's settings, dictionary and what is around the cursor, and the hub adds `/v1/context`'s answer as `hubContext`. `Afterword-Mac` lets go of the GPU, formats the text and asks the provider over its own warm connection and with its own keys, stopping 300 ms before the device's deadline so the raw text still arrives. The first chunk already woke the model and opened that connection.
-- **The device uses `cleanedText` as it is.** When the hub's provider failed, was late or is paused, Automatic runs Fast Local on the raw text. When the hub has no key, the device asks its own cloud model.
+- **The device uses `cleanedText` as it is.** When the hub's provider failed, was late or is paused, Automatic runs Fast Local on the raw text. When the hub has no key, or its keys are all paused and the device has one, the device asks its own cloud model.
 - **On `409`, `503`, a network that falls 8 s behind, or no hub**, the upload ends and the local model has the dictation at once. A device waits for a hub only if it answered when last asked. Verbatim, a dictation with an engine chosen by name, and Edit Mode's cleanup stay on the device.
 - **The listener holds streams in memory only:** 8 at once, 10 MiB each and 24 MiB together, dropped after 30 s without a chunk or 330 s in all. It needs both `install-listener` run again and the hub's Mac app updated; until then a chunk gets `404` and the local model has the dictation.
 

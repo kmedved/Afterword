@@ -136,6 +136,12 @@ public enum ProviderKeyStore {
         (readAll() ?? [:]).reduce(into: [:]) { $0[$1.key] = $1.value.keys(for: $1.key) }
     }
 
+    /// Whether there's a key for a model cleanup may ask: `model`, or in Automatic any provider's.
+    public static func hasKey(for model: CloudTextModel, isAutomatic: Bool) -> Bool {
+        let keys = allKeys()
+        return CloudCleanupFailover.models(primary: model, isAutomatic: isAutomatic).contains { keys[$0.provider]?.isEmpty == false }
+    }
+
     /// `provider`'s keys in order; none when there are none or they can't be read now.
     public static func keys(for provider: DictationCloudProvider) -> [CloudAPIKey] {
         read(provider).keys(for: provider)

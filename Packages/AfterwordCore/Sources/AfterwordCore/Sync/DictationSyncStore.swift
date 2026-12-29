@@ -27,12 +27,23 @@ public struct SyncedDictationEntry: Equatable, Sendable, Identifiable {
         if case .profile(let app, _) = value { self.bundleID = app } else { self.bundleID = bundleID }
     }
 
-    /// Deletes win ties, so a stale copy never brings back a removed word; adding it again later does.
+    /// The later one, and in a tie the same one on every device, whichever it had first.
     func merged(with other: SyncedDictationEntry) -> SyncedDictationEntry {
         if modifiedAt != other.modifiedAt { return modifiedAt > other.modifiedAt ? self : other }
-        guard let value, let otherValue = other.value else { return value == nil ? self : other }
-        if case .term(let mine) = value, case .term(let theirs) = otherValue, theirs < mine { return other }
-        return self
+        return other.tieOrder.lexicographicallyPrecedes(tieOrder) ? other : self
+    }
+
+    /// The lowest wins a tie. A deletion does over any value, so a stale copy never brings back a removed word; adding it
+    /// again later does.
+    private var tieOrder: [String] {
+        switch value {
+        case nil: return ["0", bundleID == nil ? "1" : "0", bundleID ?? ""]
+        case .term(let term): return ["1", term]
+        case .replacement(let from, let to): return ["1", from, to]
+        case .profile(let bundleID, let profile):
+            let encoded = (try? AfterwordJSONCoding.makeEncoder().encode(profile)) ?? Data()
+            return ["1", String(decoding: encoded, as: UTF8.self), bundleID]
+        }
     }
 
     public static func termID(_ term: String) -> String { "dterm-" + hash(term) }

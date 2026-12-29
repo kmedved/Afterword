@@ -876,14 +876,19 @@ final class PhoneDictationSessionService {
             #if AFTERWORD_OWNER_BUILD
             var training: TrainingDictationRecord?
             var diagnosticContext = RecentDictationDiagnostic.Context()
+            var hubTriedCloud = false
+            #else
+            let hubTriedCloud = false
             #endif
             var editRewriteFailed = false
             if case .success(let raw) = outcome {
                 #if AFTERWORD_OWNER_BUILD
-                let hubTriedCloud = !isEditMode && hub.cleanup?.triedCloud == true
-                let prepared = isEditMode ? nil : hub.cleanup?.prepared(for: preferences.effectiveHostCleanupTier)
+                let tier = preferences.effectiveHostCleanupTier
+                let deviceHasKey = hub.cleanup?.isPaused == true
+                    && ProviderKeyStore.hasKey(for: preferences.hostCloudModel, isAutomatic: tier == .automatic)
+                hubTriedCloud = !isEditMode && hub.cleanup?.triedCloud(deviceHasKey: deviceHasKey) == true
+                let prepared = isEditMode ? nil : hub.cleanup?.prepared(for: tier, deviceHasKey: deviceHasKey)
                 #else
-                let hubTriedCloud = false
                 let prepared: DictationPipeline.Prepared? = nil
                 #endif
                 #if AFTERWORD_OWNER_BUILD
@@ -1041,12 +1046,10 @@ final class PhoneDictationSessionService {
                     let model = cleanedUp?.engine
                     let usedFastLocal = model == "fast-local"
                     let usedLocal = usedFastLocal || model == "apple-fm" // an edit's fallback
-                    let hubTriedCloud = !isEditMode && hub.cleanup?.triedCloud == true
                     let fellBack = usedLocal && (hubTriedCloud || cleanedUp?.usedLocalFallback == true)
                     let provider = usedFastLocal ? "local" : model == "apple-fm" ? "apple"
                         : model.flatMap(CloudTextModel.init(rawValue:))?.provider.rawValue ?? cleanedUp?.provider?.rawValue
-                    let hubContext = hub.cleanup?.reason == CloudTextError.label(for: CloudTextError.missingAPIKey)
-                        ? nil : hub.cleanup?.context
+                    let hubContext = hubTriedCloud || hub.cleanup?.finalText != nil ? hub.cleanup?.context : nil
                     result.recentDictationDiagnostic = .init(
                         timestamp: stopDate,
                         winner: winner,

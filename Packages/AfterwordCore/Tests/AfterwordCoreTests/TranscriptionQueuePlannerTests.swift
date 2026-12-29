@@ -107,6 +107,41 @@ struct TranscriptionQueuePlannerTests {
         #expect(await planner3.snapshot() == TranscriptionQueueSnapshot(inFlightAttempt: manual))
     }
 
+    @Test("A crash that can't be saved at launch keeps the job from running, and still counts once it can")
+    func unsavedCrashStillCounts() async throws {
+        let rec = makeRecording(createdAtOffset: 10, hasAudio: true)
+        let key = TranscriptionJobKey(recordingId: rec.id, engineId: "cohere")
+        let folder = stateURL.deletingLastPathComponent().path
+        func refuseWrites(_ refused: Bool) throws {
+            try FileManager.default.setAttributes([.posixPermissions: refused ? 0o500 : 0o700], ofItemAtPath: folder)
+        }
+        defer { try? refuseWrites(false) }
+
+        for crash in 1...2 {
+            let running = try TranscriptionQueuePlanner(stateFileURL: stateURL)
+            #expect(try await running.nextAttempt(from: [rec], defaultEngineID: "cohere") != nil)
+
+            let relaunched = try TranscriptionQueuePlanner(stateFileURL: stateURL)
+            try refuseWrites(true)
+            await #expect(throws: (any Error).self) { try await relaunched.recoverFromInterruptedLaunch() }
+            // What the worker does before each job, and a normal quit: neither lets go of it uncounted.
+            await #expect(throws: (any Error).self) { try await relaunched.releaseActiveAttemptForGracefulShutdown() }
+            #expect(try await relaunched.nextAttempt(from: [rec], defaultEngineID: "cohere") == nil)
+            try refuseWrites(false)
+            try await relaunched.releaseActiveAttemptForGracefulShutdown()
+            #expect(await relaunched.crashCount(for: key) == crash)
+            #expect(await relaunched.activeAttempt() == nil)
+        }
+
+        let guarded = try TranscriptionQueuePlanner(stateFileURL: stateURL)
+        #expect(await guarded.failure(for: key)?.kind == .crashedRepeatedly)
+        #expect(try await guarded.nextAttempt(from: [rec], defaultEngineID: "cohere") == nil)
+        // One started since then isn't a crash, whenever recovery is tried again.
+        let other = try #require(await guarded.nextAttempt(from: [makeRecording(createdAtOffset: 20, hasAudio: true)], defaultEngineID: "cohere"))
+        #expect(try await guarded.recoverFromInterruptedLaunch() == nil)
+        #expect(await guarded.activeAttempt() == other)
+    }
+
     @Test("Manual retry requested while audio is still downloading waits instead of being dropped")
     func manualRetryWaitsForAudioDownload() async throws {
         let id = UUID()

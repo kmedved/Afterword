@@ -1443,6 +1443,8 @@ final class KeyboardLocalDictation {
         var hubReason: String?
         /// What the hub made of its text, when that text won.
         var hubCleanup: HubPipelinedCleanup?
+        /// The hub settled the cloud part of this cleanup (`HubPipelinedCleanup.triedCloud`).
+        var hubTriedCloud = false
         var hubDictation: HubHeardDictation?
         #endif
 
@@ -1499,8 +1501,11 @@ final class KeyboardLocalDictation {
             rawCaptured = raw
             let cleanupTier = preferences.effectiveHostCleanupTier
             #if AFTERWORD_OWNER_BUILD
-            let hubTriedCloud = !isEditMode && trace.hubCleanup?.triedCloud == true
-            let prepared = isEditMode ? nil : trace.hubCleanup?.prepared(for: cleanupTier)
+            let deviceHasKey = trace.hubCleanup?.isPaused == true
+                && ProviderKeyStore.hasKey(for: preferences.hostCloudModel, isAutomatic: cleanupTier == .automatic)
+            let hubTriedCloud = !isEditMode && trace.hubCleanup?.triedCloud(deviceHasKey: deviceHasKey) == true
+            trace.hubTriedCloud = hubTriedCloud
+            let prepared = isEditMode ? nil : trace.hubCleanup?.prepared(for: cleanupTier, deviceHasKey: deviceHasKey)
             // The provider that refused the hub, even when Fast Local then cleans up here: the strip says so.
             if !isEditMode, let hub = trace.hubCleanup {
                 trace.cleanupEngine = hub.engine
@@ -1707,8 +1712,7 @@ final class KeyboardLocalDictation {
             let provider = trace.cleanupEngine == "fast-local" ? "local"
                 : trace.cleanupEngine == "apple-fm" ? "apple"
                 : trace.cleanupEngine.flatMap(CloudTextModel.init(rawValue:))?.provider.rawValue ?? trace.cleanupProvider
-            let hubContext = trace.hubCleanup?.reason == CloudTextError.label(for: CloudTextError.missingAPIKey)
-                ? nil : trace.hubCleanup?.context
+            let hubContext = trace.hubTriedCloud || trace.hubCleanup?.finalText != nil ? trace.hubCleanup?.context : nil
             finished.pipelineDiagnostic = .init(
                 winner: winner,
                 audioSeconds: record.seconds,

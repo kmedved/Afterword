@@ -279,11 +279,12 @@ public enum DictationPipeline {
         /// Joined to the surrounding text; what gets inserted. Empty means nothing to insert.
         public var insertionText: String
         public var cleanup: DictationCleanupOutcome
-        /// Why cleanup `failed` ("http_401", "over_trimmed", "timeout"); never any dictated text.
+        /// Why cleanup `failed` ("http_401", "over_trimmed", "timeout"), or was `applied` without some of its sentences;
+        /// never any dictated text.
         public var cleanupReason: String?
         #if !AFTERWORD_DISTRIBUTION
         public var skippedShortClean = false
-        /// The cleanup a guard turned down (`DictationCleanupResult.rejectedText`).
+        /// The cleanup a guard turned down, whole or in some sentences (`DictationCleanupResult.rejectedText`).
         public var rejectedCleanup: String?
         #endif
         public var formatMs: Int
@@ -425,7 +426,7 @@ public enum DictationPipeline {
         } else if let cleanup, !isTooLong {
             cleaned = await slot.run(cleanup, deadline: cleanupDeadline)
         }
-        let cleanupFailureReason = cleaned.outcome == .failed ? cleaned.reason : nil
+        let cleanupReason = cleaned.outcome == .failed || cleaned.outcome == .applied ? cleaned.reason : nil
         if prepared == nil || rewrites, cleaned.outcome == .timedOut, Task.isCancelled { cleaned.outcome = .failed }
 
         let flattens = resolved.flattensNewlines || (cleaned.outcome == .applied
@@ -468,7 +469,7 @@ public enum DictationPipeline {
             cleanedText: cleaned.text,
             insertionText: insertion,
             cleanup: cleaned.outcome,
-            cleanupReason: cleanupFailureReason,
+            cleanupReason: cleanupReason,
             formatMs: formatMs,
             cleanupMs: cleaned.milliseconds,
             selectionRewriteFailed: selectionRewriteFailed,

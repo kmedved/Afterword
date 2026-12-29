@@ -578,6 +578,66 @@ struct Phase4CleanupTests {
         #expect(DictationCleanupGuard.accepts(original: original, candidate: candidate, style: .clean).accepted == accepted)
     }
 
+    @Test("A correction cue excuses only the value it corrects: any other number, flag, path or address stays", arguments: [
+        ("You should actually start a workflow with an Astra 6.3 worker", "You should start a workflow with an Astra worker.", "number_dropped"),
+        ("Astra 6.3 is actually good at this", "Astra is good at this.", "number_dropped"),
+        ("Ship Astra 6.3 on Monday, actually Tuesday", "Ship Astra on Tuesday.", "number_dropped"),
+        ("Bring 3 chairs and meet at 7, actually 8", "Bring chairs and meet at 8.", "number_dropped"),
+        ("Sorry, run it with --dry-run first", "Run it first.", "flag_dropped"),
+        ("I actually opened ~/Code/app/main.swift today", "I opened main.swift today.", "path_changed"),
+        ("Sorry, write john@example.com about it", "Write jon@example.com about it.", "email_changed"),
+        ("Actually look at docs.example.com first", "Look at docs.example.org first.", "url_changed"),
+        ("Meet at 3, actually 4", "Meet at 4.", nil),
+        ("Meet at 3. Oh, actually, make it 4.", "Meet at 4.", nil),
+        ("Meet at 3 p.m. on Friday, sorry, at four", "Meet at 4 p.m. on Friday.", nil),
+        ("Run it from 10 to 12, actually 11 to 1", "Run it from 11 to 1.", nil),
+        ("Use Opus 5.6 on this, sorry, Opus 6.1", "Use Opus 6.1 on this.", nil),
+        ("It's on the 3rd, actually Friday", "It's on Friday.", nil),
+        ("Get 3 pizzas and 2 salads, scratch that, let's go out", "Let's go out.", nil),
+        ("Run it with --dry-run, sorry, --force", "Run it with --force.", nil),
+        ("Bring 3 chairs, meet at 3, actually 4", "Bring 3 chairs, meet at 4.", nil),
+        ("I don't want the, sorry, I do want the big one", "I do want the big one.", nil),
+    ])
+    func correctionsExcuseOnlyWhatTheyCorrect(original: String, candidate: String, reason: String?) {
+        #expect(DictationCleanupGuard.accepts(original: original, candidate: candidate, style: .clean).reason == reason)
+    }
+
+    @Test("A long dictation keeps the sentences cleaned up well, and its own words in the ones that weren't", arguments: [
+        // A dropped number, a flipped negation and a masked word, each in one sentence.
+        ("Um, the the report is ready for review. Use Astra 6.3 for the second pass. I don't think we we should wait for Priya.",
+         "The report is ready for review. Use Astra for the second pass. I don't think we should wait for Priya.",
+         "The report is ready for review. Use Astra 6.3 for the second pass. I don't think we should wait for Priya.", "number_dropped"),
+        ("The the build is green. Don't deploy it before Sam has tested it. Then then tell the team.",
+         "The build is green. Deploy it before Sam has tested it. Then tell the team.",
+         "The build is green. Don't deploy it before Sam has tested it. Then tell the team.", "negation_dropped"),
+        ("That was fucking great. The the demo is at 3 tomorrow.", "That was f***ing great. The demo is at 3 tomorrow.",
+         "That was fucking great. The demo is at 3 tomorrow.", "profanity_masked"),
+        // Joined with its neighbour, the sentence takes it along. A paragraph break stays.
+        ("Um, book the the big room. Bring 12 chairs. Set up the projector and test the sound. Then then call Maya.",
+         "Book the big room.\n\nBring chairs, set up the projector and test the sound.\n\nThen call Maya.",
+         "Book the big room.\n\nBring 12 chairs. Set up the projector and test the sound.\n\nThen call Maya.", "number_dropped"),
+        // A name dropped from every sentence goes back in each, and a word nobody said goes from its short sentence.
+        ("Um, ask for a Fable review. The the build is green. Then a Fable review of the docs.",
+         "Ask for a review. The build is green. Then a review of the docs.",
+         "Um, ask for a Fable review. The build is green. Then a Fable review of the docs.", "name_dropped"),
+        ("Not the draft one. Then then send the big spreadsheet to Priya and don't mention the budget.",
+         "Not the quarterly draft one. Then send the big spreadsheet to Priya and don't mention the budget.",
+         "Not the draft one. Then send the big spreadsheet to Priya and don't mention the budget.", "not_said"),
+        // Nothing to keep: one sentence, no other change, or a reply that isn't a cleanup.
+        ("Use Astra 6.3 for the the second pass", "Use Astra for the second pass.", nil, "number_dropped"),
+        ("Book the room. Bring 12 chairs.", "Book the room. Bring chairs.", nil, "number_dropped"),
+        ("Um, book the the room. Bring 12 chairs.", "Here's the cleaned text: Book the room. Bring 12 chairs.", nil, "preamble_or_refusal"),
+        ("Um, book the the room. Bring 12 chairs.", "Book the room. ```Bring 12 chairs.```", nil, "preamble_or_refusal"),
+    ])
+    func sentenceRecovery(original: String, reply: String, recovered: String?, reason: String) {
+        let request = DictationCleanupRequest(text: original, style: .clean, appBundleID: nil, vocabulary: DictationVocabulary())
+        let result = DictationCleanup(request).checked(reply, milliseconds: 5)
+        #expect(result.text == recovered ?? original)
+        #expect(result.outcome == (recovered == nil ? .failed : .applied))
+        // Training Capture gets the whole reply either way, and why.
+        #expect(result.reason == reason && result.rejectedText == reply)
+    }
+
     /// Every opening the guard rejects, in a dictation that starts that way itself: the raw words, a good
     /// cleanup, and a refusal or a preamble in its place.
     private static let openingCases: [(dictated: String, cleaned: String, bad: String)] = [
