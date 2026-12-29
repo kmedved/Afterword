@@ -85,6 +85,10 @@ final class MacDictationController: ObservableObject {
     @Published private(set) var lastPrivateDictation: DictationHistoryEntry?
     /// Private dictations between their release and their result.
     private var finishingPrivate: [Dictation] = []
+    /// Whether the library's window shows the Private section.
+    var showsPrivateSection: () -> Bool = { false }
+    /// One is being spoken or worked on.
+    var hasPrivateDictation: Bool { capturing?.isPrivate == true || !finishingPrivate.isEmpty }
     /// Why the last dictation has no cloud cleanup, what it got instead and what to do, while its provider takes no key
     /// (this Mac's, or the hub's).
     @Published private(set) var cleanupProblem: String?
@@ -1245,9 +1249,13 @@ final class MacDictationController: ObservableObject {
         var privateNote = MacNoteTextView.focusedPrivate
         #if AFTERWORD_OWNER_BUILD
         // Its text is for another device, whatever has the cursor here.
-        if handheld?.usesCursor == false { privateNote = nil }
+        let usesCursor = handheld?.usesCursor != false
+        if !usesCursor { privateNote = nil }
+        #else
+        let usesCursor = true
         #endif
-        let isPrivate = privateNote != nil
+        // Not on a page, it isn't typed anywhere, but what is said over the section is as private.
+        let isPrivate = privateNote != nil || usesCursor && NSApp.isActive && showsPrivateSection()
         if let privateNote, isRefused(in: privateNote) {
             sharedSessionLock.release(sessionToken)
             _ = machine.handle(.reset)
@@ -1624,7 +1632,8 @@ final class MacDictationController: ObservableObject {
         // queue behind slower reads, so it must still agree with this.
         dictation.releaseProcessID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         dictation.releaseNote = MacNoteSelection.focused
-        if !dictation.isPrivate, dictation.usesCursor, MacNoteTextView.focusedPrivate != nil {
+        if !dictation.isPrivate, dictation.usesCursor,
+           MacNoteTextView.focusedPrivate != nil || NSApp.isActive && showsPrivateSection() {
             // Started elsewhere and let go in the Private section: private from here on.
             dictation.isPrivate = true
             #if AFTERWORD_OWNER_BUILD

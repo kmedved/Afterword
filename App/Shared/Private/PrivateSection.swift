@@ -20,7 +20,14 @@ final class PrivateSection {
     private(set) var unreadableCount = 0
     var alert: AlertMessage?
     /// One of its screens is showing. Only what is done there keeps it unlocked.
-    var isShowing = false
+    var isShowing = false {
+        didSet {
+            #if os(iOS)
+            isInFront = true
+            tellKeyboard()
+            #endif
+        }
+    }
     /// A move that waits for a yes.
     var request: MoveRequest?
 
@@ -44,6 +51,8 @@ final class PrivateSection {
     @ObservationIgnored private var locksAfterMove = false
     #if os(iOS)
     @ObservationIgnored private var cover: UIWindow?
+    @ObservationIgnored private var tellingKeyboard: Task<Void, Never>?
+    @ObservationIgnored private var isInFront = true
     #else
     @ObservationIgnored private var inputMonitor: Any?
     #endif
@@ -159,7 +168,7 @@ final class PrivateSection {
         timer = PrivateLockTimer(unlockedAt: .now)
         #if os(macOS)
         inputMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel, .mouseMoved]
+            matching: [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .scrollWheel, .mouseMoved]
         ) { [weak self] event in
             self?.used()
             return event
@@ -167,6 +176,8 @@ final class PrivateSection {
         if !NSApplication.shared.isActive { timer?.leave(at: .now) }
         #else
         TouchObserver.watch { [weak self] in self?.used() }
+        isInFront = true
+        tellKeyboard()
         #endif
         scheduleLock()
 
@@ -231,9 +242,12 @@ final class PrivateSection {
         #if os(macOS)
         if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
         inputMonitor = nil
+        library.dictation?.forgetPrivateDictation()
         #else
         TouchObserver.stopWatching()
         cover = nil
+        tellKeyboard()
+        library.dictationSession?.forgetPrivateDictation()
         #endif
         library.log.info("Private: locked")
         let task = Task { [library] in
@@ -252,6 +266,9 @@ final class PrivateSection {
     /// It is played or worked on without a hand being laid on it. That keeps it unlocked while Afterword is in front.
     private var isBusy: Bool {
         guard let store else { return false }
+        #if os(macOS)
+        if library.dictation?.hasPrivateDictation == true { return true }
+        #endif
         return isMoving || store.isPlayingPrivate || store.transcription?.hasActiveWorkForTermination == true
     }
 
@@ -276,6 +293,10 @@ final class PrivateSection {
         store.notes.saveTyping()
         timer?.leave(at: .now)
         scheduleLock()
+        #if os(iOS)
+        isInFront = false
+        tellKeyboard()
+        #endif
     }
 
     private func comeBack() {
@@ -285,6 +306,9 @@ final class PrivateSection {
         } else {
             self.timer?.comeBack(at: .now)
             scheduleLock()
+            #if os(iOS)
+            tellKeyboard()
+            #endif
         }
     }
 
@@ -315,6 +339,22 @@ final class PrivateSection {
     }
 
     #if os(iOS)
+    /// While one of its screens is in front, the keyboard hears so every few seconds: what is typed or dictated then
+    /// stays on this iPhone. Should Afterword be killed, that wears off by itself.
+    private func tellKeyboard() {
+        tellingKeyboard?.cancel()
+        tellingKeyboard = nil
+        guard let bridge = library.dictationSession?.bridge ?? KeyboardBridge.shared() else { return }
+        guard isShowing, store != nil, isInFront else {
+            bridge.setPrivateField(until: nil)
+            return
+        }
+        bridge.setPrivateField(until: .now + 30)
+        tellingKeyboard = Task {
+            while (try? await Task.sleep(for: .seconds(10))) != nil { bridge.setPrivateField(until: .now + 30) }
+        }
+    }
+
     private func coverUp() {
         guard store != nil, isShowing, cover == nil,
               let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }

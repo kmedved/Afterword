@@ -568,6 +568,7 @@ final class AfterwordStore {
                     await self?.cloudSync?.publishLocalProjectSymbols(symbols, hostLabel: hostLabel)
                 }
             }
+            controller.showsPrivateSection = { [weak self] in self?.privateSection.isShowing == true }
             dictation = controller
             dictationAtLaunch = (controller.preferences.vocabulary, controller.preferences.appProfiles)
             #if AFTERWORD_OWNER_BUILD
@@ -1875,7 +1876,7 @@ final class AfterwordStore {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         // Clipboard histories leave it out, and so does dictation, whose cleanup can read what was just copied.
-        if isPrivate { NSPasteboard.general.setString("", forType: .init("org.nspasteboard.ConcealedType")) }
+        if isPrivate { NSPasteboard.general.setString("", forType: PasteboardMarker.concealed) }
         #elseif os(iOS)
         UIPasteboard.general.string = text
         #endif
