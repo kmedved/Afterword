@@ -103,6 +103,26 @@ public enum HandheldOutcome: Equatable, Sendable {
     case failed(why: String)
 }
 
+/// A cluster of failed attempts gets one notification. Further failures keep
+/// the same cluster open until five quiet minutes have elapsed.
+public enum HandheldFailureNotice: String, Codable, Sendable {
+    case local, alert, grouped
+
+    public static func classify(
+        recording: UUID, at: Date, now: Date,
+        previous: [(recording: UUID, at: Date, notice: Self)]
+    ) -> Self? {
+        let start = now.addingTimeInterval(-300)
+        guard at > start, at <= now else { return nil }
+        var attempts: Set<UUID> = [recording]
+        for prior in previous where prior.at > start && prior.at <= now {
+            if prior.notice != .local { return .grouped }
+            attempts.insert(prior.recording)
+        }
+        return attempts.count >= 3 ? .alert : .local
+    }
+}
+
 public enum HandheldReply: Equatable, Sendable {
     /// Send from this byte on.
     case ready(received: Int)
