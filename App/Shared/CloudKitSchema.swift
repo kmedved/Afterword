@@ -9,8 +9,10 @@ import zlib
 ///   `Summary` (`sum-<uuid>-<preset>`, text only),
 ///   and small per-entry dictation dictionary/profile records (`DictationTerm`, `DictationReplacement`,
 ///   `DictationProfile` — never carrying audio assets, preserving Invariant #3). `CloudSyncEngine.swift` holds the
-///   zone's two others, `DictationProjectSymbols` and `DictationCloudSettings`.
-/// - `Audio` zone: immutable `AudioFile` (`audio-<uuid>`) carrying the audio `CKAsset`
+///   zone's two others, `DictationProjectSymbols` and `DictationCloudSettings`; `NotesCloudSync.swift` its `Note`
+///   (`note-<uuid>`, with the text) and `NoteTopic` (`topic-<uuid>`).
+/// - `Audio` zone: immutable `AudioFile` (`audio-<uuid>`) carrying the audio `CKAsset`, and `NoteAttachment`
+///   (`natt-<uuid>`), any file attached to a note
 extension CloudFieldUpdate {
     /// nil: leave the field alone; `.some(nil)`: clear it; `.some(value)`: write it.
     func resolved(_ encode: (Value) -> __CKRecordObjCValue?) -> __CKRecordObjCValue?? {
@@ -26,6 +28,12 @@ enum CloudKitSchema {
     static let libraryZoneID = CKRecordZone.ID(zoneName: "Library")
     static let audioZoneID = CKRecordZone.ID(zoneName: "Audio")
 
+    enum NoteRecord: Hashable, Sendable {
+        case note(UUID)
+        case topic(UUID)
+        case attachment(UUID)
+    }
+
     enum RecordKind: Equatable, Hashable, Sendable {
         case recording(UUID)
         case audio(UUID)
@@ -33,6 +41,8 @@ enum CloudKitSchema {
         case summary(recordingID: UUID, preset: SummaryPreset)
         /// A `DictationSyncLedger` entry, by record name.
         case dictation(String)
+        /// Notes, their topics and their attached files (`NotesCloudSync.swift`).
+        case notes(NoteRecord)
 
         private static let dictationTypes = ["dterm-": "DictationTerm", "drep-": "DictationReplacement", "dprof-": "DictationProfile"]
 
@@ -43,6 +53,9 @@ enum CloudKitSchema {
             case .transcript: return "Transcript"
             case .summary: return "Summary"
             case .dictation(let name): return Self.dictationTypes.first { name.hasPrefix($0.key) }?.value ?? ""
+            case .notes(.note): return "Note"
+            case .notes(.topic): return "NoteTopic"
+            case .notes(.attachment): return "NoteAttachment"
             }
         }
 
@@ -50,7 +63,7 @@ enum CloudKitSchema {
             switch self {
             case .recording(let id), .audio(let id), .transcript(let id, _), .summary(let id, _):
                 return id
-            case .dictation:
+            case .dictation, .notes:
                 return nil
             }
         }
@@ -68,6 +81,12 @@ enum CloudKitSchema {
                 return CKRecord.ID(recordName: "sum-\(id.uuidString.lowercased())-\(preset.rawValue)", zoneID: libraryZoneID)
             case .dictation(let name):
                 return CKRecord.ID(recordName: name, zoneID: libraryZoneID)
+            case .notes(.note(let id)):
+                return CKRecord.ID(recordName: "note-\(id.uuidString.lowercased())", zoneID: libraryZoneID)
+            case .notes(.topic(let id)):
+                return CKRecord.ID(recordName: "topic-\(id.uuidString.lowercased())", zoneID: libraryZoneID)
+            case .notes(.attachment(let id)):
+                return CKRecord.ID(recordName: "natt-\(id.uuidString.lowercased())", zoneID: audioZoneID)
             }
         }
 
@@ -88,6 +107,12 @@ enum CloudKitSchema {
                 kind = .summary(recordingID: recording, preset: preset)
             } else if Self.dictationTypes.keys.contains(where: { name.hasPrefix($0) && name.count > $0.count }) {
                 kind = .dictation(name)
+            } else if let note = id(after: "note-") {
+                kind = .notes(.note(note))
+            } else if let topic = id(after: "topic-") {
+                kind = .notes(.topic(topic))
+            } else if let attachment = id(after: "natt-") {
+                kind = .notes(.attachment(attachment))
             } else {
                 kind = nil
             }

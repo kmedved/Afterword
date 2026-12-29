@@ -15,6 +15,7 @@ qualifies for cloud cleanup, the hub can return the cleaned text in the same res
 - [docs/DECISIONS.md](docs/DECISIONS.md) — Architecture decision record, empirical crash-test & benchmark evidence, rejected alternatives, and hardware fallback gates
 - [docs/MAC_DICTATION.md](docs/MAC_DICTATION.md) — Mac push-to-talk architecture, invariants, phases, and Mac Studio verification results
 - [docs/CALL_RECORDING.md](docs/CALL_RECORDING.md) — Recording calls on a Mac: capture, detection, Me/Others transcription, and what is still to be checked in a live call
+- [docs/NOTES.md](docs/NOTES.md) — Notes: Markdown files beside the recordings, their sync, and the `afterword notes` commands
 - [docs/TRAINING_CAPTURE.md](docs/TRAINING_CAPTURE.md) — Training Capture and the hub Mac (personal builds only)
 - [docs/ASR_BENCH.md](docs/ASR_BENCH.md), [docs/IMPORT.md](docs/IMPORT.md) — Speech-engine bench, imported recordings
 - [docs/RELEASE_PIPELINE.md](docs/RELEASE_PIPELINE.md) — Personal device builds, App Store (iOS + Watch) and notarized Developer ID (Mac) releases, and the CloudKit Production schema
@@ -30,7 +31,7 @@ qualifies for cloud cleanup, the hub can return the cleaned text in the same res
   - `App/iPhoneWidgets/` — The iPhone's recording intents (Siri, Shortcuts, Action Button), Control Center and Lock Screen record buttons, and recording Live Activity, without an App Group
   - `App/Mac/` — Launch at Login, system-wide push-to-talk dictation (`App/Mac/Dictation/`), call recording (`App/Mac/Calls/`), library window (Copy/Export Plain Text, Timestamped, SRT, WebVTT, Markdown, and versioned JSON; inline multi-engine transcript diff; Import Audio or Video; clickable speaker badges with inline renaming; live recording transcription), menu bar extra, and Settings
   - `App/iPhone/` & `App/Watch/` — Native iOS library/player/local transcription/Files & Photos video import/Share Sheet export/speaker pills/Dictation & Keyboard Settings and ultra-simple "just press record" watchOS recorder/outbox UI
-- `Packages/AfterwordCore` — Shared Swift 6 package (models, word-level diff, speaker names & alignment, SHA-256 digests, local recording repository & tombstones, Watch outbox/inbox/ledger sync, persisted transcription queue, Apple Speech / Cohere / Parakeet / Whisper catalogs & Metal safetensors converter, streaming live-transcription state machine, dictation pipeline/formatter/cleanup/dictionary/sync, export/parsers, and read-only `afterword` CLI)
+- `Packages/AfterwordCore` — Shared Swift 6 package (models, word-level diff, speaker names & alignment, SHA-256 digests, local recording repository & tombstones, Watch outbox/inbox/ledger sync, persisted transcription queue, Apple Speech / Cohere / Parakeet / Whisper catalogs & Metal safetensors converter, streaming live-transcription state machine, dictation pipeline/formatter/cleanup/dictionary/sync, export/parsers, notes, and the `afterword` CLI, which only writes notes)
 - `Packages/AfterwordKeyboardKit` — iOS everyday QWERTY typing engine, `HexTypingLM-38M` Smart context autocorrect, literal-field policy, and in-keyboard dictation capture/delivery bridge
 
 ## Building & Testing

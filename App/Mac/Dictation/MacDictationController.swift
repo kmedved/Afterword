@@ -1266,6 +1266,7 @@ final class MacDictationController: ObservableObject {
         // A cold start is timed from here to its first audio (automatic keep-warm, CBT-86).
         coldStartBegan = isMicrophoneKeptWarm || handheld != nil ? nil : .now
         capturing = dictation
+        dictation.pressedNote = MacNoteSelection.focused
         phaseResetTask?.cancel()
         phaseResetTask = nil
         level = 0
@@ -1602,6 +1603,7 @@ final class MacDictationController: ObservableObject {
         // The app in front at the release instant (no IPC): the AX read of the release target can
         // queue behind slower reads, so it must still agree with this.
         dictation.releaseProcessID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        dictation.releaseNote = MacNoteSelection.focused
         isLatched = false
         isMuted = false
         level = 0
@@ -1892,7 +1894,7 @@ final class MacDictationController: ObservableObject {
         // Focus moved since release (the AX read disagrees with the app in front at the release
         // instant), or the target is Afterword's own menu/settings: keep it for Paste Last
         // instead of typing into the wrong place. The inserter re-checks the target right before
-        // writing.
+        // writing. Of Afterword's own windows, only a note being edited takes a dictation.
         let ownApp = releaseTarget.processID == ProcessInfo.processInfo.processIdentifier
         // A panel that takes focus without activating (Spotlight, Raycast) has a focused element in
         // its own process while another app is frontmost; that is still the target when the
@@ -1950,6 +1952,17 @@ final class MacDictationController: ObservableObject {
             resultPhase = .notInserted(
                 keptFor + " — " + (isNewest ? "press \(pasteLastShortcutDisplay) to paste" : "it's in the dictation history")
             )
+        } else if ownApp, let released = dictation.releaseNote, let note = released.view, note === MacNoteTextView.focused {
+            if output.isSelectionRewrite,
+               dictation.pressedNote?.isUnchanged != true || note.selectedText != keyDownTarget.selectedText {
+                showResult(.notInserted("Selection changed, unchanged"), for: dictation)
+                return
+            }
+            // A rewrite goes over what it rewrote. What was selected since the release isn't replaced.
+            note.insertDictation(text, replacingSelection: output.isSelectionRewrite || released.isUnchanged)
+            dictation.timings.insertEnd = ProcessInfo.processInfo.systemUptime
+            insertion = .accessibility
+            resultPhase = output.isSelectionRewrite ? .edited(.accessibility) : .inserted(.accessibility)
         } else if ownApp || movedDuringRead {
             if output.isSelectionRewrite {
                 showResult(.notInserted("Selection changed, unchanged"), for: dictation)
@@ -2396,6 +2409,7 @@ final class MacDictationController: ObservableObject {
         let text = entry.text
         guard !text.isEmpty else { return }
         let prefs = preferences
+        let note = MacNoteSelection.focused
         Task { @MainActor [weak self] in
             guard let self else { return }
             let target = await self.inserter.currentTarget(contextLength: 0)
@@ -2404,6 +2418,14 @@ final class MacDictationController: ObservableObject {
                 return
             }
             if target.processID == ProcessInfo.processInfo.processIdentifier {
+                if let note, let view = note.view, view === MacNoteTextView.focused {
+                    view.insertDictation(text, replacingSelection: note.isUnchanged)
+                    if self.capturing == nil {
+                        self.setPhase(.inserted(.accessibility))
+                        self.scheduleIdle(after: .milliseconds(1_200))
+                    }
+                    return
+                }
                 // Afterword's own window or menu is focused: put it on the clipboard instead.
                 self.copy(entry)
                 return
@@ -2982,6 +3004,9 @@ private final class Dictation {
     let preferences: MacDictationPreferences
     /// The frontmost app's process at the release instant.
     var releaseProcessID: pid_t?
+    /// The note being edited in Afterword at the key press, and at the release instant.
+    var pressedNote: MacNoteSelection?
+    var releaseNote: MacNoteSelection?
     var sessionLockToken: SharedSpeechSessionLock.Token?
     let sink: DictationForwardingSink
     /// nil when a handheld microphone is speaking instead of this Mac's.

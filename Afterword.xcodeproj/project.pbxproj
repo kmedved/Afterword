@@ -161,6 +161,32 @@
 		AF00000000000000000C1019 /* MacShortcuts.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000C1009 /* MacShortcuts.swift */; };
 		AF00000000000000000C101A /* TranscriptSearchViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000C100A /* TranscriptSearchViews.swift */; };
 		AF00000000000000000C101B /* TranscriptSearchViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000C100A /* TranscriptSearchViews.swift */; };
+		AF000000000000000B822001 /* NotesCloudSync.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820001 /* NotesCloudSync.swift */; };
+		AF000000000000000B822002 /* NotesStore.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820002 /* NotesStore.swift */; };
+		AF000000000000000B822003 /* MarkdownHighlighter.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820003 /* MarkdownHighlighter.swift */; };
+		AF000000000000000B822004 /* NotesTheme.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820004 /* NotesTheme.swift */; };
+		AF000000000000000B822005 /* NoteListViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820005 /* NoteListViews.swift */; };
+		AF000000000000000B822006 /* NoteForms.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820006 /* NoteForms.swift */; };
+		AF000000000000000B822007 /* NoteAttachmentViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820007 /* NoteAttachmentViews.swift */; };
+		AF000000000000000B822008 /* NotePage.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820008 /* NotePage.swift */; };
+		AF000000000000000B822009 /* NoteEditing.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820009 /* NoteEditing.swift */; };
+		AF000000000000000B82200A /* SaveToNote.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B82000A /* SaveToNote.swift */; };
+		AF000000000000000B82200B /* NotesTab.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B82000B /* NotesTab.swift */; };
+		AF000000000000000B82200C /* NoteScreens.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B82000C /* NoteScreens.swift */; };
+		AF000000000000000B82200D /* NoteTextView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B82000D /* NoteTextView.swift */; };
+		AF000000000000000B82200E /* CameraPicker.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B82000E /* CameraPicker.swift */; };
+		AF000000000000000B821001 /* NotesCloudSync.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820001 /* NotesCloudSync.swift */; };
+		AF000000000000000B821002 /* NotesStore.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820002 /* NotesStore.swift */; };
+		AF000000000000000B821003 /* MarkdownHighlighter.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820003 /* MarkdownHighlighter.swift */; };
+		AF000000000000000B821004 /* NotesTheme.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820004 /* NotesTheme.swift */; };
+		AF000000000000000B821005 /* NoteListViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820005 /* NoteListViews.swift */; };
+		AF000000000000000B821006 /* NoteForms.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820006 /* NoteForms.swift */; };
+		AF000000000000000B821007 /* NoteAttachmentViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820007 /* NoteAttachmentViews.swift */; };
+		AF000000000000000B821008 /* NotePage.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820008 /* NotePage.swift */; };
+		AF000000000000000B821009 /* NoteEditing.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820009 /* NoteEditing.swift */; };
+		AF000000000000000B82100A /* SaveToNote.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B82000A /* SaveToNote.swift */; };
+		AF000000000000000B82100F /* MacNoteEditor.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B82000F /* MacNoteEditor.swift */; };
+		AF000000000000000B821010 /* MacNotesViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820010 /* MacNotesViews.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -344,6 +370,22 @@
 		AF00000000000000000C1008 /* RecordingIntentRunner.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "RecordingIntentRunner.swift"; sourceTree = "<group>"; };
 		AF00000000000000000C1009 /* MacShortcuts.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacShortcuts.swift"; sourceTree = "<group>"; };
 		AF00000000000000000C1006 /* Afterword-iPhoneWidgets.appex */ = { isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "Afterword-iPhoneWidgets.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
+		AF000000000000000B820001 /* NotesCloudSync.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NotesCloudSync.swift"; sourceTree = "<group>"; };
+		AF000000000000000B820002 /* NotesStore.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NotesStore.swift"; sourceTree = "<group>"; };
+		AF000000000000000B820003 /* MarkdownHighlighter.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MarkdownHighlighter.swift"; sourceTree = "<group>"; };
+		AF000000000000000B820004 /* NotesTheme.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NotesTheme.swift"; sourceTree = "<group>"; };
+		AF000000000000000B820005 /* NoteListViews.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NoteListViews.swift"; sourceTree = "<group>"; };
+		AF000000000000000B820006 /* NoteForms.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NoteForms.swift"; sourceTree = "<group>"; };
+		AF000000000000000B820007 /* NoteAttachmentViews.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NoteAttachmentViews.swift"; sourceTree = "<group>"; };
+		AF000000000000000B820008 /* NotePage.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NotePage.swift"; sourceTree = "<group>"; };
+		AF000000000000000B820009 /* NoteEditing.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NoteEditing.swift"; sourceTree = "<group>"; };
+		AF000000000000000B82000A /* SaveToNote.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SaveToNote.swift"; sourceTree = "<group>"; };
+		AF000000000000000B82000B /* NotesTab.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NotesTab.swift"; sourceTree = "<group>"; };
+		AF000000000000000B82000C /* NoteScreens.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NoteScreens.swift"; sourceTree = "<group>"; };
+		AF000000000000000B82000D /* NoteTextView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NoteTextView.swift"; sourceTree = "<group>"; };
+		AF000000000000000B82000E /* CameraPicker.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CameraPicker.swift"; sourceTree = "<group>"; };
+		AF000000000000000B82000F /* MacNoteEditor.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacNoteEditor.swift"; sourceTree = "<group>"; };
+		AF000000000000000B820010 /* MacNotesViews.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacNotesViews.swift"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -469,11 +511,29 @@
 				AF000000000000000000004A /* CohereTranscriptionEngine.swift */,
 				AF000000000000000000080E /* CohereMetal */,
 				AF0000000000000000000D06 /* CohereNano */,
+				AF000000000000000B820F01 /* Notes */,
 				AF0000000000000000000017 /* AudioDenoiseService.swift */,
 				AF0000000000000000000018 /* SpeakerDiarizationService.swift */,
 				AF0000000000000000000019 /* SharedInboxService.swift */,
 			);
 			path = Shared;
+			sourceTree = "<group>";
+		};
+		AF000000000000000B820F01 /* Notes */ = {
+			isa = PBXGroup;
+			children = (
+				AF000000000000000B820001 /* NotesCloudSync.swift */,
+				AF000000000000000B820002 /* NotesStore.swift */,
+				AF000000000000000B820003 /* MarkdownHighlighter.swift */,
+				AF000000000000000B820004 /* NotesTheme.swift */,
+				AF000000000000000B820005 /* NoteListViews.swift */,
+				AF000000000000000B820006 /* NoteForms.swift */,
+				AF000000000000000B820007 /* NoteAttachmentViews.swift */,
+				AF000000000000000B820008 /* NotePage.swift */,
+				AF000000000000000B820009 /* NoteEditing.swift */,
+				AF000000000000000B82000A /* SaveToNote.swift */,
+			);
+			path = Notes;
 			sourceTree = "<group>";
 		};
 		AF000000000000000000080E /* CohereMetal */ = {
@@ -505,8 +565,18 @@
 				AF0000000000000000000013 /* MacSettingsView.swift */,
 				AF00000000000000000A0020 /* Calls */,
 				AF000000000000000000080D /* Dictation */,
+				AF000000000000000B820F02 /* Notes */,
 			);
 			path = Mac;
+			sourceTree = "<group>";
+		};
+		AF000000000000000B820F02 /* Notes */ = {
+			isa = PBXGroup;
+			children = (
+				AF000000000000000B82000F /* MacNoteEditor.swift */,
+				AF000000000000000B820010 /* MacNotesViews.swift */,
+			);
+			path = Notes;
 			sourceTree = "<group>";
 		};
 		AF00000000000000000A0020 /* Calls */ = {
@@ -552,8 +622,20 @@
 				AF0000000000000000000032 /* iPhoneKeyboardSettingsView.swift */,
 				AF00000000000000000007A3 /* iPhoneTrainingCaptureView.swift */,
 				AF0000000000000000000D04 /* CohereNanoInstaller.swift */,
+				AF000000000000000B820F03 /* Notes */,
 			);
 			path = iPhone;
+			sourceTree = "<group>";
+		};
+		AF000000000000000B820F03 /* Notes */ = {
+			isa = PBXGroup;
+			children = (
+				AF000000000000000B82000B /* NotesTab.swift */,
+				AF000000000000000B82000C /* NoteScreens.swift */,
+				AF000000000000000B82000D /* NoteTextView.swift */,
+				AF000000000000000B82000E /* CameraPicker.swift */,
+			);
+			path = Notes;
 			sourceTree = "<group>";
 		};
 		AF0000000000000000000806 /* Watch */ = {
@@ -1003,6 +1085,20 @@
 				AF00000000000000000C1016 /* PhoneShortcuts.swift in Sources */,
 				AF00000000000000000C1017 /* RecordingIntentRunner.swift in Sources */,
 				AF00000000000000000C101A /* TranscriptSearchViews.swift in Sources */,
+				AF000000000000000B822001 /* NotesCloudSync.swift in Sources */,
+				AF000000000000000B822002 /* NotesStore.swift in Sources */,
+				AF000000000000000B822003 /* MarkdownHighlighter.swift in Sources */,
+				AF000000000000000B822004 /* NotesTheme.swift in Sources */,
+				AF000000000000000B822005 /* NoteListViews.swift in Sources */,
+				AF000000000000000B822006 /* NoteForms.swift in Sources */,
+				AF000000000000000B822007 /* NoteAttachmentViews.swift in Sources */,
+				AF000000000000000B822008 /* NotePage.swift in Sources */,
+				AF000000000000000B822009 /* NoteEditing.swift in Sources */,
+				AF000000000000000B82200A /* SaveToNote.swift in Sources */,
+				AF000000000000000B82200B /* NotesTab.swift in Sources */,
+				AF000000000000000B82200C /* NoteScreens.swift in Sources */,
+				AF000000000000000B82200D /* NoteTextView.swift in Sources */,
+				AF000000000000000B82200E /* CameraPicker.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1078,6 +1174,18 @@
 				AF0000000000000000000252 /* ParakeetTranscriptionEngine.swift in Sources */,
 				AF0000000000000000000253 /* AudioDenoiseService.swift in Sources */,
 				AF0000000000000000000254 /* SpeakerDiarizationService.swift in Sources */,
+				AF000000000000000B821001 /* NotesCloudSync.swift in Sources */,
+				AF000000000000000B821002 /* NotesStore.swift in Sources */,
+				AF000000000000000B821003 /* MarkdownHighlighter.swift in Sources */,
+				AF000000000000000B821004 /* NotesTheme.swift in Sources */,
+				AF000000000000000B821005 /* NoteListViews.swift in Sources */,
+				AF000000000000000B821006 /* NoteForms.swift in Sources */,
+				AF000000000000000B821007 /* NoteAttachmentViews.swift in Sources */,
+				AF000000000000000B821008 /* NotePage.swift in Sources */,
+				AF000000000000000B821009 /* NoteEditing.swift in Sources */,
+				AF000000000000000B82100A /* SaveToNote.swift in Sources */,
+				AF000000000000000B82100F /* MacNoteEditor.swift in Sources */,
+				AF000000000000000B821010 /* MacNotesViews.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

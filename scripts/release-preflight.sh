@@ -105,11 +105,12 @@ done
 
 # 6. Declarative CloudKit schema parity
 if /usr/bin/python3 -I - "$REPO_ROOT/App/Config/CloudKitSchema.ckdb" \
-    "$REPO_ROOT/App/Shared/CloudKitSchema.swift" "$REPO_ROOT/App/Shared/CloudSyncEngine.swift" <<'PY'
+    "$REPO_ROOT/App/Shared/CloudKitSchema.swift" "$REPO_ROOT/App/Shared/CloudSyncEngine.swift" \
+    "$REPO_ROOT/App/Shared/Notes/NotesCloudSync.swift" <<'PY'
 import re, sys
 ckdb = open(sys.argv[1]).read()
-swift_code = open(sys.argv[2]).read() + "\n" + open(sys.argv[3]).read()
-expected_types = {"Recording", "AudioFile", "Transcript", "Summary", "DictationTerm", "DictationReplacement", "DictationProfile", "DictationProjectSymbols", "DictationCloudSettings"}
+swift_code = "\n".join(open(path).read() for path in sys.argv[2:])
+expected_types = {"Recording", "AudioFile", "Transcript", "Summary", "DictationTerm", "DictationReplacement", "DictationProfile", "DictationProjectSymbols", "DictationCloudSettings", "Note", "NoteTopic", "NoteAttachment"}
 declared_types = set(re.findall(r'RECORD\s+TYPE\s+"?([A-Za-z0-9_]+)"?\s*\(', ckdb))
 missing_types = sorted(expected_types - declared_types)
 # `record["a"] = x`, or `(record["a"], record["b"]) = (x, y)`.
@@ -120,7 +121,7 @@ if missing_types or missing_fields:
     sys.exit(1)
 PY
 then
-  ok "CloudKitSchema.ckdb covers all 9 record types and all Swift-written fields"
+  ok "CloudKitSchema.ckdb covers all 12 record types and all Swift-written fields"
 else
   fail "CloudKitSchema.ckdb is out of sync with Swift CloudKit schema"
 fi

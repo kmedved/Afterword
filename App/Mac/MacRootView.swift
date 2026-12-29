@@ -36,6 +36,9 @@ struct MacRootView: View {
     @Bindable var store: AfterwordStore
 
     @State private var scope: LibraryScope = .all
+    /// What shows of the notes, or nil while the recordings are shown.
+    @State private var notesPlace: MacNotesPlace?
+    @State private var openNote: UUID?
     @State private var selection: Set<UUID> = []
     @State private var renameTarget: StoredRecording?
     @State private var pendingPermanentDelete: [StoredRecording] = []
@@ -83,63 +86,106 @@ struct MacRootView: View {
         NavigationSplitView {
             MacLibrarySidebar(
                 store: store,
-                scope: $scope,
-                canTag: !selected.isEmpty && !scope.isTrash,
+                selection: Binding(
+                    get: { notesPlace.map { .notes($0) } ?? .recordings(scope) },
+                    set: { item in
+                        switch item {
+                        case .recordings(let value): (scope, notesPlace) = (value, nil)
+                        case .notes(let place): notesPlace = place
+                        }
+                    }
+                ),
+                canTag: notesPlace == nil && !selected.isEmpty && !scope.isTrash,
                 onAddTag: { presentTagSheet() }
             )
             .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 280)
         } content: {
-            MacRecordingList(
-                store: store,
-                scope: scope,
-                selection: $selection,
-                recordings: visible,
-                sections: sections,
-                actions: actions
-            )
+            Group {
+                switch notesPlace {
+                case nil:
+                    MacRecordingList(
+                        store: store,
+                        scope: scope,
+                        selection: $selection,
+                        recordings: visible,
+                        sections: sections,
+                        actions: actions
+                    )
+                case .list(let filter)?: MacNotesList(store: store, filter: filter, open: $openNote)
+                case .recentlyDeleted?: DeletedNotesList()
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                MacSidebarFooter(store: store, onImportAudio: { showsAudioImporter = true })
+            }
             .navigationSplitViewColumnWidth(min: 300, ideal: 350, max: 520)
         } detail: {
             VStack(spacing: 0) {
                 MacBannerStack(store: store)
-                detailContent(visible: visible, selected: selected)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Group {
+                    if notesPlace == nil {
+                        detailContent(visible: visible, selected: selected)
+                    } else if let openNote, store.notes.note(openNote) != nil {
+                        MacNotePage(
+                            store: store, noteID: openNote, openTopic: { notesPlace = .list(.topic($0)) },
+                            onDeleted: { self.openNote = nil }
+                        )
+                        .id(openNote)
+                    } else {
+                        ContentUnavailableView(
+                            "No Note Selected", systemImage: "note.text", description: Text("Choose a note from the list, or press ⌘N to write one.")
+                        )
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .background(Color(nsColor: .textBackgroundColor))
         }
-        .searchable(text: $store.searchQuery, prompt: "Search, or source:jpr tag:meetings")
+        .environment(store.notes)
+        .searchable(
+            text: $store.searchQuery,
+            prompt: notesPlace == nil ? "Search, or source:jpr tag:meetings" : "Search notes and recordings"
+        )
         .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    presentTagSheet()
-                } label: {
-                    Label("Tag…", systemImage: "number")
-                }
-                .disabled(selected.isEmpty || scope.isTrash)
-                .keyboardShortcut("t", modifiers: [.command, .shift])
-                .help("Tag the selected recordings (⇧⌘T)")
-
-                let allMarked = !selected.isEmpty && selected.allSatisfy(\.manifest.isMarkedForTesting)
-                Button {
-                    let ids = actionableSelection
-                    Task { await store.setTesting(ids: ids, marked: !allMarked) }
-                } label: {
-                    Label(allMarked ? "Don’t Use for Testing" : "Use for Testing", systemImage: allMarked ? "flask.fill" : "flask")
-                }
-                .disabled(selected.isEmpty || scope.isTrash)
-                .help("Mark the selected recordings as usable for test excerpts")
-
-                Button {
-                    showsAudioImporter = true
-                } label: {
-                    if store.isImportingAudio {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Label("Import Audio or Video…", systemImage: "square.and.arrow.down")
+            ToolbarItem(placement: .primaryAction) {
+                Button("New Note", systemImage: "square.and.pencil", action: createNote)
+                    .keyboardShortcut("n", modifiers: [.command])
+                    .help("New Note (⌘N)")
+            }
+            if notesPlace == nil {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        presentTagSheet()
+                    } label: {
+                        Label("Tag…", systemImage: "number")
                     }
+                    .disabled(selected.isEmpty || scope.isTrash)
+                    .keyboardShortcut("t", modifiers: [.command, .shift])
+                    .help("Tag the selected recordings (⇧⌘T)")
+
+                    let allMarked = !selected.isEmpty && selected.allSatisfy(\.manifest.isMarkedForTesting)
+                    Button {
+                        let ids = actionableSelection
+                        Task { await store.setTesting(ids: ids, marked: !allMarked) }
+                    } label: {
+                        Label(allMarked ? "Don’t Use for Testing" : "Use for Testing", systemImage: allMarked ? "flask.fill" : "flask")
+                    }
+                    .disabled(selected.isEmpty || scope.isTrash)
+                    .help("Mark the selected recordings as usable for test excerpts")
+
+                    Button {
+                        showsAudioImporter = true
+                    } label: {
+                        if store.isImportingAudio {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("Import Audio or Video…", systemImage: "square.and.arrow.down")
+                        }
+                    }
+                    .disabled(store.isImportingAudio)
+                    .keyboardShortcut("i", modifiers: [.command])
+                    .help("Import Audio or Video… (⌘I)")
                 }
-                .disabled(store.isImportingAudio)
-                .keyboardShortcut("i", modifiers: [.command])
-                .help("Import Audio or Video… (⌘I)")
             }
         }
         .mediaImporter(isPresented: $showsAudioImporter, store: store, show: showInLibrary)
@@ -148,6 +194,17 @@ struct MacRootView: View {
             if new.count == 1 { lastSelected = new.first }
         }
         .onChange(of: listing, followSelection)
+        .onChange(of: store.recordingToShow) { _, id in
+            guard let id else { return }
+            store.recordingToShow = nil
+            showInLibrary(id)
+        }
+        .onChange(of: store.notes.noteToShow) { _, id in
+            guard let id else { return }
+            store.notes.noteToShow = nil
+            showNote(id)
+        }
+        .notesAlert(store.notes)
         .sheet(item: $renameTarget) { recording in
             MacRenameSheet(
                 heading: "Rename Recording", field: "Title", prompt: AfterwordFormatters.defaultTitle(for: recording.manifest),
@@ -257,7 +314,10 @@ struct MacRootView: View {
                     ContentUnavailableView(scope.title, systemImage: scope.symbol, description: Text("No recordings here."))
                 }
             } else if visible.isEmpty {
-                ContentUnavailableView.search(text: store.searchQuery)
+                // The list may still show notes that match.
+                ContentUnavailableView(
+                    "No Recordings Found", systemImage: "magnifyingglass", description: Text("No recording matches “\(store.searchQuery)”.")
+                )
             } else {
                 ContentUnavailableView(
                     "No Recording Selected",
@@ -276,7 +336,6 @@ struct MacRootView: View {
                 if !store.liveRecordings.contains(where: { $0.id == id }) { return }
                 showInLibrary(id)
             },
-            importAudio: { showsAudioImporter = true },
             tag: { ids in tagTarget = MacTagTarget(ids: ids) }
         )
     }
@@ -316,6 +375,27 @@ struct MacRootView: View {
         }
         selection = [id]
         scope = .all
+        notesPlace = nil
+    }
+
+    /// Opens a note, in the list that shows if it is there too, else in All Notes.
+    private func showNote(_ id: UUID) {
+        let binder = store.notes.binder
+        if !store.searchQuery.isEmpty, !binder.search(store.searchQuery).contains(where: { $0.id == id }) {
+            store.searchQuery = ""
+        }
+        let isListed = if case .list(let filter)? = notesPlace { binder.notes(filter).contains { $0.id == id } } else { false }
+        // A sub-note opens beside whichever list shows.
+        if !isListed, notesPlace == nil || binder.notes[id]?.parentID == nil { notesPlace = .list(.all) }
+        openNote = id
+    }
+
+    /// A new note, in the topic that shows.
+    private func createNote() {
+        store.searchQuery = ""
+        var topicID: UUID?
+        if case .list(.topic(let id))? = notesPlace { topicID = id } else { notesPlace = .list(.all) }
+        openNote = store.notes.createNote(inTopic: topicID)
     }
 }
 
@@ -324,7 +404,6 @@ struct MacRecordingActions {
     let rename: (StoredRecording) -> Void
     let requestPermanentDelete: ([StoredRecording]) -> Void
     let select: (UUID) -> Void
-    let importAudio: () -> Void
     let tag: (Set<UUID>) -> Void
 }
 
@@ -337,13 +416,13 @@ struct MacTagTarget: Identifiable {
 
 private struct MacLibrarySidebar: View {
     let store: AfterwordStore
-    @Binding var scope: LibraryScope
+    @Binding var selection: MacSidebarItem
     let canTag: Bool
     let onAddTag: () -> Void
 
     var body: some View {
         let counts = store.libraryCounts
-        List(selection: Binding<LibraryScope?>(get: { scope }, set: { if let value = $0 { scope = value } })) {
+        List(selection: Binding<MacSidebarItem?>(get: { selection }, set: { if let item = $0 { selection = item } })) {
             Section("Library") {
                 row(.all, count: counts.all)
                 row(.testing, count: counts.testing)
@@ -373,6 +452,7 @@ private struct MacLibrarySidebar: View {
             Section {
                 row(.trash, count: store.trashedRecordings.count)
             }
+            MacNotesSidebarSection(notes: store.notes)
         }
         .listStyle(.sidebar)
     }
@@ -380,7 +460,7 @@ private struct MacLibrarySidebar: View {
     private func row(_ value: LibraryScope, count: Int) -> some View {
         Label(value.title, systemImage: value.symbol)
             .badge(count)
-            .tag(value)
+            .tag(MacSidebarItem.recordings(value))
             .accessibilityLabel("\(value.title), \(count) recordings")
     }
 }
@@ -396,7 +476,9 @@ private struct MacRecordingList: View {
     let actions: MacRecordingActions
 
     var body: some View {
-        let search = TranscriptSearch(query: store.searchQuery)
+        let query = store.searchQuery
+        let search = TranscriptSearch(query: query)
+        let foundNotes = scope.isTrash || query.allSatisfy(\.isWhitespace) ? [] : store.notes.binder.search(query)
         List(selection: $selection) {
             ForEach(sections) { section in
                 Section {
@@ -417,16 +499,14 @@ private struct MacRecordingList: View {
                         .textCase(.uppercase)
                 }
             }
+            MacNoteResults(notes: store.notes, found: foundNotes, query: query)
         }
         .listStyle(.inset)
         .navigationTitle(scope.title)
         .overlay {
-            if recordings.isEmpty {
+            if recordings.isEmpty, foundNotes.isEmpty {
                 emptyState
             }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            MacSidebarFooter(store: store, onImportAudio: actions.importAudio)
         }
     }
 
@@ -954,6 +1034,7 @@ private struct MacRecordingDetailView: View {
     @State private var exportError: String?
     @State private var copyResetTask: Task<Void, Never>?
     @State private var isHoveringTitle = false
+    @State private var savingToNote: RecordingExcerpt?
 
     private var manifest: RecordingManifest { recording.manifest }
 
@@ -1045,6 +1126,7 @@ private struct MacRecordingDetailView: View {
         .navigationSubtitle(manifest.createdAt.formatted(date: .abbreviated, time: .shortened))
         .onDisappear { copyResetTask?.cancel() }
         .exportErrorAlert($exportError)
+        .notePicker($savingToNote, store: store)
     }
 
     // MARK: Header
@@ -1256,6 +1338,15 @@ private struct MacRecordingDetailView: View {
                 .tint(.red)
                 .help("Delete permanently from all devices")
             } else {
+                Menu {
+                    SaveToNoteButtons(store: store, excerpt: { RecordingExcerpt(recording, transcript: selectedTranscript) }, choosing: $savingToNote)
+                } label: {
+                    Label("Save to Note", systemImage: "note.text.badge.plus")
+                }
+                .menuStyle(.borderedButton)
+                .fixedSize()
+                .help("Save the transcript and audio to a note")
+
                 // No ⌘⌫ shortcut here: it would fire while editing the search field and trash the selection.
                 Button(role: .destructive) {
                     Task { await store.trashRecordings(ids: [recording.id]) }

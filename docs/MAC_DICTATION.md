@@ -26,6 +26,8 @@ Hex, and Superwhisper; the iPhone half is `Afterword-Keyboard`
 - **Never into a secure field.** Text bound for a password field is not inserted and not recorded.
 - **Never into the wrong place.** If focus changes between release and insertion, the text is kept
   for **Paste Last** (⌃⌥⌘V) instead of being typed elsewhere.
+- **Of Afterword's own windows, only the note being edited.** Its title or text takes the dictation directly
+  ([NOTES.md](NOTES.md#dictating-on-the-mac)); settings, search and every other field keep it for Paste Last.
 - **One hotkey owner per Mac.** `flock` on `~/Library/Application Support/Afterword/Dictation/hotkey.lock`;
   a second running Afterword (e.g. a Debug build beside `/Applications/Afterword.app`) shows
   "Dictation is owned by another running Afterword" instead of double-pasting.

@@ -316,6 +316,7 @@ struct RecordingSummaryCard: View {
     @State private var customPrompt = ""
     @State private var copiedCustom = false
     @State private var copiedCustomMarkdown = false
+    @State private var savingToNote: RecordingExcerpt?
 
     var body: some View {
         let summary = recording.summaries[preset]
@@ -374,6 +375,8 @@ struct RecordingSummaryCard: View {
                         copiedMarkdown = true
                     }
 
+                    if recording.manifest.isLive { saveToNote(summary.text, named: "\(summary.preset.title) Summary") }
+
                     if canGenerate {
                         Button("Regenerate", systemImage: "arrow.clockwise") { generate() }
                             .disabled(job?.isRunning == true)
@@ -417,6 +420,7 @@ struct RecordingSummaryCard: View {
         }
         .padding(14)
         .background(cardBackground, in: RoundedRectangle(cornerRadius: 12))
+        .notePicker($savingToNote, store: store)
         .animation(.snappy(duration: 0.2), value: job)
         .animation(.snappy(duration: 0.2), value: customJob)
     }
@@ -498,6 +502,8 @@ struct RecordingSummaryCard: View {
                             copiedCustomMarkdown = true
                         }
 
+                        if recording.manifest.isLive { saveToNote(answer.text, named: answer.prompt) }
+
                         Button("Clear", systemImage: "xmark") {
                             store.clearCustomSummary(recordingID: recording.id)
                         }
@@ -560,6 +566,18 @@ struct RecordingSummaryCard: View {
                     .help("The transcript changed (re-transcribed, renamed or speakers fixed) since this summary was made")
             }
         }
+    }
+
+    private func saveToNote(_ text: String, named name: String) -> some View {
+        Menu("Save to Note", systemImage: "note.text.badge.plus") {
+            SaveToNoteButtons(store: store, excerpt: { RecordingExcerpt(recording, summary: text, named: name) }, choosing: $savingToNote)
+        }
+        #if os(macOS)
+        .menuStyle(.borderedButton)
+        #else
+        .buttonStyle(.bordered)
+        #endif
+        .fixedSize()
     }
 
     /// 1-tap copies Title + Date + Summary + Speaker-fixed Transcript as Markdown; menu also offers Summary Only.

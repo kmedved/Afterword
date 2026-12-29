@@ -120,6 +120,87 @@ enum DemoSeedService {
         }
     }
 
+    // MARK: - Notes
+
+    /// Two topics with notes in them, one with a table of entries, one from a recording and one with audio attached.
+    static func seedNotesIfEmpty(notes: NoteRepository, recordings: FileRecordingRepository, log: AppLog) async {
+        do {
+            guard try notes.listNotes(includeTrashed: true, includeTombstones: true).isEmpty else { return }
+            let rating = NoteFieldDefinition(name: "Rating", type: .rating)
+            let visited = NoteFieldDefinition(name: "Visited", type: .date)
+            let price = NoteFieldDefinition(name: "Price", type: .number)
+            let food = try notes.saveTopic(NoteTopic(
+                name: "Restaurants", icon: "fork.knife", color: "orange",
+                template: NoteTopicTemplate(noteFields: [rating, visited], entryLabel: "Dishes", entryFields: [rating, price])
+            ))
+            let work = try notes.saveTopic(NoteTopic(name: "Work", icon: "briefcase", color: "blue"))
+            let app = try notes.saveTopic(NoteTopic(name: "Afterword", parentID: work.id, icon: "waveform", color: "teal"))
+
+            @discardableResult
+            func add(_ text: String, hoursAgo: Double, change: (inout NoteManifest) -> Void) throws -> UUID {
+                var manifest = NoteManifest(createdAt: Date(timeIntervalSinceNow: -hoursAgo * 3_600))
+                change(&manifest)
+                return try notes.create(StoredNote(manifest: manifest, text: text)).id
+            }
+
+            let release = try add("""
+            Release checklist
+            Before the next build goes to the Studio:
+            - [x] Kill the app mid-recording and open it again
+            - [x] Check that a trashed recording stays in Trash on the iPhone
+            - [ ] Dictate into a note with **Right Option**
+            - [ ] Read [[Sync notes]] once more
+            """, hoursAgo: 3) {
+                $0.topicIDs = [app.id]
+                $0.isPinned = true
+            }
+            let audioURL = FileManager.default.temporaryDirectory.appendingPathComponent("AfterwordDemo-\(UUID().uuidString).aac")
+            defer { try? FileManager.default.removeItem(at: audioURL) }
+            _ = try generatePlayableADTS(at: audioURL, durationSeconds: 9, baseFrequency: 262)
+            try notes.addAttachment(from: audioURL, to: release, filename: "Test tone.aac", contentType: "public.aac-audio")
+
+            try add("""
+            Sync notes
+            ## Zones
+            Metadata travels in `Library`, audio and other files in `Audio`. An iPhone reads the first and asks for the second.
+
+            1. A deletion leaves a marker.
+            2. The marker wins, whatever arrives later.
+            """, hoursAgo: 30) { $0.topicIDs = [app.id] }
+
+            let bistro = try add("Bistro on the corner\nQuiet before seven. Ask for the table by the window.", hoursAgo: 50) {
+                $0.topicIDs = [food.id]
+                $0.fields = [
+                    NoteFieldValue(id: rating.id, name: rating.name, data: .rating(4)),
+                    NoteFieldValue(id: visited.id, name: visited.name, data: .date("2026-12-12")),
+                ]
+            }
+            for (dish, stars, cost) in [("Onion soup", 5, "12"), ("Roast chicken", 4, "27.50"), ("Lemon tart", 3, "9")] {
+                try add(dish, hoursAgo: 49) {
+                    $0.parentID = bistro
+                    $0.fields = [
+                        NoteFieldValue(id: rating.id, name: rating.name, data: .rating(stars)),
+                        NoteFieldValue(id: price.id, name: price.name, data: .number(cost)),
+                    ]
+                }
+            }
+            try add("Noodle bar\nCash only.", hoursAgo: 200) {
+                $0.topicIDs = [food.id]
+                $0.fields = [NoteFieldValue(id: rating.id, name: rating.name, data: .rating(3))]
+            }
+            let planning = try await recordings.listRecordings().first { $0.manifest.title?.hasPrefix("Weekly Planning") == true }
+            try add("Plan for the week\n- Finish the library on every device\n- Test the Watch away from the iPhone", hoursAgo: 5) {
+                $0.topicIDs = [work.id]
+                $0.recordingID = planning?.id
+            }
+            try add("Gift ideas\nA good pencil, and a notebook that lies flat.", hoursAgo: 1) { _ in }
+            try notes.trash(try add("Old packing list\n- Charger\n- Umbrella", hoursAgo: 400) { _ in })
+            log.info("Seeded demo notes")
+        } catch {
+            log.error("Seeding demo notes failed: \(error)")
+        }
+    }
+
     private struct GeneratedAudio {
         let url: URL
         let durationMs: Int

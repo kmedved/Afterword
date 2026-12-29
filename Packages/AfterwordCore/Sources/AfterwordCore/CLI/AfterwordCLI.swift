@@ -40,7 +40,7 @@ public enum AfterwordCLI {
     }
 
     public static let usageText = """
-    afterword — read and search local synced Afterword recordings, transcripts, and summaries
+    afterword — read and search local synced Afterword recordings, transcripts, summaries and notes
 
     USAGE:
       afterword status [--root PATH] [--json]
@@ -49,6 +49,11 @@ public enum AfterwordCLI {
       afterword show <id-or-prefix|latest> --summary [--include-trash] [--root PATH] [--json]
       afterword search <query> [--since 7d|24h|30m|YYYY-MM-DD] [--device watch|iphone|mac] [--source SOURCE] [--tag TAG] [--testing] [--limit N] [--include-trash] [--root PATH] [--json]
       afterword dictation last [--limit N] [--root PATH] [--json]
+      afterword notes list [--topic NAME] [--since 7d|24h|30m|YYYY-MM-DD] [--limit N] [--include-trash] [--root PATH] [--json]
+      afterword notes search <query> [--topic NAME] [--limit N] [--root PATH] [--json]
+      afterword notes show <id-or-prefix|title|latest> [--include-trash] [--root PATH] [--json]
+      afterword notes create <title> [text|-] [--topic NAME] [--root PATH] [--json]
+      afterword notes append <id-or-prefix|title|latest> <text|-> [--root PATH] [--json]
 
     OPTIONS:
       --root PATH        Override Afterword data directory (default: ~/Library/Application Support/Afterword or $AFTERWORD_DATA_DIR)
@@ -62,6 +67,8 @@ public enum AfterwordCLI {
       --summary          With `show`: print the recording's saved AI summaries (made in the app) instead of its transcript
       --limit N          Maximum number of results to print
       --include-trash    Include recordings currently in Trash
+      --topic NAME       With `notes`: only this topic, and those under it; with `notes create`: file the note there
+      -                  With `notes create` and `notes append`: read the text from standard input
       --json             Emit structured JSON output
       -h, --help         Show this help message
     """
@@ -69,7 +76,8 @@ public enum AfterwordCLI {
     public static func run(
         arguments: [String],
         defaultRootURL: URL = defaultRootURL(),
-        now: Date = Date()
+        now: Date = Date(),
+        standardInput: () -> String = { String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self) }
     ) async -> Output {
         guard let first = arguments.first else {
             return Output(exitCode: 0, stdout: usageText + "\n")
@@ -96,6 +104,9 @@ public enum AfterwordCLI {
         let rootURL = parsed.rootURL ?? defaultRootURL
         if subcommand == "dictation" {
             return runDictation(rootURL: rootURL, flags: parsed)
+        }
+        if subcommand == "notes" {
+            return runNotes(rootURL: rootURL, flags: parsed, standardInput: standardInput)
         }
         let allRecordings = await loadRecordingsReadOnly(rootURL: rootURL)
 
@@ -533,19 +544,20 @@ public enum AfterwordCLI {
 
     // MARK: - Helpers
 
-    private struct CLIError: Error {
+    struct CLIError: Error {
         let message: String
     }
 
-    private struct ParsedFlags {
+    struct ParsedFlags {
         var rootURL: URL?
         var sinceDate: Date?
         var engine: String?
-        var format: ShowFormat?
+        fileprivate(set) var format: ShowFormat?
         var limit: Int?
         var includeTrash = false
         var asJSON = false
         var summary = false
+        var topic: String?
         var positionals: [String] = []
         /// `--device` / `--source` / `--tag` / `--testing`, matched by `LibrarySearch` (shared with the Mac and
         /// iPhone library).
@@ -615,11 +627,14 @@ public enum AfterwordCLI {
                 result.asJSON = true
             case "--summary":
                 result.summary = true
+            case "--topic":
+                result.topic = try requireValue(for: "--topic")
             case "--":
                 result.positionals.append(contentsOf: args[(index + 1)...])
                 index = args.count
             default:
-                if arg.hasPrefix("-") {
+                // A lone "-" is standard input, and no option has a space: that's text, such as "- [ ] milk".
+                if arg.hasPrefix("-"), arg != "-", !arg.contains(where: \.isWhitespace) {
                     throw CLIError(message: "unknown option '\(arg)'.")
                 }
                 result.positionals.append(arg)
@@ -757,7 +772,7 @@ public enum AfterwordCLI {
         }
     }
 
-    private static func shortID(_ id: UUID) -> String {
+    static func shortID(_ id: UUID) -> String {
         String(id.uuidString.prefix(8)).lowercased()
     }
 
@@ -772,7 +787,7 @@ public enum AfterwordCLI {
         return String(format: "%02d:%02d", minutes, seconds)
     }
 
-    private static func formatDate(_ date: Date) -> String {
+    static func formatDate(_ date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = .current
@@ -785,7 +800,7 @@ public enum AfterwordCLI {
         return text + String(repeating: " ", count: width - text.count)
     }
 
-    private static func encodeJSON<T: Encodable>(_ value: T) -> Output {
+    static func encodeJSON<T: Encodable>(_ value: T) -> Output {
         do {
             let data = try AfterwordJSONCoding.makeEncoder().encode(value)
             return Output(exitCode: 0, stdout: String(decoding: data, as: UTF8.self) + "\n")
@@ -796,7 +811,7 @@ public enum AfterwordCLI {
 }
 
 /// Two values' fields in one JSON object.
-private struct JSONFields<A: Encodable, B: Encodable>: Encodable {
+struct JSONFields<A: Encodable, B: Encodable>: Encodable {
     let a: A, b: B
 
     init(_ a: A, _ b: B) { (self.a, self.b) = (a, b) }
