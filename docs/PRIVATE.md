@@ -41,8 +41,8 @@ lets go of it, and with it of the key, the search index and everything that was 
 One 256-bit key, made the first time the section is opened and kept twice, in the access group
 `$(AppIdentifierPrefix)com.kmedved.afterword.private`: in iCloud Keychain, which brings it to the owner's other devices, and
 in a copy that stays on the device, in case iCloud Keychain is turned off. Only the iPhone and Mac apps are in that group.
-Whichever is missing is put back at the next unlock, in iCloud Keychain only while the library's own Apple Account is known to
-be signed in.
+Whichever is missing is put back at the next unlock. While the Apple Account that is signed in isn't known to be the library's
+own, iCloud Keychain is neither read nor written: its keys may be someone else's.
 
 - It is read only after someone has unlocked the section there. A Mac no one sits at, like the hub, syncs what is sealed
   and never opens it, and gets no copy of its own.
@@ -58,9 +58,11 @@ SHA-256. Only then is the original deleted for good (invariant 4). iCloud gets t
 after that. A move that was cut off goes on the next time the section is unlocked. If the original changed meanwhile, it is
 copied again. A recording with a transcript or summary that can't be read here doesn't move.
 
-What other devices changed a moment ago is fetched first. Offline, text that another device wrote in a moved note is still
-kept once it arrives, as a "(conflicting copy)" where the original was. Other late changes to an original (a title, tags,
-speaker names) go with it, as with any deletion.
+What other devices changed a moment ago is fetched first. If another device writes in a note or attaches something to it
+before iCloud has the deletion, the original stays where it was, as that device left it, beside the copy (`bringBack`, the
+only deletion that is ever undone: no other device saw it). Other late changes to an original (a recording's title, tags,
+speaker names or new summary) go with it, and so does what a device that was offline changed before it heard of the
+deletion, as with any deletion.
 
 Each item gets a new ID on the other side, computed from the old one with the key, so two devices that move the same
 recording make one copy and nobody else can tell which it was. An ID that was left is never used again. "Use for Testing"

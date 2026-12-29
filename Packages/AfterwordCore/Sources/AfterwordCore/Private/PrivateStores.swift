@@ -36,11 +36,9 @@ public struct PrivateStores: Sendable {
         return nil
     }
 
-    /// Keeps what another device wrote in a note that was moved out of the section here meanwhile (`keepLateText`).
-    public func keepLateText(_ remote: PrivateContent, ofNote id: UUID, base: Data?) throws -> PrivateItem? {
-        let item = PrivateItem.note(id)
-        return try notes.keepLateText(text(of: remote, id), of: open(remote.main, item), base: base.flatMap { try? open($0, item) }).map { .note($0.id) }
-    }
+    /// What this state of a recording or note says about it.
+    public func recording(_ id: UUID, in content: PrivateContent) throws -> RecordingManifest { try open(content.main, .recording(id)) }
+    public func note(_ id: UUID, in content: PrivateContent) throws -> NoteManifest { try open(content.main, .note(id)) }
 
     private func text(of note: PrivateContent, _ id: UUID) throws -> String {
         guard let text = note.text else { throw SealedFileError.unreadableFormat }

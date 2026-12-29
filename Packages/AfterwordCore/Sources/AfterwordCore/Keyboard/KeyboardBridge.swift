@@ -21,6 +21,8 @@ public final class KeyboardBridge: @unchecked Sendable {
         case command = "command.json"
         case snapshot = "snapshot.json"
         case result = "result.json"
+        /// Apart, so a dictation in the next app doesn't replace one that waits for Afterword to come back.
+        case privateResult = "private-result.json"
         case heldDictation = "held-dictation.json"
         case pendingRecording = "pending-recording.json"
         case fullAccess = "full-access.json"
@@ -275,9 +277,7 @@ public final class KeyboardBridge: @unchecked Sendable {
     /// Drops the private text still waiting here to be typed or pasted.
     public func forgetPrivateText() {
         withExclusiveAccess(onLockFailure: { () }) {
-            if let result: KeyboardResult = unlockedRead(.result), result.isPrivate == true {
-                try? FileManager.default.removeItem(at: url(for: .result))
-            }
+            try? FileManager.default.removeItem(at: url(for: .privateResult))
             if let held: KeyboardHeldDictation = unlockedRead(.heldDictation), held.isPrivate == true {
                 try? FileManager.default.removeItem(at: url(for: .heldDictation))
             }
@@ -285,9 +285,7 @@ public final class KeyboardBridge: @unchecked Sendable {
     }
 
     /// Private text is neither taken nor given out here while the Private section is closed.
-    private func mayPass(isPrivate: Bool?, at now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
-        isPrivate != true || isPrivateField(now: Date(timeIntervalSince1970: now))
-    }
+    private func mayPass(isPrivate: Bool?) -> Bool { isPrivate != true || isPrivateField() }
 
     // MARK: Results (app -> keyboard)
 
@@ -295,18 +293,22 @@ public final class KeyboardBridge: @unchecked Sendable {
     @discardableResult
     public func publishResult(_ result: KeyboardResult) -> Bool {
         guard mayPass(isPrivate: result.isPrivate) else { return false }
+        let file: File = result.isPrivate == true ? .privateResult : .result
         return lock.withLock {
-            unlockedWrite(result, to: .result)
-            return unlockedRead(.result) == result
+            unlockedWrite(result, to: file)
+            return unlockedRead(file) == result
         }
     }
 
     /// The newest result no keyboard has claimed yet, if still offerable.
     public func pendingResult(at now: TimeInterval = Date().timeIntervalSince1970) -> KeyboardResult? {
-        guard let result: KeyboardResult = read(.result), result.isOfferable(at: now),
-              mayPass(isPrivate: result.isPrivate, at: now) else { return nil }
-        guard let claim = claimURL(for: result.id), !FileManager.default.fileExists(atPath: claim.path) else { return nil }
-        return result
+        // Private text isn't given out while the Private section is closed.
+        let files: [File] = isPrivateField(now: Date(timeIntervalSince1970: now)) ? [.privateResult, .result] : [.result]
+        return files.lazy.compactMap { file -> KeyboardResult? in
+            guard let result: KeyboardResult = self.read(file), result.isOfferable(at: now),
+                  let claim = self.claimURL(for: result.id), !FileManager.default.fileExists(atPath: claim.path) else { return nil }
+            return result
+        }.first
     }
 
     /// Claims `resultID` for insertion. Exactly one caller wins, across processes: the claim is
@@ -323,8 +325,8 @@ public final class KeyboardBridge: @unchecked Sendable {
         guard descriptor >= 0 else { return false }
         close(descriptor)
         // Its text is where it belongs now: a private one doesn't stay here too.
-        if let result: KeyboardResult = read(.result), result.id == resultID, result.isPrivate == true {
-            try? FileManager.default.removeItem(at: url(for: .result))
+        if let result: KeyboardResult = read(.privateResult), result.id == resultID {
+            try? FileManager.default.removeItem(at: url(for: .privateResult))
         }
         return true
     }

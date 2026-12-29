@@ -942,7 +942,7 @@ struct KeyboardBridgeHardeningTests {
         #expect(keyboard.pendingResult() == result && keyboard.heldDictation == held)
 
         #expect(bridge.setPrivateField(until: nil))
-        for name in ["result.json", "held-dictation.json", "private-field.json"] {
+        for name in ["private-result.json", "held-dictation.json", "private-field.json"] {
             #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent(name).path), "\(name)")
         }
         #expect(!bridge.publishResult(result) && !keyboard.holdDictation(held))
@@ -950,14 +950,20 @@ struct KeyboardBridgeHardeningTests {
 
         // Another app is in front for a moment: no one gets the text, and it is there when Afterword is back.
         bridge.setPrivateField(until: Date(timeIntervalSinceNow: 30))
-        #expect(keyboard.holdDictation(held))
+        #expect(bridge.publishResult(result) && keyboard.holdDictation(held))
         #expect(bridge.setPrivateField(until: nil, keepingTextUntil: Date(timeIntervalSinceNow: 60)))
         #expect(!keyboard.isPrivateField())
         #expect(keyboard.keepsPrivateText())
         #expect(!keyboard.keepsPrivateText(now: Date(timeIntervalSinceNow: 61)))
         #expect(keyboard.heldDictation == nil)
+        // What is dictated there meanwhile doesn't take its place.
+        let ordinary = KeyboardResult(jobID: "K", text: "Ordinary words.", style: .clean, document: nil)
+        #expect(bridge.publishResult(ordinary))
+        #expect(keyboard.pendingResult() == ordinary)
         bridge.setPrivateField(until: Date(timeIntervalSinceNow: 30))
-        #expect(keyboard.heldDictation == held)
+        #expect(keyboard.heldDictation == held && keyboard.pendingResult() == result)
+        #expect(keyboard.claimResult(result.id))
+        #expect(keyboard.pendingResult() == ordinary)
         bridge.setPrivateField(until: nil)
 
         // An Afterword that was ended with it open: hidden once the flag lapses, gone as it opens again.

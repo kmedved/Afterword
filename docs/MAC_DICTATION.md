@@ -41,7 +41,8 @@ microphone selection and needs no separate button helper or key remapping.
   (`Dictation.isPrivate`, `MacDictationPreferences.onThisDeviceOnly`): on-device engine and cleanup only, no hub, no
   context read or passed on, and nothing in the history, Training Capture or diagnostics. Edit Mode over a selection and
   a custom mode set to a cloud model say "Not available in Private". Paste Last has it until the section locks
-  (`forgetPrivateDictation`). One started elsewhere is no longer sent to the hub once the section comes to the front.
+  (`forgetPrivateDictation`). One started elsewhere is no longer sent to the hub once the section comes to the front, and is
+  private too, wherever it is let go.
 - **One hotkey owner per Mac.** `flock` on `~/Library/Application Support/Afterword/Dictation/hotkey.lock`;
   a second running Afterword (e.g. a Debug build beside `/Applications/Afterword.app`) shows
   "Dictation is owned by another running Afterword" instead of double-pasting.

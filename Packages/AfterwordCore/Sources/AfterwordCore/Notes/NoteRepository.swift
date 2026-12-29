@@ -315,13 +315,15 @@ public final class NoteRepository: Sendable {
 
     // MARK: - iCloud
 
-    /// A text another device wrote in a note that was moved away here in the meantime: kept as a note of its own, or it
-    /// would go with the original. Nil when nothing was written since `base`, or it is kept already.
-    public func keepLateText(_ text: String, of remote: NoteManifest, base: NoteManifest?) throws -> StoredNote? {
-        guard remote.textSHA256 != base?.textSHA256, !NoteText.isEffectivelyEmpty(text) else { return nil }
-        var note = remote
-        note.parentID = nil
-        return try keep(text, from: note, modifiedAt: remote.modifiedAt)
+    /// Puts a note that was moved away here back as another device left it, if that one wrote in it or attached something
+    /// before iCloud heard of its deletion. Nothing else undoes one. Nil when it stays deleted. `base` is as in `merge`.
+    public func bringBack(_ remote: NoteManifest, text: String, base: NoteManifest?) throws -> StoredNote? {
+        try withLock(remote.id) {
+            guard !remote.isTombstoned, let here = try read(remote.id)?.manifest, here.isTombstoned,
+                  remote.textSHA256 != base?.textSHA256 || remote.fields != base?.fields
+                  || remote.attachments.contains(where: { !here.removedAttachmentIDs.contains($0.id) }) else { return nil }
+            return try write(remote, text: text)
+        }
     }
 
     /// Applies a note from iCloud. `base` is the last copy exchanged with it (`NoteMerge`). A note deleted on either side

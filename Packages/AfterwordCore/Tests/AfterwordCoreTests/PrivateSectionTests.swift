@@ -332,15 +332,28 @@ struct PrivateSectionTests {
         #expect(id != note.id)
         #expect(Set(try stores.notes.listNotes().map { $0.text.contains("Theirs") }) == [true, false])
 
-        // Moved out here before their text arrived: it stays in Private as a note of its own, once.
+        // Moved out here before their text arrived: the original stays, as they left it. That takes no key.
         try stores.notes.purge(note.id)
-        #expect(try stores.keepLateText(base, ofNote: note.id, base: base.main) == nil)
-        try stores.notes.purge(id)
         try other.stores.notes.saveText("Theirs, later", of: note.id)
         let later = try #require(try other.replica.content(of: item))
-        #expect(try stores.keepLateText(later, ofNote: note.id, base: theirs.main) != nil)
-        #expect(try stores.keepLateText(later, ofNote: note.id, base: theirs.main) == nil)
-        #expect(try stores.notes.listNotes().map { $0.text.contains("Theirs, later") } == [true])
+        #expect(try replica.store(later, as: item, lastExchanged: theirs.digest) == .deletedHere)
+        try replica.bringBack(later, as: item)
+        #expect(try stores.notes.loadNote(note.id)?.text == "Theirs, later")
+    }
+
+    @Test func aNoteMovedAwayComesBackOnlyForWhatWouldBeLost() throws {
+        let note = try notes.create(StoredNote(manifest: NoteManifest(), text: "One"))
+        try notes.purge(note.id)
+        var theirs = note.manifest
+        theirs.isPinned = true
+        #expect(try notes.bringBack(theirs, text: "One", base: note.manifest) == nil)
+        // A picture that was attached on another device, with nothing written.
+        theirs.attachments = [NoteAttachment(filename: "Bill.jpg", contentType: "public.jpeg", byteCount: 3, sha256: "abc")]
+        #expect(try notes.bringBack(theirs, text: "One", base: note.manifest)?.attachments == theirs.attachments)
+        // Deleted there too: it stays deleted.
+        try notes.purge(note.id)
+        #expect(try notes.bringBack(theirs.strippedTombstone(deletedAt: Date()), text: "", base: note.manifest) == nil)
+        #expect(try notes.loadNote(note.id)?.manifest.isTombstoned == true)
     }
 
     // MARK: Command line

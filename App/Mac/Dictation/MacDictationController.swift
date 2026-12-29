@@ -1681,8 +1681,8 @@ final class MacDictationController: ObservableObject {
         dictation.releaseProcessID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         dictation.releaseNote = MacNoteSelection.focused
         if !dictation.isPrivate, dictation.usesCursor,
-           MacNoteTextView.focusedPrivate != nil || NSApp.isActive && showsPrivateSection() {
-            // Started elsewhere and let go in the Private section: private from here on.
+           dictation.wasInPrivate || MacNoteTextView.focusedPrivate != nil || NSApp.isActive && showsPrivateSection() {
+            // Started elsewhere, and spoken or let go in the Private section: private from here on.
             dictation.isPrivate = true
             #if AFTERWORD_OWNER_BUILD
             Task { await dictation.hubStream?.value?.abort() }
@@ -2511,11 +2511,13 @@ final class MacDictationController: ObservableObject {
             && DictationPipeline.isSelectionToRewrite(note.selectedText, length: note.selectedRange().length)
     }
 
-    /// The Private section came to the front while something is spoken into the cursor: the hub hears no more of it. Where
-    /// it is let go still decides whether it's private.
+    /// The Private section came to the front while something is spoken into the cursor: the hub hears no more of it, and it
+    /// is private once it is let go, wherever that is.
     func privateSectionAppeared() {
+        guard let dictation = capturing, dictation.usesCursor else { return }
+        dictation.wasInPrivate = true
         #if AFTERWORD_OWNER_BUILD
-        guard let dictation = capturing, dictation.usesCursor, dictation.mayRaceHub else { return }
+        guard dictation.mayRaceHub else { return }
         dictation.mayRaceHub = false
         Task { await dictation.hubStream?.value?.abort() }
         #endif
@@ -3143,6 +3145,8 @@ private final class Dictation {
     /// Spoken into the Private section. Every later step reads this or, through it, `preferences`: on this Mac's own
     /// models, with nothing read around it and nothing kept.
     var isPrivate: Bool
+    /// The Private section was in front while it was spoken.
+    var wasInPrivate = false
     /// Preferences as of the key press (a Settings change mid-dictation applies to the next one).
     var preferences: MacDictationPreferences { isPrivate ? chosenPreferences.onThisDeviceOnly : chosenPreferences }
     private let chosenPreferences: MacDictationPreferences

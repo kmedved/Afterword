@@ -15,6 +15,8 @@ public struct PrivateMove: Codable, Equatable, Sendable, Identifiable {
         case deletingOriginals
         /// They are gone here. iCloud hears of it once it has the copies.
         case waitingForCloud
+        /// iCloud has the copies, but not yet every deletion. A note that another device changed before that stays.
+        case deletingInCloud
     }
 
     public let id: UUID
@@ -24,6 +26,9 @@ public struct PrivateMove: Codable, Equatable, Sendable, Identifiable {
     public internal(set) var recordings: [UUID: UUID] = [:]
     public internal(set) var notes: [UUID: UUID] = [:]
     public internal(set) var step = Step.copying
+
+    /// Nothing of it is left to do on this device.
+    public var isDoneHere: Bool { step == .waitingForCloud || step == .deletingInCloud }
 }
 
 /// Where moves in progress are written down: IDs and nothing else.
@@ -46,7 +51,14 @@ public struct PrivateMoveJournal: Sendable {
         try AfterwordJSONCoding.makeEncoder().encode(move).write(to: url(move), options: .atomic)
     }
 
-    /// iCloud has the copies, or there is no iCloud to wait for.
+    /// iCloud has the copies: it may hear of the deletion.
+    public func release(_ move: PrivateMove) throws {
+        var move = move
+        move.step = .deletingInCloud
+        try save(move)
+    }
+
+    /// iCloud has the deletion too, or there is no iCloud to wait for.
     public func finish(_ move: PrivateMove) throws { try FileManager.default.removeItem(at: url(move)) }
 
     private func url(_ move: PrivateMove) -> URL { folder.appendingPathComponent("\(move.id.uuidString).json") }

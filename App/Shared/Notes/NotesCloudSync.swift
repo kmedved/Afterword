@@ -244,12 +244,10 @@ extension AfterwordCloudSync {
             let remote = try CloudKitSchema.decodeNoteManifest(from: record)
             let text = remote.isTombstoned ? "" : try CloudKitSchema.decodeNoteText(from: record)
             let base = cachedServerContent(NoteManifest.self, of: .notes(kind))
-            let outcome = try notes.merge(remote: remote, text: text, base: base)
-            if outcome.note.manifest.isTombstoned, isOriginOfMove(.notes(kind)),
-               let kept = try notes.keepLateText(text, of: remote, base: base) {
-                noteUploads.notes.insert(kept.id)
-                log.info("Kept what another device wrote in Note \(id), which was moved into Private meanwhile")
+            if !movesAway(of: .notes(kind)).isEmpty, try notes.bringBack(remote, text: text, base: base) != nil {
+                log.info("Kept Note \(id), which was moved into Private: another device changed it before iCloud knew")
             }
+            let outcome = try notes.merge(remote: remote, text: text, base: base)
             if outcome.needsUpload { noteUploads.notes.insert(id) } else { noteUploads.notes.remove(id) }
             if let copy = outcome.conflictCopy {
                 noteUploads.notes.insert(copy.id)
@@ -317,6 +315,7 @@ extension AfterwordCloudSync {
     private func purgeNote(_ id: UUID) {
         noteUploads.notes.remove(id)
         noteUploads.expired.remove(id)
+        removeOutgoingText(of: id)
         do {
             try notes.purge(id)
         } catch NoteRepositoryError.noteNotFound {

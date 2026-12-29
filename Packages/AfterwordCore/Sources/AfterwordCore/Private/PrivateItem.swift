@@ -202,6 +202,13 @@ public struct PrivateReplica: Sendable {
         }
     }
 
+    /// Puts a note that was moved out of the section here back as another device left it: it was changed there before iCloud
+    /// heard of its deletion. Nothing else undoes one.
+    public func bringBack(_ remote: PrivateContent, as item: PrivateItem) throws {
+        _ = try checked(remote, item)
+        try lock(item) { try write(remote, as: item) }
+    }
+
     /// Puts a large file in its place. `fileExtension` is the one it had.
     public func storeAsset(from source: URL, as item: PrivateItem, fileExtension: String) throws {
         guard SealedFile.plainSize(of: source) != nil else { throw SealedFileError.damaged }

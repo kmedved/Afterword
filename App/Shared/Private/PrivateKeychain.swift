@@ -15,17 +15,18 @@ struct PrivateKeychain {
     private static let service = "com.kmedved.afterword.private"
     private let group = Bundle.main.object(forInfoDictionaryKey: "AfterwordPrivateKeychainGroup") as? String ?? ""
 
-    /// Every key there is. One that is missing from either place is put back there, in iCloud Keychain only with
-    /// `mayUseICloud`: when the Apple Account it belongs to is the library's. Either place alone will do, but only both
-    /// can say that there is no key.
+    /// Every key there is. One that is missing from either place is put back there. Either place alone will do, but only both
+    /// can say that there is no key. Without `mayUseICloud`, when the Apple Account that is signed in isn't known to be the
+    /// library's, only what this device kept: the other keys may be someone else's.
     func keys(mayUseICloud: Bool) throws -> [PrivateKey] {
+        guard mayUseICloud else { return try read(isSynced: false) }
         let synced = Result { try read(isSynced: true) }, local = Result { try read(isSynced: false) }
         guard let inICloud = try? synced.get(), let here = try? local.get() else {
             let keys = ((try? synced.get()) ?? []) + ((try? local.get()) ?? [])
             if keys.isEmpty { return try synced.get() + local.get() }
             return keys
         }
-        if mayUseICloud { for key in here where !inICloud.contains(key) { try? add(key, isSynced: true) } }
+        for key in here where !inICloud.contains(key) { try? add(key, isSynced: true) }
         for key in inICloud where !here.contains(key) { try? add(key, isSynced: false) }
         return inICloud + here
     }

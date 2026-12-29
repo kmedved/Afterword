@@ -925,7 +925,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         log.info("Cancelled auto-expiry purge for \(id): \(reason)")
     }
 
-    private static func isExpiredInTrash(_ manifest: RecordingManifest, now: Date = Date()) -> Bool {
+    static func isExpiredInTrash(_ manifest: RecordingManifest, now: Date = Date()) -> Bool {
         guard manifest.isTrashed, let trashedAt = manifest.trashedAt else { return false }
         return now.timeIntervalSince(trashedAt) >= trashRetentionInterval
     }
@@ -1623,14 +1623,16 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             return .send(CloudKitSchema.apply(dictation: entry, to: loadCachedServerRecord(recordID)))
         }
         // An original that was moved into or out of the Private section stays in iCloud until its copy is there.
-        if isOriginOfMove(kind) { return .hold }
+        if movesAway(of: kind).contains(where: { $0.step != .deletingInCloud }) { return .hold }
         switch kind {
         case .notes(let note):
             // Not over a copy that isn't merged here yet, nor over one from a newer build that can't be read.
             if isAwaitingServerCopy(recordID, kind: kind) { return .hold }
             return try outgoingNoteRecord(note).map { .send($0) } ?? .drop
         case .privateItem(let item):
-            if isAwaitingServerCopy(recordID, kind: kind) { return .hold }
+            // A file waits for its note as well, which may have come to be without it.
+            if isAwaitingServerCopy(recordID, kind: kind)
+                || item.isAsset && isAwaitingServerCopy(CloudKitSchema.RecordKind.privateItem(item.owner).recordID, kind: kind) { return .hold }
             return try outgoingPrivateRecord(item).map { .send($0) } ?? .drop
         case .recording, .audio, .transcript, .summary, .dictation:
             break
@@ -2978,16 +2980,14 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
     // MARK: - Moves into and out of the Private section
 
-    /// Brings in what another device changed a moment ago in what is about to be moved. Without an answer from iCloud it
-    /// moves as it is here.
-    func fetchLatest(recordings: [UUID], notes: [UUID], inPrivate: Bool) async {
+    /// Brings in what other devices changed a moment ago, new transcripts and summaries included, before something is moved
+    /// out of the section or into it. Without an answer from iCloud it moves as it is here.
+    func fetchLatest(inPrivate: Bool) async {
         guard let engine, !paused else { return }
-        let kinds: [CloudKitSchema.RecordKind] = inPrivate
-            ? recordings.map { .privateItem(.recording($0)) } + notes.map { .privateItem(.note($0)) }
-            : recordings.map { .recording($0) } + notes.map { .notes(.note($0)) }
-        for kind in kinds where hasCachedServerRecord(kind) {
-            let token = Self.token(kind.recordID)
-            state.pendingRefetches[token] = state.pendingRefetches[token] ?? 0
+        do {
+            try await engine.fetchChanges(.init(scope: .zoneIDs([(inPrivate ? CloudZone.privateItems : .library).id])))
+        } catch {
+            log.warning("Couldn't fetch the latest changes before a move: \(error)")
         }
         await retryPendingRefetches(on: engine, quality: .userInitiated)
     }
@@ -3012,9 +3012,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         await sendPending()
     }
 
-    /// Whether this is an original that was moved and deleted, while iCloud doesn't have all of its copy.
-    func isOriginOfMove(_ kind: CloudKitSchema.RecordKind) -> Bool {
-        moves.moves().contains { move in
+    /// The moves that took this original away here, until iCloud has its deletion too. More than one for a note that came
+    /// back in between (`bringBack`).
+    func movesAway(of kind: CloudKitSchema.RecordKind) -> [PrivateMove] {
+        moves.moves().filter { move in
             guard move.step != .copying else { return false }
             switch (kind, move.direction) {
             case (.recording(let id), .intoPrivate), (.privateItem(.recording(let id)), .outOfPrivate): return move.recordings[id] != nil
@@ -3024,13 +3025,15 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         }
     }
 
-    /// Lets the originals' deletion go once iCloud has everything of their copies.
+    /// Lets the originals' deletion go once iCloud has everything of their copies, and forgets a move once it has that too.
     private func releaseFinishedMoves() {
-        for move in moves.moves() where move.step == .waitingForCloud && !isMissingLateText(move) && isInCloud(move) {
-            do { try moves.finish(move) } catch {
-                log.error("Couldn't close a finished move; trying again later: \(error)")
+        for move in moves.moves() where move.step == .deletingInCloud ? hasDeletedOriginals(of: move) : move.step == .waitingForCloud && isInCloud(move) {
+            let isOver = move.step == .deletingInCloud
+            do { try isOver ? moves.finish(move) : moves.release(move) } catch {
+                log.error("Couldn't write down how far a move is; trying again later: \(error)")
                 continue
             }
+            if isOver { continue }
             switch move.direction {
             case .intoPrivate:
                 move.recordings.keys.forEach(markRecordingDirty)
@@ -3043,9 +3046,13 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         }
     }
 
-    /// Whether another device changed a note that was moved out here meanwhile, which only the key can tell more about.
-    private func isMissingLateText(_ move: PrivateMove) -> Bool {
-        move.direction == .outOfPrivate && move.notes.keys.contains { isAwaitingUnlock(.note($0)) }
+    /// Nothing of the originals is left to send: iCloud has their deletion, or a note that is kept (`bringBack`).
+    private func hasDeletedOriginals(of move: PrivateMove) -> Bool {
+        guard hasReconciledLocalData else { return false }
+        return switch move.direction {
+        case .intoPrivate: state.dirtyRecordings.isDisjoint(with: move.recordings.keys) && noteUploads.notes.isDisjoint(with: move.notes.keys)
+        case .outOfPrivate: privateUploads.isDisjoint(with: move.recordings.keys.map { .recording($0) } + move.notes.keys.map { .note($0) })
+        }
     }
 
     /// A copy that was deleted or moved on since counts once its own deletion is there.

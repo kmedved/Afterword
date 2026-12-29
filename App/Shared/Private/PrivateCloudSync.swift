@@ -160,13 +160,25 @@ extension AfterwordCloudSync {
         guard let privateStores else { return }
         let recordings = (try? await privateStores.recordings.expiredTrashedRecordings()) ?? []
         let notes = ((try? privateStores.notes.listNotes(includeTrashed: true)) ?? []).filter(\.manifest.isExpired)
-        func expire(_ item: PrivateItem, _ tombstone: some Encodable) {
-            guard let content = try? replica.content(of: item), let main = try? AfterwordJSONCoding.makeEncoder().encode(tombstone) else { return }
+        // Sync may have brought it back since it was listed. What is read here is what decides, and what is deleted.
+        func expire(_ item: PrivateItem, _ tombstone: (PrivateContent) throws -> (some Encodable)?) {
+            guard let content = try? replica.content(of: item), let tombstone = try? tombstone(content),
+                  let main = try? AfterwordJSONCoding.makeEncoder().encode(tombstone) else { return }
             expiredPrivateItems[item] = ExpiredPrivateItem(digest: content.digest, tombstone: PrivateContent(main: main))
             privateUploads.insert(item)
         }
-        for recording in recordings { expire(.recording(recording.id), recording.manifest.strippedTombstone(deletedAt: Date())) }
-        for note in notes { expire(.note(note.id), note.manifest.strippedTombstone(deletedAt: Date())) }
+        for id in recordings.map(\.id) {
+            expire(.recording(id)) {
+                let manifest = try privateStores.recording(id, in: $0)
+                return Self.isExpiredInTrash(manifest) ? manifest.strippedTombstone(deletedAt: Date()) : nil
+            }
+        }
+        for id in notes.map(\.id) {
+            expire(.note(id)) {
+                let manifest = try privateStores.note(id, in: $0)
+                return manifest.isExpired ? manifest.strippedTombstone(deletedAt: Date()) : nil
+            }
+        }
         guard !expiredPrivateItems.isEmpty else { return }
         log.info("Deleting \(expiredPrivateItems.count) private item(s) that were in Recently Deleted for 30 days")
         await sendPending()
@@ -282,10 +294,11 @@ extension AfterwordCloudSync {
         case .stored, .unchanged:
             break
         case .deletedHere:
-            deleteIfOrphaned(item)
-            if case .note(let id) = item, remote.digest != last?.digest, isOriginOfMove(kind) {
-                guard let privateStores else { throw PrivateSyncError.locked }
-                if let kept = try privateStores.keepLateText(remote, ofNote: id, base: last?.main) { privateUploads.insert(kept) }
+            if case .note = item, remote.digest != last?.digest, !movesAway(of: kind).isEmpty {
+                try replica.bringBack(remote, as: item)
+                log.info("Kept a note that was moved out of Private: another device changed it before iCloud knew")
+            } else {
+                deleteIfOrphaned(item)
             }
         case .conflict:
             guard let privateStores else { throw PrivateSyncError.locked }

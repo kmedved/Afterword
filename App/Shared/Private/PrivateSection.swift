@@ -141,7 +141,7 @@ final class PrivateSection {
     private func keys() async throws -> PrivateKeyRing {
         if AfterwordStore.isDemoMode, let key = PrivateKey(keychainData: Data(count: 40)), let ring = PrivateKeyRing([key]) { return ring }
         let keychain = PrivateKeychain()
-        // Not into the iCloud Keychain of someone else, who signed in here since.
+        // Not the iCloud Keychain of someone else, who signed in here since.
         func mayUseICloud() async -> Bool { await library.cloudSync?.isAccountConfirmed() ?? false }
         if let ring = PrivateKeyRing(try keychain.keys(mayUseICloud: await mayUseICloud())) { return ring }
         // No key yet. Before one is made, find out whether another device has a section already.
@@ -208,7 +208,10 @@ final class PrivateSection {
         isSyncPaused = await library.cloudSync?.isPrivateSyncPaused() ?? false
         guard let store else { return }
         await store.notes.reload()
+        let live = Set(store.liveRecordings.map(\.id))
         await store.refreshLibrary()
+        let gone = live.subtracting(store.liveRecordings.map(\.id))
+        if !gone.isEmpty { await store.stopUsing(gone) }
         store.stopPlayingDeleted()
         store.transcription?.scheduleDrain()
         await countUnreadable()
@@ -417,9 +420,7 @@ final class PrivateSection {
                 )
             }
             source.notes.saveTyping()
-            // What another device changed a moment ago comes along.
-            let known = try await everything()
-            await library.cloudSync?.fetchLatest(recordings: known.0, notes: known.1.map(\.id), inPrivate: direction == .outOfPrivate)
+            await library.cloudSync?.fetchLatest(inPrivate: direction == .outOfPrivate)
             let (recordingIDs, movedNotes) = try await everything()
             guard !recordingIDs.isEmpty || !movedNotes.isEmpty else { return }
             // Everything has to be on this device first. A download that fails says so itself.
@@ -448,7 +449,7 @@ final class PrivateSection {
 
     /// Goes on with moves that were interrupted.
     private func finishMoves() async {
-        let unfinished = journal.moves().filter { $0.step != .waitingForCloud }
+        let unfinished = journal.moves().filter { !$0.isDoneHere }
         guard !unfinished.isEmpty, !isMoving, let mover else { return }
         isMoving = true
         defer { finishMoving() }
