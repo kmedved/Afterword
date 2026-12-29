@@ -95,6 +95,30 @@ struct HandheldMicrophoneTests {
         }
     }
 
+    @Test func earlyRefusalOnlyAppliesToCapableLiveCursorDictation() throws {
+        var parser = HandheldStreamParser()
+        let line = Data(#"{"v":1,"token":"paired","id":"\#(Self.id.uuidString)","kind":"dictation","startedAt":1,"ageMs":350,"live":true,"earlyBlock":true}"#.utf8)
+        guard case .begin(var recording)? = try parser.feed(line + [10]).first else {
+            Issue.record("missing live request")
+            return
+        }
+        #expect(recording.canRefuseLiveInput)
+        recording.earlyBlock = nil
+        #expect(!recording.canRefuseLiveInput)
+        recording.earlyBlock = true
+        recording.live = false
+        #expect(!recording.canRefuseLiveInput)
+        recording.live = true
+        recording.ageMs = 1_501
+        #expect(!recording.canRefuseLiveInput)
+        recording.ageMs = 350
+        for kind in [HandheldRecording.Kind.copy, .note, .pm] {
+            recording.kind = kind
+            #expect(!recording.canRefuseLiveInput)
+        }
+        #expect(String(decoding: HandheldReply.result(.blocked).encodeLine(), as: UTF8.self) == "{\"result\":\"blocked\"}\n")
+    }
+
     @Test func t3SubmissionIsExplicitAndHasADistinctReceipt() throws {
         var parser = HandheldStreamParser()
         let opening = Data(#"{"v":1,"token":"paired","id":"\#(Self.id.uuidString)","kind":"dictation","startedAt":1,"ageMs":350,"live":true,"sendToT3":true}"#.utf8)
