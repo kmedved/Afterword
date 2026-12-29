@@ -20,14 +20,15 @@ final class PrivateSection {
     private(set) var unreadableCount = 0
     var alert: AlertMessage?
     /// One of its screens is showing. Only what is done there keeps it unlocked.
-    var isShowing = false {
-        didSet {
-            #if os(iOS)
-            isInFront = true
-            tellKeyboard()
-            #endif
-        }
-    }
+    #if os(iOS)
+    var isShowing: Bool { openPage != nil }
+    /// What its screens, which lie over the library's, opened with. Nil closes them.
+    var openPage: Page? { didSet { tellKeyboard() } }
+
+    enum Page { case recordings, notes }
+    #else
+    var isShowing = false
+    #endif
     /// A move that waits for a yes.
     var request: MoveRequest?
 
@@ -307,6 +308,7 @@ final class PrivateSection {
             self.timer?.comeBack(at: .now)
             scheduleLock()
             #if os(iOS)
+            isInFront = true
             tellKeyboard()
             #endif
         }

@@ -18,6 +18,12 @@ struct iPhoneTabsView: View {
         }
         .tint(libraryTint)
         .privateSection(store.privateSection, isInside: false)
+        // From here, not from the row that opens it: a list makes its rows anew, and the screens over it with them.
+        .fullScreenCover(isPresented: Binding(
+            get: { store.privateSection.openPage != nil }, set: { if !$0 { store.privateSection.openPage = nil } }
+        )) {
+            PrivateTabs(section: store.privateSection, page: store.privateSection.openPage ?? .recordings)
+        }
         .onChange(of: store.keyboardSetupRequested || store.keyboardHandoffRequested, initial: true) { _, requested in
             // Its notices and its setup sheet are over the recordings.
             if requested { page = .recordings }

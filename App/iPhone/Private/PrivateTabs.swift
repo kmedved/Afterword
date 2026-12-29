@@ -5,13 +5,11 @@ import SwiftUI
 /// The way into the Private section, at the bottom of the recordings and of the notes.
 struct PrivateRow: View {
     let section: PrivateSection
-    let page: PrivateTabs.Page
-
-    @State private var isOpen = false
+    let page: PrivateSection.Page
 
     var body: some View {
         Button {
-            Task { if await section.unlock() { isOpen = true } }
+            Task { if await section.unlock() { section.openPage = page } }
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: "lock").foregroundStyle(.secondary).frame(width: 24)
@@ -24,26 +22,23 @@ struct PrivateRow: View {
         .buttonStyle(.plain)
         .disabled(section.isUnlocking)
         .accessibilityIdentifier("private")
-        .fullScreenCover(isPresented: $isOpen) { PrivateTabs(section: section, page: page) }
     }
 }
 
 /// The Private section over the rest of Afterword: its recordings and its notes.
 struct PrivateTabs: View {
-    enum Page { case recordings, notes }
-
     let section: PrivateSection
-    @State var page: Page
+    @State var page: PrivateSection.Page
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         Group {
             if let store = section.store {
                 TabView(selection: $page) {
-                    Tab("Recordings", systemImage: "waveform", value: Page.recordings) {
+                    Tab("Recordings", systemImage: "waveform", value: .recordings) {
                         PrivateRecordingsScreen(section: section, store: store) { dismiss() }
                     }
-                    Tab("Notes", systemImage: "note.text", value: Page.notes) {
+                    Tab("Notes", systemImage: "note.text", value: .notes) {
                         NotesTab(store: store, notes: store.notes) { dismiss() }
                     }
                 }
@@ -62,8 +57,6 @@ struct PrivateTabs: View {
         }
         .tint(libraryTint)
         .privateSection(section, isInside: true)
-        .onAppear { section.isShowing = true }
-        .onDisappear { section.isShowing = false }
     }
 }
 
