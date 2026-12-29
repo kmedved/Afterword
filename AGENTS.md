@@ -17,7 +17,7 @@ listening (`--all`) ([TRAINING_CAPTURE.md](docs/TRAINING_CAPTURE.md)).
 
 | Path | What |
 | --- | --- |
-| `Packages/AfterwordCore` | Everything without UI: models, local store, queue, formatting, dictionary, cleanup, Training Capture, importer, the `afterword` CLI |
+| `Packages/AfterwordCore` | Everything without UI: models, local store, queue, formatting, dictionary, cleanup, Training Capture, the `afterword` CLI |
 | `Packages/AfterwordKeyboardKit` | The iPhone keyboard, adapted from Hex. Read `UPSTREAM.md` before touching `FullKeyboard/` |
 | `App/Shared` | Capture, playback, CloudKit sync, engines, `AfterwordStore` |
 | `App/Mac`, `App/Mac/Dictation`, `App/Mac/Calls` | Mac app, push-to-talk, and call recording ([CALL_RECORDING.md](docs/CALL_RECORDING.md)) |
@@ -77,5 +77,5 @@ xcodebuild -project Afterword.xcodeproj -scheme Afterword-Mac -destination 'plat
 ## More
 
 [Mac dictation](docs/MAC_DICTATION.md) · [Handheld microphone](docs/HANDHELD_MICROPHONE.md) · [Call recording](docs/CALL_RECORDING.md) · [Training Capture and the hub](docs/TRAINING_CAPTURE.md) ·
-[Speech bench](docs/ASR_BENCH.md) · [Importer](docs/IMPORT.md) ·
+[Speech bench](docs/ASR_BENCH.md) · [Imported recordings](docs/IMPORT.md) ·
 [Personal and release builds](docs/RELEASE_PIPELINE.md) · [Architecture and hardware checks still open](SPEC.md)

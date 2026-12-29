@@ -612,8 +612,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         if let engine { enqueuePendingChanges(on: engine) }
     }
 
-    /// `afterword-import` added recordings or approved a batch outside the app: rescan the library (as at launch) and
-    /// send whatever the upload gate now allows.
+    /// A second copy of the app added recordings: rescan the library (as at launch) and send whatever the upload gate
+    /// allows.
     func reconcileAfterExternalImportChange() async {
         await reconcileUnsyncedLocalData()
         await sendPending()
@@ -1024,8 +1024,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         var didMutate = false
         for rec in recordings {
             let parentID = CloudKitSchema.RecordKind.recording(rec.id).recordID
-            // An edit saved here that never got as far as `dirtyRecordings` (the app quit in between, or the importer made
-            // it) shows as a difference from what the server last held.
+            // An edit saved here that never got as far as `dirtyRecordings` (the app quit in between, or a second copy
+            // made it) shows as a difference from what the server last held.
             if hasCachedServerRecord(parentID), !state.dirtyRecordings.contains(rec.id), !state.pendingPurges.contains(rec.id) {
                 let server = cachedServerManifest(rec.id)
                 if let server, server.isTombstoned == rec.manifest.isTombstoned {

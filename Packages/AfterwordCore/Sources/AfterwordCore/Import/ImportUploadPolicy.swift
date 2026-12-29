@@ -1,8 +1,7 @@
 import Foundation
 
-/// Hub-local record of which import batches may go to iCloud. Imported recordings, their audio, and imported
-/// transcripts stay on the hub until their batch is approved here (`afterword-import approve-upload <batch>`), so a
-/// commit — or a pilot run — never uploads anything by itself.
+/// Hub-local record of which bulk-import batches may go to iCloud (docs/IMPORT.md). A batch's recordings, their audio,
+/// and its imported transcripts stay on the hub until the batch is approved here.
 public struct ImportUploadApprovals: Codable, Sendable, Equatable {
     public var approvedBatches: [String: Date] = [:]
     /// While set, approved imported audio is still held (e.g. after iCloud reported it is full).

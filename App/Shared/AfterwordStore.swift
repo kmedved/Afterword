@@ -158,7 +158,7 @@ final class AfterwordStore {
     private var dictationExchange: Task<Bool, Never>?
     #endif
     #if os(macOS)
-    /// Picks up `afterword-import` commits and upload approvals made while the app runs (docs/IMPORT.md).
+    /// Picks up what a second copy of the app records or imports in this library while this one runs.
     private var importChangeWatcher: ImportLibraryChangeWatcher?
     private static let lastTrashPurgeKey = "afterword.mac.lastExpiredTrashPurgeAt"
     private var isPurgingExpiredTrash = false
@@ -1194,8 +1194,8 @@ final class AfterwordStore {
     }
 
     #if os(macOS)
-    /// `afterword-import` committed recordings or approved a batch for upload while the app was running: reconcile so
-    /// they appear, and queue (gated, paced) uploads without waiting for a relaunch.
+    /// A second copy of the app recorded or imported something in this library: reconcile so it appears, and queue its
+    /// upload without waiting for a relaunch.
     func handleExternalImportChange() async {
         log.info("Import change signalled; reconciling library and sync")
         await cloudSync?.reconcileAfterExternalImportChange()

@@ -16,7 +16,7 @@ qualifies for cloud cleanup, the hub can return the cleaned text in the same res
 - [docs/MAC_DICTATION.md](docs/MAC_DICTATION.md) — Mac push-to-talk architecture, invariants, phases, and Mac Studio verification results
 - [docs/CALL_RECORDING.md](docs/CALL_RECORDING.md) — Recording calls on a Mac: capture, detection, Me/Others transcription, and what is still to be checked in a live call
 - [docs/TRAINING_CAPTURE.md](docs/TRAINING_CAPTURE.md) — Training Capture and the hub Mac (personal builds only)
-- [docs/ASR_BENCH.md](docs/ASR_BENCH.md), [docs/IMPORT.md](docs/IMPORT.md) — Speech-engine bench, recording importer
+- [docs/ASR_BENCH.md](docs/ASR_BENCH.md), [docs/IMPORT.md](docs/IMPORT.md) — Speech-engine bench, imported recordings
 - [docs/RELEASE_PIPELINE.md](docs/RELEASE_PIPELINE.md) — Personal device builds, App Store (iOS + Watch) and notarized Developer ID (Mac) releases, and the CloudKit Production schema
 
 ## Layout

@@ -107,7 +107,8 @@ public struct RecordingOrigin: Codable, Sendable, Equatable, Hashable {
     public let originalFilename: String?
     /// SHA-256 of the original bytes as found in the source (equal to `audioSHA256` when bytes were kept).
     public let originalSHA256: String?
-    /// Set only for bulk imports (`afterword-import commit`); such recordings never enter automatic transcription.
+    /// Set only on the recordings of the December 2026 bulk import (docs/IMPORT.md), which never enter automatic
+    /// transcription.
     public let importBatchID: String?
     public let importedAt: Date?
     public let captureDevice: CaptureDevice
@@ -259,8 +260,7 @@ public struct TranscriptProvenance: Codable, Sendable, Equatable, Hashable {
     public let quality: TranscriptQualityTier
     public let importBatchID: String?
     public let importedAt: Date?
-    /// The import source item this transcript came from (e.g. `macwhisper:session:<id>`), so re-running a batch
-    /// never attaches the same transcript twice.
+    /// The import source item this transcript came from (e.g. `macwhisper:session:<id>`).
     public let sourceKey: String?
 
     public init(

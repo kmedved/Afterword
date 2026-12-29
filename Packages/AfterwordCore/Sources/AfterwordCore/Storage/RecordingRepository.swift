@@ -63,18 +63,16 @@ public enum RecordingRepositoryError: Error, Sendable, Equatable {
     case recordingNotLive(UUID)
     /// An automatic save would have replaced a transcript from a higher-quality model of the same engine.
     case lowerQualityTranscript(existingModel: String?, newModel: String?)
-    /// An import tried to create a recording whose ID is already in the library.
-    case recordingAlreadyExists(UUID)
 }
 
 /// Local-first per-device recording store.
 /// Each device renders its UI from this local store; CloudKit syncs records into and out of it.
 /// Actor-serialized so transcript writes can never race with trash/purge operations, and locked per recording because
-/// the importer is another process with a repository of its own (`withRecordingLock`).
+/// a second copy of the app is another process with a repository of its own (`withRecordingLock`).
 public actor FileRecordingRepository {
     public nonisolated let layout: RecordingStoreLayout
-    /// Each recording as last read, reused until something in its folders changes. Every write here (and in the
-    /// importer and a second copy of the app) renames a finished file into place, which moves the folder's date.
+    /// Each recording as last read, reused until something in its folders changes. Every write here (and in a second
+    /// copy of the app) renames a finished file into place, which moves the folder's date.
     private var cache: [UUID: (stamp: FolderStamp, recording: StoredRecording)] = [:]
 
     public init(rootURL: URL) {
@@ -131,20 +129,6 @@ public actor FileRecordingRepository {
         try withRecordingLock(manifest.id) {
             if try manifestOnDisk(manifest.id)?.isTombstoned == true {
                 throw RecordingRepositoryError.recordingNotLive(manifest.id)
-            }
-            return try store(manifest, audioSourceURL: audioSourceURL)
-        }
-    }
-
-    /// Commits a new imported recording without ever replacing an existing one: unlike `saveRecording`, any
-    /// manifest already at this ID (live, trashed, or tombstoned) is refused, so a re-run or a late resume can
-    /// never revive a recording the user trashed or deleted.
-    public func saveNewImportedRecording(manifest: RecordingManifest, audioSourceURL: URL) throws -> StoredRecording {
-        try withRecordingLock(manifest.id) {
-            if let existing = try manifestOnDisk(manifest.id) {
-                throw existing.isLive
-                    ? RecordingRepositoryError.recordingAlreadyExists(manifest.id)
-                    : RecordingRepositoryError.recordingNotLive(manifest.id)
             }
             return try store(manifest, audioSourceURL: audioSourceURL)
         }
@@ -475,7 +459,7 @@ public actor FileRecordingRepository {
     }
 
     /// Runs `body`, which reads this recording's manifest and then writes, while no other process can write in between:
-    /// without it, the importer's edit of a live manifest could land on top of the tombstone the app just wrote and
+    /// without it, one copy's edit of a live manifest could land on top of the tombstone the other just wrote and
     /// bring a deleted recording back. Never nested, as a second claim would wait for the first.
     private func withRecordingLock<T>(_ id: UUID, _ body: () throws -> T) throws -> T {
         let url = layout.recordingLockURL(for: id)

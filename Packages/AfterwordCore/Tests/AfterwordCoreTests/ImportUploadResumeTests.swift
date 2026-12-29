@@ -125,7 +125,7 @@ struct ImportUploadResumeTests {
             await simulator.syncPass()
         }
         await simulator.attach(timer)
-        await simulator.syncPass()   // the one pass `approve-upload` triggers
+        await simulator.syncPass()   // the one pass a sync triggers
         try await waitUntil(timeout: 5) { await simulator.uploadedCount == 5 }
 
         let times = await simulator.uploadTimes

@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import AfterwordCore
 
@@ -223,11 +224,76 @@ struct ImportModelTests {
         }
     }
 
-    @Test("Deterministic import identities")
-    func identities() {
-        #expect(ImportIdentity.recordingID(forSourceKey: "jpr:a") == ImportIdentity.recordingID(forSourceKey: "jpr:a"))
-        #expect(ImportIdentity.recordingID(forSourceKey: "jpr:a") != ImportIdentity.recordingID(forSourceKey: "jpr:b"))
-        #expect(ImportIdentity.captureGroupID(for: ["b", "a"]) == ImportIdentity.captureGroupID(for: ["a", "b"]))
+    @Test("Saving a manifest that merely lacks v3 fields never clears them in CloudKit")
+    func cloudFieldsNotCleared() {
+        let t = Self.t0
+        let legacy = RecordingManifest(id: UUID(), createdAt: t, sourceDevice: .iPhone, audioFilename: "audio.aac",
+                                       durationMs: 1, audioByteCount: 1, audioSHA256: Self.sha)
+        let kept = ManifestV3CloudUpdates.updates(for: legacy, storedTagsModifiedAt: t)
+        #expect(kept == ManifestV3CloudUpdates())   // every field: keep
+
+        let cleared = legacy.withTags(["a"], modifiedAt: t.addingTimeInterval(10)).withTags([], modifiedAt: t.addingTimeInterval(20))
+        #expect(ManifestV3CloudUpdates.updates(for: cleared, storedTagsModifiedAt: t.addingTimeInterval(10)).tags == .clear)
+        #expect(ManifestV3CloudUpdates.updates(for: cleared, storedTagsModifiedAt: t.addingTimeInterval(30)).tags == .keep)
+
+        let tagged = legacy.withTags(["work"], modifiedAt: t)
+        #expect(ManifestV3CloudUpdates.updates(for: tagged, storedTagsModifiedAt: nil).tags == .set(["work"]))
+        let tombstone = ManifestV3CloudUpdates.updates(for: tagged.strippedTombstone(deletedAt: t), storedTagsModifiedAt: t)
+        #expect(tombstone.tags == .clear && tombstone.origin == .clear)
+    }
+}
+
+@Suite("Import: when an MP4 says it was made")
+struct MediaInspectorTests {
+    private let folder = TemporaryFolder()
+
+    private static func bigEndian(_ value: some FixedWidthInteger) -> Data {
+        withUnsafeBytes(of: value.bigEndian) { Data($0) }
+    }
+
+    private static func box(_ type: String, _ payload: Data, longSize: Bool = false) -> Data {
+        longSize
+            ? bigEndian(UInt32(1)) + Data(type.utf8) + bigEndian(UInt64(payload.count + 16)) + payload
+            : bigEndian(UInt32(payload.count + 8)) + Data(type.utf8) + payload
+    }
+
+    /// `created`: seconds since 1904, in the 32-bit (version 0) or 64-bit (version 1) `mvhd` layout.
+    private static func moov(created: UInt64, version: UInt8 = 0) -> Data {
+        let time = version == 1 ? bigEndian(created) : bigEndian(UInt32(created))
+        let mvhd = box("mvhd", Data([version, 0, 0, 0]) + time + Data(repeating: 0, count: 88))
+        return box("moov", box("udta", Data(repeating: 0, count: 12)) + mvhd)
+    }
+
+    private func write(_ data: Data) throws -> URL {
+        let url = folder.url.appendingPathComponent(UUID().uuidString)
+        try data.write(to: url)
+        return url
+    }
+
+    @Test("The mvhd time is read before or after the audio, in both layouts; zero, missing or cut short is no date")
+    func creationTime() throws {
+        let when = Date(timeIntervalSince1970: 1_760_000_000)
+        let created = UInt64(1_760_000_000 + MediaInspector.quickTimeEpochOffset)
+        let ftyp = Self.box("ftyp", Data("M4A \0\0\0\0".utf8)), audio = Data(repeating: 0xA5, count: 5_000)
+        let dated = [
+            ftyp + Self.moov(created: created) + Self.box("mdat", audio),
+            ftyp + Self.box("mdat", audio, longSize: true) + Self.moov(created: created, version: 1),
+        ]
+        for file in dated {
+            let url = try write(file)
+            #expect(MediaInspector.isMP4Family(url))
+            #expect(try MediaInspector.mp4CreationTime(url) == when)
+        }
+        let undated = [
+            ftyp + Self.moov(created: 0) + Self.box("mdat", audio),
+            ftyp + Self.box("mdat", audio),
+            (ftyp + Self.box("mdat", audio) + Self.moov(created: created)).dropLast(20),
+        ]
+        for file in undated {
+            #expect(try MediaInspector.mp4CreationTime(write(file)) == nil)
+        }
+        #expect(!MediaInspector.isMP4Family(try write(audio)))
+        #expect(!MediaInspector.isMP4Family(folder.url.appendingPathComponent("missing.m4a")))
     }
 }
 
@@ -364,6 +430,24 @@ struct LibraryOrganizationTests {
         #expect(counts.visibleSources == [.afterword, .voiceMemos, .justPressRecord])
         #expect(counts.tags == ["a", "b"] && counts.byTag["a"] == 2)
     }
+
+    @Test("Bulk actions only touch the visible part of a selection")
+    func actionableSelection() {
+        let a = UUID(), b = UUID(), hidden = UUID()
+        #expect(LibrarySelection.actionable([a, b, hidden], visible: [b, a]) == [a, b])
+        #expect(LibrarySelection.actionable([hidden], visible: [a]).isEmpty)
+    }
+
+    @Test("A paired capture is reachable from its partner")
+    func pairedCapturesReachable() {
+        let group = UUID(), t = Date()
+        let watch = Self.manifest(.justPressRecord, device: .appleWatch, date: t, group: group)
+        let phone = Self.manifest(.justPressRecord, device: .iPhone, date: t, group: group)
+        let other = Self.manifest(.justPressRecord, device: .iPhone, date: t)
+        let paired = LibraryGrouping.pairedCaptures(of: phone, in: [watch, phone, other]) { $0 }
+        #expect(paired.map(\.id) == [watch.id])
+        #expect(LibraryGrouping.pairedCaptures(of: other, in: [watch, phone, other]) { $0 }.isEmpty)
+    }
 }
 
 @Suite("Import safety: queue lanes and upload gate (release gate 3)")
@@ -458,5 +542,19 @@ struct ImportQueueAndUploadTests {
     func iPhoneFetchScope() {
         #expect(CloudSyncFetchPolicy.zoneNames(forPhone: true) == ["Library"])
         #expect(CloudSyncFetchPolicy.zoneNames(forPhone: false) == ["Library", "Audio"])
+    }
+
+    @Test("A library change posted by another copy of the app reaches the running one, once")
+    func changeSignal() async throws {
+        let folder = TemporaryFolder()
+        let fired = Mutex(0)
+        let watcher = ImportLibraryChangeWatcher(libraryRoot: folder.url) { fired.withLock { $0 += 1 } }
+        watcher.start()
+        defer { watcher.stop() }
+        let token = try ImportLibraryChangeSignal.post(libraryRoot: folder.url, reason: "recording")
+        #expect(ImportLibraryChangeSignal.token(libraryRoot: folder.url) == token)
+        let deadline = Date().addingTimeInterval(5)
+        while fired.withLock({ $0 }) == 0 && Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(fired.withLock { $0 } == 1)
     }
 }
