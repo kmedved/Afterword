@@ -259,6 +259,10 @@ struct HandheldMicrophoneTests {
         #expect(!HandheldPeer.isAllowed(ipv4: [100, 128, 0, 1]))
         #expect(!HandheldPeer.isAllowed(ipv4: [192, 168, 50, 9]))
         let mapped = [UInt8](repeating: 0, count: 10) + [0xFF, 0xFF]
+        #expect(HandheldPeer.isAllowed(ipv4: [100, 64, 0, 1], allowLoopback: false))
+        #expect(!HandheldPeer.isAllowed(ipv4: [127, 0, 0, 1], allowLoopback: false))
+        #expect(!HandheldPeer.isAllowed(ipv6: mapped + [127, 0, 0, 1], allowLoopback: false))
+        #expect(!HandheldPeer.isAllowed(ipv6: [UInt8](repeating: 0, count: 15) + [1], allowLoopback: false))
         #expect(HandheldPeer.isAllowed(ipv6: mapped + [100, 100, 1, 1]))
         #expect(!HandheldPeer.isAllowed(ipv6: mapped + [10, 0, 0, 1]))
         #expect(HandheldPeer.isAllowed(ipv6: [0xFD, 0x7A, 0x11, 0x5C, 0xA1, 0xE0] + [UInt8](repeating: 1, count: 10)))
