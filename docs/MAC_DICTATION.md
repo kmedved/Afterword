@@ -7,6 +7,15 @@ release, and the text is inserted where the cursor is. It is the Mac half of rep
 Hex, and Superwhisper; the iPhone half is `Afterword-Keyboard`
 ([UPSTREAM.md](../Packages/AfterwordKeyboardKit/UPSTREAM.md), [DECISIONS.md](DECISIONS.md) sections 10 to 15).
 
+### DJI Mic Mini on USB (personal Mac build)
+
+With dictation enabled, tap the clip-on's link button once, wait for the indicator, speak,
+then tap once to stop. Once the words appear, double-tap to submit the visible T3 draft,
+or triple-tap for the focused text editor's Undo. Undo cannot recall a sent message.
+The send action checks the same chat, text and cursor as on the first tap. It never types Return.
+Afterword listens only to the Mic Mini receiver's button interface. It uses the usual dictation
+microphone selection and needs no separate button helper or key remapping.
+
 ## Invariants (dictation-specific, on top of the five in AGENTS.md)
 
 - **Dictation audio is ephemeral.** It lives in memory only: never written to disk, never in the
