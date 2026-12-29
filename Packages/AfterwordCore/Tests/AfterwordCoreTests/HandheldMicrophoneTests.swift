@@ -127,6 +127,18 @@ struct HandheldMicrophoneTests {
             return
         }
         #expect(recording.sendToT3 == true)
+        var end = HandheldEnd(bytes: 12_160, sha256: "ab", afterReadyMs: -22, releaseToEndMs: 207, readyWaitMs: 22)
+        #expect(end.acceptsRelease(of: recording, paired: true, elapsed: 0.227))
+        #expect(!end.acceptsRelease(of: recording, paired: false, elapsed: 0.227))
+        #expect(!end.acceptsRelease(of: recording, paired: true, elapsed: 1.1))
+        var other = recording
+        other.live = false
+        #expect(!end.acceptsRelease(of: other, paired: true, elapsed: 0.227))
+        other.live = true
+        other.sendToT3 = false
+        #expect(!end.acceptsRelease(of: other, paired: true, elapsed: 0.227))
+        end.afterReadyMs = -3_600_000
+        #expect(!end.acceptsRelease(of: recording, paired: true, elapsed: 0.227))
         #expect(String(decoding: HandheldReply.result(.submitted(confirmed: true)).encodeLine(), as: UTF8.self)
             == "{\"result\":\"sent\"}\n")
         #expect(String(decoding: HandheldReply.result(.submitted(confirmed: false)).encodeLine(), as: UTF8.self)

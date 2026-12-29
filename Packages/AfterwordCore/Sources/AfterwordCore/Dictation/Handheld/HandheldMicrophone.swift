@@ -68,6 +68,16 @@ public struct HandheldEnd: Codable, Equatable, Sendable {
     /// Local durations only. Neither is used to decide if a recording is live.
     public var releaseToEndMs: Int?
     public var readyWaitMs: Int?
+
+    /// A quick physical hold can end while the initial ready reply is in flight.
+    /// Only a paired first-attempt T3 hold may finish during this brief overlap.
+    /// Forced stops use a large negative sentinel, not an actual release time.
+    public func acceptsRelease(of recording: HandheldRecording, paired: Bool, elapsed: TimeInterval) -> Bool {
+        if afterReadyMs >= 0 { return true }
+        return paired && recording.kind == .dictation && recording.sendToT3 == true &&
+            recording.live == true && recording.ageMs <= 1_500 && afterReadyMs >= -250 &&
+            elapsed <= HandheldDelivery.onTime && releaseToEndMs != nil && readyWaitMs != nil
+    }
 }
 
 /// What became of a recording. The device deletes its copy on every one but `failed`.
