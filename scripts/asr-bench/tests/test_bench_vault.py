@@ -1537,10 +1537,75 @@ class CumulativeBudgetAndRecitationTests(VaultCase):
         reviewer.review(json.dumps({"session": {}, "earlier": [], "clips": [{"id": c2["id"], "transcript": "hi", "at_s": 0.0}]}))
         self.assertAlmostEqual(bench_vault.load_gemini_spend(self.vault), after, places=6)
 
-        # Corrupt spend-state.json must fail closed instead of resetting cumulative spend.
+        # Corrupt spend-state.json must fail closed for Gemini / prune-deleted, while ingest-dictations & step2 still work.
         (self.vault / "spend-state.json").write_text("{broken")
         with self.assertRaisesRegex(SystemExit, "unreadable"):
             bench_vault.load_gemini_spend(self.vault)
+        self.assertEqual(self.quietly(bench_vault.main, ["ingest-dictations", "--library", str(self.library)]), 0)
+        self.assertEqual(self.quietly(bench_vault.main, ["step2", "--library", str(self.library), "--dry-run"]), 0)
+
+    def test_reserve_persists_before_http_send_against_midflight_kill(self):
+        self.recording(1, speech(4))
+        self.ingest()
+        (clip,) = self.clips()
+        bench_vault.write_gemini_spend(self.vault, 44.9327)
+        seen_on_disk_during_post = []
+
+        class SimulatedKill(BaseException):
+            pass
+
+        def crash_mid_post(url, headers, body, timeout):
+            seen_on_disk_during_post.append(bench_vault.load_gemini_spend(self.vault))
+            raise SimulatedKill("SIGKILL mid-flight")
+
+        budget1 = bench_vault.Budget(max_usd=10.0, max_total_usd=45.0,
+                                     prior_usd=bench_vault.load_gemini_spend(self.vault),
+                                     on_spend=lambda total: bench_vault.write_gemini_spend(self.vault, total))
+        listener1 = bench_vault.GeminiListener("gemini-4-hydrogen", "k", budget1, post=crash_mid_post, sleep=lambda s: None)
+        with self.assertRaises(SimulatedKill):
+            # Simulate SIGKILL bypassing `finally` by raising BaseException? No, BaseException still triggers `finally`!
+            # So inspect persisted spend-state.json *inside* post() before settle(), and emulate a hard crash by
+            # snapshotting the persisted file back after the exception unwinds.
+            listener1.hear(self.vault / clip["audio"], clip["dur_s"], bench_vault.STEP1_TASK)
+        self.assertEqual(len(seen_on_disk_during_post), 1)
+        self.assertGreater(seen_on_disk_during_post[0], 44.99, "worst-case reservation is persisted BEFORE HTTP send")
+        self.assertLessEqual(seen_on_disk_during_post[0], 45.00)
+        # If process was SIGKILLed right there (no settle ran), spend-state.json stays at seen_on_disk_during_post[0]
+        # and a restarted run cannot authorize a second call past $45.00.
+        bench_vault.write_gemini_spend(self.vault, seen_on_disk_during_post[0])
+        budget2 = bench_vault.Budget(max_usd=10.0, max_total_usd=45.0,
+                                     prior_usd=bench_vault.load_gemini_spend(self.vault),
+                                     on_spend=lambda total: bench_vault.write_gemini_spend(self.vault, total))
+        listener2 = bench_vault.GeminiListener("gemini-4-hydrogen", "k", budget2, post=Google("nope"), sleep=lambda s: None)
+        with self.assertRaises(bench_vault.OverTotalBudget):
+            listener2.hear(self.vault / clip["audio"], clip["dur_s"], bench_vault.STEP1_TASK)
+
+    def test_mid_recording_cap_unblocks_step2_on_already_labeled_clips(self):
+        rid = self.recording(1, speech(4) + [ROOM] * 4 + speech(4))
+        self.ingest()
+        c1, c2 = self.clips(rid)
+        # Prior $0.935 leaves $0.065: c1 ($0.0631 worst case) runs and costs $0.0057 -> $0.9407 ($0.0593 left < $0.0631),
+        # so c2 hits OverTotalBudget midway through recording 1!
+        bench_vault.write_gemini_spend(self.vault, 0.935)
+        google = Google("first half only", "unfunded second half", served="gemini-4-hydrogen")
+        budget = bench_vault.Budget(max_usd=10.0, max_total_usd=1.00,
+                                    prior_usd=bench_vault.load_gemini_spend(self.vault),
+                                    on_spend=lambda total: bench_vault.write_gemini_spend(self.vault, total))
+        listener = bench_vault.GeminiListener("gemini-4-hydrogen", "k", budget, post=google, sleep=lambda s: None)
+        with bench_vault.locked(self.vault):
+            rc = self.quietly(bench_vault.queue, self.library, self.vault, self.training, listener, None,
+                              max_clips=10, workers=1, now=NOW)
+        self.assertEqual(rc, 0, self.out.getvalue())
+        self.assertIsNotNone(bench_vault.read_step1(self.labels, c1))
+        self.assertIsNone(bench_vault.read_step1(self.labels, c2))
+        self.assertTrue(bench_vault.step1_paused_at_cap(self.vault))
+        # Standalone `step2` (as run by the LaunchAgent) must NOT stall forever on unfunded c2: it reviews c1 now!
+        claude = Claude()
+        reviewer = bench_vault.ClaudeReviewer("claude-opus-5-6", bench_vault.Budget(10.0), "claude", run=claude)
+        rc_s2 = self.quietly(bench_vault.step2, self.library, self.vault, reviewer, now=NOW)
+        self.assertEqual(rc_s2, 0, self.out.getvalue())
+        self.assertEqual(len(claude.calls), 1)
+        self.assertIsNotNone(bench_vault.read_step2(self.labels, c1, bench_vault.read_step1(self.labels, c1)))
 
     def test_queue_stops_gemini_at_total_cap_while_archiving_dictations_and_running_step2(self):
         now = round(time.time())
@@ -1669,7 +1734,8 @@ class CumulativeBudgetAndRecitationTests(VaultCase):
         state2 = json.loads((self.vault / "queue-state.json").read_text())
         self.assertNotIn("recitation", state2)
 
-        # Without any fallback configured, RECITATION gives up after 1 try instead of retrying Gemini 3x.
+        # Without any fallback configured, RECITATION gives up after 1 try instead of retrying Gemini 3x,
+        # and does not block Step 2 — yet automatically recovers once Codex fallback is restored!
         rid2 = self.recording(2, speech(4))
         self.ingest()
         (c3,) = self.clips(rid2)
@@ -1680,13 +1746,23 @@ class CumulativeBudgetAndRecitationTests(VaultCase):
                          max_clips=10, workers=1, now=NOW, fallback=None)
         self.assertEqual(len(google3.sent), 1)
         self.assertIn(c3["id"], bench_vault.given_up(self.vault))
-        # Next run must not retry c3 on Gemini.
+        # Next run without fallback must not retry c3 on Gemini.
         google4 = Google(served="gemini-4-hydrogen")
         listener4 = bench_vault.GeminiListener("gemini-4-hydrogen", "k", bench_vault.Budget(5.0), post=google4, sleep=lambda s: None)
         with bench_vault.locked(self.vault):
             rc4 = self.quietly(bench_vault.queue, self.library, self.vault, self.training, listener4, None,
                                max_clips=10, workers=1, now=NOW, fallback=None)
         self.assertEqual((rc4, google4.sent), (0, []))
+        # Once Codex is restored, c3 automatically recovers via Codex with zero repeat Gemini calls!
+        google5 = Google(served="gemini-4-hydrogen")
+        listener5 = bench_vault.GeminiListener("gemini-4-hydrogen", "k", bench_vault.Budget(5.0), post=google5, sleep=lambda s: None)
+        fb5_runner = Listener(heard("recovered once codex returned"))
+        fb5 = bench_vault.CodexListener(self.vault, "codex", run=fb5_runner)
+        with bench_vault.locked(self.vault):
+            rc5 = self.quietly(bench_vault.queue, self.library, self.vault, self.training, listener5, None,
+                               max_clips=10, workers=1, now=NOW, fallback=fb5)
+        self.assertEqual((rc5, google5.sent, len(fb5_runner.sent)), (0, [], 1))
+        self.assertEqual(bench_vault.read_step1(self.labels, c3)["transcript"], "recovered once codex returned")
 
 
 if __name__ == "__main__":
