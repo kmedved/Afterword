@@ -1331,19 +1331,32 @@ final class MacDictationController: ObservableObject {
             if let handheld = dictation.handheld, self.capturing === dictation,
                handheld.sendToT3 || (handheld.offerSend && target.appBundleID == "local.t3tabs.desktop") {
                 handheld.composer = await T3HandheldComposer.capture(target, log: self.log)
-                // T3 can publish the editor's label and controls after the first focus read.
-                // Recheck the same element during speech. Never switch fields or retry a send.
-                if handheld.composer == nil, target.appBundleID == "local.t3tabs.desktop", target.element != nil,
+                // Only a live paired hold may ask the foreground T3 window to restore its one visible
+                // composer. The request carries no text. A tap or a refusal can only reread the same field.
+                if handheld.composer == nil, target.appBundleID == "local.t3tabs.desktop",
                    !target.isSecure, !target.isSearchOrURLField, target.selectionLength == 0,
-                   self.capturing === dictation, (try? await Task.sleep(for: .milliseconds(100))) != nil,
-                   self.capturing === dictation {
-                    let current = await self.inserter.currentTarget(contextLength: 0)
-                    if self.capturing === dictation, self.inserter.isSameTarget(target, current),
-                       current.windowTitle == target.windowTitle {
-                        handheld.composer = await T3HandheldComposer.capture(current, log: self.log)
-                        if handheld.composer != nil { self.log.info("R1 send: verified the same editor on second read") }
-                    } else {
-                        self.log.info("R1 send: editor changed or capture ended before second read")
+                   self.capturing === dictation, self.lastAppSwitch <= keyDownAt,
+                   NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processID {
+                    let age = ProcessInfo.processInfo.systemUptime - keyDownAt
+                    let inUse = [CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown].contains {
+                        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < age
+                    }
+                    var restored = false
+                    if !inUse, let focus = handheld.focusComposer { restored = await focus() }
+                    try? await Task.sleep(for: .milliseconds(restored ? 30 : 100))
+                    if self.capturing === dictation, !Task.isCancelled {
+                        let current = await self.inserter.currentTarget(
+                            readsSelection: selectionPolicy, readsSurroundings: restored && readsSurroundings
+                        )
+                        if self.capturing === dictation, current.processID == target.processID,
+                           current.windowTitle == target.windowTitle, restored || self.inserter.isSameTarget(target, current),
+                           let composer = await T3HandheldComposer.capture(current, log: self.log) {
+                            if restored { target = current }
+                            handheld.composer = composer
+                            self.log.info(restored ? "R1 send: verified T3's unique composer" : "R1 send: verified the same editor on second read")
+                        } else {
+                            self.log.info("R1 send: editor unavailable on second read")
+                        }
                     }
                 }
                 if let composer = handheld.composer {

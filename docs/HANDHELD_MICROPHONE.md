@@ -40,8 +40,11 @@ R1 Mic 1.7.1 remembers the last address that passed the Studio's TLS checks. A f
 on the initial live connection and only in T3 Tabs. You may paste first. Put the caret where you want to dictate and leave
 the selection collapsed. The same named composer, window, thread route, text and caret must remain in place through release.
 Afterword reads the editor text and caret together and uses that same snapshot to choose spaces and verify the insertion.
-If the initial lookup fails, it can read the same focused T3 element and window once more after 100 ms during speech.
-This second read never selects a different field or repeats a submission.
+When a paired live hold starts in the T3 conversation outside the editor, Afterword can ask the front T3 window
+to focus its only visible message editor. T3 restores its own cursor. Another text input, a dialog, a selection in
+the editor or multiple visible editors prevents automatic focus. The request expires after 400 ms and carries
+no prompt. Afterword verifies the window, editor and draft after focus and again before sending. Normal taps
+stay with the original cursor. When T3 cannot restore focus, Afterword can only reread the same field.
 It checks for input on the Mac and inserts the dictated words once. T3 can briefly show an intermediate value, so Afterword
 can reread the editor over 300 ms. An empty editor can show Stop or Resume in place of the submit button. Afterword never presses those controls. It activates Submit, Queue, Steer or the configured Compact and send action only when the whole draft matches the original with
 the exact insertion and the same chat still has focus. A failed verification leaves a draft and logs the reason without the text.
