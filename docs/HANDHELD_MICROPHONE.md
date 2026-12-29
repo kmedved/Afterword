@@ -71,6 +71,24 @@ without clicking Send can also offer the button. An unconfirmed submission never
 
 For cable-free diagnosis, the Studio's `afterword.log` records `R1 Wi-Fi` and `R1 Tailscale` events with app build number, command, short recording identifier and PM state. A PM review can finish with a confirmation, Back, loss of focus or timeout. The log includes no PM transcript or pairing credential.
 
+### Private R1 failure reports
+
+The Studio can route failures to one designated T3 lead. This is off until the owner places
+`report-to.json` in `Dictation/Handheld` under Afterword’s Application Support folder.
+It contains the lead’s `environmentId`, `projectId` and `threadId`. Only T3 Tabs reads the destination.
+Remove that file to stop forwarding. No other Mac needs it.
+
+Afterword records an incident for a failed paired R1 request, including a hold that left a draft.
+The record contains a time, operation, fixed reason, elapsed milliseconds, build and random identifiers.
+It contains no dictation, audio, clipboard contents, app or project names, or raw error strings.
+R1 Mic 1.12 also sends a separate `incident` for device faults, including connection failures when
+the network returns. It receives `saved` once that fault is on the Studio. This never replays a send.
+
+`r1-failures.json` retains all pending events and the last 128 receipts on the configured Studio.
+Afterword delivers over the signed private connection, with the same command ID after a disconnect.
+T3 queues a private diagnostic without touching the active editor or answering a pending question.
+The receipt means the report reached T3. It does not indicate a fix or a successful dictation.
+
 ## T3 project managers
 
 The Studio must be unlocked. R1 Mic sends PM audio as `pm`, which bypasses the cursor and clipboard. Both paired TLS listeners share a two-minute draft in memory and return a transcript to the R1. Late or recovered audio can reach history only. A separate `pmSend` must match the device, destination and recording ID. Afterword sends its own transcription. It never accepts message text from the handheld.

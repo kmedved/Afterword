@@ -114,6 +114,25 @@ private final class HandheldPMDesk {
     private let log: AppLog
     private let socketFolder: URL
     private let receiptURL: URL
+    private let reportRoute: URL
+    private let incidentFile: URL
+    private struct Incident: Codable {
+        let id: UUID
+        let recording: UUID
+        let action: String
+        let code: String
+        let at: Date
+        let elapsedMs: Int
+        let build: Int
+        var delivered = false
+
+        var summary: String {
+            "\(at.ISO8601Format()) · \(action) · \(code) · \(elapsedMs) ms · R1 build \(build) · \(recording.uuidString.prefix(8))"
+        }
+    }
+    private var incidents: [Incident] = []
+    private var reporting = false
+    private var retryReportsAfter = ContinuousClock.now
     private var choices = Set<String>()
     private var draft: Draft?
     private var last: Receipt?
@@ -126,12 +145,75 @@ private final class HandheldPMDesk {
             .deletingLastPathComponent()
         receiptURL = HandheldDevices.fileURL(dictationDirectory: dictationDirectory)
             .deletingLastPathComponent().appendingPathComponent("last-pm.json")
+        let folder = receiptURL.deletingLastPathComponent()
+        reportRoute = folder.appendingPathComponent("report-to.json")
+        incidentFile = folder.appendingPathComponent("r1-failures.json")
+        if let data = try? Data(contentsOf: incidentFile) {
+            incidents = (try? JSONDecoder().decode([Incident].self, from: data)) ?? []
+        }
         if let data = try? Data(contentsOf: receiptURL) {
             last = try? JSONDecoder().decode(Receipt.self, from: data)
         }
     }
 
-    func start() throws { try bridge.start(in: socketFolder) }
+    func start() throws {
+        try bridge.start(in: socketFolder)
+        deliverReports()
+    }
+
+    /// Record failures on the paired Mac. Only an explicitly configured Studio
+    /// routes these to T3. Never persist a network request or a reply as a report.
+    func report(_ recording: HandheldRecording, code: String, elapsedMs: Int) -> Bool {
+        let action = recording.kind == .dictation && recording.sendToT3 == true ? "hold" : recording.kind.rawValue
+        // Retrying a transport or re-reading a receipt isn't another press.
+        if incidents.contains(where: { $0.recording == recording.id && $0.action == action && $0.code == code }) {
+            return true
+        }
+        let event = Incident(
+            id: UUID(), recording: recording.id, action: action, code: code,
+            at: recording.kind == .incident ? Date(timeIntervalSince1970: recording.startedAt / 1_000) : Date(),
+            elapsedMs: elapsedMs, build: recording.appBuild ?? 0
+        )
+        log.info("R1 failure: \(event.summary)")
+        guard FileManager.default.fileExists(atPath: reportRoute.path) else { return false }
+        incidents.append(event)
+        guard persistReports() else { incidents.removeLast(); return false }
+        deliverReports()
+        return true
+    }
+
+    private func persistReports() -> Bool {
+        do {
+            try JSONEncoder().encode(incidents).write(to: incidentFile, options: .atomic)
+            return true
+        } catch {
+            log.warning("R1 failure: could not save local report")
+            return false
+        }
+    }
+
+    /// Use the receiver's existing connection refresh to resume after either
+    /// app restarts. The same command ID survives a lost acknowledgement.
+    private func deliverReports() {
+        guard !reporting, let event = incidents.first(where: { !$0.delivered }),
+              ContinuousClock.now >= retryReportsAfter, bridge.isConnected, unlocked,
+              FileManager.default.fileExists(atPath: reportRoute.path) else { return }
+        reporting = true
+        Task {
+            defer { reporting = false }
+            guard await bridge.request("report", draftId: event.id, text: event.summary)?.state == "accepted",
+                  let index = incidents.firstIndex(where: { $0.id == event.id }) else {
+                retryReportsAfter = .now + .seconds(15)
+                log.info("R1 failure: report waiting for T3, \(event.recording.uuidString.prefix(8))")
+                return
+            }
+            incidents[index].delivered = true
+            // Keep the last 128 receipts and every outstanding failure.
+            if index >= 128 { incidents.removeFirst(index - 127) }
+            _ = persistReports()
+            log.info("R1 failure: queued in T3, \(event.recording.uuidString.prefix(8))")
+        }
+    }
 
     func stop() {
         bridge.stop()
@@ -159,7 +241,7 @@ private final class HandheldPMDesk {
         return reply?.state == "ready" && frontT3?.processIdentifier == app.processIdentifier
     }
 
-    func reserveChat(_ id: UUID, hold: Bool) async -> MacHandheldDictation.Chat? {
+    func reserveChat(_ id: UUID, hold: Bool, connection: HandheldConnection) async -> MacHandheldDictation.Chat? {
         guard let app = frontT3 else {
             if hold { log.info("R1 send: no native T3 target, connected \(bridge.isConnected), unlocked \(unlocked)") }
             return nil
@@ -168,6 +250,7 @@ private final class HandheldPMDesk {
         let response = await bridge.request("composer", key: hold ? "hold" : "draft", draftId: id)
         guard let reply = response, reply.state == "ready", let before = reply.before, let after = reply.after,
               frontT3?.processIdentifier == pid else {
+            connection.declined("press", reason: response?.reason)
             log.info("R1 send: native T3 \(hold ? "hold" : "draft") unavailable, \(response?.reason ?? response?.state ?? "no reply")")
             return nil
         }
@@ -175,10 +258,11 @@ private final class HandheldPMDesk {
             appBundleID: app.bundleIdentifier, appName: app.localizedName, processID: pid,
             windowTitle: nil, element: nil, isSecure: false, textBefore: before, textAfter: after, selectedText: nil
         )
-        return .init(target: target, insert: { [weak self] text in
+        return .init(target: target, insert: { [weak self, weak connection] text in
             guard let self, self.frontT3?.processIdentifier == pid else { return "foreground" }
             let reply = await self.bridge.request("composer", key: "insert", draftId: id, text: text)
             if let reason = reply?.reason, reply?.state == "refused" || reply?.state == "changed" {
+                connection?.declined("release", reason: reason)
                 self.log.info("R1 send: native T3 insert declined, \(reason)")
                 return "declined-" + reason
             }
@@ -455,7 +539,18 @@ final class MacHandheldReceiver {
     // MARK: - One connection
 
     private func serve(_ connection: HandheldConnection, route: Route) async {
-        defer { connection.close() }
+        let opened = ProcessInfo.processInfo.systemUptime
+        var pairedR1: HandheldRecording?
+        defer {
+            connection.close()
+            if let recording = pairedR1 {
+                let code = connection.lastReply.map { $0.failureCode(hold: recording.sendToT3 == true) } ?? "connectionLost"
+                if let code {
+                    _ = pmDesk.report(recording, code: connection.decline ?? code,
+                                      elapsedMs: Int((ProcessInfo.processInfo.systemUptime - opened) * 1_000))
+                }
+            }
+        }
         do {
             // The Mac's own opening line has a few seconds to arrive; after that the audio sets the pace.
             guard case .begin(let recording)? = try await connection.next(within: .seconds(20)) else { return }
@@ -465,6 +560,14 @@ final class MacHandheldReceiver {
                 return await connection.send(.unauthorized)
             }
             let event = "\(recording.kind.rawValue) \(recording.id.uuidString.prefix(8))"
+            if recording.kind == .incident {
+                guard route.usesTLS, device.name == "Rabbit R1", let fault = recording.deviceFault else {
+                    return await connection.send(.protocolError)
+                }
+                let saved = pmDesk.report(recording, code: fault.rawValue, elapsedMs: 0)
+                return await connection.send(.result(saved ? .saved : .failed(why: "Reporting unavailable")))
+            }
+            if route.usesTLS && device.name == "Rabbit R1" { pairedR1 = recording }
             if route.usesTLS {
                 log.info("\(route.logName): \(event), build \(recording.appBuild ?? 0)")
             }
@@ -518,7 +621,7 @@ final class MacHandheldReceiver {
                 }
                 log.info("R1 send: no native T3 editor at mode selection")
                 await connection.send(.t3Ready(false))
-            case .sendDraft, .pmList, .pmSend, .pmStatus, .pmBack, .pmHidden, .pmTimeout: return
+            case .incident, .sendDraft, .pmList, .pmSend, .pmStatus, .pmBack, .pmHidden, .pmTimeout: return
             case .dictation, .copy, .pm: try await dictate(recording, from: device, over: connection, route: route)
             case .note: try await receiveNote(recording, from: device, over: connection)
             }
@@ -550,7 +653,7 @@ final class MacHandheldReceiver {
         let offerSend = recording.kind == .dictation && dictation.isLive && recording.live == true
             && recording.offerSend == true && !dictation.sendToT3
         if route.usesTLS, dictation.sendToT3 || offerSend {
-            dictation.chat = await pmDesk.reserveChat(recording.id, hold: dictation.sendToT3)
+            dictation.chat = await pmDesk.reserveChat(recording.id, hold: dictation.sendToT3, connection: connection)
         }
         // Secure Input is desktop-wide. Only an editor verified by the foreground T3
         // app has a separate delivery path. System input keeps its full protection.
@@ -725,6 +828,15 @@ final class MacHandheldReceiver {
 /// One device's connection as a sequence of events, read only as fast as they are used.
 @MainActor
 private final class HandheldConnection {
+    private(set) var lastReply: HandheldReply?
+    private(set) var decline: String?
+
+    func declined(_ stage: String, reason: String?) {
+        guard let reason, ["background", "timeout", "overlay", "otherInput", "editor", "question",
+                           "missing", "thread", "text", "caret"].contains(reason) else { return }
+        decline = stage + "-" + reason
+    }
+
     private let connection: NWConnection
     private var parser = HandheldStreamParser()
     private var events: [HandheldStreamParser.Event] = []
@@ -766,6 +878,7 @@ private final class HandheldConnection {
     }
 
     func send(_ reply: HandheldReply) async {
+        lastReply = reply
         await withCheckedContinuation { continuation in
             connection.send(content: reply.encodeLine(), completion: .contentProcessed { _ in continuation.resume() })
         }

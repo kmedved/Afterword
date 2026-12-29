@@ -26,6 +26,8 @@ public struct HandheldRecording: Codable, Equatable, Sendable {
         case checkT3
         /// Confirm one just-typed draft by recording ID. No audio and never replayed.
         case sendDraft
+        /// A local R1 fault. No command, audio, transcript or free-form error.
+        case incident
         /// Paired Wi-Fi only. Recording audio only prepares a review. A new connection
         /// naming that recording is required to confirm or look up its delivery.
         case pm, pmList, pmSend, pmStatus, pmBack, pmHidden, pmTimeout
@@ -51,6 +53,10 @@ public struct HandheldRecording: Codable, Equatable, Sendable {
     public var earlyBlock: Bool?
     public var appBuild: Int?
     public var pmKey: String?
+    public enum DeviceFault: String, Codable, Sendable {
+        case microphone, noAudio, button, connection, confirmation, pmConnection, editorCheck
+    }
+    public var deviceFault: DeviceFault?
 
     public var canRefuseLiveInput: Bool {
         earlyBlock == true && kind == .dictation && live == true && ageMs <= 1_500
@@ -107,6 +113,46 @@ public enum HandheldReply: Equatable, Sendable {
     case busy
     case unauthorized
     case protocolError
+
+    /// Only these fixed descriptions can enter a report. Never forward error
+    /// details, app names, the PM draft, or any other text from a reply.
+    public func failureCode(hold: Bool) -> String? {
+        switch self {
+        case .result(.submitted(confirmed: true)), .result(.copied), .result(.saved),
+             .result(.pmDraft), .t3Ready(true): return nil
+        case .typedDraft, .result(.inserted): return hold ? "draftOnly" : nil
+        case .result(.submitted(confirmed: false)): return "unconfirmed"
+        case .result(.empty): return "noSpeech"
+        case .result(.blocked): return "secureInput"
+        case .result(.failed): return "processingFailed"
+        case .result(.kept(let why)):
+            let reason = why.components(separatedBy: " — ").first
+            switch reason {
+            case "Arrived late": return "late"
+            case "The Mac was locked": return "locked"
+            case "The Mac was in use": return "macInput"
+            case "Focus changed", "T3 left the foreground": return "focus"
+            case "Outside T3, tap, speak, tap": return "outsideT3"
+            case "Another control is open in T3": return "otherControl"
+            case "T3 editor unavailable": return "editor"
+            case "T3 chat changed": return "thread"
+            case "T3 draft or selection changed", "Check the T3 draft and cursor": return "draftChanged"
+            case "Draft only": return "draftOnly"
+            default: return "notInserted"
+            }
+        case .pm(let state, _):
+            switch state {
+            case "offline", "unavailable", "unconfirmed", "locked", "expired", "refused", "changed", "stopped":
+                return "pm-" + state
+            default: return nil
+            }
+        case .t3Ready(false): return "editorCheck"
+        case .ready: return "streamInterrupted"
+        case .busy: return "busy"
+        case .unauthorized: return "unauthorized"
+        case .protocolError: return "protocol"
+        }
+    }
 
     public func encodeLine() -> Data {
         let fields: [String: Any] = switch self {
