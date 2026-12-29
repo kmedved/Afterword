@@ -1322,7 +1322,7 @@ final class MacDictationController: ObservableObject {
             guard let self else { return .unknown }
             #if AFTERWORD_OWNER_BUILD
             // The text is for another Apple device. The Mac's selection and surrounding app are unrelated.
-            if dictation.handheld?.copyOnly == true { return .nowhere }
+            if dictation.handheld?.usesCursor == false { return .nowhere }
             #endif
             var target = await self.inserter.currentTarget(
                 readsSelection: selectionPolicy, readsSurroundings: readsSurroundings
@@ -1541,6 +1541,10 @@ final class MacDictationController: ObservableObject {
             released: released, lastAppSwitch: now - lastAppSwitch, lastInput: lastInput, launched: now - launchedAt,
             isLocked: handheld.wasLocked
         ) : .detached
+        if handheld.reviewPM {
+            // A PM review has its own destination. Switching apps on the Mac is immaterial.
+            handheld.delivery = handheld.isLive && released <= HandheldDelivery.onTime && !handheld.wasLocked ? .insert : .detached
+        }
         if released > HandheldDelivery.onTime { handheld.composer = nil }
         dictation.handheldDurationMs = durationMs
         log.info("Handheld dictation from \(handheld.deviceName): \(durationMs) ms, released \(Int(released * 1_000)) ms ago")
@@ -1629,7 +1633,7 @@ final class MacDictationController: ObservableObject {
         // target after starting); read it while the tail and the engine run.
         #if AFTERWORD_OWNER_BUILD
         // Kept, not typed: what has the cursor now has nothing to do with it.
-        let staysHere = dictation.handheld.map { $0.delivery != .insert || $0.copyOnly } ?? false
+        let staysHere = dictation.handheld.map { $0.delivery != .insert || !$0.usesCursor } ?? false
         #else
         let staysHere = false
         #endif
@@ -1889,6 +1893,8 @@ final class MacDictationController: ObservableObject {
                 keptFor = "Check the T3 draft and cursor"
             }
         }
+        let reviewingPM = dictation.handheld?.reviewPM == true
+        if reviewingPM, text.utf8.count > 16_000 { keptFor = "Too long to review on the R1" }
         var copied = false
         if keptFor == nil, dictation.handheld?.copyOnly == true {
             copied = await inserter.copyForHandoff(text.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1897,9 +1903,10 @@ final class MacDictationController: ObservableObject {
         }
         #else
         let copied = false
+        let reviewingPM = false
         let keptFor: String? = nil
         #endif
-        if copied {
+        if copied || (reviewingPM && keptFor == nil) {
             resultPhase = .idle
         } else if let keptFor {
             // With the history off there is nowhere else for it.
@@ -2058,11 +2065,18 @@ final class MacDictationController: ObservableObject {
         // Training Capture: only a dictation that went in, into the same non-secure target it
         // started in, outside the privacy deny list.
         if MacTrainingCapture.shared.isCapturing, !isPrivacyBlocked, sameTarget, !keyDownTarget.isSecure,
-           insertion != .notInserted {
-            var record = finished.trainingRecord(delivery: insertion.rawValue)
-            // Keep the Mac training pipeline. Only the dictated insertion belongs in its transcript.
+           insertion != .notInserted || (reviewingPM && keptFor == nil) {
+            var record = finished.trainingRecord(delivery: reviewingPM ? "t3-pm" : insertion.rawValue)
             if dictation.handheld?.deviceName == "Rabbit R1" { record.micReason = "rabbit-r1" }
-            MacTrainingCapture.shared.keep(record, samples: samples)
+            if reviewingPM {
+                // The role context is added inside T3. Only the confirmed speech belongs in training.
+                dictation.handheld?.keepPMTraining = { [record] in
+                    guard MacTrainingCapture.shared.isCapturing else { return }
+                    MacTrainingCapture.shared.keep(record, samples: samples)
+                }
+            } else {
+                MacTrainingCapture.shared.keep(record, samples: samples)
+            }
         }
         #endif
         if diagnostics.isActive, !isPrivacyBlocked {
@@ -2078,7 +2092,9 @@ final class MacDictationController: ObservableObject {
         lastTimingSummary = timings.summary
         #if AFTERWORD_OWNER_BUILD
         if let handheld = dictation.handheld {
-            if copied {
+            if reviewingPM && keptFor == nil {
+                handheld.settle(.pmDraft(text))
+            } else if copied {
                 handheld.settle(.copied)
             } else if insertion != .notInserted {
                 handheld.settle(submission ?? .inserted(app: releaseTarget.appName))

@@ -55,6 +55,26 @@ struct HandheldMicrophoneTests {
         #expect(String(decoding: HandheldReply.result(.copied).encodeLine(), as: UTF8.self) == "{\"result\":\"copied\"}\n")
     }
 
+    @Test func pmReviewAndConfirmationAreDistinctFromCursorSubmission() throws {
+        for kind in ["pm", "pmList", "pmSend", "pmStatus"] {
+            var parser = HandheldStreamParser()
+            let request = Data(#"{"v":1,"token":"paired","id":"\#(Self.id.uuidString)","kind":"\#(kind)","pmKey":"project","startedAt":1,"ageMs":0}"#.utf8)
+            guard case .begin(let recording)? = try parser.feed(request + [10]).first else {
+                Issue.record("Missing PM request")
+                return
+            }
+            #expect(recording.kind.rawValue == kind)
+            #expect(recording.pmKey == "project")
+            #expect(recording.sendToT3 == nil)
+        }
+        let text = "First line\nThen \"send\""
+        let encoded = HandheldReply.result(.pmDraft(text)).encodeLine()
+        let decoded = try JSONDecoder().decode([String: String].self, from: encoded)
+        #expect(decoded == ["result": "pmDraft", "detail": text])
+        let receipt = HandheldReply.pm(state: "accepted", targets: []).encodeLine()
+        #expect(String(decoding: receipt, as: UTF8.self).contains("pmReceipt"))
+    }
+
     @Test func t3SubmissionIsExplicitAndHasADistinctReceipt() throws {
         var parser = HandheldStreamParser()
         let opening = Data(#"{"v":1,"token":"paired","id":"\#(Self.id.uuidString)","kind":"dictation","startedAt":1,"ageMs":350,"live":true,"sendToT3":true}"#.utf8)

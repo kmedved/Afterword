@@ -24,6 +24,9 @@ public struct HandheldRecording: Codable, Equatable, Sendable {
         case copy
         /// A mode tap checks the current composer without opening the microphone or sending audio.
         case checkT3
+        /// Paired Wi-Fi only. Recording audio only prepares a review. A new connection
+        /// naming that recording is required to confirm or look up its delivery.
+        case pm, pmList, pmSend, pmStatus
         /// Clicked on and off: saved in the library with its audio.
         case note
     }
@@ -40,6 +43,7 @@ public struct HandheldRecording: Codable, Equatable, Sendable {
     public var live: Bool?
     /// Requested on the first live connection only. Omitted by older R1s.
     public var sendToT3: Bool?
+    public var pmKey: String?
 }
 
 /// What follows the audio.
@@ -59,6 +63,7 @@ public enum HandheldOutcome: Equatable, Sendable {
     /// T3 accepted the submit action and cleared this exact draft, or the action was issued but not confirmed.
     case submitted(confirmed: Bool)
     case copied
+    case pmDraft(String)
     /// Transcribed but not typed: in Paste Last or the dictation history.
     case kept(why: String)
     case saved
@@ -72,6 +77,7 @@ public enum HandheldReply: Equatable, Sendable {
     /// Send from this byte on.
     case ready(received: Int)
     case t3Ready(Bool)
+    case pm(state: String, targets: [HandheldPMTarget])
     case result(HandheldOutcome)
     case busy
     case unauthorized
@@ -81,6 +87,10 @@ public enum HandheldReply: Equatable, Sendable {
         let fields: [String: Any] = switch self {
         case .ready(let received): ["ready": received]
         case .t3Ready(let ready): ["t3Ready": ready]
+        case .pm(let state, let targets):
+            ["result": "pmReceipt", "state": state, "targets": targets.map {
+                ["key": $0.key, "title": $0.title, "mac": $0.mac, "state": $0.state]
+            }]
         case .busy: ["busy": true]
         case .unauthorized: ["error": "unauthorized"]
         case .protocolError: ["error": "protocol"]
@@ -89,6 +99,7 @@ public enum HandheldReply: Equatable, Sendable {
             case .inserted(let app): ["result": "inserted", "detail": app ?? ""]
             case .submitted(let confirmed): ["result": confirmed ? "sent" : "unconfirmed"]
             case .copied: ["result": "copied"]
+            case .pmDraft(let text): ["result": "pmDraft", "detail": text]
             case .kept(let why): ["result": "kept", "detail": why]
             case .saved: ["result": "saved"]
             case .empty: ["result": "empty"]

@@ -5,6 +5,7 @@ A paired Rabbit R1 records through its own microphone. Roll up for Dictate or do
 - **Dictate** starts and stops a draft with two short clicks. Hold the side button and release to submit in T3 Tabs.
 - **Notes** saves the recording in the library. Click to start and click again to save, or hold and release.
 - **Copy** puts the words on the Studio clipboard so they can be pasted on a nearby Apple device.
+- **T3 PMs** opens a project picker on paired Wi-Fi. Hold to speak, release to review, then click once to confirm.
 
 The R1 app, its button module, the pairing tool and the wire protocol are in the owner's `rabbit-r1-mic` project
 (`docs/PROTOCOL.md` there). Everything here compiles only into personal builds (`AFTERWORD_OWNER_BUILD`).
@@ -47,6 +48,14 @@ The button is pressed at most once. If T3 does not clear the draft, the R1 says 
 With Training Capture enabled, eligible R1 insertions follow the [Mac push-to-talk capture policy](TRAINING_CAPTURE.md).
 The training record identifies the microphone with `micReason: "rabbit-r1"`. The record includes only the dictated addition
 as inserted text. The original composer draft is used in memory to check the send. Notes go to the library.
+
+## T3 project managers
+
+The Studio must be unlocked. R1 Mic 1.8 sends PM audio as `pm`, which bypasses the cursor and clipboard. The paired Wi-Fi listener returns a transcript to the R1 and keeps a two-minute draft in memory. Late or recovered audio can reach history only. A separate `pmSend` must match the device, destination and recording ID. Afterword sends its own transcription. It never accepts message text from the handheld.
+
+T3 Tabs connects to `shared-speech/r1-pm.sock` using the existing app identity checks. The separate connection carries project lists, confirmations and status checks. T3 resolves the current Hub PM and queues the confirmed words. An interrupted acknowledgment can be checked with **Last request**. Afterword saves only the latest request ID, device digest, destination key and state in `Dictation/Handheld/last-pm.json`. The regular microphone works independently of this connection.
+
+For an eligible recording, Training Capture receives the dictated words after T3 acknowledges delivery. The training record uses `rabbit-r1` and delivery `t3-pm`. T3 adds its own project context separately.
 
 ## Rules
 
