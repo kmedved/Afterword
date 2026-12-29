@@ -193,6 +193,27 @@ struct HandheldMicrophoneTests {
         #expect(HandheldReply.speech(bytes: 100, more: false).failureCode(hold: false) == nil)
     }
 
+    @Test func grokReadsOnlyTheReplyToTheTaggedR1Question() {
+        let id = Self.id
+        let old = ["You", "Old question", "2:15 PM", "Grok Bot", "Earlier answer", "2:16 PM"]
+        let pending = old + ["You", HandheldGrok.tag(id) + " Same question?", "2:17 PM"]
+        #expect(HandheldGrok.reply(id, in: old).state == "checking")
+        #expect(HandheldGrok.reply(id, in: pending).state == "waiting")
+        #expect(!HandheldGrok.reply(id, in: pending + old).text.contains("Earlier answer"))
+        let answered = pending + ["Grok Bot", "Rabbit", "connected.", "2:18 PM"] + old
+        let card = HandheldGrok.reply(id, in: answered)
+        #expect(card.state == "ready" && card.text == "Rabbit connected.")
+        #expect(card.spokenParts == ["Rabbit connected."])
+    }
+
+    @Test func grokKeepsAdjacentPartsOfTheAnswerAndDropsALaterUpdate() {
+        let id = Self.id
+        let lines = ["You", HandheldGrok.tag(id) + " Question", "2:41 PM",
+                     "Grok Bot", "First.", "2:42 PM", "Grok Bot", "Second.", "2:42 PM",
+                     "Grok Bot", "Unrelated update", "4:10 PM"]
+        #expect(HandheldGrok.reply(id, in: lines).text == "First.\n\nSecond.")
+    }
+
     @Test func oneNoticeForThreeDifferentFailedPressesUntilFiveQuietMinutes() {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         var prior: [(UUID, Date, HandheldFailureNotice)] = []

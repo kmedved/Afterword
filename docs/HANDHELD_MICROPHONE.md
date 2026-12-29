@@ -105,6 +105,12 @@ T3 reads the runs from the destination Mac for each queue check and status looku
 
 For an eligible recording, Training Capture receives the dictated words after T3 acknowledges delivery. The training record uses `rabbit-r1` and delivery `t3-pm`. T3 adds its own project context separately.
 
+### Personal Grok Bot on the Studio
+
+R1 Mic 1.14 offers **Grok** on the home screen. The existing paired TLS connection carries a separate `grok:main` card, spoken question, touch confirmation and read-back. The Bot receives the reviewed text with a visible R1 reference. The optional first-use greeting is a fixed choice from the displayed card. Only the Studio supplies sendable words. The R1 keeps the last question ID for that host separately from T3's last request. Eligible Training Capture records use `rabbit-r1` and delivery `grok-bot`, with the spoken words alone. The greeting creates no voice sample.
+
+`MacHandheldGrok` uses macOS Accessibility in the owner build. The unlocked Studio needs the signed Grok Bot desktop app with the main Bot chat open. It checks the window, heading and empty prompt, writes through the prompt's own value and rechecks the exact draft before pressing the labeled Send control once. A read looks for the matching question and its following Bot reply. A missing marker stays unconfirmed. No clipboard, Return key, T3 socket or webhook is involved in Grok delivery. A desktop UI change can interrupt it. Open the main Bot on the Studio and refresh the R1 before considering another send.
+
 ### Reading replies, Pocket Hub and speech
 
 With R1 Mic 1.13 and the Pocket Hub build of T3 Tabs, **Latest reply** requests the selected PM’s completed reply. **Last request** follows the original message ID through a handoff into a running turn or a resumed turn. An ordinary PM follow-up still requires a fresh review and Send. Neither a read nor a playback command touches the current editor.
