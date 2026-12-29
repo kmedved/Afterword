@@ -246,7 +246,9 @@ dead air (10 to 30 s, at most two per recording) become silence controls, whose 
 **Splits.** Everything that goes together, a recording with its other device's copy or a UTC day's dictations, lands whole
 in `train` (70%), `dev` (15%) or `eval` (15%) by a hash of its name, before anything is labeled. `eval_cluster_split` in
 `training-pull.py` is the one definition. The manifest keeps the seed and the shares, and a vault split another way is
-refused. `run` and `score` take `--split` (default `eval`). The hub learns no words from held-out days
+refused. `run` and `score` take `--split` (default `eval`). The scheduled `queue` cuts and labels recordings in
+`eval` → `dev` → `train` split order (after dictations, taking strata in turn within each split) so held-out `eval` and
+`dev` finish first inside `--max-total-usd`. The hub learns no words from held-out days
 ([TRAINING_CAPTURE.md](TRAINING_CAPTURE.md#the-permanent-archive-dec-122)).
 
 **Step 1, what it sounds like.** The listener gets the audio and a prompt, nothing else. `--listener codex-astra` (the

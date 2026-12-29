@@ -88,6 +88,7 @@ SILENCE_CONTROLS, SILENCE_PER_RECORDING = 50, 2
 SUSPECT_WER = 50.0
 ENGINES = ("cohere-2b", "cohere-nano", "parakeet", "large-v3-v20240930_turbo", "apple-speech")
 SPLITS = ("train", "dev", "eval")
+SPLIT_PRIORITY = {"eval": 0, "dev": 1, "train": 2}
 TARGETS = ("step1", "step2_verbatim", "step2_clean", "gold_edited")
 LABEL_TIMEOUT = 900
 MAX_USD = 5.00  # per run, unless --max-usd says otherwise
@@ -487,16 +488,24 @@ def scan_library(library):
     return found, unreadable
 
 
-def sampling_order(recordings, seed):
-    """Every recording in one fixed order that takes the strata in turn, so a part of it is already representative."""
+def split_rank(split):
+    """Queue priority for splits: eval first, then dev, then train, then any unknown split."""
+    return SPLIT_PRIORITY.get(split, len(SPLIT_PRIORITY))
+
+
+def sampling_order(recordings, seed, prioritize_splits=False):
+    """Every recording in one fixed order that takes the strata in turn, so a part of it is already representative.
+    When `prioritize_splits` is true, finishes `eval`, then `dev`, then `train` (still taking strata in turn within each
+    split)."""
     strata = {}
     for audio, rec in recordings:
-        strata.setdefault(rec["stratum"], []).append((audio, rec))
+        key = (split_rank(rec.get("split")), rec["stratum"]) if prioritize_splits else (0, rec["stratum"])
+        strata.setdefault(key, []).append((audio, rec))
     ranked = []
-    for name, group in strata.items():
+    for (srank, name), group in strata.items():
         group.sort(key=lambda item: sha256_text(f"{seed}:{item[1]['source_id']}"))
-        ranked += [(rank, name, item) for rank, item in enumerate(group)]
-    return [item for _, _, item in sorted(ranked, key=lambda entry: entry[:2])]
+        ranked += [(srank, rank, name, item) for rank, item in enumerate(group)]
+    return [item for _, _, _, item in sorted(ranked, key=lambda entry: entry[:3])]
 
 
 def library_times(audio):
@@ -515,11 +524,11 @@ def cut_recording(audio, rec, vault, controls=0):
         return cut_source(vault, pcm, rec, library_times(audio), controls=controls)
 
 
-def ingest_recordings(library, vault, limit=None, enough=None, dry_run=False):
-    """Cuts every recording not cut yet, at most `limit`, or until `enough(manifest)`. Returns how many failed."""
+def ingest_recordings(library, vault, limit=None, enough=None, dry_run=False, prioritize_splits=False):
+    """Cuts every recording not cut yet, at most `limit`, or until `enough(manifest, next_rec)`. Returns how many failed."""
     manifest = open_manifest(vault)
     recordings, unreadable = scan_library(library)
-    todo = [item for item in sampling_order(recordings, manifest["split_seed"])
+    todo = [item for item in sampling_order(recordings, manifest["split_seed"], prioritize_splits=prioritize_splits)
             if f"recording:{item[1]['source_id']}" not in manifest["sources"]][:limit]
     hours = sum(rec["source_dur_s"] for _, rec in todo) / 3600
     print(f"library: {len(recordings)} English recordings with audio here, {unreadable} unreadable manifests; "
@@ -528,7 +537,7 @@ def ingest_recordings(library, vault, limit=None, enough=None, dry_run=False):
         return 0
     errors = done = 0
     for audio, rec in todo:
-        if enough and enough(manifest):
+        if enough and enough(manifest, rec):
             break
         controls = min(SILENCE_PER_RECORDING, SILENCE_CONTROLS - sum(c["is_silence_control"] for c in manifest["clips"]))
         try:
@@ -1258,11 +1267,15 @@ def listening(training_vault):
             os.close(held)
 
 
-def unlabeled(labels, clips):
-    """Clips waiting for Step 1: dictations first, the newest first, then recordings, each one whole before the next."""
+def unlabeled(labels, clips, prioritize_splits=False):
+    """Clips waiting for Step 1: dictations first, the newest first, then recordings, each one whole before the next
+    (ordered `eval`, then `dev`, then `train` when `prioritize_splits` is true)."""
     todo = [c for c in clips if not c["is_silence_control"] and not read_step1(labels, c)]
-    return (sorted((c for c in todo if c["source_kind"] == "dictation"), key=clip_time, reverse=True)
-            + [c for c in todo if c["source_kind"] != "dictation"])
+    dictations = sorted((c for c in todo if c["source_kind"] == "dictation"), key=clip_time, reverse=True)
+    recordings = [c for c in todo if c["source_kind"] != "dictation"]
+    if prioritize_splits:
+        recordings.sort(key=lambda c: split_rank(c.get("split")))
+    return dictations + recordings
 
 
 def label(library, vault, training_vault, listener, limit=None, workers=1, dry_run=False, fallback=None):
@@ -2144,13 +2157,39 @@ def queue(library, vault, training_vault, listener, reviewer=None, max_clips=60,
     if dry_run:
         manifest = open_manifest(vault)
         unheard = hub.listen_queue(training_vault, hub.LISTEN_DAYS, now, include_unflagged=True) if trains else []
-        waiting = unlabeled(labels, manifest["clips"])
-        todo = [rec for _, rec in scan_library(library)[0] if f"recording:{rec['source_id']}" not in manifest["sources"]]
+        waiting = unlabeled(labels, manifest["clips"], prioritize_splits=True)
+        todo = [rec for _, rec in sampling_order(scan_library(library)[0], manifest["split_seed"], prioritize_splits=True)
+                if f"recording:{rec['source_id']}" not in manifest["sources"]]
         uncut_cap = sum(max(1, math.ceil(rec["source_dur_s"] / segments.TARGET_S)) for rec in todo)
         step1_clips = min(max_clips, len(waiting) + uncut_cap)
-        already_cost = sum(listener.worst_case(c["dur_s"]) for c in waiting[:max_clips])
-        uncut_n = max(0, step1_clips - len(waiting[:max_clips]))
-        step1_cost = already_cost + uncut_n * listener.worst_case(float(segments.MAX_S))
+        rem_slots, step1_cost = max_clips, 0.0
+        for clip in (c for c in waiting if c["source_kind"] == "dictation"):
+            if rem_slots <= 0:
+                break
+            step1_cost += listener.worst_case(clip["dur_s"])
+            rem_slots -= 1
+        split_order = sorted({*(c.get("split") for c in waiting if c["source_kind"] != "dictation"),
+                              *(rec.get("split") for rec in todo)}, key=split_rank)
+        for split in split_order:
+            for clip in (c for c in waiting if c["source_kind"] != "dictation" and c.get("split") == split):
+                if rem_slots <= 0:
+                    break
+                step1_cost += listener.worst_case(clip["dur_s"])
+                rem_slots -= 1
+            split_uncut = sum(max(1, math.ceil(rec["source_dur_s"] / segments.TARGET_S))
+                              for rec in todo if rec.get("split") == split)
+            take = min(rem_slots, split_uncut)
+            step1_cost += take * listener.worst_case(float(segments.MAX_S))
+            rem_slots -= take
+        split_parts = [
+            f"{s}: {sum(rec.get('split') == s for rec in todo)} uncut/"
+            f"{sum(c['source_kind'] != 'dictation' and c.get('split') == s for c in waiting)} waiting"
+            for s in ("eval", "dev", "train")
+            if any(rec.get("split") == s for rec in todo)
+            or any(c["source_kind"] != "dictation" and c.get("split") == s for c in waiting)
+        ]
+        next_cut = f"; next cut: {todo[0]['source_id']} [{todo[0]['split']}]" if todo else ""
+        split_note = f" ({', '.join(split_parts)}{next_cut})" if split_parts else ""
         budget = getattr(listener, "budget", None)
         cap_note = ""
         if budget is not None and budget.max_total_usd is not None:
@@ -2165,7 +2204,7 @@ def queue(library, vault, training_vault, listener, reviewer=None, max_clips=60,
                              for _, _, h, t in due for k in range(0, len(t), STEP2_CHUNK))
             step2_note = f"; Step 2 ({reviewer.model}): {len(due)} ready sessions, at most about ${step2_cost:.2f}"
         print(f"dry run: {len(unheard)} dictations nobody heard, {len(waiting)} clips without Step 1, {len(todo)} recordings to cut "
-              f"({sum(r['source_dur_s'] for r in todo) / 3600:.1f} h); at most {step1_clips} clips would go to {listener.name}, for at most "
+              f"({sum(r['source_dur_s'] for r in todo) / 3600:.1f} h){split_note}; at most {step1_clips} clips would go to {listener.name}, for at most "
               f"${step1_cost:.2f}{cap_note}{step2_note}; nothing sent or written")
         return 0
     prune_deleted(library, vault, training_vault, now=now)
@@ -2208,14 +2247,19 @@ def queue(library, vault, training_vault, listener, reviewer=None, max_clips=60,
     if left > 0 and not rest:
         def due(manifest):
             skip_recitation = isinstance(listener, GeminiListener) and fallback is None
-            return [c for c in unlabeled(labels, manifest["clips"])
+            return [c for c in unlabeled(labels, manifest["clips"], prioritize_splits=True)
                     if tries["step1"].get(c["id"], 0) < CLIP_TRIES and not (skip_recitation and c["id"] in recitation)]
         budget = getattr(listener, "budget", None)
         total_left = budget.total_left() if budget is not None else None
         can_cut_more = total_left is None or total_left >= listener.worst_case(float(segments.MAX_S))
         if can_cut_more:
-            # Only as many recordings are cut as this round can label.
-            if ingest_recordings(library, vault, enough=lambda manifest: len(due(manifest)) >= left):
+            def has_enough(manifest, next_rec):
+                next_rank = split_rank(next_rec.get("split"))
+                ready = [c for c in due(manifest)
+                         if c["source_kind"] == "dictation" or split_rank(c.get("split")) <= next_rank]
+                return len(ready) >= left
+            # Only as many recordings are cut as this round can label, finishing eval -> dev -> train first.
+            if ingest_recordings(library, vault, enough=has_enough, prioritize_splits=True):
                 problems.append("some recordings couldn't be cut")
         pending = due(open_manifest(vault))
         if total_left is not None and not can_cut_more:
