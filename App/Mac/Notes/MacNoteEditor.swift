@@ -14,6 +14,8 @@ final class MacNoteTextView: NSTextView, MarkdownTextView {
     }
 
     let isTitle: Bool
+    /// On a page of the Private section: what is dictated here stays on this Mac.
+    let isPrivate: Bool
     var onOpenLink: (String) -> Void = { _ in }
     var onFormat: (NoteEditing.Format) -> Void = { _ in }
     /// Files or a picture dropped or pasted.
@@ -25,8 +27,8 @@ final class MacNoteTextView: NSTextView, MarkdownTextView {
     /// TextKit 1, which knows where a character is drawn. The view doesn't keep its storage alive itself.
     private let storage = NSTextStorage()
 
-    init(isTitle: Bool) {
-        self.isTitle = isTitle
+    init(isTitle: Bool, isPrivate: Bool) {
+        (self.isTitle, self.isPrivate) = (isTitle, isPrivate)
         let layout = NSLayoutManager()
         storage.addLayoutManager(layout)
         let container = NSTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
@@ -268,7 +270,7 @@ private struct MacNoteText: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(editing: editing, isTitle: isTitle) }
 
     func makeNSView(context: Context) -> MacNoteTextView {
-        let view = MacNoteTextView(isTitle: isTitle)
+        let view = MacNoteTextView(isTitle: isTitle, isPrivate: editing.page.model.isPrivate)
         view.onOpenLink = { [editing] in editing.page.openLink($0) }
         view.onFormat = { [editing] in editing.format($0) }
         view.onAttach = { [page = editing.page] files in Task { await page.model.addAttachments(files, to: page.noteID) } }

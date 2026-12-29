@@ -34,7 +34,7 @@
 
 		/* iPhone Sources */
 		AF0000000000000000000201 /* AfterwordApp.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000001 /* AfterwordApp.swift */; };
-		AF0000000000000000000F31 /* RecentDictationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF0000000000000000000F30 /* RecentDictationsView.swift */; };
+		AF0000000000000000000F31 /* RecentDictationsView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000F30 /* RecentDictationsView.swift */; };
 		AF0000000000000000000202 /* AppLog.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000002 /* AppLog.swift */; };
 		AF0000000000000000000203 /* AppSettings.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000003 /* AppSettings.swift */; };
 		AF0000000000000000000204 /* AudioCaptureService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000004 /* AudioCaptureService.swift */; };
@@ -79,7 +79,7 @@
 
 		/* Mac Sources */
 		AF0000000000000000000241 /* AfterwordApp.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000001 /* AfterwordApp.swift */; };
-		AF0000000000000000000F32 /* RecentDictationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF0000000000000000000F30 /* RecentDictationsView.swift */; };
+		AF0000000000000000000F32 /* RecentDictationsView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000F30 /* RecentDictationsView.swift */; };
 		AF0000000000000000000242 /* AppLog.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000002 /* AppLog.swift */; };
 		AF0000000000000000000243 /* AppSettings.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000003 /* AppSettings.swift */; };
 		AF0000000000000000000244 /* AudioCaptureService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000004 /* AudioCaptureService.swift */; };
@@ -161,6 +161,15 @@
 		AF00000000000000000C1019 /* MacShortcuts.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000C1009 /* MacShortcuts.swift */; };
 		AF00000000000000000C101A /* TranscriptSearchViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000C100A /* TranscriptSearchViews.swift */; };
 		AF00000000000000000C101B /* TranscriptSearchViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000C100A /* TranscriptSearchViews.swift */; };
+		AF000000000000000B831001 /* PrivateCloudSync.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B830001 /* PrivateCloudSync.swift */; };
+		AF000000000000000B832001 /* PrivateCloudSync.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B830001 /* PrivateCloudSync.swift */; };
+		AF000000000000000B831002 /* PrivateKeychain.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B830002 /* PrivateKeychain.swift */; };
+		AF000000000000000B832002 /* PrivateKeychain.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B830002 /* PrivateKeychain.swift */; };
+		AF000000000000000B831003 /* PrivateSection.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B830003 /* PrivateSection.swift */; };
+		AF000000000000000B832003 /* PrivateSection.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B830003 /* PrivateSection.swift */; };
+		AF000000000000000B831004 /* PrivateViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B830004 /* PrivateViews.swift */; };
+		AF000000000000000B832004 /* PrivateViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B830004 /* PrivateViews.swift */; };
+		AF000000000000000B832005 /* PrivateTabs.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B830005 /* PrivateTabs.swift */; };
 		AF000000000000000B822001 /* NotesCloudSync.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820001 /* NotesCloudSync.swift */; };
 		AF000000000000000B822002 /* NotesStore.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820002 /* NotesStore.swift */; };
 		AF000000000000000B822003 /* MarkdownHighlighter.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820003 /* MarkdownHighlighter.swift */; };
@@ -265,7 +274,7 @@
 
 /* Begin PBXFileReference section */
 		AF0000000000000000000001 /* AfterwordApp.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AfterwordApp.swift"; sourceTree = "<group>"; };
-		AF0000000000000000000F30 /* RecentDictationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecentDictationsView.swift; sourceTree = "<group>"; };
+		AF0000000000000000000F30 /* RecentDictationsView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecentDictationsView.swift; sourceTree = "<group>"; };
 		AF0000000000000000000002 /* AppLog.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppLog.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000003 /* AppSettings.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppSettings.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000004 /* AudioCaptureService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AudioCaptureService.swift"; sourceTree = "<group>"; };
@@ -370,6 +379,11 @@
 		AF00000000000000000C1008 /* RecordingIntentRunner.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "RecordingIntentRunner.swift"; sourceTree = "<group>"; };
 		AF00000000000000000C1009 /* MacShortcuts.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacShortcuts.swift"; sourceTree = "<group>"; };
 		AF00000000000000000C1006 /* Afterword-iPhoneWidgets.appex */ = { isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "Afterword-iPhoneWidgets.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
+		AF000000000000000B830001 /* PrivateCloudSync.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PrivateCloudSync.swift"; sourceTree = "<group>"; };
+		AF000000000000000B830002 /* PrivateKeychain.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PrivateKeychain.swift"; sourceTree = "<group>"; };
+		AF000000000000000B830003 /* PrivateSection.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PrivateSection.swift"; sourceTree = "<group>"; };
+		AF000000000000000B830004 /* PrivateViews.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PrivateViews.swift"; sourceTree = "<group>"; };
+		AF000000000000000B830005 /* PrivateTabs.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PrivateTabs.swift"; sourceTree = "<group>"; };
 		AF000000000000000B820001 /* NotesCloudSync.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NotesCloudSync.swift"; sourceTree = "<group>"; };
 		AF000000000000000B820002 /* NotesStore.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NotesStore.swift"; sourceTree = "<group>"; };
 		AF000000000000000B820003 /* MarkdownHighlighter.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MarkdownHighlighter.swift"; sourceTree = "<group>"; };
@@ -511,12 +525,24 @@
 				AF000000000000000000004A /* CohereTranscriptionEngine.swift */,
 				AF000000000000000000080E /* CohereMetal */,
 				AF0000000000000000000D06 /* CohereNano */,
+				AF000000000000000B830F01 /* Private */,
 				AF000000000000000B820F01 /* Notes */,
 				AF0000000000000000000017 /* AudioDenoiseService.swift */,
 				AF0000000000000000000018 /* SpeakerDiarizationService.swift */,
 				AF0000000000000000000019 /* SharedInboxService.swift */,
 			);
 			path = Shared;
+			sourceTree = "<group>";
+		};
+		AF000000000000000B830F01 /* Private */ = {
+			isa = PBXGroup;
+			children = (
+				AF000000000000000B830001 /* PrivateCloudSync.swift */,
+				AF000000000000000B830002 /* PrivateKeychain.swift */,
+				AF000000000000000B830003 /* PrivateSection.swift */,
+				AF000000000000000B830004 /* PrivateViews.swift */,
+			);
+			path = Private;
 			sourceTree = "<group>";
 		};
 		AF000000000000000B820F01 /* Notes */ = {
@@ -622,9 +648,18 @@
 				AF0000000000000000000032 /* iPhoneKeyboardSettingsView.swift */,
 				AF00000000000000000007A3 /* iPhoneTrainingCaptureView.swift */,
 				AF0000000000000000000D04 /* CohereNanoInstaller.swift */,
+				AF000000000000000B830F03 /* Private */,
 				AF000000000000000B820F03 /* Notes */,
 			);
 			path = iPhone;
+			sourceTree = "<group>";
+		};
+		AF000000000000000B830F03 /* Private */ = {
+			isa = PBXGroup;
+			children = (
+				AF000000000000000B830005 /* PrivateTabs.swift */,
+			);
+			path = Private;
 			sourceTree = "<group>";
 		};
 		AF000000000000000B820F03 /* Notes */ = {
@@ -1085,6 +1120,11 @@
 				AF00000000000000000C1016 /* PhoneShortcuts.swift in Sources */,
 				AF00000000000000000C1017 /* RecordingIntentRunner.swift in Sources */,
 				AF00000000000000000C101A /* TranscriptSearchViews.swift in Sources */,
+				AF000000000000000B832001 /* PrivateCloudSync.swift in Sources */,
+				AF000000000000000B832002 /* PrivateKeychain.swift in Sources */,
+				AF000000000000000B832003 /* PrivateSection.swift in Sources */,
+				AF000000000000000B832004 /* PrivateViews.swift in Sources */,
+				AF000000000000000B832005 /* PrivateTabs.swift in Sources */,
 				AF000000000000000B822001 /* NotesCloudSync.swift in Sources */,
 				AF000000000000000B822002 /* NotesStore.swift in Sources */,
 				AF000000000000000B822003 /* MarkdownHighlighter.swift in Sources */,
@@ -1174,6 +1214,10 @@
 				AF0000000000000000000252 /* ParakeetTranscriptionEngine.swift in Sources */,
 				AF0000000000000000000253 /* AudioDenoiseService.swift in Sources */,
 				AF0000000000000000000254 /* SpeakerDiarizationService.swift in Sources */,
+				AF000000000000000B831001 /* PrivateCloudSync.swift in Sources */,
+				AF000000000000000B831002 /* PrivateKeychain.swift in Sources */,
+				AF000000000000000B831003 /* PrivateSection.swift in Sources */,
+				AF000000000000000B831004 /* PrivateViews.swift in Sources */,
 				AF000000000000000B821001 /* NotesCloudSync.swift in Sources */,
 				AF000000000000000B821002 /* NotesStore.swift in Sources */,
 				AF000000000000000B821003 /* MarkdownHighlighter.swift in Sources */,

@@ -203,7 +203,7 @@ final class AfterwordStore {
         self.capture = AudioCaptureService(device: device, rootURL: baseRoot, log: log, defaults: defaults)
 
         #if !os(watchOS)
-        self.notes = NotesStore(rootURL: baseRoot, defaults: defaults, log: log)
+        self.notes = NotesStore(repository: NoteRepository(rootURL: baseRoot), settings: NotesSettings(defaults: defaults), log: log)
         self.playback = AudioPlaybackService(log: log)
         self.speakerNameHistory = SpeakerNameHistory.load(
             from: baseRoot.appendingPathComponent("SpeakerNameHistory.json")

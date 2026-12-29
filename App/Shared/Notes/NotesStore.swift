@@ -118,6 +118,8 @@ final class NotesStore {
     private(set) var downloadingAttachments: Set<UUID> = []
     var alert: AlertMessage?
     let settings: NotesSettings
+    /// These are the Private section's notes.
+    let isPrivate: Bool
 
     /// Topics shown as a table, and notes whose sub-notes are listed under them, until Afterword quits.
     var tableTopics: Set<UUID> = []
@@ -146,10 +148,8 @@ final class NotesStore {
     static let saveDelay: Duration = .milliseconds(600)
     static let recentlyDeletedDays = NoteManifest.recentlyDeletedDays
 
-    init(rootURL: URL, defaults: UserDefaults, log: AppLog) {
-        repository = NoteRepository(rootURL: rootURL)
-        settings = NotesSettings(defaults: defaults)
-        self.log = log
+    init(repository: NoteRepository, settings: NotesSettings, isPrivate: Bool = false, log: AppLog) {
+        (self.repository, self.settings, self.isPrivate, self.log) = (repository, settings, isPrivate, log)
         #if os(iOS)
         let names = [UIApplication.willResignActiveNotification, UIApplication.willTerminateNotification]
         #else
