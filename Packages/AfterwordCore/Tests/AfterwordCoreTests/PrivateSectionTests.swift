@@ -177,6 +177,53 @@ struct PrivateSectionTests {
         #expect(try await library.manifestState(id: manifest.id)?.isLive == true)
     }
 
+    @Test func aMoveFinishesADeletionThatWasCutShort() async throws {
+        let (recordings, note) = try await sample()
+        let move = try await mover().run(mover().begin(.intoPrivate, recordings: recordings, notes: [note]))
+        // As a crash right after the tombstones were written would leave it.
+        let audio = library.layout.recordingDirectoryURL(for: recordings[0]).appendingPathComponent("secret call.caf")
+        let text = notes.layout.textURL(for: note)
+        for file in [audio, text] { try Data("severance".utf8).write(to: file) }
+        _ = try await mover().run(move)
+        for file in [audio, text] { #expect(!FileManager.default.fileExists(atPath: file.path)) }
+        #expect(try await stores.recordings.listRecordings(includeTrashed: true).count == 2)
+    }
+
+    @Test func aRecordingWithATranscriptThatCannotBeReadStays() async throws {
+        let (recordings, _) = try await sample()
+        // Sealed with a key that hasn't arrived here, or from a newer Afterword.
+        let unread = library.layout.transcriptURL(for: recordings[0], engineKey: "unknown")
+        try Data("AWPS".utf8).write(to: unread)
+        await #expect(throws: PrivateMoveError.unreadable(recordings[0])) {
+            try await mover().begin(.intoPrivate, recordings: recordings, notes: [])
+        }
+        let stored = try #require(try await library.loadRecording(id: recordings[0]))
+        await #expect(throws: PrivateMoveError.unreadable(recordings[0])) { try await library.purgeToTombstone(copied: stored) }
+        #expect(FileManager.default.fileExists(atPath: unread.path))
+        #expect(PrivateMoveJournal(libraryRoot: folder.url).moves().isEmpty)
+    }
+
+    @Test func aMovedImportNoLongerWaitsForItsBatch() async throws {
+        let audio = bytes(400), origin = RecordingOrigin(app: .macWhisper, importBatchID: "batch")
+        let manifest = RecordingManifest(
+            id: UUID(), createdAt: Date(timeIntervalSince1970: 1_796_060_000), sourceDevice: .mac, audioFilename: "a.caf", durationMs: 1000,
+            audioByteCount: Int64(audio.count), audioSHA256: AudioDigest.sha256Hex(data: audio), origin: origin
+        )
+        _ = try await library.saveRecording(manifest: manifest, audioSourceURL: file(audio))
+        let provenance = TranscriptProvenance(importedFrom: .macWhisper, quality: .gold, importBatchID: "batch", sourceKey: "macwhisper:session:1")
+        try await library.saveTranscript(Transcript(
+            recordingId: manifest.id, engine: "imported.macwhisper.unknown", localeIdentifier: "en_US", completedAt: Date(timeIntervalSince1970: 1_796_060_000),
+            segments: [TranscriptSegment(startMs: 0, endMs: 1000, text: "Hello")], provenance: provenance
+        ))
+        _ = try await mover().run(mover().begin(.intoPrivate, recordings: [manifest.id], notes: []))
+        let copy = try #require(try await stores.recordings.listRecordings().first)
+        let moved = try #require(copy.transcriptsByEngine.values.first?.provenance)
+        #expect(copy.manifest.origin?.importBatchID == nil)
+        #expect(moved.importBatchID == nil)
+        #expect(moved.sourceKey == provenance.sourceKey)
+        #expect(moved.quality == .gold)
+    }
+
     @Test func aRecordingWithoutItsAudioHereDoesNotMove() async throws {
         let audio = bytes(400)
         let manifest = RecordingManifest.sample(of: audio)
@@ -268,6 +315,32 @@ struct PrivateSectionTests {
         #expect(merged.text == "One\nTwo")
         #expect(merged.isPinned)
         #expect(try other.stores.notes.listNotes().count == 1)
+    }
+
+    @Test func whatAnotherDeviceWroteIsNeverDropped() async throws {
+        let note = try stores.notes.create(StoredNote(manifest: NoteManifest(), text: "One"))
+        let item = PrivateItem.note(note.id), other = Device(keys)
+        let base = try #require(try replica.content(of: item))
+        #expect(try other.replica.store(base, as: item, lastExchanged: nil) == .stored)
+        try other.stores.notes.saveText("Theirs", of: note.id)
+        try stores.notes.saveText("Ours", of: note.id)
+        let theirs = try #require(try other.replica.content(of: item))
+
+        // Both wrote: the text that lost is a note of its own, which has to go up too.
+        let copy = try #require(try await stores.merge(theirs, as: item, base: base.main))
+        guard case .note(let id) = copy else { return #expect(Bool(false)) }
+        #expect(id != note.id)
+        #expect(Set(try stores.notes.listNotes().map { $0.text.contains("Theirs") }) == [true, false])
+
+        // Moved out here before their text arrived: it stays in Private as a note of its own, once.
+        try stores.notes.purge(note.id)
+        #expect(try stores.keepLateText(base, ofNote: note.id, base: base.main) == nil)
+        try stores.notes.purge(id)
+        try other.stores.notes.saveText("Theirs, later", of: note.id)
+        let later = try #require(try other.replica.content(of: item))
+        #expect(try stores.keepLateText(later, ofNote: note.id, base: theirs.main) != nil)
+        #expect(try stores.keepLateText(later, ofNote: note.id, base: theirs.main) == nil)
+        #expect(try stores.notes.listNotes().map { $0.text.contains("Theirs, later") } == [true])
     }
 
     // MARK: Command line

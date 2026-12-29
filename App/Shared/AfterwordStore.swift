@@ -286,6 +286,7 @@ final class AfterwordStore {
         notes.saveTyping()
         playbackRequestGeneration += 1
         playback.stopIfPlaying(under: rootURL)
+        transcription?.stopStarting()
         summaryTasks.values.forEach { $0.cancel() }
         titleTasks.values.forEach { $0.cancel() }
         customSummaryTasks.values.forEach { $0.cancel() }
@@ -294,15 +295,12 @@ final class AfterwordStore {
     /// One of its recordings, or a sound attached to one of its notes, is playing.
     var isPlayingPrivate: Bool { playback.isPlaying && playback.isLoaded(under: rootURL) }
 
-    /// Deletes for good what has been in the Private section's Recently Deleted for 30 days, once this device knows what
-    /// was restored elsewhere.
-    func purgeExpiredPrivateItems() async {
-        guard let librarySync, await librarySync.syncNow(userInitiated: false) else { return }
-        for item in (try? await repository.expiredTrashedRecordings()) ?? [] {
-            _ = await librarySync.requestPermanentPurge(recordingID: item.id, isAutoExpiry: true, syncImmediately: false)
-        }
-        notes.eraseExpired()
-        await refreshLibrary()
+    /// Stops the player when what it plays from the section was deleted, by another device say.
+    func stopPlayingDeleted() {
+        guard playback.isLoaded(under: rootURL), let id = playback.loadedRecordingID,
+              !(liveRecordings + trashedRecordings).contains(where: { $0.id == id }),
+              !notes.binder.notes.values.contains(where: { $0.attachments.contains { $0.id == id } }) else { return }
+        playback.stop()
     }
     #endif
 

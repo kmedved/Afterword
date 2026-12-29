@@ -14,6 +14,13 @@ struct ExchangedPrivateItem: Codable {
     let main: Data?
 }
 
+/// Something that has been in the Private section's Recently Deleted for 30 days. It is deleted here once iCloud has its
+/// tombstone, and only while it is as it was (`digest`), so one restored on another device meanwhile is kept.
+struct ExpiredPrivateItem {
+    let digest: String
+    let tombstone: PrivateContent
+}
+
 enum PrivateSyncError: Error {
     /// Only the key can bring the two changes together.
     case locked
@@ -122,7 +129,8 @@ struct PrivateLibrarySync: LibrarySync {
         return recording
     }
 
-    /// Everything of it goes here at once, and from iCloud after its tombstone is there.
+    /// Everything of it goes here at once, and from iCloud after its tombstone is there. (What has expired in Recently
+    /// Deleted goes by `expirePrivateItems`.)
     func requestPermanentPurge(recordingID: UUID, isAutoExpiry: Bool, syncImmediately: Bool) async -> Bool {
         guard (try? await stores.recordings.purgeToTombstone(id: recordingID)) != nil else { return false }
         await cloud?.markPrivateChanged([.recording(recordingID)])
@@ -145,6 +153,23 @@ extension AfterwordCloudSync {
             privateUploads.formUnion(replica.items(ofNote: id).filter { $0.isAsset && !hasCachedServerRecord(.privateItem($0)) })
         }
         queueForAutomaticSync()
+    }
+
+    /// Deletes for good what has been in Recently Deleted for 30 days. Only right after a sync, like the open library's.
+    func expirePrivateItems() async {
+        guard let privateStores else { return }
+        let recordings = (try? await privateStores.recordings.expiredTrashedRecordings()) ?? []
+        let notes = ((try? privateStores.notes.listNotes(includeTrashed: true)) ?? []).filter(\.manifest.isExpired)
+        func expire(_ item: PrivateItem, _ tombstone: some Encodable) {
+            guard let content = try? replica.content(of: item), let main = try? AfterwordJSONCoding.makeEncoder().encode(tombstone) else { return }
+            expiredPrivateItems[item] = ExpiredPrivateItem(digest: content.digest, tombstone: PrivateContent(main: main))
+            privateUploads.insert(item)
+        }
+        for recording in recordings { expire(.recording(recording.id), recording.manifest.strippedTombstone(deletedAt: Date())) }
+        for note in notes { expire(.note(note.id), note.manifest.strippedTombstone(deletedAt: Date())) }
+        guard !expiredPrivateItems.isEmpty else { return }
+        log.info("Deleting \(expiredPrivateItems.count) private item(s) that were in Recently Deleted for 30 days")
+        await sendPending()
     }
 
     /// Downloads one private recording's audio or attached file, still sealed. Syncing an iPhone never does (Invariant 3).
@@ -170,6 +195,7 @@ extension AfterwordCloudSync {
     func reconcilePrivateItems() {
         for item in replica.items() {
             let kind = CloudKitSchema.RecordKind.privateItem(item)
+            guard !item.isAsset || !isAwaitingUnlock(item) else { continue }
             let isInCloud = item.isAsset
                 ? hasCachedServerRecord(kind)
                 : (try? replica.content(of: item))?.digest == cachedServerContent(ExchangedPrivateItem.self, of: kind)?.digest
@@ -191,12 +217,20 @@ extension AfterwordCloudSync {
             record["file"] = CKAsset(fileURL: file)
             return record
         }
-        guard let content = try replica.content(of: item) else {
+        guard var content = try replica.content(of: item) else {
             privateUploads.remove(item)
             return nil
         }
+        var isDeleted = replica.isDeleted(item)
+        if let expired = expiredPrivateItems[item] {
+            if expired.digest == content.digest {
+                (content, isDeleted) = (expired.tombstone, true)
+            } else {
+                expiredPrivateItems[item] = nil
+            }
+        }
         return try CloudKitSchema.makePrivateRecord(
-            content, isDeleted: replica.isDeleted(item), of: item, existing: loadCachedServerRecord(kind.recordID),
+            content, isDeleted: isDeleted, of: item, existing: loadCachedServerRecord(kind.recordID),
             staging: { outgoingFile($0, of: item) }
         )
     }
@@ -211,6 +245,17 @@ extension AfterwordCloudSync {
         }
         for key in ["main", "text"] { try? FileManager.default.removeItem(at: outgoingFile(key, of: item)) }
         let digest = record["digest"] as? String
+        if let expired = expiredPrivateItems[item], expired.tombstone.digest == digest {
+            expiredPrivateItems[item] = nil
+            hasUnpublishedPrivateChanges = true
+            do {
+                _ = try replica.store(expired.tombstone, as: item, lastExchanged: nil)
+            } catch {
+                // Nothing goes up over the tombstone before it is here too.
+                requeueFetch(of: item)
+                log.error("Couldn't delete the files of a private item; trying again: \(error)")
+            }
+        }
         if (try? replica.content(of: item))?.digest == digest { privateUploads.remove(item) }
         if record["isDeleted"] as? Int == 1 {
             deletePrivateChildren(of: item)
@@ -238,9 +283,13 @@ extension AfterwordCloudSync {
             break
         case .deletedHere:
             deleteIfOrphaned(item)
+            if case .note(let id) = item, remote.digest != last?.digest, isOriginOfMove(kind) {
+                guard let privateStores else { throw PrivateSyncError.locked }
+                if let kept = try privateStores.keepLateText(remote, ofNote: id, base: last?.main) { privateUploads.insert(kept) }
+            }
         case .conflict:
             guard let privateStores else { throw PrivateSyncError.locked }
-            try await privateStores.merge(remote, as: item, base: last?.main)
+            if let copy = try await privateStores.merge(remote, as: item, base: last?.main) { privateUploads.insert(copy) }
             log.info("Merged a private item that was changed on two devices")
         }
         if let here = try replica.content(of: item), here.digest != remote.digest {
@@ -261,7 +310,23 @@ extension AfterwordCloudSync {
             do { try replica.deleteForGood(item) } catch { log.error("Couldn't delete a private item: \(error)") }
             privateUploads.insert(item)
         case .transcript, .summary, .audio, .attachment:
-            if !replica.isDeleted(item), replica.fileURL(of: item) != nil { privateUploads.insert(item) }
+            guard !replica.isDeleted(item), replica.fileURL(of: item) != nil else { return }
+            if case .attachment = item, privateStores == nil {
+                // Most likely it was taken off its note, which only the key can tell (`settleAwaitedAttachments`).
+                privateUploads.remove(item)
+                awaitUnlock(item)
+            } else {
+                privateUploads.insert(item)
+                deleteRemovedPrivateAttachments()
+            }
+        }
+    }
+
+    /// Unlocked: files that are gone from iCloud and are still on their notes go up again. The others were deleted here
+    /// just now (`deleteRemovedPrivateAttachments`).
+    func settleAwaitedAttachments(_ items: [PrivateItem]) {
+        for item in items where !hasCachedServerRecord(.privateItem(item)) && !replica.isDeleted(item) && replica.fileURL(of: item) != nil {
+            privateUploads.insert(item)
         }
     }
 

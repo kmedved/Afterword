@@ -59,6 +59,8 @@ public enum PrivateMoveError: Error, Sendable, Equatable {
     case copyDoesNotMatch(UUID)
     /// It kept changing while it was copied.
     case stillChanging(UUID)
+    /// Something of it can't be read here, so it wouldn't come along.
+    case unreadable(UUID)
 }
 
 /// Moves recordings and notes between the open library and the Private section: copy, read back, delete for good.
@@ -89,6 +91,7 @@ public struct PrivateMover: Sendable {
         for id in recordings {
             guard let recording = try await sourceRecordings.loadRecording(id: id), !recording.manifest.isTombstoned else { continue }
             guard recording.audioURL != nil else { throw PrivateMoveError.fileNotHere(id) }
+            guard await !sourceRecordings.hasUnreadableFiles(id) else { throw PrivateMoveError.unreadable(id) }
             move.recordings[id] = newID(id, move)
         }
         for id in notes {
@@ -110,12 +113,21 @@ public struct PrivateMover: Sendable {
             var recordings: [StoredRecording] = []
             var notes: [StoredNote] = []
             for id in move.recordings.keys {
-                guard let recording = try await sourceRecordings.loadRecording(id: id), !recording.manifest.isTombstoned else { continue }
+                guard let recording = try await sourceRecordings.loadRecording(id: id) else { continue }
+                guard !recording.manifest.isTombstoned else {
+                    // Its files go now, if Afterword stopped before all of them were gone.
+                    try await sourceRecordings.purgeToTombstone(id: id)
+                    continue
+                }
                 try await copy(recording, move)
                 recordings.append(recording)
             }
             for id in move.notes.keys {
-                guard let note = try sourceNotes.loadNote(id), !note.manifest.isTombstoned else { continue }
+                guard let note = try sourceNotes.loadNote(id) else { continue }
+                guard !note.manifest.isTombstoned else {
+                    try sourceNotes.purge(id)
+                    continue
+                }
                 try copy(note, move)
                 notes.append(note)
             }
@@ -158,7 +170,8 @@ public struct PrivateMover: Sendable {
             localeIdentifier: old.localeIdentifier, endReason: old.endReason,
             continuationOf: old.continuationOf.map { move.recordings[$0] ?? $0 },
             title: old.title, titleModifiedAt: old.titleModifiedAt, trashedAt: old.trashedAt, trashedModifiedAt: old.trashedModifiedAt,
-            // Not one of the December 2026 import's anymore: those wait for the import's approval before they upload.
+            // Not one of the December 2026 import's anymore, nor are its transcripts: those wait for the import's approval
+            // before they upload.
             origin: old.origin.map {
                 RecordingOrigin(
                     app: $0.app, via: $0.via, sourceID: $0.sourceID, originalFilename: $0.originalFilename, originalSHA256: $0.originalSHA256,
@@ -253,7 +266,13 @@ private extension Transcript {
         Transcript(
             schemaVersion: schemaVersion, recordingId: id, engine: engine, model: model, localeIdentifier: localeIdentifier,
             completedAt: completedAt, segments: segments, speakerNames: speakerNames, speakerNamesModifiedAt: speakerNamesModifiedAt,
-            provenance: provenance, speakerFixups: speakerFixups, audioLayout: audioLayout, isLivePreview: isLivePreview
+            provenance: provenance.map {
+                TranscriptProvenance(
+                    importedFrom: $0.importedFrom, originalEngine: $0.originalEngine, originalModel: $0.originalModel, quality: $0.quality,
+                    importBatchID: nil, importedAt: $0.importedAt, sourceKey: $0.sourceKey
+                )
+            },
+            speakerFixups: speakerFixups, audioLayout: audioLayout, isLivePreview: isLivePreview
         )
     }
 }

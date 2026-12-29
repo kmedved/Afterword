@@ -20,19 +20,31 @@ public struct PrivateStores: Sendable {
 
     /// Brings an item changed here and on another device together, as the open library does. The result is sealed anew, so
     /// it goes back to iCloud, where the other device takes it as it is. `base` is a note's or topic's sealed file as
-    /// iCloud last had it.
-    public func merge(_ remote: PrivateContent, as item: PrivateItem, base: Data?) async throws {
+    /// iCloud last had it. Returns the note that keeps the text that lost, when both devices wrote.
+    @discardableResult
+    public func merge(_ remote: PrivateContent, as item: PrivateItem, base: Data?) async throws -> PrivateItem? {
         switch item {
         case .recording: _ = try await recordings.mergeRemoteManifest(open(remote.main, item))
         case .transcript: _ = try await recordings.mergeRemoteTranscript(open(remote.main, item))
         case .summary: _ = try await recordings.mergeRemoteSummary(open(remote.main, item))
         case .topic: _ = try notes.merge(remote: open(remote.main, item), base: base.flatMap { try? open($0, item) })
         case .note(let id):
-            guard let text = remote.text else { throw SealedFileError.unreadableFormat }
-            let plain = try SealedFile.open(text, path: path(replica.notes.textURL(for: id)), with: keys)
-            _ = try notes.merge(remote: open(remote.main, item), text: String(decoding: plain, as: UTF8.self), base: base.flatMap { try? open($0, item) })
+            return try notes.merge(remote: open(remote.main, item), text: text(of: remote, id), base: base.flatMap { try? open($0, item) })
+                .conflictCopy.map { .note($0.id) }
         case .audio, .attachment: throw SealedFileError.unreadableFormat
         }
+        return nil
+    }
+
+    /// Keeps what another device wrote in a note that was moved out of the section here meanwhile (`keepLateText`).
+    public func keepLateText(_ remote: PrivateContent, ofNote id: UUID, base: Data?) throws -> PrivateItem? {
+        let item = PrivateItem.note(id)
+        return try notes.keepLateText(text(of: remote, id), of: open(remote.main, item), base: base.flatMap { try? open($0, item) }).map { .note($0.id) }
+    }
+
+    private func text(of note: PrivateContent, _ id: UUID) throws -> String {
+        guard let text = note.text else { throw SealedFileError.unreadableFormat }
+        return String(decoding: try SealedFile.open(text, path: path(replica.notes.textURL(for: id)), with: keys), as: UTF8.self)
     }
 
     private func open<T: Decodable>(_ sealed: Data, _ item: PrivateItem) throws -> T {

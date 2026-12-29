@@ -245,7 +245,7 @@ final class KeyboardViewController: UIInputViewController {
         evictOtherControllers()
         if let bridge {
             // Left by an Afterword that was ended with its Private section open.
-            Task.detached(priority: .utility) { if !bridge.isPrivateField() { bridge.forgetPrivateText() } }
+            Task.detached(priority: .utility) { if !bridge.keepsPrivateText() { bridge.forgetPrivateText() } }
         }
         inKeyboardUnavailable = false
         KeyboardCohereNano.shared.keyboardWillShow()

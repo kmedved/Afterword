@@ -2511,6 +2511,16 @@ final class MacDictationController: ObservableObject {
             && DictationPipeline.isSelectionToRewrite(note.selectedText, length: note.selectedRange().length)
     }
 
+    /// The Private section came to the front while something is spoken into the cursor: the hub hears no more of it. Where
+    /// it is let go still decides whether it's private.
+    func privateSectionAppeared() {
+        #if AFTERWORD_OWNER_BUILD
+        guard let dictation = capturing, dictation.usesCursor, dictation.mayRaceHub else { return }
+        dictation.mayRaceHub = false
+        Task { await dictation.hubStream?.value?.abort() }
+        #endif
+    }
+
     /// The Private section locked: its last dictation can't be pasted any more, and one still being spoken or worked on
     /// ends without a result.
     func forgetPrivateDictation() {

@@ -228,18 +228,23 @@ public final class KeyboardBridge: @unchecked Sendable {
 
     private struct PrivateField: Codable {
         var until: TimeInterval
+        /// Another app is in front for now. What waits in the section waits until then for Afterword to come back.
+        var keepsTextUntil: TimeInterval?
     }
 
     /// Says that Afterword's Private section is on screen until `until`, renewed every few seconds while it is (so
     /// an app that was ended can't leave it on), or nil as it closes. Private text still waiting here goes as it
-    /// closes, and what an ended app left as it opens. A keyboard on screen hears about a change at once. Returns
-    /// whether the keyboard will read it that way.
+    /// closes, and what an ended app left as it opens. With `keepingTextUntil` the section is only out of sight: the
+    /// text stays, for no one to have, until Afterword is back in front. A keyboard on screen hears about a change at
+    /// once. Returns whether the keyboard will read it that way.
     @discardableResult
-    public func setPrivateField(until: Date?) -> Bool {
+    public func setPrivateField(until: Date?, keepingTextUntil: Date? = nil) -> Bool {
         let wasOn = isPrivateField()
-        if let until {
-            if !wasOn { forgetPrivateText() }
-            write(PrivateField(until: until.timeIntervalSince1970), to: .privateField)
+        if until != nil || keepingTextUntil != nil {
+            if !keepsPrivateText() { forgetPrivateText() }
+            write(
+                PrivateField(until: until?.timeIntervalSince1970 ?? 0, keepsTextUntil: keepingTextUntil?.timeIntervalSince1970), to: .privateField
+            )
         } else {
             try? FileManager.default.removeItem(at: url(for: .privateField))
             forgetPrivateText()
@@ -255,8 +260,16 @@ public final class KeyboardBridge: @unchecked Sendable {
     /// dictation that starts then is private for good (`isPrivate`). One small file, usually missing: cheap enough
     /// to ask before every write.
     public func isPrivateField(now: Date = Date()) -> Bool {
-        guard access(url(for: .privateField).path, F_OK) == 0, let field: PrivateField = read(.privateField) else { return false }
-        return now.timeIntervalSince1970 < field.until
+        (privateField?.until ?? 0) > now.timeIntervalSince1970
+    }
+
+    /// Whether private text still waiting here may be asked for yet: the section is on screen, or was a moment ago.
+    public func keepsPrivateText(now: Date = Date()) -> Bool {
+        privateField.map { max($0.until, $0.keepsTextUntil ?? 0) > now.timeIntervalSince1970 } ?? false
+    }
+
+    private var privateField: PrivateField? {
+        access(url(for: .privateField).path, F_OK) == 0 ? read(.privateField) : nil
     }
 
     /// Drops the private text still waiting here to be typed or pasted.

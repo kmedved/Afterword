@@ -914,6 +914,9 @@ final class TranscriptionCoordinator {
         activeAttempt != nil || activeCancel != nil || activeDiarizationRecordingID != nil
     }
 
+    /// Starts nothing more, at once. `prepareForGracefulTermination` ends what is under way.
+    func stopStarting() { isTerminating = true }
+
     func prepareForGracefulTermination() async {
         isTerminating = true
         activeCancel?()
@@ -1117,6 +1120,11 @@ final class TranscriptionCoordinator {
                         log.info("Skipped transcription attempt for \(attempt.key.recordingId): cancelled before it started")
                         await refreshPublishedQueueState()
                         continue
+                    }
+                    guard !isTerminating else {
+                        // Stopped since: nothing is started for it to end.
+                        _ = try? await queue.releaseActiveAttempt(attemptId: attempt.attemptId, preserveManualRetry: true)
+                        break drain
                     }
                     #if os(iOS)
                     if activeDiarizationRecordingID != nil {

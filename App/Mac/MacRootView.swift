@@ -207,7 +207,10 @@ struct MacRootView: View {
         .privateSection(section, isInside: isPrivate)
         .onChange(of: isPrivate) { section.isShowing = isPrivate }
         .onChange(of: section.store == nil) { _, isLocked in
-            if isLocked, isPrivate { (isPrivate, scope, notesPlace, openNote) = (false, .all, nil, nil) }
+            guard isLocked, isPrivate else { return }
+            (isPrivate, scope, notesPlace, openNote) = (false, .all, nil, nil)
+            // What is asked about a private recording says what it is called.
+            (renameTarget, tagTarget, pendingPermanentDelete) = (nil, nil, [])
         }
         .onAppear(perform: ensureValidSelection)
         .onChange(of: selection) { _, new in
@@ -1136,6 +1139,7 @@ private struct MacRecordingDetailView: View {
                     ?? transcripts.first { $0.engine != base.engine }
                     ?? base
                 MacTranscriptDiffView(
+                    store: store,
                     transcripts: transcripts,
                     baseEngineID: Binding(
                         get: { base.engine },
@@ -2426,6 +2430,7 @@ private struct MacLiveRecordingPanel: View {
 }
 
 private struct MacTranscriptDiffView: View {
+    let store: AfterwordStore
     let transcripts: [Transcript]
     @Binding var baseEngineID: String
     @Binding var compareEngineID: String
@@ -2464,8 +2469,7 @@ private struct MacTranscriptDiffView: View {
                         baseLabel: label(for: baseTranscript),
                         compareLabel: label(for: compareTranscript)
                     )
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(md, forType: .string)
+                    store.copyToClipboard(md)
                     copiedDiff = true
                     Task { @MainActor in
                         try? await Task.sleep(for: .seconds(1.5))

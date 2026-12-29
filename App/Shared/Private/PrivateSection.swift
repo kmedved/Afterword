@@ -2,6 +2,9 @@
 import AfterwordCore
 import LocalAuthentication
 import Observation
+#if os(macOS)
+import QuickLookUI
+#endif
 import SwiftUI
 
 /// The library's Private section: recordings and notes that show only after Face ID, Touch ID or the passcode, and one
@@ -27,7 +30,7 @@ final class PrivateSection {
 
     enum Page { case recordings, notes }
     #else
-    var isShowing = false
+    var isShowing = false { didSet { if isShowing { library.dictation?.privateSectionAppeared() } } }
     #endif
     /// A move that waits for a yes.
     var request: MoveRequest?
@@ -49,7 +52,10 @@ final class PrivateSection {
     @ObservationIgnored private var lockTask: Task<Void, Never>?
     /// The last lock, until everything of it has stopped.
     @ObservationIgnored private var locking: Task<Void, Never>?
-    @ObservationIgnored private var locksAfterMove = false
+    /// Typing that couldn't be saved before it locked: shown again, and saved, when it is unlocked.
+    @ObservationIgnored private var unsaved: NotesStore.Unsaved?
+    /// Opened files from before it locked, which a move that is still under way reads.
+    @ObservationIgnored private var filesOfMove: [URL] = []
     #if os(iOS)
     @ObservationIgnored private var cover: UIWindow?
     @ObservationIgnored private var tellingKeyboard: Task<Void, Never>?
@@ -135,15 +141,17 @@ final class PrivateSection {
     private func keys() async throws -> PrivateKeyRing {
         if AfterwordStore.isDemoMode, let key = PrivateKey(keychainData: Data(count: 40)), let ring = PrivateKeyRing([key]) { return ring }
         let keychain = PrivateKeychain()
-        if let ring = PrivateKeyRing(try keychain.keys()) { return ring }
+        // Not into the iCloud Keychain of someone else, who signed in here since.
+        func mayUseICloud() async -> Bool { await library.cloudSync?.isAccountConfirmed() ?? false }
+        if let ring = PrivateKeyRing(try keychain.keys(mayUseICloud: await mayUseICloud())) { return ring }
         // No key yet. Before one is made, find out whether another device has a section already.
         _ = await library.cloudSync?.syncNow()
-        if let ring = PrivateKeyRing(try keychain.keys()) { return ring }
+        if let ring = PrivateKeyRing(try keychain.keys(mayUseICloud: await mayUseICloud())) { return ring }
         let replica = replica
         let isSetUp = await Task.detached { replica.items().contains { !replica.isDeleted($0) } }.value
         guard !isSetUp else { throw Problem.keyIsElsewhere }
         let key = PrivateKey()
-        try keychain.add(key)
+        try keychain.add(key, mayUseICloud: await mayUseICloud())
         library.log.info("Private: made its key")
         guard let ring = PrivateKeyRing([key]) else { throw Problem.keyIsElsewhere }
         return ring
@@ -163,8 +171,11 @@ final class PrivateSection {
         let store = AfterwordStore(privateStores: stores, openedFiles: openedFiles, beside: library, section: self)
         await store.notes.reload()
         await store.refreshLibrary()
+        isSyncPaused = await library.cloudSync?.isPrivateSyncPaused() ?? false
         session = (stores, openedFiles)
         self.store = store
+        if let unsaved { store.notes.takeOver(unsaved) }
+        unsaved = nil
         library.log.info("Private: unlocked")
         timer = PrivateLockTimer(unlockedAt: .now)
         #if os(macOS)
@@ -187,7 +198,8 @@ final class PrivateSection {
             await countUnreadable()
             await finishMoves()
             await store.transcription?.startup()
-            await store.purgeExpiredPrivateItems()
+            // Only what is still in Recently Deleted once this device knows what was restored elsewhere.
+            if let cloud = library.cloudSync, await cloud.syncNow() { await cloud.expirePrivateItems() }
         }
     }
 
@@ -197,6 +209,7 @@ final class PrivateSection {
         guard let store else { return }
         await store.notes.reload()
         await store.refreshLibrary()
+        store.stopPlayingDeleted()
         store.transcription?.scheduleDrain()
         await countUnreadable()
     }
@@ -220,21 +233,19 @@ final class PrivateSection {
 
     /// Sends the section to iCloud again after its data there was deleted.
     func resumeSync() async {
-        await library.cloudSync?.resumeAfterUserPurge()
+        await library.cloudSync?.resumePrivateAfterUserPurge()
         await refresh()
     }
 
     // MARK: - Locking
 
-    /// Locks it. What the task does goes on after nothing is shown anymore: stopping work, and deleting opened files.
+    /// Locks it. What the task does goes on after nothing is shown anymore: stopping work, and deleting opened files. A move
+    /// that is under way goes on too, with the key it has.
     @discardableResult
     func lock() -> Task<Void, Never>? {
         guard let store, let session else { return locking }
-        guard !isMoving else {
-            locksAfterMove = true
-            return nil
-        }
         store.closePrivate()
+        unsaved = store.notes.unsaved
         self.store = nil
         self.session = nil
         timer = nil
@@ -244,6 +255,9 @@ final class PrivateSection {
         if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
         inputMonitor = nil
         library.dictation?.forgetPrivateDictation()
+        // The panel is the whole app's: it would go on showing a file from the section.
+        if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(),
+           panel.currentPreviewItem?.previewItemURL?.path.hasPrefix(session.openedFiles.path + "/") == true { panel.close() }
         #else
         TouchObserver.stopWatching()
         cover = nil
@@ -251,10 +265,12 @@ final class PrivateSection {
         library.dictationSession?.forgetPrivateDictation()
         #endif
         library.log.info("Private: locked")
+        let isMoving = isMoving
+        if isMoving { filesOfMove.append(session.openedFiles) }
         let task = Task { [library] in
             await library.cloudSync?.setPrivateStores(nil)
             await store.transcription?.prepareForGracefulTermination()
-            try? FileManager.default.removeItem(at: session.openedFiles)
+            if !isMoving { try? FileManager.default.removeItem(at: session.openedFiles) }
         }
         locking = task
         return task
@@ -270,7 +286,7 @@ final class PrivateSection {
         #if os(macOS)
         if library.dictation?.hasPrivateDictation == true { return true }
         #endif
-        return isMoving || store.isPlayingPrivate || store.transcription?.hasActiveWorkForTermination == true
+        return store.isPlayingPrivate || store.transcription?.hasActiveWorkForTermination == true
     }
 
     private func scheduleLock() {
@@ -310,6 +326,8 @@ final class PrivateSection {
             #if os(iOS)
             isInFront = true
             tellKeyboard()
+            #else
+            if isShowing { library.dictation?.privateSectionAppeared() }
             #endif
         }
     }
@@ -342,13 +360,14 @@ final class PrivateSection {
 
     #if os(iOS)
     /// While one of its screens is in front, the keyboard hears so every few seconds: what is typed or dictated then
-    /// stays on this iPhone. Should Afterword be killed, that wears off by itself.
+    /// stays on this iPhone. Should Afterword be killed, that wears off by itself. A dictation that is waiting to be typed
+    /// waits for as long as Afterword may be left without the section locking.
     private func tellKeyboard() {
         tellingKeyboard?.cancel()
         tellingKeyboard = nil
         guard let bridge = library.dictationSession?.bridge ?? KeyboardBridge.shared() else { return }
         guard isShowing, store != nil, isInFront else {
-            bridge.setPrivateField(until: nil)
+            bridge.setPrivateField(until: nil, keepingTextUntil: isShowing && store != nil ? .now + 60 : nil)
             return
         }
         bridge.setPrivateField(until: .now + 30)
@@ -384,16 +403,24 @@ final class PrivateSection {
     /// Moves recordings and notes into the section or out of it. A recording takes along every other capture of the same
     /// event, and a note its sub-notes.
     func move(_ direction: PrivateMove.Direction, recordings: Set<UUID> = [], notes: Set<UUID> = []) async {
-        guard !isMoving, await unlock(), let store, !isMoving else { return }
+        guard !isMoving, await unlock(), let store, let mover, !isMoving else { return }
         isMoving = true
         defer { finishMoving() }
         let source = direction == .intoPrivate ? library : store
         do {
-            let manifests = try await source.repository.listRecordings(includeTrashed: true, includeTombstones: false).map(\.manifest)
-            let recordingIDs = PrivateMover.wholeGroups(of: recordings, in: manifests)
+            func everything() async throws -> ([UUID], [StoredNote]) {
+                let manifests = try await source.repository.listRecordings(includeTrashed: true, includeTombstones: false).map(\.manifest)
+                return (
+                    PrivateMover.wholeGroups(of: recordings, in: manifests),
+                    try source.notes.repository.listNotes(includeTrashed: true)
+                        .filter { notes.contains($0.id) || $0.parentID.map(notes.contains) == true }
+                )
+            }
             source.notes.saveTyping()
-            let movedNotes = try source.notes.repository.listNotes(includeTrashed: true)
-                .filter { notes.contains($0.id) || $0.parentID.map(notes.contains) == true }
+            // What another device changed a moment ago comes along.
+            let known = try await everything()
+            await library.cloudSync?.fetchLatest(recordings: known.0, notes: known.1.map(\.id), inPrivate: direction == .outOfPrivate)
+            let (recordingIDs, movedNotes) = try await everything()
             guard !recordingIDs.isEmpty || !movedNotes.isEmpty else { return }
             // Everything has to be on this device first. A download that fails says so itself.
             for id in recordingIDs where await source.ensureLocalAudioDownloaded(for: id) == nil { return }
@@ -403,7 +430,6 @@ final class PrivateSection {
                 }
             }
             await source.stopUsing(Set(recordingIDs))
-            guard let mover else { return }
             try await carryOut(mover.begin(direction, recordings: recordingIDs, notes: movedNotes.map(\.id)), with: mover)
         } catch {
             library.log.error("Private: a move stopped: \(error)")
@@ -453,15 +479,20 @@ final class PrivateSection {
 
     private func finishMoving() {
         isMoving = false
-        guard locksAfterMove else { return }
-        locksAfterMove = false
-        lock()
+        deleteFilesOfMove()
+    }
+
+    /// Also as Afterword quits, whether the move is over or not: it goes on the next time the section is unlocked.
+    func deleteFilesOfMove() {
+        filesOfMove.forEach { try? FileManager.default.removeItem(at: $0) }
+        filesOfMove = []
     }
 
     private static func message(for error: any Error) -> String {
         switch error as? PrivateMoveError {
         case .fileNotHere: "One of its files isn’t on this device. Nothing was moved."
         case .copyDoesNotMatch: "The copy didn’t match the original, which was kept."
+        case .unreadable: "Part of it can’t be read here: its key hasn’t arrived yet, or it’s from a newer Afterword. Nothing was moved."
         case .stillChanging: "It kept changing. Afterword finishes the move the next time Private is unlocked."
         case nil: error.localizedDescription
         }

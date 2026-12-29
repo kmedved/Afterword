@@ -10,7 +10,8 @@ One unlock opens both. Why it is built this way: [DECISIONS.md §47](DECISIONS.m
   recording takes along every other capture of the same event, a note its sub-notes, and a recording's notes if wanted.
 - **It locks by itself** a minute after Afterword is left, and after five minutes without anything being done in it.
   Playing, transcribing or dictating there counts as doing something while Afterword is in front. A Mac also locks it as
-  its screen locks or sleeps. The app switcher shows a lock.
+  its screen locks or sleeps. The app switcher shows a lock. A move that is under way finishes behind the lock, and typing
+  that couldn't be saved (a full disk) is kept in memory for the next unlock.
 - **It stays on the device while it is open:** transcription with an installed model or Apple Speech, summaries, titles
   and questions with Apple Intelligence, dictation with this device's own engine and cleanup. A new recording made in
   Private, version history and sharing into it come later (Phase 3).
@@ -40,7 +41,8 @@ lets go of it, and with it of the key, the search index and everything that was 
 One 256-bit key, made the first time the section is opened and kept twice, in the access group
 `$(AppIdentifierPrefix)com.kmedved.afterword.private`: in iCloud Keychain, which brings it to the owner's other devices, and
 in a copy that stays on the device, in case iCloud Keychain is turned off. Only the iPhone and Mac apps are in that group.
-Whichever is missing is put back at the next unlock.
+Whichever is missing is put back at the next unlock, in iCloud Keychain only while the library's own Apple Account is known to
+be signed in.
 
 - It is read only after someone has unlocked the section there. A Mac no one sits at, like the hub, syncs what is sealed
   and never opens it, and gets no copy of its own.
@@ -54,7 +56,11 @@ Whichever is missing is put back at the next unlock.
 `PrivateMover` writes down what it is about to do, copies, and reads every copy back: a recording's audio is compared by its
 SHA-256. Only then is the original deleted for good (invariant 4). iCloud gets the copies first and hears of the deletion
 after that. A move that was cut off goes on the next time the section is unlocked. If the original changed meanwhile, it is
-copied again.
+copied again. A recording with a transcript or summary that can't be read here doesn't move.
+
+What other devices changed a moment ago is fetched first. Offline, text that another device wrote in a moved note is still
+kept once it arrives, as a "(conflicting copy)" where the original was. Other late changes to an original (a title, tags,
+speaker names) go with it, as with any deletion.
 
 Each item gets a new ID on the other side, computed from the old one with the key, so two devices that move the same
 recording make one copy and nobody else can tell which it was. An ID that was left is never used again. "Use for Testing"
@@ -76,12 +82,15 @@ The hub drops what it made from a recording that left the library with its next 
   when it is played, and then stays: the iPhone's audio cache leaves it alone.
 - The sealed files travel as they are, so a locked device syncs too. Only when an item changed on two devices does it take
   the key to bring them together. It waits for the next unlock, and nothing is saved over it before.
+- What has been in Recently Deleted for 30 days goes from iCloud first and from the device after that, so one that was restored on
+  another device meanwhile is kept.
 - As with notes, nothing is written down about what must be sent: it is what differs from the copy iCloud last had.
 - **Deleting the Private data in iCloud** changes nothing in the open library, and the other way round. The section then
-  says that it isn't syncing and offers to upload it again.
+  says that it isn't syncing and offers to upload it again. Each half goes up again only when it is asked for itself.
 
 ## Dictating and typing there
 
 On the Mac, [MAC_DICTATION.md](MAC_DICTATION.md). On the iPhone the app tells the keyboard while the section shows
 (`KeyboardBridge.setPrivateField`), renewed every ten seconds and good for thirty. Meanwhile the keyboard learns nothing, keeps
-nothing, and sends nothing. Edit Mode and translation say "Not available in Private".
+nothing, and sends nothing. A dictation that is waiting to be typed survives a short look at another app, where it can't be
+had, and goes when the section locks. Edit Mode and translation say "Not available in Private".

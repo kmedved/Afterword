@@ -948,6 +948,18 @@ struct KeyboardBridgeHardeningTests {
         #expect(!bridge.publishResult(result) && !keyboard.holdDictation(held))
         #expect(keyboard.pendingResult() == nil && keyboard.heldDictation == nil)
 
+        // Another app is in front for a moment: no one gets the text, and it is there when Afterword is back.
+        bridge.setPrivateField(until: Date(timeIntervalSinceNow: 30))
+        #expect(keyboard.holdDictation(held))
+        #expect(bridge.setPrivateField(until: nil, keepingTextUntil: Date(timeIntervalSinceNow: 60)))
+        #expect(!keyboard.isPrivateField())
+        #expect(keyboard.keepsPrivateText())
+        #expect(!keyboard.keepsPrivateText(now: Date(timeIntervalSinceNow: 61)))
+        #expect(keyboard.heldDictation == nil)
+        bridge.setPrivateField(until: Date(timeIntervalSinceNow: 30))
+        #expect(keyboard.heldDictation == held)
+        bridge.setPrivateField(until: nil)
+
         // An Afterword that was ended with it open: hidden once the flag lapses, gone as it opens again.
         bridge.setPrivateField(until: Date(timeIntervalSinceNow: 30))
         #expect(keyboard.holdDictation(held))

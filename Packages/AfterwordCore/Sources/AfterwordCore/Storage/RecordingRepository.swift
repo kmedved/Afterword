@@ -465,9 +465,17 @@ public actor FileRecordingRepository {
         try withRecordingLock(recording.id) {
             guard let current = try loadRecording(id: recording.id), !current.manifest.isTombstoned else { return true }
             guard current == recording else { return false }
+            guard !hasUnreadableFiles(recording.id) else { throw PrivateMoveError.unreadable(recording.id) }
             _ = try purge(current.manifest, at: Date())
             return true
         }
+    }
+
+    /// Whether it has a transcript or summary that can't be read, which `StoredRecording` leaves out: written by a newer
+    /// Afterword, or sealed with a key that isn't here yet.
+    func hasUnreadableFiles(_ id: UUID) -> Bool {
+        Self.jsonFiles(in: layout.transcriptsDirectoryURL(for: id)).contains { (try? files.decode(Transcript.self, at: $0)) == nil }
+            || Self.jsonFiles(in: layout.summariesDirectoryURL(for: id)).contains { (try? files.decode(RecordingSummary.self, at: $0)) == nil }
     }
 
     private func purge(_ manifest: RecordingManifest, at date: Date) throws -> RecordingManifest {

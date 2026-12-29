@@ -211,6 +211,7 @@ final class AfterwordAppDelegate: NSObject, NSApplicationDelegate {
         }
         Task { @MainActor in
             await locking?.value
+            store.privateSection.deleteFilesOfMove()
             if store.capture.isRecording {
                 // Save the recording properly instead of leaving it to crash recovery on next launch.
                 await store.stopRecording()

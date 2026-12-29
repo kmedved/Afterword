@@ -315,6 +315,15 @@ public final class NoteRepository: Sendable {
 
     // MARK: - iCloud
 
+    /// A text another device wrote in a note that was moved away here in the meantime: kept as a note of its own, or it
+    /// would go with the original. Nil when nothing was written since `base`, or it is kept already.
+    public func keepLateText(_ text: String, of remote: NoteManifest, base: NoteManifest?) throws -> StoredNote? {
+        guard remote.textSHA256 != base?.textSHA256, !NoteText.isEffectivelyEmpty(text) else { return nil }
+        var note = remote
+        note.parentID = nil
+        return try keep(text, from: note, modifiedAt: remote.modifiedAt)
+    }
+
     /// Applies a note from iCloud. `base` is the last copy exchanged with it (`NoteMerge`). A note deleted on either side
     /// stays deleted, and its files go.
     public func merge(remote: NoteManifest, text: String, base: NoteManifest?) throws -> NoteMergeOutcome {
@@ -343,7 +352,8 @@ public final class NoteRepository: Sendable {
 
     /// Keeps a text that lost as a note beside the one that won. Nil when that was done before. Always before the winner
     /// is written, with that note's lock held: stopping in between leaves a copy too many, never a text too few.
-    private func keep(_ text: String, from note: NoteManifest, modifiedAt: Date) throws -> StoredNote? {
+    @discardableResult
+    func keep(_ text: String, from note: NoteManifest, modifiedAt: Date) throws -> StoredNote? {
         var manifest = NoteManifest(id: NoteMerge.conflictCopyID(of: note.id, text: text), createdAt: note.createdAt)
         manifest.modifiedAt = modifiedAt
         manifest.topicIDs = note.topicIDs

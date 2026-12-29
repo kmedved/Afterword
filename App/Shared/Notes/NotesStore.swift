@@ -176,7 +176,8 @@ final class NotesStore {
     func topic(_ id: UUID?) -> NoteTopic? { id.flatMap { binder.topics[$0] } }
 
     private func fail(_ title: String, _ error: any Error) {
-        log.error("Notes: \(title): \(error)")
+        // Either can name a file, and what a private one is called isn't written down in the clear.
+        log.error(isPrivate ? "Notes: something private failed: \((error as NSError).domain) \((error as NSError).code)" : "Notes: \(title): \(error)")
         alert = AlertMessage(title: title, message: Self.message(for: error))
     }
 
@@ -216,7 +217,7 @@ final class NotesStore {
             deletedNotes = all.filter { $0.manifest.isTrashed && !$0.manifest.isExpired }
                 .sorted { ($0.manifest.trashedAt ?? .distantPast) > ($1.manifest.trashedAt ?? .distantPast) }
         } catch {
-            log.error("Notes: couldn't be read: \(error)")
+            log.error("Notes: couldn't be read: \(isPrivate ? (error as NSError).domain : "\(error)")")
         }
         isLoaded = true
     }
@@ -300,6 +301,28 @@ final class NotesStore {
             }
         }
         if !changed.isEmpty { onChange(changed, []) }
+    }
+
+    /// Typing that couldn't be saved, on a full disk say.
+    struct Unsaved {
+        fileprivate var notes: [StoredNote]
+        fileprivate var typing: [UUID: String]
+        fileprivate var unwritten: Set<UUID>
+    }
+
+    /// For the store that shows these notes after this one.
+    var unsaved: Unsaved? {
+        let notes = typing.keys.compactMap { binder.notes[$0] }.filter { !unwritten.contains($0.id) || !NoteText.isEffectivelyEmpty($0.text) }
+        return notes.isEmpty ? nil : Unsaved(notes: notes, typing: typing, unwritten: unwritten)
+    }
+
+    func takeOver(_ unsaved: Unsaved) {
+        for note in unsaved.notes {
+            binder.update(note)
+            typing[note.id] = unsaved.typing[note.id]
+            if unsaved.unwritten.contains(note.id) { unwritten.insert(note.id) }
+        }
+        saveTyping()
     }
 
     /// The editor closed. A new note still without anything in it goes away. One that couldn't be saved stays.
@@ -419,14 +442,6 @@ final class NotesStore {
             save("Couldn’t Delete") { try repository.purge(note.id, ifTrashedAt: note.manifest.trashedAt) }
         }
         show()
-    }
-
-    /// Deletes for good what has been in Recently Deleted for 30 days.
-    func eraseExpired() {
-        let expired = ((try? repository.listNotes(includeTrashed: true)) ?? []).filter(\.manifest.isExpired)
-        for note in expired {
-            save("Couldn’t Delete") { try repository.purge(note.id, ifTrashedAt: note.manifest.trashedAt) }
-        }
     }
 
     // MARK: - Topics

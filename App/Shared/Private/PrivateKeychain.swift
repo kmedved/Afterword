@@ -15,17 +15,25 @@ struct PrivateKeychain {
     private static let service = "com.kmedved.afterword.private"
     private let group = Bundle.main.object(forInfoDictionaryKey: "AfterwordPrivateKeychainGroup") as? String ?? ""
 
-    /// Every key there is. One that is missing from either place is put back there.
-    func keys() throws -> [PrivateKey] {
-        let synced = try read(isSynced: true), local = try read(isSynced: false)
-        for key in local where !synced.contains(key) { try add(key, isSynced: true) }
-        for key in synced where !local.contains(key) { try add(key, isSynced: false) }
-        return synced + local
+    /// Every key there is. One that is missing from either place is put back there, in iCloud Keychain only with
+    /// `mayUseICloud`: when the Apple Account it belongs to is the library's. Either place alone will do, but only both
+    /// can say that there is no key.
+    func keys(mayUseICloud: Bool) throws -> [PrivateKey] {
+        let synced = Result { try read(isSynced: true) }, local = Result { try read(isSynced: false) }
+        guard let inICloud = try? synced.get(), let here = try? local.get() else {
+            let keys = ((try? synced.get()) ?? []) + ((try? local.get()) ?? [])
+            if keys.isEmpty { return try synced.get() + local.get() }
+            return keys
+        }
+        if mayUseICloud { for key in here where !inICloud.contains(key) { try? add(key, isSynced: true) } }
+        for key in inICloud where !here.contains(key) { try? add(key, isSynced: false) }
+        return inICloud + here
     }
 
-    func add(_ key: PrivateKey) throws {
-        try add(key, isSynced: true)
+    /// A new key. It isn't used before it is kept.
+    func add(_ key: PrivateKey, mayUseICloud: Bool) throws {
         try add(key, isSynced: false)
+        if mayUseICloud { try add(key, isSynced: true) }
     }
 
     private func query(isSynced: Bool) -> [CFString: Any] {
@@ -38,15 +46,22 @@ struct PrivateKeychain {
         ]
     }
 
+    /// A search for several passwords may not return what is in them, so that is read one by one.
     private func read(isSynced: Bool) throws -> [PrivateKey] {
-        var query = query(isSynced: isSynced)
-        query[kSecMatchLimit] = kSecMatchLimitAll
-        query[kSecReturnData] = true
+        let query = query(isSynced: isSynced)
+        let items = try copy(query.merging([kSecMatchLimit: kSecMatchLimitAll, kSecReturnAttributes: true]) { $1 }) as? [[CFString: Any]] ?? []
+        return try items.compactMap { item in
+            guard let account = item[kSecAttrAccount] as? String else { return nil }
+            return try (copy(query.merging([kSecAttrAccount: account, kSecReturnData: true]) { $1 }) as? Data).flatMap(PrivateKey.init(keychainData:))
+        }
+    }
+
+    /// Nil when there is nothing.
+    private func copy(_ query: [CFString: Any]) throws -> CFTypeRef? {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { return [] }
-        guard status == errSecSuccess else { throw Failure(status: status) }
-        return (result as? [Data] ?? []).compactMap(PrivateKey.init(keychainData:))
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw Failure(status: status) }
+        return result
     }
 
     private func add(_ key: PrivateKey, isSynced: Bool) throws {
