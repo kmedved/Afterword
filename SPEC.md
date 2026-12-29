@@ -114,7 +114,7 @@ All engines implement `TranscriptionEngine` in `AfterwordCore` and register in `
 
 ### Local files and canonical schemas
 
-Each device treats its own local store as the UI source of truth (`Recordings/<UUID>/manifest.json`, `Recordings/<UUID>/<audioFilename>`, `Recordings/<UUID>/transcripts/<engineKey>.json`). No `NSFileCoordinator` is used.
+Each device treats its own local store as the UI source of truth (`Recordings/<UUID>/manifest.json`, `Recordings/<UUID>/<audioFilename>`, `Recordings/<UUID>/transcripts/<engineKey>.json`). No `NSFileCoordinator` is used. Notes are files too, in `Notes/<UUID>/` ([NOTES.md](docs/NOTES.md)).
 
 | File | Contents |
 | --- | --- |
@@ -132,10 +132,11 @@ suspension). What to do if one fails is in
 | --- | --- |
 | **Watch, wrist down:** 15 minutes with the iPhone out of range (clock against file duration, battery), then Siri and a phone call interrupting (`endReason: interrupted`). | **Open** |
 | **Watch to a locked iPhone:** a 20 MB clip with the app not running; corrupt bytes get no receipt; duplicate delivery, reboot before first unlock, and a Watch force-quit in every outbox state. | **Open** |
-| **Production CloudKit:** deploy `App/Config/CloudKitSchema.ckdb`, `DictationProjectSymbols` and `DictationCloudSettings` included, before the first Production build ([RELEASE_PIPELINE.md](docs/RELEASE_PIPELINE.md)). | **Open** |
+| **Production CloudKit:** deploy `App/Config/CloudKitSchema.ckdb`, `DictationProjectSymbols`, `DictationCloudSettings` and the three note types included, before the first Production build ([RELEASE_PIPELINE.md](docs/RELEASE_PIPELINE.md)). | **Open** |
 | **Kill test:** force-kill a recording and recover it on relaunch. | Mac done (`scripts/verify-mac-aac-crash.sh`); open on iPhone and Watch |
 | **Long files:** seek and transcribe a 45-minute ADTS capture. | Open for ADTS; the hub has transcribed the hour-long imports |
 | **Two-zone sync:** a 150 MB `AudioFile` round trip; the iPhone never fetches audio by itself; hashes match. | `Library` sync done on both iPhones; the 150 MB round trip is open |
+| **Notes:** one changed on two devices offline; one deleted on the Mac and edited on the iPhone; an attachment from the Mac opened on the iPhone. | Merging is unit-tested; open on devices |
 | **Deletion:** trash on the Mac, Delete Now during a transcription, a late Watch re-send of a deleted clip. | Unit-tested; open on devices |
 | **Calls on a Mac:** a live call each in Zoom, Teams, Meet, FaceTime and from the iPhone, with a change of headset in the middle ([CALL_RECORDING.md](docs/CALL_RECORDING.md#to-check-in-a-live-call)). | **Open** |
 | **Signed Mac app outside Xcode:** CloudKit, and push wake with the window closed. | Installed and in use; push wake is open |

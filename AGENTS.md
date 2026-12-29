@@ -22,6 +22,7 @@ listening (`--all`) ([TRAINING_CAPTURE.md](docs/TRAINING_CAPTURE.md)).
 | `App/Shared` | Capture, playback, CloudKit sync, engines, `AfterwordStore` |
 | `App/Mac`, `App/Mac/Dictation`, `App/Mac/Calls` | Mac app, push-to-talk, and call recording ([CALL_RECORDING.md](docs/CALL_RECORDING.md)) |
 | `App/iPhone`, `App/iPhoneWidgets`, `App/Keyboard`, `App/Watch`, `App/ShareExtension` | The other targets |
+| `AfterwordCore/Notes`, `App/{Shared,Mac,iPhone}/Notes` | Notes: Markdown files, their sync, screens and `afterword notes` ([NOTES.md](docs/NOTES.md)) |
 | `scripts/training-pull.py` | The hub: collects devices' captures, nightly analysis, HTTPS listener |
 | `scripts/asr-bench` | Speech-engine accuracy and latency bench |
 
@@ -76,6 +77,6 @@ xcodebuild -project Afterword.xcodeproj -scheme Afterword-Mac -destination 'plat
 
 ## More
 
-[Mac dictation](docs/MAC_DICTATION.md) · [Handheld microphone](docs/HANDHELD_MICROPHONE.md) · [Call recording](docs/CALL_RECORDING.md) · [Training Capture and the hub](docs/TRAINING_CAPTURE.md) ·
+[Mac dictation](docs/MAC_DICTATION.md) · [Handheld microphone](docs/HANDHELD_MICROPHONE.md) · [Call recording](docs/CALL_RECORDING.md) · [Notes](docs/NOTES.md) · [Training Capture and the hub](docs/TRAINING_CAPTURE.md) ·
 [Speech bench](docs/ASR_BENCH.md) · [Imported recordings](docs/IMPORT.md) ·
 [Personal and release builds](docs/RELEASE_PIPELINE.md) · [Architecture and hardware checks still open](SPEC.md)

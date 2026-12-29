@@ -32,7 +32,10 @@ final class AfterwordStore {
     // MARK: - Published State
 
     private(set) var liveRecordings: [StoredRecording] = [] {
-        didSet { liveSearchResult.invalidate() }
+        didSet {
+            liveSearchResult.invalidate()
+            noteSearchResult.invalidate()
+        }
     }
     private(set) var trashedRecordings: [StoredRecording] = [] {
         didSet { trashedSearchResult.invalidate() }
@@ -41,6 +44,8 @@ final class AfterwordStore {
     /// so never observed.
     @ObservationIgnored private var liveSearchResult = LibrarySearchResult<StoredRecording>()
     @ObservationIgnored private var trashedSearchResult = LibrarySearchResult<StoredRecording>()
+    /// The recordings a search made among the notes also found.
+    @ObservationIgnored private var noteSearchResult = LibrarySearchResult<StoredRecording>()
     var searchQuery: String = ""
     private(set) var downloadingAudioIDs: Set<UUID> = []
     private(set) var bannerMessage: String?
@@ -64,6 +69,9 @@ final class AfterwordStore {
     let repository: FileRecordingRepository
 
     #if !os(watchOS)
+    let notes: NotesStore
+    /// A recording something outside the library's screens wants shown.
+    var recordingToShow: UUID?
     let playback: AudioPlaybackService
     private(set) var transcription: TranscriptionCoordinator?
     private var cloudSync: AfterwordCloudSync?
@@ -167,6 +175,8 @@ final class AfterwordStore {
     #if os(macOS)
     /// Picks up what a second copy of the app records or imports in this library while this one runs.
     private var importChangeWatcher: ImportLibraryChangeWatcher?
+    /// Picks up notes `afterword notes` or a second copy of the app wrote.
+    private var notesWatcher: FolderWatcher?
     private static let lastTrashPurgeKey = "afterword.mac.lastExpiredTrashPurgeAt"
     private var isPurgingExpiredTrash = false
     private var trashPurgeTimer: Timer?
@@ -193,6 +203,7 @@ final class AfterwordStore {
         self.capture = AudioCaptureService(device: device, rootURL: baseRoot, log: log, defaults: defaults)
 
         #if !os(watchOS)
+        self.notes = NotesStore(rootURL: baseRoot, defaults: defaults, log: log)
         self.playback = AudioPlaybackService(log: log)
         self.speakerNameHistory = SpeakerNameHistory.load(
             from: baseRoot.appendingPathComponent("SpeakerNameHistory.json")
@@ -248,6 +259,18 @@ final class AfterwordStore {
         capture.onRecordingEnded = { [weak self] in self?.calls?.recordingEnded() }
         #endif
         #if !os(watchOS)
+        notes.onChange = { [weak self] noteIDs, topicIDs in
+            guard let self else { return }
+            if self.ownsLibrary {
+                Task { await self.cloudSync?.markNotesChanged(noteIDs, topics: topicIDs) }
+            } else {
+                try? self.notes.repository.signalChange()
+            }
+        }
+        notes.download = { [weak self] attachmentID, noteID in
+            guard let sync = self?.cloudSync else { throw StoreError.noCloudSync }
+            return try await sync.downloadNoteAttachment(attachmentID, of: noteID)
+        }
         // Never release the shared audio session out from under an active recording.
         playback.shouldDeactivateSessionOnStop = { [weak self] in
             guard let self else { return true }
@@ -316,6 +339,14 @@ final class AfterwordStore {
 
         #if os(iOS) || os(macOS)
         if ownsLibrary { startCloudSync() }
+        #endif
+        #if os(macOS)
+        notesWatcher = FolderWatcher(notes.repository.layout.notesDirectoryURL) { [weak self] in
+            Task { @MainActor [weak self] in
+                await self?.notes.reload()
+                await self?.cloudSync?.reconcileNotesChangedOutside()
+            }
+        }
         #endif
 
         #if !os(watchOS)
@@ -574,6 +605,7 @@ final class AfterwordStore {
             let sync = try AfterwordCloudSync(
                 role: device == .iPhone ? .phone : .mac,
                 repository: repository,
+                notes: notes.repository,
                 rootURL: rootURL.appendingPathComponent("CloudKit", isDirectory: true),
                 log: log,
                 onLibraryChanged: { [weak self] in
@@ -591,6 +623,9 @@ final class AfterwordStore {
                 onProjectSymbolsChanged: projectSymbolsChanged,
                 onCloudSettingsChanged: { [weak self] in
                     Task.detached { [weak self] in await self?.syncDictation(applyingLedger: true) }
+                },
+                onNotesChanged: { [weak self] in
+                    Task.detached { [weak self] in await self?.notes.reload() }
                 }
             )
             cloudSync = sync
@@ -651,6 +686,7 @@ final class AfterwordStore {
         #if os(macOS)
         guard ownsLibrary else {
             // `takeOverLibrary` runs the recovery. Until then, drafts may be the other copy's live recording.
+            await notes.reload()
             await refreshLibrary()
             await transcription?.refreshEngines()
             return
@@ -687,7 +723,9 @@ final class AfterwordStore {
         #else
         if Self.isDemoMode {
             await DemoSeedService.seedIfEmpty(repository: repository, device: device, log: log)
+            await DemoSeedService.seedNotesIfEmpty(notes: notes.repository, recordings: repository, log: log)
         }
+        await notes.reload()
         await refreshLibrary()
         await transcription?.startup()
         let syncedLive = await sync()
@@ -715,6 +753,7 @@ final class AfterwordStore {
         #endif
         #if os(macOS)
         guard ownsLibrary else {
+            await notes.reload()
             await refreshLibrary()
             return
         }
@@ -731,6 +770,7 @@ final class AfterwordStore {
         await watchTransfer?.resume()
         #endif
         #if !os(watchOS)
+        await notes.reload()
         await refreshLibrary()
         transcription?.scheduleDrain()
         #if os(iOS)
@@ -1228,6 +1268,21 @@ final class AfterwordStore {
         }
     }
 
+    /// Shows a recording from a note that names it.
+    func showRecording(_ id: UUID) {
+        if liveRecordings.contains(where: { $0.id == id }) {
+            recordingToShow = id
+        } else {
+            notes.alert = AlertMessage(title: "Recording Not Found", message: "It was deleted, or it isn’t on this device yet.")
+        }
+    }
+
+    /// The live recordings a search made among the notes also finds.
+    func recordings(matching query: String) -> [StoredRecording] {
+        let all = liveRecordings
+        return noteSearchResult.items(for: query) { filter(all, query: query) }
+    }
+
     #if os(macOS)
     /// A second copy of the app recorded or imported something in this library: reconcile so it appears, and queue its
     /// upload without waiting for a relaunch.
@@ -1461,6 +1516,48 @@ final class AfterwordStore {
                 knownDurationMs: target.manifest.durationMs
             )
         }
+    }
+
+    /// Why audio or video attached to a note can't play now. A dictation session that is only standing by gives the
+    /// microphone back instead, as it does for a recording.
+    var noteAudioRefusal: String? {
+        if capture.isRecording || capture.isTransitioning { return "Stop recording before starting playback." }
+        #if os(iOS)
+        if let state = dictationSession?.state, state == .starting || state == .recording {
+            return "Finish dictating before starting playback."
+        }
+        #else
+        if dictation?.phase == .listening { return "Finish dictating before starting playback." }
+        #endif
+        return nil
+    }
+
+    /// Plays or pauses an audio file attached to a note. Returns why it couldn't.
+    func toggleNoteAudio(_ id: UUID, file: URL, duration: TimeInterval) -> String? {
+        playNoteAudio(startsPlaying: !(playback.isPlaying && playback.loadedRecordingID == id)) {
+            playback.togglePlayPause(recordingID: id, audioURL: file, knownDurationMs: Int(duration * 1_000))
+        }
+    }
+
+    /// Moves the playhead of an audio file attached to a note, playing or not. Returns why it couldn't.
+    func seekNoteAudio(_ id: UUID, file: URL, duration: TimeInterval, to seconds: TimeInterval) -> String? {
+        playNoteAudio(startsPlaying: true) {
+            playback.seek(
+                toMilliseconds: Int(seconds * 1_000), recordingID: id, audioURL: file, knownDurationMs: Int(duration * 1_000),
+                autoPlay: playback.isPlaying && playback.loadedRecordingID == id
+            )
+        }
+    }
+
+    private func playNoteAudio(startsPlaying: Bool, _ action: () -> Void) -> String? {
+        if startsPlaying, let noteAudioRefusal { return noteAudioRefusal }
+        // A recording still downloading to be played doesn't take over afterwards.
+        playbackRequestGeneration += 1
+        #if os(iOS)
+        if startsPlaying { dictationSession?.yieldToPlayback() }
+        #endif
+        action()
+        return playback.lastError
     }
 
     /// Returns the recording with local audio, downloading it once if needed. Concurrent callers for the same
@@ -2354,7 +2451,9 @@ final class AfterwordStore {
         isPurgingExpiredTrash = true
         defer { isPurgingExpiredTrash = false }
         defaults.set(Date(), forKey: Self.lastTrashPurgeKey)
-        guard let cloudSync, let expired = try? await repository.expiredTrashedRecordings() else { return }
+        guard let cloudSync else { return }
+        await cloudSync.expireTrashedNotes()
+        guard let expired = try? await repository.expiredTrashedRecordings() else { return }
         for item in expired {
             log.info("Auto-purging 30-day expired recording \(item.id)")
             // Re-checks that it is still an expired Trash item (it may have been restored on another device); only
@@ -2388,11 +2487,14 @@ final class AfterwordStore {
 
     private enum StoreError: LocalizedError {
         case watchOutboxUnavailable
+        case noCloudSync
 
         var errorDescription: String? {
             switch self {
             case .watchOutboxUnavailable:
                 return "The Watch outbox isn't available, so the recording was kept on the Watch for the next launch."
+            case .noCloudSync:
+                return "It is stored in iCloud, which Afterword isn’t connected to right now."
             }
         }
     }

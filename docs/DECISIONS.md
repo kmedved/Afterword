@@ -840,6 +840,20 @@ CBT-45 decides on Jan 5 whether TapSpanNet-10M is worth building: only if 25-30%
 
 ---
 
+## 46. Notes Are Plain Files Beside the Recordings (CBT-182 / DEC-145 Option 1A, Phase 1, 2026-12-29)
+
+How they work: [NOTES.md](NOTES.md). The first design (CBT-161, PR #72) was a separate encrypted store with its own keys and archive format. It was closed. Its screens, the owner's own work from `darko-notes`, were carried over.
+
+- **No second storage system.** A note is Markdown and a JSON manifest in a folder, written like a recording: atomic files, a lock, a tombstone. Agents and people can read it with anything, and nothing has to be migrated or unlocked. Private notes come next (Phases 2 and 3, CBT-183), in a folder and CloudKit zones of their own, with the key in iCloud Keychain.
+- **The two CloudKit zones already there.** Text and topics in `Library`, attachments in `Audio`, so the iPhone's rule of never fetching files by itself holds without another zone to scope.
+- **Nothing is written down about what must be uploaded.** A list of pending notes can disagree with the files after a crash. Comparing each note with the copy iCloud last had can't, and that copy is the common ancestor a merge needs anyway.
+- **Two devices changed one note: fields and topics merge, the newer text stays, the older text becomes a second note.** Merging lines of prose makes sentences nobody wrote. Its ID is computed from the two versions, so every device that sees the conflict makes the same second note.
+- **The iPhone gets two tabs, not a Notes button in the library.** The record button stays where it was, above the tab bar.
+- **Push-to-talk types into the open note and nowhere else in Afterword.** The view asks AppKit which editor has the caret, so a search field or a settings field can't qualify by accident.
+- **Dropped:** a CRDT, or version history in Phase 1; one SQLite file (agents couldn't read it, and it can't sync piece by piece); `NSTextView` through `TextEditor` (no checkboxes, links or control over what a dictation inserts).
+
+---
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |

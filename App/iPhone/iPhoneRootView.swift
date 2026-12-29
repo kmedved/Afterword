@@ -90,6 +90,8 @@ struct iPhoneRootView: View {
     var body: some View {
         let sections = self.sections
         let notices = self.notices
+        // The notes a search also finds.
+        let foundNotes = showsTrash || store.searchQuery.allSatisfy(\.isWhitespace) ? [] : store.notes.binder.search(store.searchQuery)
         NavigationStack(path: $path) {
             List {
                 Section {
@@ -124,7 +126,7 @@ struct iPhoneRootView: View {
                     }
                 }
 
-                if sections.isEmpty {
+                if sections.isEmpty, foundNotes.isEmpty {
                     Section {
                         emptyState
                             .listRowBackground(Color.clear)
@@ -138,6 +140,16 @@ struct iPhoneRootView: View {
                     } header: {
                         Text(section.monthStart.formatted(.dateTime.month(.wide).year()))
                     }
+                }
+                if !foundNotes.isEmpty {
+                    let words = store.notes.binder.parseSearch(store.searchQuery).words
+                    Section(NotesStore.counted(foundNotes.count)) {
+                        ForEach(foundNotes.prefix(20)) { note in
+                            Button { store.notes.noteToShow = note.id } label: { NoteRow(note: note, showsContext: true, highlight: words) }
+                                .buttonStyle(.plain)
+                        }
+                    }
+                    .environment(store.notes)
                 }
             }
             .listStyle(.insetGrouped)
@@ -252,17 +264,16 @@ struct iPhoneRootView: View {
                 showsKeyboardSetup = false
                 showsFilters = false
             }
+            .onChange(of: store.recordingToShow, initial: true) { _, id in
+                guard let id else { return }
+                store.recordingToShow = nil
+                showsTrash = false
+                path = [id]
+            }
             .resumeSyncDialog(isPresented: $confirmsResumeSync, store: store)
             .permanentDeletionAlert(recording: $pendingDeletion, store: store)
         }
         .tint(libraryTint)
-        // Smart context autocorrect's typing model downloads by itself on Wi-Fi (the keyboard
-        // never downloads anything); checked at launch and each time Afterword comes forward.
-        .task { TypingModelDownload.shared.startAutomaticallyIfNeeded() }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-            TypingModelDownload.shared.startAutomaticallyIfNeeded()
-            store.dictationSession?.recovery.resume()
-        }
     }
 
     private func importPhotoVideo(_ item: PhotosPickerItem) async {
@@ -669,6 +680,7 @@ private struct PhoneRecordingDetail: View {
     @State private var pendingDeletion: StoredRecording?
     @State private var copyFeedbackID: UUID?
     @State private var transcriptExportError: String?
+    @State private var savingToNote: RecordingExcerpt?
     @State private var speakerSheetTarget: PhoneSpeakerSheetTarget?
 
     private var recording: StoredRecording? {
@@ -730,6 +742,7 @@ private struct PhoneRecordingDetail: View {
             .presentationDetents([.medium])
         }
         .exportErrorAlert($transcriptExportError)
+        .notePicker($savingToNote, store: store)
         .permanentDeletionAlert(recording: $pendingDeletion, store: store)
         .task(id: copyFeedbackID) {
             guard copyFeedbackID != nil else { return }
@@ -1178,6 +1191,11 @@ private struct PhoneRecordingDetail: View {
                     store.generateTitle(recordingID: recording.id, engineID: transcript.engine)
                 }
                 .disabled(store.titleJob(for: recording.id)?.isRunning == true)
+            }
+            Menu("Save to Note", systemImage: "note.text.badge.plus") {
+                SaveToNoteButtons(
+                    store: store, excerpt: { RecordingExcerpt(recording, transcript: activeTranscript(for: recording)) }, choosing: $savingToNote
+                )
             }
         }
         if let audio = ExportedAudioFile(recording) {

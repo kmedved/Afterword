@@ -1,11 +1,11 @@
 // Afterword Private CloudKit Schema (iCloud.com.kmedved.afterword)
 //
-// Authoritative declarative schema matching App/Shared/CloudKitSchema.swift and
-// App/Shared/CloudSyncEngine.swift. All records live exclusively in the user's
+// Authoritative declarative schema matching App/Shared/CloudKitSchema.swift,
+// App/Shared/CloudSyncEngine.swift and App/Shared/Notes/NotesCloudSync.swift. All records live exclusively in the user's
 // Private Database across two custom zones:
 //   - Library zone: Recording, Transcript, Summary, DictationTerm, DictationReplacement,
-//                   DictationProfile, DictationProjectSymbols, DictationCloudSettings
-//   - Audio zone:   AudioFile
+//                   DictationProfile, DictationProjectSymbols, DictationCloudSettings, Note, NoteTopic
+//   - Audio zone:   AudioFile, NoteAttachment
 //
 // Why this file exists: CloudKit Development creates fields lazily (JIT) only when
 // a non-nil value is written, whereas Production forbids JIT schema creation.
@@ -170,6 +170,49 @@ DEFINE SCHEMA
         schemaVersion          INT64,
         sendSurroundingContext INT64,
         useCloudInAutomatic    INT64,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );
+
+    RECORD TYPE Note (
+        "___createTime" TIMESTAMP,
+        "___createdBy"  REFERENCE,
+        "___etag"       STRING,
+        "___modTime"    TIMESTAMP,
+        "___modifiedBy" REFERENCE,
+        "___recordID"   REFERENCE QUERYABLE,
+        deletedAt    TIMESTAMP,
+        file         ASSET,
+        manifestJSON STRING,
+        modifiedAt   TIMESTAMP,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );
+
+    RECORD TYPE NoteTopic (
+        "___createTime" TIMESTAMP,
+        "___createdBy"  REFERENCE,
+        "___etag"       STRING,
+        "___modTime"    TIMESTAMP,
+        "___modifiedBy" REFERENCE,
+        "___recordID"   REFERENCE QUERYABLE,
+        deletedAt  TIMESTAMP,
+        modifiedAt TIMESTAMP,
+        topicJSON  STRING,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );
+
+    RECORD TYPE NoteAttachment (
+        "___createTime" TIMESTAMP,
+        "___createdBy"  REFERENCE,
+        "___etag"       STRING,
+        "___modTime"    TIMESTAMP,
+        "___modifiedBy" REFERENCE,
+        "___recordID"   REFERENCE QUERYABLE,
+        file   ASSET,
+        noteID STRING,
+        sha256 STRING,
         GRANT WRITE TO "_creator",
         GRANT CREATE TO "_icloud"
     );
