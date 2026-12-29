@@ -108,8 +108,25 @@ private final class HandheldPMDesk {
         let text: String
         let expires: ContinuousClock.Instant
         let keep: (@MainActor () -> Void)?
+        let decision: Bool
     }
 
+    /// The text stays on the paired Studio. A request can name a card and a
+    /// zero-based option or speech part, never arbitrary words to send or speak.
+    private struct Reading {
+        let id: UUID
+        let device: String
+        let cards: [HandheldPMCard]
+        let hub: Bool
+        let expires: ContinuousClock.Instant
+
+        func card(_ key: String, for device: String) -> HandheldPMCard? {
+            guard self.device == device, .now < expires else { return nil }
+            return cards.first(where: { $0.key == key })
+        }
+    }
+
+    private var reading: Reading?
     private let bridge = HandheldPMBridge()
     private let log: AppLog
     private let socketFolder: URL
@@ -181,7 +198,7 @@ private final class HandheldPMDesk {
         log.info("R1 failure: \(event.summary)")
         guard FileManager.default.fileExists(atPath: reportRoute.path) else { return false }
         switch recording.kind {
-        case .checkT3, .pmList, .pmStatus, .pmBack, .pmTimeout, .pmHidden:
+        case .checkT3, .pmList, .pmStatus, .pmBack, .pmTimeout, .pmHidden, .pmSpeak, .pmHub, .pmReply:
             break // Reading availability or closing a review isn't a failed recording.
         case .incident where recording.deviceFault == .editorCheck || recording.deviceFault == .pmConnection:
             break // The handheld also reports failed lookups this way, with no indication of a press.
@@ -237,6 +254,7 @@ private final class HandheldPMDesk {
     func stop() {
         bridge.stop()
         choices.removeAll()
+        reading = nil
         draft = nil
         keepIfAccepted = nil
         expiry?.cancel()
@@ -299,10 +317,11 @@ private final class HandheldPMDesk {
     }
 
     func prepare(_ recording: HandheldRecording, device: String, text: String, keep: (@MainActor () -> Void)?) -> Bool {
-        guard unlocked, bridge.isConnected, let key = recording.pmKey, choices.contains(key), last?.id != recording.id
-        else { return false }
+        guard unlocked, bridge.isConnected, let key = recording.pmKey, last?.id != recording.id else { return false }
+        let decision = reading?.hub == true && reading?.card(key, for: device) != nil
+        guard decision || choices.contains(key) else { return false }
         let receipt = Receipt(id: recording.id, device: device, key: key, state: "unconfirmed")
-        draft = Draft(receipt: receipt, text: text, expires: .now + .seconds(120), keep: keep)
+        draft = Draft(receipt: receipt, text: text, expires: .now + .seconds(120), keep: keep, decision: decision)
         expiry?.cancel()
         expiry = Task { [weak self] in
             guard (try? await Task.sleep(for: .seconds(120))) != nil else { return }
@@ -317,9 +336,60 @@ private final class HandheldPMDesk {
         last = receipt
     }
 
+    func speak(_ request: HandheldRecording, device: String, over connection: HandheldConnection) async {
+        guard unlocked, let page = reading, page.id == request.id, let key = request.pmKey,
+              let card = page.card(key, for: device), let part = request.part else {
+            return await connection.send(.pm(state: "expired", targets: []))
+        }
+        let parts = card.spokenParts
+        guard parts.indices.contains(part),
+              let wave = try? await HandheldSpeech.wave(parts[part]), unlocked, reading?.id == page.id else {
+            return await connection.send(.pm(state: "unavailable", targets: []))
+        }
+        await connection.send(.speech(bytes: wave.count, more: part + 1 < parts.count), body: wave)
+        await connection.finishSpeech()
+    }
+
+    private func readPage(_ request: HandheldRecording, device: String) async -> HandheldReply {
+        let hub = request.kind == .pmHub
+        if !hub {
+            guard let key = request.pmKey else { return .protocolError }
+            if let id = request.replyTo,
+               last?.id != id || last?.device != device || last?.key != key {
+                return .pm(state: "expired", targets: [])
+            }
+        }
+        guard let reply = await bridge.request(hub ? "hub" : "reply", key: request.pmKey,
+                                               draftId: hub ? nil : request.replyTo) else {
+            return .pm(state: "unavailable", targets: [])
+        }
+        guard unlocked else { return .pm(state: "locked", targets: []) }
+        let cards = reply.cards ?? []
+        if reply.state == "ready" {
+            reading = Reading(id: request.id, device: device, cards: cards, hub: hub, expires: .now + .seconds(900))
+            if !hub, let card = cards.first, card.key == request.pmKey {
+                if card.state == "ready" || card.state == "working" { choices.insert(card.key) }
+                else { choices.remove(card.key) }
+            }
+        }
+        return .pocket(state: reply.state, cards: cards, next: reply.next, partial: reply.partial ?? false)
+    }
+
+    private func saveAnswer(key: String, id: UUID, words: String) async -> HandheldReply {
+        guard bridge.isConnected else { return .pm(state: "unavailable", targets: []) }
+        // Consume the display before yielding. T3 checks the board and the existing answer
+        // again inside the same serialized write it uses for other devices.
+        reading = nil
+        let result = await bridge.request("answer", key: key, draftId: id, text: words)
+        return .pm(state: result?.state ?? "unconfirmed", targets: [])
+    }
+
     func respond(to request: HandheldRecording, device: String) async -> HandheldReply {
         func answer(_ state: String) -> HandheldReply { .pm(state: state, targets: []) }
         guard unlocked else { return answer("locked") }
+        if request.kind == .pmHub || request.kind == .pmReply {
+            return await readPage(request, device: device)
+        }
         if request.kind == .pmList {
             guard let reply = await bridge.request("list") else { return answer("unavailable") }
             guard unlocked else { return answer("locked") }
@@ -328,6 +398,12 @@ private final class HandheldPMDesk {
             return .pm(state: reply.state, targets: targets)
         }
         guard let key = request.pmKey else { return answer("refused") }
+        if request.kind == .pmSend, let option = request.option {
+            guard let page = reading, page.hub, page.id == request.pageID,
+                  let options = page.card(key, for: device)?.options, options.indices.contains(option)
+            else { return answer("expired") }
+            return await saveAnswer(key: key, id: request.id, words: options[option])
+        }
         // A duplicate confirmation can only read the original receipt.
         if var receipt = last, receipt.id == request.id, receipt.device == device, receipt.key == key {
             guard request.kind == .pmStatus,
@@ -357,6 +433,14 @@ private final class HandheldPMDesk {
         default: return answer("expired")
         }
         guard bridge.isConnected else { return answer("unavailable") }
+        if draft.decision {
+            self.draft = nil
+            expiry?.cancel()
+            guard reading?.hub == true, reading?.card(key, for: device) != nil else { return answer("expired") }
+            let result = await saveAnswer(key: key, id: request.id, words: draft.text)
+            if case .pm("saved", _) = result { draft.keep?() }
+            return result
+        }
         var receipt = draft.receipt
         // Consume before the first suspension. An interrupted send is never silently retried.
         do { try remember(receipt) } catch { return answer("refused") }
@@ -604,10 +688,19 @@ final class MacHandheldReceiver {
                 default: log.info("\(route.logName): \(event) left in editor")
                 }
                 return await connection.send(.result(outcome))
-            case .pmList, .pmSend, .pmStatus, .pmBack, .pmHidden, .pmTimeout:
+            case .pmSpeak:
+                guard route.usesTLS, device.name == "Rabbit R1" else { return await connection.send(.unauthorized) }
+                return await pmDesk.speak(recording, device: device.tokenSHA256, over: connection)
+            case .pmList, .pmSend, .pmStatus, .pmBack, .pmHidden, .pmTimeout, .pmReply, .pmHub:
                 guard route.usesTLS else { return await connection.send(.unauthorized) }
+                if recording.kind == .pmHub || recording.kind == .pmReply {
+                    guard device.name == "Rabbit R1" else { return await connection.send(.unauthorized) }
+                }
                 let answer = await pmDesk.respond(to: recording, device: device.tokenSHA256)
                 if case .pm(let state, _) = answer { log.info("\(route.logName): \(event) \(state)") }
+                if case .pocket(let state, let cards, _, _) = answer {
+                    log.info("\(route.logName): \(event) \(state), \(cards.count) cards")
+                }
                 return await connection.send(answer)
             case .pm:
                 guard route.usesTLS, recording.pmKey != nil else { return await connection.send(.unauthorized) }
@@ -640,7 +733,8 @@ final class MacHandheldReceiver {
                 }
                 log.info("R1 send: no native T3 editor at mode selection")
                 await connection.send(.t3Ready(false))
-            case .incident, .sendDraft, .pmList, .pmSend, .pmStatus, .pmBack, .pmHidden, .pmTimeout: return
+            case .incident, .sendDraft, .pmList, .pmSend, .pmStatus, .pmBack, .pmHidden, .pmTimeout,
+                 .pmHub, .pmReply, .pmSpeak: return
             case .dictation, .copy, .pm: try await dictate(recording, from: device, over: connection, route: route)
             case .note: try await receiveNote(recording, from: device, over: connection)
             }
@@ -896,11 +990,24 @@ private final class HandheldConnection {
         }
     }
 
-    func send(_ reply: HandheldReply) async {
+    func send(_ reply: HandheldReply, body: Data? = nil) async {
         lastReply = reply
+        var payload = reply.encodeLine()
+        if let body { payload.append(body) }
         await withCheckedContinuation { continuation in
-            connection.send(content: reply.encodeLine(), completion: .contentProcessed { _ in continuation.resume() })
+            connection.send(content: payload, completion: .contentProcessed { _ in continuation.resume() })
         }
+    }
+
+    /// A WAV can be larger than the TCP send buffer. The R1 closes its end after
+    /// reading the advertised bytes. Cancelling as soon as the local write returns
+    /// can cut off the last TLS records on a slower connection.
+    func finishSpeech() async {
+        let timeout = Task { [connection] in
+            if (try? await Task.sleep(for: .seconds(8))) != nil { connection.cancel() }
+        }
+        defer { timeout.cancel() }
+        _ = try? await receive()
     }
 
     /// What was sent still goes out first.

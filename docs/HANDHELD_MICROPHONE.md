@@ -105,6 +105,14 @@ T3 reads the runs from the destination Mac for each queue check and status looku
 
 For an eligible recording, Training Capture receives the dictated words after T3 acknowledges delivery. The training record uses `rabbit-r1` and delivery `t3-pm`. T3 adds its own project context separately.
 
+### Reading replies, Pocket Hub and speech
+
+With R1 Mic 1.13 and the Pocket Hub build of T3 Tabs, **Latest reply** requests the selected PM’s completed reply. **Last request** follows the original message ID through a handoff into a running turn or a resumed turn. An ordinary PM follow-up still requires a fresh review and Send. Neither a read nor a playback command touches the current editor.
+
+**Pocket Hub** shows open PM and Chief of Staff decisions. Afterword keeps the last page available in memory for up to 15 minutes. A tap on a suggested answer selects its index on that page. A spoken answer uses the live PM transcription path. The owner must review and tap **Save answer** in either case. T3 checks the identity of the original question and rereads the board and its pending answers before recording a receipt. The receipt does not replace the last PM conversation.
+
+**Listen** names a card on that page. The Studio generates short WAV segments locally with the macOS system voice, passes the words on standard input and deletes the temporary output after reading it. Only the R1 plays sound. Speech does not feed the microphone, editor, dictation history or training.
+
 ## Rules
 
 - **Pair over USB.** Use `tools/r1 pair-wifi` on the Mac and select Studio Wi-Fi on the R1. On an already paired

@@ -174,6 +174,25 @@ struct HandheldMicrophoneTests {
         #expect(report.kind == .incident && report.deviceFault == .connection)
     }
 
+    @Test func pocketReadsAndPicksReferToTheDisplayedCard() throws {
+        let wire = Data(#"{"v":1,"token":"paired","id":"\#(Self.id.uuidString)","kind":"pmSend","startedAt":1,"ageMs":0,"pmKey":"k","pageID":"\#(Self.id.uuidString)","option":0}"#.utf8)
+        var parser = HandheldStreamParser()
+        guard case .begin(let selection)? = try parser.feed(wire + [10]).first else {
+            Issue.record("No selection")
+            return
+        }
+        #expect(selection.option == 0 && selection.pageID == Self.id && selection.pmKey == "k")
+        let line = #"{"key":"k","title":"Desk","mac":"Studio","state":"ready","label":"DEC-4","text":"Which color?","options":["Red","Orange"],"pick":"Orange"}"#
+        let card = try JSONDecoder().decode(HandheldPMCard.self, from: Data(line.utf8))
+        let answer = HandheldReply.pocket(state: "ready", cards: [card], next: nil, partial: false)
+        let reply = try #require(JSONSerialization.jsonObject(with: answer.encodeLine()) as? [String: Any])
+        #expect(reply["result"] as? String == "pmReceipt")
+        #expect((reply["cards"] as? [[String: Any]])?.first?["options"] as? [String] == ["Red", "Orange"])
+        #expect(answer.failureCode(hold: false) == nil)
+        #expect(card.spokenParts.joined().contains("Recommended. Orange"))
+        #expect(HandheldReply.speech(bytes: 100, more: false).failureCode(hold: false) == nil)
+    }
+
     @Test func oneNoticeForThreeDifferentFailedPressesUntilFiveQuietMinutes() {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         var prior: [(UUID, Date, HandheldFailureNotice)] = []
