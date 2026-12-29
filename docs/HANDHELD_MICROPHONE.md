@@ -14,7 +14,8 @@ The R1 app, its button module, the pairing tool and the wire protocol are in the
 
 ```
 R1 ── TLS 47613, local Wi-Fi ┐
-   ── TCP 47611, tailnet ────┴► MacHandheldReceiver
+   ── TLS 47614, Tailscale ──┤
+   ── TCP 47611, legacy ─────┴► MacHandheldReceiver
                                ├─ words: MacDictationController.startHandheld → push-to-talk, T3 or Copy
                                └─ note:  Dictation/Handheld/incoming/<id>.pcm → AfterwordStore → library
 ```
@@ -34,7 +35,7 @@ a normal Copy would. Paste on a nearby iPhone using the same Apple Account with 
 The acknowledgment confirms the Mac write. The iPhone does not report whether you pasted.
 An offline recording can go to history but never overwrites a later clipboard.
 
-R1 Mic 1.7.1 remembers the last address that passed the Studio's TLS checks. A fresh lookup follows a failed connection. Both routes check the same local hostname and paired certificate. If local discovery repeatedly fails, recordings whose first connection takes over 1.5 seconds go to history.
+R1 Mic 1.10 remembers the last home address that passed the Studio's TLS checks. A miss while a VPN is active can try the Studio's paired Tailscale address before a fresh local lookup. Both TLS routes verify the same local hostname and paired certificate before transmitting the token. Only a verified home lookup changes the saved home address. Recordings whose first connection takes over 1.5 seconds go to history.
 
 **Dictate** is the default. Tapping it checks the current editor and sends no audio or text. A hold of 300 ms or longer requests a single submission only
 on the initial live connection and only in T3 Tabs. You may paste first. Put the caret where you want to dictate and leave
@@ -58,11 +59,11 @@ as inserted text. The original composer draft is used in memory to check the sen
 
 On paired Wi-Fi with R1 Mic 1.9, click to start, then double-click at the end to submit the focused T3 draft. Start the extra click within 400 ms of releasing the stop click. The first stop click types immediately. Only a live draft whose original editor and caret were verified can offer an extra click. The separate `sendDraft` command names that recording and carries no text. The offer is consumed once, expires after four seconds and is omitted from replayed receipts. Before pressing the T3 button Afterword rechecks the unlocked session, chat, entire draft and caret. When T3 exposes the empty paragraph as one line break, the first paste can replace it. Afterword accepts this only if the entire result equals the dictated insertion and the cursor is at its end. Existing text and line breaks in a nonempty draft are verified exactly. It never retypes the words or retries a button press.
 
-For cable-free diagnosis, the Studio's `afterword.log` records `R1 Wi-Fi:` events with app build number, command, short recording identifier and PM state. A PM review can finish with a confirmation, Back, loss of focus or timeout. The log includes no PM transcript or pairing credential.
+For cable-free diagnosis, the Studio's `afterword.log` records `R1 Wi-Fi` and `R1 Tailscale` events with app build number, command, short recording identifier and PM state. A PM review can finish with a confirmation, Back, loss of focus or timeout. The log includes no PM transcript or pairing credential.
 
 ## T3 project managers
 
-The Studio must be unlocked. R1 Mic 1.8 sends PM audio as `pm`, which bypasses the cursor and clipboard. The paired Wi-Fi listener returns a transcript to the R1 and keeps a two-minute draft in memory. Late or recovered audio can reach history only. A separate `pmSend` must match the device, destination and recording ID. Afterword sends its own transcription. It never accepts message text from the handheld.
+The Studio must be unlocked. R1 Mic sends PM audio as `pm`, which bypasses the cursor and clipboard. Both paired TLS listeners share a two-minute draft in memory and return a transcript to the R1. Late or recovered audio can reach history only. A separate `pmSend` must match the device, destination and recording ID. Afterword sends its own transcription. It never accepts message text from the handheld.
 
 T3 Tabs connects to `shared-speech/r1-pm.sock` using the existing app identity checks. The separate connection carries project lists, confirmations and status checks. T3 resolves the current Hub PM and queues the confirmed words. An interrupted acknowledgment can be checked with **Last request**. Afterword saves only the latest request ID, device digest, destination key and state in `Dictation/Handheld/last-pm.json`. The regular microphone works independently of this connection.
 
@@ -78,8 +79,12 @@ For an eligible recording, Training Capture receives the dictated words after T3
   It contains the paired certificate (`studio.pem`), local private key (`studio-key.pem`), and the 32-byte
   SHA-256 digest of the R1's random token (`r1.sha256`). Only the certificate and token go to the R1, by cable.
   The R1 checks the certificate and host name on every connection. This listener accepts local Wi-Fi over TLS only.
-- **Optional tailnet pairing** uses `tools/pair.py` and a separate `Dictation/Handheld/devices.json` allowlist.
-  The tailnet port accepts only tailnet addresses and this Mac. Tokens cannot cross between listeners.
+- **Tailscale with TLS.** Use `tools/r1 add-tailscale` to extend the same pairing over USB. The Studio binds
+  port 47614 to the Tailscale IPv4 `address` in `wifi/tailscale.json`. Only tailnet peers are accepted.
+  Additional clients can have their own `devices` entries in that file (name and tokenSHA256). No public relay
+  is needed. Removing that file stops the Tailscale TLS listener. Ordinary Dictate still uses the Studio's cursor.
+- **Legacy tailnet pairing** uses `tools/pair.py` and a separate `Dictation/Handheld/devices.json` allowlist.
+  Port 47611 accepts tailnet addresses and this Mac. Its tokens do not authorize PM access or TLS commands.
 - **Only the hotkey owner listens.** Each listener follows its pairing file within two seconds. Remove the Wi-Fi
   link or its token digest to stop Wi-Fi. Removing the link leaves the original pairing available to the old helper.
 - **Offline audio stays out of the current app.** Dictations explicitly sent from the outbox, opened more than 1.5 s

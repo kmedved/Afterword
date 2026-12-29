@@ -11,6 +11,13 @@ import Security
 /// system trust store or Keychain. The private key never travels over the network.
 private enum HandheldWiFi {
     static let port: NWEndpoint.Port = 47_613
+    static let tailscalePort: NWEndpoint.Port = 47_614
+
+    struct Tailscale: Decodable {
+        let address: String
+        // Other TLS clients can pair separately without sharing the R1 credential.
+        let devices: [HandheldDevices.Device]?
+    }
 
     static func options(in directory: URL) throws -> NWProtocolTLS.Options {
         let certPEM = try String(contentsOf: directory.appendingPathComponent("studio.pem"), encoding: .utf8)
@@ -80,7 +87,7 @@ final class MacHandheldDictation {
     }
 }
 
-/// Only the paired Wi-Fi microphone may review and confirm a live transcription.
+/// Only a paired TLS microphone may review and confirm a live transcription.
 /// Never accept message text from the handheld. Only the last receipt survives a restart.
 @MainActor
 private final class HandheldPMDesk {
@@ -240,9 +247,13 @@ final class MacHandheldReceiver {
     private let port: NWEndpoint.Port
     private let log: AppLog
     private let saveNote: SaveNote
-    /// Each transport has its own allow list. A token provisioned for local Wi-Fi
-    /// is accepted only after a TLS handshake with the Studio's paired identity.
-    private enum Route: String, Sendable { case tailnet, wifi }
+    /// The legacy TCP pairing never authorizes a TLS command or vice versa.
+    private enum Route: String, Sendable {
+        case tailnet, wifi, tailscaleTLS
+        var usesTLS: Bool { self != .tailnet }
+        var logName: String { self == .tailscaleTLS ? "R1 Tailscale" : "R1 Wi-Fi" }
+    }
+    private var tailscaleAddress: IPv4Address?
     private var listeners: [Route: NWListener] = [:]
     private var paired: [Route: HandheldDevices] = [:]
     private var modified: [Route: Date] = [:]
@@ -273,7 +284,8 @@ final class MacHandheldReceiver {
         guard mayListen else { stop(); return }
         refresh(.tailnet, marker: devicesURL)
         refresh(.wifi, marker: wifiDirectory.appendingPathComponent("r1.sha256"))
-        if paired[.wifi]?.devices.isEmpty == false {
+        refresh(.tailscaleTLS, marker: wifiDirectory.appendingPathComponent("tailscale.json"))
+        if paired[.wifi]?.devices.isEmpty == false || paired[.tailscaleTLS]?.devices.isEmpty == false {
             try? pmDesk.start()
         } else {
             pmDesk.stop()
@@ -287,6 +299,16 @@ final class MacHandheldReceiver {
             listeners.removeValue(forKey: route)?.cancel()
             switch route {
             case .tailnet: paired[route] = HandheldDevices.load(from: marker)
+            case .tailscaleTLS:
+                paired[route] = nil
+                tailscaleAddress = nil
+                if let data = try? Data(contentsOf: marker),
+                   let config = try? JSONDecoder().decode(HandheldWiFi.Tailscale.self, from: data),
+                   let address = IPv4Address(config.address),
+                   HandheldPeer.isAllowed(ipv4: Array(address.rawValue), allowLoopback: false) {
+                    tailscaleAddress = address
+                    paired[route] = HandheldDevices(devices: config.devices ?? [])
+                }
             case .wifi:
                 paired[route] = nil
                 if let digest = try? Data(contentsOf: marker), digest.count == 32 {
@@ -297,7 +319,12 @@ final class MacHandheldReceiver {
             }
             log.info("Handheld microphones on \(route.rawValue): \(paired[route]?.devices.count ?? 0)")
         }
-        if paired[route]?.devices.isEmpty == false, listeners[route] == nil { listen(route) }
+        let sharesWiFiPairing = route == .tailscaleTLS && tailscaleAddress != nil && paired[.wifi]?.devices.isEmpty == false
+        guard sharesWiFiPairing || paired[route]?.devices.isEmpty == false else {
+            listeners.removeValue(forKey: route)?.cancel()
+            return
+        }
+        if listeners[route] == nil { listen(route) }
     }
 
     func stop() {
@@ -315,20 +342,28 @@ final class MacHandheldReceiver {
         tcp.keepaliveIdle = 2
         tcp.keepaliveInterval = 1
         tcp.keepaliveCount = 3
-        let listenPort = route == .wifi ? HandheldWiFi.port : port
+        let listenPort = switch route {
+        case .tailnet: port
+        case .wifi: HandheldWiFi.port
+        case .tailscaleTLS: HandheldWiFi.tailscalePort
+        }
         do {
-            let tls = route == .wifi ? try HandheldWiFi.options(in: wifiDirectory) : nil
+            let tls = route.usesTLS ? try HandheldWiFi.options(in: wifiDirectory) : nil
             let parameters = NWParameters(tls: tls, tcp: tcp)
             parameters.allowLocalEndpointReuse = true
             if route == .wifi {
                 parameters.requiredInterfaceType = .wifi
                 parameters.acceptLocalOnly = true
+            } else if route == .tailscaleTLS {
+                guard let tailscaleAddress else { return }
+                parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(tailscaleAddress), port: listenPort)
             }
-            let listener = try NWListener(using: parameters, on: listenPort)
+            let listener = try NWListener(using: parameters, on: route == .tailscaleTLS ? .any : listenPort)
             listener.newConnectionHandler = { [weak self, weak listener] connection in
                 MainActor.assumeIsolated {
                     guard let self, let listener, self.listeners[route] === listener,
-                          route == .wifi || Self.isAllowed(connection.endpoint) else { return connection.cancel() }
+                          route == .wifi || Self.isAllowed(connection.endpoint, allowLoopback: route == .tailnet)
+                    else { return connection.cancel() }
                     let handheld = HandheldConnection(connection)
                     Task { await self.serve(handheld, route: route) }
                 }
@@ -359,11 +394,11 @@ final class MacHandheldReceiver {
         }
     }
 
-    private static func isAllowed(_ endpoint: NWEndpoint) -> Bool {
+    private static func isAllowed(_ endpoint: NWEndpoint, allowLoopback: Bool) -> Bool {
         guard case .hostPort(let host, _) = endpoint else { return false }
         return switch host {
-        case .ipv4(let address): HandheldPeer.isAllowed(ipv4: Array(address.rawValue))
-        case .ipv6(let address): HandheldPeer.isAllowed(ipv6: Array(address.rawValue))
+        case .ipv4(let address): HandheldPeer.isAllowed(ipv4: Array(address.rawValue), allowLoopback: allowLoopback)
+        case .ipv6(let address): HandheldPeer.isAllowed(ipv6: Array(address.rawValue), allowLoopback: allowLoopback)
         default: false
         }
     }
@@ -375,35 +410,36 @@ final class MacHandheldReceiver {
         do {
             // The Mac's own opening line has a few seconds to arrive; after that the audio sets the pace.
             guard case .begin(let recording)? = try await connection.next(within: .seconds(20)) else { return }
-            guard let device = paired[route]?.device(token: recording.token) else {
+            let shared = route == .tailscaleTLS ? paired[.wifi] : nil
+            guard let device = shared?.device(token: recording.token) ?? paired[route]?.device(token: recording.token) else {
                 log.warning("Handheld microphone refused: unknown token")
                 return await connection.send(.unauthorized)
             }
             let event = "\(recording.kind.rawValue) \(recording.id.uuidString.prefix(8))"
-            if route == .wifi {
-                log.info("R1 Wi-Fi: \(event), build \(recording.appBuild ?? 0)")
+            if route.usesTLS {
+                log.info("\(route.logName): \(event), build \(recording.appBuild ?? 0)")
             }
             switch recording.kind {
             case .sendDraft:
-                guard route == .wifi, let draft = typedDraft, draft.id == recording.id,
+                guard route.usesTLS, let draft = typedDraft, draft.id == recording.id,
                       draft.device == device.tokenSHA256, .now < draft.expires else {
-                    log.info("R1 Wi-Fi: \(event) expired")
+                    log.info("\(route.logName): \(event) expired")
                     return await connection.send(.result(.kept(why: "Draft only")))
                 }
                 typedDraft = nil // Consume before awaiting the editor. Never type again or retry a press.
                 let outcome = await draft.send() ?? .kept(why: "Draft only")
                 switch outcome {
-                case .submitted(let confirmed): log.info("R1 Wi-Fi: \(event) \(confirmed ? "sent" : "unconfirmed")")
-                default: log.info("R1 Wi-Fi: \(event) left in editor")
+                case .submitted(let confirmed): log.info("\(route.logName): \(event) \(confirmed ? "sent" : "unconfirmed")")
+                default: log.info("\(route.logName): \(event) left in editor")
                 }
                 return await connection.send(.result(outcome))
             case .pmList, .pmSend, .pmStatus, .pmBack, .pmHidden, .pmTimeout:
-                guard route == .wifi else { return await connection.send(.unauthorized) }
+                guard route.usesTLS else { return await connection.send(.unauthorized) }
                 let answer = await pmDesk.respond(to: recording, device: device.tokenSHA256)
-                if case .pm(let state, _) = answer { log.info("R1 Wi-Fi: \(event) \(state)") }
+                if case .pm(let state, _) = answer { log.info("\(route.logName): \(event) \(state)") }
                 return await connection.send(answer)
             case .pm:
-                guard route == .wifi, recording.pmKey != nil else { return await connection.send(.unauthorized) }
+                guard route.usesTLS, recording.pmKey != nil else { return await connection.send(.unauthorized) }
             default: break
             }
             typedDraft = nil
@@ -454,10 +490,10 @@ final class MacHandheldReceiver {
         dictation.reviewPM = recording.kind == .pm
         if dictation.reviewPM { dictation.isLive = dictation.isLive && recording.live == true }
         dictation.sendToT3 = recording.kind == .dictation && dictation.isLive && recording.live == true && recording.sendToT3 == true
-        if route == .wifi, dictation.sendToT3 {
+        if route.usesTLS, dictation.sendToT3 {
             dictation.focusComposer = { [weak pmDesk] in await pmDesk?.focusComposer() == true }
         }
-        dictation.offerSend = route == .wifi && recording.kind == .dictation && dictation.isLive && recording.live == true
+        dictation.offerSend = route.usesTLS && recording.kind == .dictation && dictation.isLive && recording.live == true
             && recording.offerSend == true && !dictation.sendToT3
         guard let controller, controller.startHandheld(dictation, pressed: recording.ageMs / 1_000), let sink = dictation.sink else {
             return await connection.send(.busy)
@@ -491,7 +527,7 @@ final class MacHandheldReceiver {
                 if dictation.wasInterrupted { return await connection.send(.busy) }
                 if case .pmDraft(let text) = outcome {
                     let review = pmDesk.prepare(recording, device: device.tokenSHA256, text: text, keep: dictation.keepPMTraining)
-                    log.info("R1 Wi-Fi: pm \(recording.id.uuidString.prefix(8)) \(review ? "review ready" : "kept")")
+                    log.info("\(route.logName): pm \(recording.id.uuidString.prefix(8)) \(review ? "review ready" : "kept")")
                     let kept = HandheldOutcome.kept(why: "PM draft in Afterword")
                     results = (results + [(recording.id, kept)]).suffix(100)
                     return await connection.send(.result(review ? outcome : kept))
@@ -505,7 +541,7 @@ final class MacHandheldReceiver {
                     }
                     // A reconnect can recover the original receipt but cannot arm a second send.
                     results = (results + [(id, outcome)]).suffix(100)
-                    log.info("R1 Wi-Fi: dictation \(id.uuidString.prefix(8)) typed, second click available")
+                    log.info("\(route.logName): dictation \(id.uuidString.prefix(8)) typed, second click available")
                     return await connection.send(.typedDraft(app: app))
                 }
                 return await finish(recording.id, outcome, over: connection)

@@ -341,17 +341,18 @@ public struct HandheldDevices: Codable, Equatable, Sendable {
 
 /// The addresses Tailscale gives out, and this Mac itself. Nothing else gets as far as the token.
 public enum HandheldPeer {
-    public static func isAllowed(ipv4 address: [UInt8]) -> Bool {
+    public static func isAllowed(ipv4 address: [UInt8], allowLoopback: Bool = true) -> Bool {
         guard address.count == 4 else { return false }
-        return address[0] == 127 || (address[0] == 100 && address[1] & 0xC0 == 64)
+        return (allowLoopback && address[0] == 127) || (address[0] == 100 && address[1] & 0xC0 == 64)
     }
 
-    public static func isAllowed(ipv6 address: [UInt8]) -> Bool {
+    public static func isAllowed(ipv6 address: [UInt8], allowLoopback: Bool = true) -> Bool {
         guard address.count == 16 else { return false }
         if address.starts(with: [0xFD, 0x7A, 0x11, 0x5C, 0xA1, 0xE0]) { return true }
-        if address == [UInt8](repeating: 0, count: 15) + [1] { return true }
+        if address == [UInt8](repeating: 0, count: 15) + [1] { return allowLoopback }
         // An IPv4 peer on a dual-stack socket: ::ffff:a.b.c.d
-        return address.starts(with: [UInt8](repeating: 0, count: 10) + [0xFF, 0xFF]) && isAllowed(ipv4: Array(address.suffix(4)))
+        return address.starts(with: [UInt8](repeating: 0, count: 10) + [0xFF, 0xFF])
+            && isAllowed(ipv4: Array(address.suffix(4)), allowLoopback: allowLoopback)
     }
 }
 #endif
