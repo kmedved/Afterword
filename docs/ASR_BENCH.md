@@ -253,8 +253,14 @@ refused. `run` and `score` take `--split` (default `eval`). The hub learns no wo
 default) is `listen-auto`'s, on the Codex plan. What `listen-auto` already heard in a dictation is used as it is, except in
 one over 90 s, whose pieces are heard again. `--listener gemini` sends the clip itself to Google's `generateContent`, with
 the key from `GEMINI_API_KEY` or `TrainingVault/hub/gemini-api-key` (never the Keychain). `--max-usd` sets each call's worst
-case aside before it goes, so the cap is never passed. Both take the hub's `.listen.lock`, so this and the hourly
-`listen-auto` never run together.
+case aside before it goes, so a run's cap is never passed; `--max-total-usd` enforces a hard cumulative Gemini spend cap
+across the vault via `spend-state.json` (seeded from all existing Gemini labels in `labels/` and `pilot/labels/`, monotonic
+across pruned clips and post-send failures, and separate from Claude's Step 2 estimate). Once `queue` reaches
+`--max-total-usd`, it stops cutting new recordings and pauses paid Step 1 cleanly while keeping permanent dictation archiving
+(`ingest-dictations`) and Step 2 running. If Gemini refuses a clip with `finishReason: RECITATION`, `label`, `queue` and
+`recheck-audio` automatically fall back once to `codex-astra` (when installed) instead of retrying Gemini three times, and
+remember deferred `RECITATION` clips in `queue-state.json` so retries skip Gemini. Both take the hub's `.listen.lock`, so
+this and the hourly `listen-auto` never run together.
 
 **Step 2, what was meant.** `claude-opus-5-6` (`--step2-model`), through the Claude CLI without tools or this Mac's own
 settings, reads a whole recording or a finished UTC day of dictations, 20 clips at a time. It keeps every word but plain

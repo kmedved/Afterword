@@ -25,6 +25,7 @@ training-pull.py: --training-vault DIR (its TrainingVault: archiving, blind list
 tool's own functions) and --vault DIR (its BenchVault, which is also the suite folder run.py takes):
 
     manifest.json                every clip and the source it was cut from; the split seed and shares, fixed for good
+    spend-state.json             monotonic cumulative Gemini API spend in this vault (kept across pruning and failures)
     audio/<clip>.wav             24 kHz mono 16-bit PCM
     dictation-archive/           the dictations kept past the window (training-pull.py `archive-policy`)
     labels/step1/<clip>.json     what the listener heard
@@ -79,6 +80,7 @@ SCHEMA = "afterword.bench-vault/3"  # /2 was the 3-minute excerpts, /1 the hand-
 STEP1_SCHEMA_ID, STEP2_SCHEMA_ID = "afterword.bench-vault.step1/1", "afterword.bench-vault.step2/1"
 RECHECK_SCHEMA_ID, CONTEXT_SCHEMA_ID = "afterword.bench-vault.recheck/1", "afterword.bench-vault.context/1"
 REPORT_SCHEMA, PILOT_SCHEMA = "afterword.bench-vault.report/2", "afterword.bench-vault.pilot/1"
+SPEND_SCHEMA = "afterword.bench-vault.spend/1"
 SEGMENTER_VERSION = 1  # kept with every source: a later change cuts new sources differently, never old ones again
 RATE = 24_000  # the app's capture rate, and what the listener is sent
 STEP = RATE // 10  # samples in a segmenter frame
@@ -211,6 +213,26 @@ class OverBudget(Exception):
     """The next call could pass --max-usd."""
 
 
+class OverTotalBudget(OverBudget):
+    """The next call could pass --max-total-usd (cumulative Gemini spend across the vault)."""
+
+
+class RecitationBlocked(ValueError):
+    """Gemini refused to output the transcript with finishReason=RECITATION."""
+
+
+class _FallbackDeferred(Exception):
+    """Recitation fallback hit OutOfUsage; retry fallback later without charging Gemini again."""
+
+
+class _FallbackFailed(Exception):
+    """Recitation fallback failed; keep the clip marked RECITATION-blocked so retries skip Gemini."""
+
+    def __init__(self, cause):
+        super().__init__(str(cause))
+        self.cause = cause
+
+
 class Circular(Exception):
     """An answer came from the model that cleans up live dictations."""
 
@@ -229,7 +251,7 @@ def check_location(vault, library):
 
 
 @contextlib.contextmanager
-def locked(vault):
+def locked(vault, sync_spend=False):
     """One command at a time in a vault. Dictations forgotten since are dropped before it starts and as it ends."""
     vault.mkdir(mode=0o700, parents=True, exist_ok=True)
     with open(vault / ".lock", "a") as handle:
@@ -239,6 +261,8 @@ def locked(vault):
             raise SystemExit(f"another bench_vault.py command is using {vault}") from None
         for leftover in [*vault.glob(".ingest-*"), *vault.glob("pilot/.ingest-*"), vault / ".replay"]:  # a killed run's audio
             shutil.rmtree(leftover, ignore_errors=True)
+        if sync_spend:
+            sync_gemini_spend(vault)
         training_pull().settle_corpus(str(vault), held=True)
         try:
             yield
@@ -667,6 +691,8 @@ def prune_deleted(library, vault, training_vault, dry_run=False, now=None):
     pilot = read_json(vault / "pilot" / "manifest.json") or {}
     if not (library / "Recordings").is_dir():
         raise SystemExit(f"no Recordings folder in {library}: not pruning")
+    if not dry_run:
+        sync_gemini_spend(vault)
     kept, pending_gone = set(), set()
     if Path(training_vault.root).is_dir():
         with contextlib.nullcontext() if dry_run else hub.flocked(training_vault.p(".lock")):
@@ -800,27 +826,116 @@ def plain_words(text):
     return [word.lower().replace("’", "'") for word in WORD_RE.findall(reference(text)[0])]
 
 
+def scan_gemini_spend(vault):
+    """Sum est_cost_usd across every surviving Gemini label in the vault (main labels + pilot labels)."""
+    total = 0.0
+    for root in (vault / "labels", vault / "pilot" / "labels"):
+        if not root.is_dir():
+            continue
+        for path in root.rglob("*.json"):
+            data = read_json(path)
+            if not data or not str(data.get("listener") or "").startswith("gemini:"):
+                continue
+            cost = data.get("est_cost_usd")
+            if isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost) and cost > 0:
+                total += float(cost)
+    return round(total, 6)
+
+
+def read_spend_state(vault):
+    """(present, gemini_usd) from vault/spend-state.json. Refuses corrupt files so a broken ledger never resets spend."""
+    path = vault / "spend-state.json"
+    if not path.exists():
+        return False, 0.0
+    data = read_json(path)
+    value = data.get("gemini_usd") if data else None
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value < 0:
+        raise SystemExit(f"unreadable {path}: refusing to guess cumulative Gemini spend")
+    return True, float(value)
+
+
+def write_gemini_spend(vault, total_usd):
+    write_json(vault / "spend-state.json", {
+        "schema": SPEND_SCHEMA,
+        "gemini_usd": round(float(total_usd), 6),
+        "updated_at": ledger.utc_now(),
+    })
+
+
+def load_gemini_spend(vault):
+    """Read-only cumulative Gemini API spend in `vault`: at least spend-state.json and at least surviving Gemini labels."""
+    _, saved = read_spend_state(vault)
+    return round(max(saved, scan_gemini_spend(vault)), 6)
+
+
+def sync_gemini_spend(vault):
+    """Seed or raise spend-state.json to at least the sum of surviving Gemini labels before any pruning or new calls."""
+    present, saved = read_spend_state(vault)
+    total = round(max(saved, scan_gemini_spend(vault)), 6)
+    if (not present and total > 0) or (present and total > saved):
+        write_gemini_spend(vault, total)
+    return total
+
+
 class Budget:
-    """What a run may still spend. A call's worst case is set aside before it goes, so the cap is never passed."""
+    """What a run (and optionally the whole vault for paid Gemini calls) may still spend. A call's worst case is set
+    aside before it goes, so neither cap is ever passed."""
 
-    def __init__(self, max_usd=None):
-        self.max_usd, self.spent, self.held, self.lock = max_usd, 0.0, 0.0, threading.Lock()
+    def __init__(self, max_usd=None, max_total_usd=None, prior_usd=0.0, on_spend=None):
+        if max_usd is not None and (not math.isfinite(max_usd) or max_usd < 0):
+            raise SystemExit(f"--max-usd must be a non-negative number (got {max_usd})")
+        if max_total_usd is not None and (not math.isfinite(max_total_usd) or max_total_usd < 0):
+            raise SystemExit(f"--max-total-usd must be a non-negative number (got {max_total_usd})")
+        self.max_usd, self.max_total_usd = max_usd, max_total_usd
+        self.spent, self.held = 0.0, 0.0
+        self.vault_spent, self.vault_held = float(prior_usd), 0.0
+        self.on_spend = on_spend
+        self.lock = threading.Lock()
 
-    def reserve(self, usd):
+    def reserve(self, usd, count_total=True):
         with self.lock:
+            if count_total and self.max_total_usd is not None and self.vault_spent + self.vault_held + usd > self.max_total_usd:
+                raise OverTotalBudget(
+                    f"--max-total-usd {self.max_total_usd:.2f}: ${self.vault_spent:.2f} spent in vault, "
+                    f"and the next call could cost ${usd:.2f}")
             if self.max_usd is not None and self.spent + self.held + usd > self.max_usd:
                 raise OverBudget(f"--max-usd {self.max_usd:.2f}: ${self.spent:.2f} spent, and the next call could cost ${usd:.2f}")
             self.held += usd
+            if count_total:
+                self.vault_held += usd
+                if usd > 0 and self.on_spend is not None:
+                    try:
+                        # Persist worst-case exposure before the HTTP call so a mid-flight kill cannot bypass the cap.
+                        self.on_spend(self.vault_spent + self.vault_held)
+                    except Exception:
+                        self.held -= usd
+                        self.vault_held -= usd
+                        raise
 
-    def settle(self, reserved, usd):
+    def settle(self, reserved, usd, count_total=True):
         with self.lock:
             self.held -= reserved
             self.spent += usd
+            if count_total:
+                self.vault_held -= reserved
+                self.vault_spent += usd
+                if self.on_spend is not None and (reserved > 0 or usd > 0):
+                    self.on_spend(self.vault_spent + self.vault_held)
 
-    def left(self, reserved):
+    def left(self, reserved, count_total=True):
         """What a call that set `reserved` aside may cost at the very most; None without a cap."""
         with self.lock:
-            return None if self.max_usd is None else self.max_usd - self.spent - self.held + reserved
+            limits = []
+            if self.max_usd is not None:
+                limits.append(self.max_usd - self.spent - self.held + reserved)
+            if count_total and self.max_total_usd is not None:
+                limits.append(self.max_total_usd - self.vault_spent - self.vault_held + reserved)
+            return min(limits) if limits else None
+
+    def total_left(self):
+        """Remaining cumulative vault allowance for paid API calls; None without --max-total-usd."""
+        with self.lock:
+            return None if self.max_total_usd is None else self.max_total_usd - self.vault_spent - self.vault_held
 
 
 # ------------------------------------------------------------------------------------------------ Step 1: the listeners
@@ -900,6 +1015,8 @@ class GeminiListener:
         candidate = (reply.get("candidates") or [{}])[0]
         if candidate.get("finishReason") != "STOP":
             why = candidate.get("finishReason") or (reply.get("promptFeedback") or {}).get("blockReason") or "no candidate"
+            if why == "RECITATION":
+                raise RecitationBlocked(f"no whole answer ({why})")
             raise ValueError(f"no whole answer ({why})")
         text = "".join(part.get("text", "") for part in (candidate.get("content") or {}).get("parts") or [] if not part.get("thought"))
         return json.loads(text), {"served_model": served, "usage": usage, "est_cost_usd": round(cost, 6)}
@@ -962,29 +1079,82 @@ def gemini_key(training_vault, key_file=None):
     return key
 
 
+def resolve_codex(codex=None):
+    """Executable path for the Codex CLI, or None when not installed."""
+    path = codex or shutil.which("codex") or os.path.expanduser("~/.local/bin/codex")
+    if not path:
+        return None
+    if os.sep not in path:
+        return shutil.which(path)
+    return path if os.path.isfile(path) and os.access(path, os.X_OK) else None
+
+
 def make_listener(args, vault, training_vault, budget, name=None):
     if (name or args.listener) == "gemini":
         return GeminiListener(args.gemini_model, gemini_key(training_vault, args.gemini_key_file), budget)
     return CodexListener(vault, args.codex, args.timeout)
 
 
-def hear_clips(base, labels, clips, listener, workers=1, here=lambda clip: True, tries=None):
-    """Step 1 on `clips`, in order. Stops cleanly when the listener is out of usage, over budget or not answering. Returns
-    {"labeled", "failed", "stopped"}; `tries` counts each clip's answers that couldn't be used."""
+def make_recitation_fallback(args, vault, listener):
+    """Automatic Codex Astra fallback for Gemini RECITATION blocks, when a Codex CLI is available."""
+    if not isinstance(listener, GeminiListener):
+        return None
+    codex = resolve_codex(args.codex)
+    return CodexListener(vault, codex, args.timeout) if codex else None
+
+
+def hear_clips(base, labels, clips, listener, workers=1, here=lambda clip: True, tries=None, fallback=None,
+               recitation_blocked=None):
+    """Step 1 on `clips`, in order. Stops cleanly when the listener is out of usage, over budget or not answering.
+    On Gemini RECITATION blocks, falls back once to `fallback` (Codex Astra) instead of retrying Gemini 3x. Returns
+    {"labeled", "failed", "stopped", "total_cap_reached"}; `tries` counts each clip's answers that couldn't be used."""
     hub, tries = training_pull(), {} if tries is None else tries
-    result, waiting, silent = {"labeled": 0, "failed": 0, "stopped": None}, list(clips), []
+    blocked = set() if recitation_blocked is None else recitation_blocked
+    result = {"labeled": 0, "failed": 0, "stopped": None, "total_cap_reached": False}
+    waiting, silent, fb_silent = list(clips), [], []
+    fallback_exhausted = threading.Event()
 
     def answered():  # it answers others, so what it was silent on is those clips' own fault
         for clip_id in silent:
             tries[clip_id] = tries.get(clip_id, 0) + 1
         silent.clear()
 
-    def hear(clip):
+    def fb_answered():
+        for clip_id in fb_silent:
+            tries[clip_id] = tries.get(clip_id, 0) + 1
+        fb_silent.clear()
+
+    def run_fallback(audio, clip, started):
+        if fallback is None or fallback_exhausted.is_set():
+            raise RecitationBlocked("no whole answer (RECITATION)")
+        if not here(clip):
+            return None, None
+        try:
+            answer, made = fallback.hear(audio, clip["dur_s"], STEP1_TASK)
+            return fallback.name, dict(check_heard(answer), took_s=round(time.time() - started, 1),
+                                       fallback_from=listener.name, fallback_reason="RECITATION", **made)
+        except hub.OutOfUsage as fb_error:
+            fallback_exhausted.set()
+            raise _FallbackDeferred(str(fb_error)) from None
+        except Circular:
+            raise
+        except (hub.PullError, OSError, ValueError, KeyError, subprocess.SubprocessError) as fb_error:
+            raise _FallbackFailed(fb_error) from fb_error
+
+    def hear(clip, use_fallback):
         audio, started = base / clip["audio"], time.time()
         if sha256_file(audio) != clip["audio_sha256"]:
             raise ValueError("its audio changed since it was cut")
-        answer, made = listener.hear(audio, clip["dur_s"], STEP1_TASK)
-        return dict(check_heard(answer), took_s=round(time.time() - started, 1), **made)
+        if use_fallback:
+            return run_fallback(audio, clip, started)
+        try:
+            answer, made = listener.hear(audio, clip["dur_s"], STEP1_TASK)
+            return listener.name, dict(check_heard(answer), took_s=round(time.time() - started, 1), **made)
+        except RecitationBlocked:
+            if fallback is None or fallback_exhausted.is_set():
+                raise
+            print(f"  {clip['id']}: {listener.name} RECITATION blocked; falling back to {fallback.name}")
+            return run_fallback(audio, clip, started)
 
     with concurrent.futures.ThreadPoolExecutor(max(1, workers)) as pool:
         running = {}
@@ -992,41 +1162,84 @@ def hear_clips(base, labels, clips, listener, workers=1, here=lambda clip: True,
             while waiting and len(running) < max(1, workers) and not result["stopped"]:
                 clip = waiting.pop(0)
                 if here(clip):
-                    running[pool.submit(hear, clip)] = clip
+                    use_fallback = clip["id"] in blocked and isinstance(listener, GeminiListener)
+                    running[pool.submit(hear, clip, use_fallback)] = (clip, use_fallback)
             if not running:
                 break
             for future in concurrent.futures.wait(running, return_when=concurrent.futures.FIRST_COMPLETED)[0]:
-                clip = running.pop(future)
+                clip, was_blocked = running.pop(future)
                 try:
-                    label = future.result()
+                    used_listener, label = future.result()
                 except hub.OutOfUsage as error:
+                    result["total_cap_reached"] = False
                     result["stopped"] = (f"{listener.name} is out of usage; run this again in "
                                          f"{max(1, round(hub.usage_retry_after(str(error)) / 60))} min")
+                except OverTotalBudget as error:
+                    if not result["stopped"]:
+                        result["stopped"] = str(error)
+                        result["total_cap_reached"] = True
                 except (OverBudget, Circular) as error:
+                    result["total_cap_reached"] = False
                     result["stopped"] = str(error)
+                except _FallbackDeferred as error:
+                    if not was_blocked:
+                        answered()
+                    blocked.add(clip["id"])
+                    result["failed"] += 1
+                    print(f"  FAILED {clip['id']}: {listener.name} RECITATION, {fallback.name} fallback out of usage "
+                          f"(retry in {max(1, round(hub.usage_retry_after(str(error)) / 60))} min)")
+                except _FallbackFailed as error:
+                    if not was_blocked:
+                        answered()
+                    blocked.add(clip["id"])
+                    result["failed"] += 1
+                    print(f"  FAILED {clip['id']}: {listener.name} RECITATION, {fallback.name} fallback failed: {error.cause}")
+                    if isinstance(error.cause, hub.CodexFailed):
+                        fb_silent.append(clip["id"])
+                        if len(fb_silent) >= 2:
+                            fallback_exhausted.set()
+                    else:
+                        fb_answered()
+                        tries[clip["id"]] = tries.get(clip["id"], 0) + 1
+                except RecitationBlocked as error:
+                    if not was_blocked:
+                        answered()
+                    blocked.add(clip["id"])
+                    result["failed"] += 1
+                    print(f"  FAILED {clip['id']}: {error}")
                 except (hub.PullError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                     result["failed"] += 1
                     print(f"  FAILED {clip['id']}: {error}")
                     if isinstance(error, hub.CodexFailed):
                         silent.append(clip["id"])
                         if len(silent) == 2:
+                            result["total_cap_reached"] = False
                             result["stopped"] = f"{listener.name} isn't answering; run this again later"
                     else:
                         answered()
                         tries[clip["id"]] = tries.get(clip["id"], 0) + 1
                 else:
-                    answered()
+                    if label is None:
+                        continue
+                    if used_listener == listener.name:
+                        answered()
+                    else:
+                        if not was_blocked:
+                            answered()
+                        fb_answered()
                     write_label(labels, "step1", clip, dict(
-                        label, schema=STEP1_SCHEMA_ID, listener=listener.name, at=ledger.utc_now(),
-                        prompt_sha256=sha256_text(step1_prompt(listener.name))))
+                        label, schema=STEP1_SCHEMA_ID, listener=used_listener, at=ledger.utc_now(),
+                        prompt_sha256=sha256_text(step1_prompt(used_listener))))
                     if not here(clip):  # deleted while it was being heard
                         drop_labels(labels, clip)
                         continue
                     tries.pop(clip["id"], None)
+                    blocked.discard(clip["id"])
                     result["labeled"] += 1
                     text, gaps, unsure = reference(label["transcript"])
+                    note = f" [fallback: {used_listener}]" if used_listener != listener.name else ""
                     print(f"  {clip['id']} ({clip['dur_s']:.0f} s): {len(text.split())} words, {gaps} passages not made out, "
-                          f"{unsure} unsure words")
+                          f"{unsure} unsure words{note}")
     return result
 
 
@@ -1052,21 +1265,41 @@ def unlabeled(labels, clips):
             + [c for c in todo if c["source_kind"] != "dictation"])
 
 
-def label(library, vault, training_vault, listener, limit=None, workers=1, dry_run=False):
+def label(library, vault, training_vault, listener, limit=None, workers=1, dry_run=False, fallback=None):
     clips = need_manifest(vault)["clips"]
     speech, todo = [c for c in clips if not c["is_silence_control"]], unlabeled(vault / "labels", clips)
+    state = read_json(vault / "queue-state.json") or {}
+    recitation = set(state.get("recitation") or ())
+    if isinstance(listener, GeminiListener) and fallback is None and recitation:
+        todo = [c for c in todo if c["id"] not in recitation]
     print(f"{len(speech) - len(todo)} of {len(speech)} clips have a Step 1 label")
     todo = todo[:limit]
     if dry_run:
         minutes = sum(c["dur_s"] for c in todo) / 60
+        budget = getattr(listener, "budget", None)
+        cap_note = ""
+        if budget is not None and budget.max_total_usd is not None:
+            rem = max(0.0, budget.max_total_usd - budget.vault_spent)
+            cap_note = f"; vault Gemini spend: ${budget.vault_spent:.2f} / ${budget.max_total_usd:.2f} (${rem:.2f} left)"
         print(f"dry run: {len(todo)} clips, {minutes:.0f} min of audio, would go to {listener.name}, for at most "
-              f"${sum(listener.worst_case(c['dur_s']) for c in todo):.2f}; nothing sent or written")
+              f"${sum(listener.worst_case(c['dur_s']) for c in todo):.2f}{cap_note}; nothing sent or written")
         return 0
     with listening(training_vault) as ours:
         if not ours:
             print("STOPPED: listen-auto is listening; run this again when it is done")
             return 1
-        result = hear_clips(vault, vault / "labels", todo, listener, workers, still_here(library, vault))
+        before_recitation = set(recitation)
+        result = hear_clips(vault, vault / "labels", todo, listener, workers, still_here(library, vault),
+                            fallback=fallback, recitation_blocked=recitation)
+        if recitation != before_recitation:
+            known = {c["id"] for c in clips}
+            next_state = {step: {k: n for k, n in dict(state.get(step) or {}).items() if k in known} for step in ("step1", "step2")}
+            kept_recitation = sorted(k for k in recitation if k in known)
+            if kept_recitation:
+                next_state["recitation"] = kept_recitation
+            if state.get("step1_paused_at_cap"):
+                next_state["step1_paused_at_cap"] = True
+            write_json(vault / "queue-state.json", next_state)
     print(f"label: {result['labeled']} labeled, {result['failed']} failed" + (f"\nSTOPPED: {result['stopped']}" if result["stopped"] else ""))
     return 1 if result["failed"] or result["stopped"] else 0
 
@@ -1156,11 +1389,11 @@ class ClaudeReviewer:
     def review(self, message):
         """(the answer's clips, {"served_models", "usage", "est_cost_usd"})."""
         hub, reserved = training_pull(), self.worst_case(message)
-        self.budget.reserve(reserved)
-        left = self.budget.left(reserved)
+        self.budget.reserve(reserved, count_total=False)
+        left = self.budget.left(reserved, count_total=False)
         floor_left = None if left is None else math.floor(max(0.0, left) * 100) / 100
         if floor_left is not None and floor_left <= 0:
-            self.budget.settle(reserved, 0.0)
+            self.budget.settle(reserved, 0.0, count_total=False)
             raise OverBudget(f"--max-usd {self.budget.max_usd:.2f}: remaining allowance rounds below $0.01")
         cost = reserved  # retain worst case if Claude times out or exits with unreadable output
         try:
@@ -1183,7 +1416,7 @@ class ClaudeReviewer:
             if isinstance(reply.get("total_cost_usd"), (int, float)):
                 cost = float(reply["total_cost_usd"])
         finally:
-            self.budget.settle(reserved, cost)
+            self.budget.settle(reserved, cost, count_total=False)
         if done.returncode != 0 or reply.get("is_error") or not reply:
             said = f"{reply.get('result') or ''} {done.stderr or ''}".strip()
             if reply.get("subtype") == "error_max_budget_usd":
@@ -1249,13 +1482,22 @@ def check_review(transcript, answer):
 
 def given_up(vault):
     """Clips `queue` has stopped sending because no answer about them could be used. A session doesn't wait for them."""
-    counts = (read_json(vault / "queue-state.json") or {}).get("step1") or {}
-    return {clip_id for clip_id, tries in counts.items() if tries >= CLIP_TRIES}
+    state = read_json(vault / "queue-state.json") or {}
+    counts = state.get("step1") or {}
+    lost = {clip_id for clip_id, tries in counts.items() if tries >= CLIP_TRIES}
+    if state.get("recitation_no_fallback"):
+        lost |= set(state.get("recitation") or ())
+    return lost
 
 
-def due_sessions(labels, clips, model, today=None, without=()):
+def step1_paused_at_cap(vault):
+    return bool((read_json(vault / "queue-state.json") or {}).get("step1_paused_at_cap"))
+
+
+def due_sessions(labels, clips, model, today=None, without=(), allow_partial=False):
     """([(session, its clips, their Step 1 labels, those without Step 2)], how many sessions wait): one is due when all its
-    clips but those in `without` have a Step 1 label and, for a day of dictations, the day is over (`today`)."""
+    clips but those in `without` have a Step 1 label (or, when Step 1 is paused at `--max-total-usd` with `allow_partial`,
+    at least one clip has a Step 1 label) and, for a day of dictations, the day is over (`today`)."""
     due, waiting = [], 0
     for session, members in sessions(clips):
         heard = {c["id"]: read_step1(labels, c) for c in members}
@@ -1263,7 +1505,13 @@ def due_sessions(labels, clips, model, today=None, without=()):
         if not members:
             continue
         over = today is None or members[0]["source_kind"] != "dictation" or training_pull().utc_day(members[0]["captured_at"]) < today
-        if not over or not all(heard[c["id"]] for c in members):
+        if allow_partial:
+            labeled_members = [c for c in members if heard[c["id"]]]
+            if not over or not labeled_members:
+                waiting += 1
+                continue
+            members = labeled_members
+        elif not over or not all(heard[c["id"]] for c in members):
             waiting += 1
             continue
         todo = [c for c in members if not read_step2(labels, c, heard[c["id"]], model)]
@@ -1272,10 +1520,11 @@ def due_sessions(labels, clips, model, today=None, without=()):
     return due, waiting
 
 
-def review_sessions(library, base, labels, clips, reviewer, today=None, limit=None, here=lambda clip: True, tries=None, without=()):
+def review_sessions(library, base, labels, clips, reviewer, today=None, limit=None, here=lambda clip: True, tries=None,
+                    without=(), allow_partial=False):
     """Step 2 on every session that is due, the oldest first. Returns {"labeled", "failed", "waiting", "stopped"}."""
     hub, tries = training_pull(), {} if tries is None else tries
-    due, waiting = due_sessions(labels, clips, reviewer.model, today, without)
+    due, waiting = due_sessions(labels, clips, reviewer.model, today, without, allow_partial=allow_partial)
     result, silent = {"labeled": 0, "failed": 0, "waiting": waiting, "stopped": None}, 0
     for session, members, heard, todo in due[:limit]:
         todo = [c for c in todo if tries.get(c["id"], 0) < CLIP_TRIES and here(c)]
@@ -1346,13 +1595,15 @@ def review_sessions(library, base, labels, clips, reviewer, today=None, limit=No
 def step2(library, vault, reviewer, limit=None, dry_run=False, now=None):
     clips, labels = need_manifest(vault)["clips"], vault / "labels"
     today = training_pull().utc_day(time.time() if now is None else now)
+    allow_partial = step1_paused_at_cap(vault)
     if dry_run:
-        due, _ = due_sessions(labels, clips, reviewer.model, today, given_up(vault))
+        due, _ = due_sessions(labels, clips, reviewer.model, today, given_up(vault), allow_partial=allow_partial)
         cost = sum(reviewer.worst_case(step2_input({}, [], todo[k:k + STEP2_CHUNK], heard))
                    for _, _, heard, todo in due[:limit] for k in range(0, len(todo), STEP2_CHUNK))
         print(f"dry run: {len(due[:limit])} sessions ready for {reviewer.model}, for at most about ${cost:.2f}; nothing sent or written")
         return 0
-    result = review_sessions(library, vault, labels, clips, reviewer, today, limit, still_here(library, vault), without=given_up(vault))
+    result = review_sessions(library, vault, labels, clips, reviewer, today, limit, still_here(library, vault),
+                             without=given_up(vault), allow_partial=allow_partial)
     print(f"step2: {result['labeled']} clips labeled, {result['failed']} failed, {result['waiting']} sessions still waiting for "
           f"Step 1 or the end of their day; ${reviewer.budget.spent:.2f} by Claude Code's estimate"
           + (f"\nSTOPPED: {result['stopped']}" if result["stopped"] else ""))
@@ -1375,7 +1626,7 @@ def read_recheck(labels, clip, step2_label):
     return recheck if recheck and recheck.get("step2_sha256") == sha256_text(canonical_json(step2_label)) else None
 
 
-def recheck_audio(library, vault, training_vault, listener, limit=None, dry_run=False):
+def recheck_audio(library, vault, training_vault, listener, limit=None, dry_run=False, fallback=None):
     """Plays each doubtful clip to the Step 1 listener again with both wordings as A and B, in an order fixed by a hash,
     and not told which is whose."""
     labels, here, todo = vault / "labels", still_here(library, vault), []
@@ -1384,10 +1635,15 @@ def recheck_audio(library, vault, training_vault, listener, limit=None, dry_run=
         if review and doubtful_edits(review) and not read_recheck(labels, clip, review):
             todo.append((clip, review))
     todo = todo[:limit]
-    print(f"{len(todo)} clips with a doubtful edit")
+    budget = getattr(listener, "budget", None)
+    cap_note = ""
+    if dry_run and budget is not None and budget.max_total_usd is not None:
+        rem = max(0.0, budget.max_total_usd - budget.vault_spent)
+        cap_note = f" (vault Gemini spend: ${budget.vault_spent:.2f} / ${budget.max_total_usd:.2f}, ${rem:.2f} left)"
+    print(f"{len(todo)} clips with a doubtful edit{cap_note}")
     if dry_run or not todo:
         return 0
-    failed = 0
+    failed, fallback_exhausted = 0, False
     with listening(training_vault) as ours:
         if not ours:
             print("STOPPED: listen-auto is listening; run this again when it is done")
@@ -1401,8 +1657,23 @@ def recheck_audio(library, vault, training_vault, listener, limit=None, dry_run=
                 swap = int(sha256_text(f"{clip['id']}:{i}"), 16) % 2 == 1
                 pairs.append((i, swap, *((edit["intended"], edit["heard"]) if swap else (edit["heard"], edit["intended"]))))
             asked = "\n".join(f"{n}. A: “{a}”  B: “{b}”" for n, (_, _, a, b) in enumerate(pairs, 1))
+            used_listener, fb_meta = listener.name, {}
             try:
-                answer, made = listener.hear(vault / clip["audio"], clip["dur_s"], RECHECK_TASK + asked)
+                try:
+                    answer, made = listener.hear(vault / clip["audio"], clip["dur_s"], RECHECK_TASK + asked)
+                except RecitationBlocked:
+                    if fallback is None or fallback_exhausted:
+                        raise
+                    if not here(clip):
+                        continue
+                    print(f"  {clip['id']}: {listener.name} RECITATION blocked; falling back to {fallback.name}")
+                    try:
+                        answer, made = fallback.hear(vault / clip["audio"], clip["dur_s"], RECHECK_TASK + asked)
+                    except training_pull().OutOfUsage as fb_error:
+                        fallback_exhausted = True
+                        raise ValueError(f"{listener.name} RECITATION, {fallback.name} fallback out of usage: {fb_error}") from None
+                    used_listener = fallback.name
+                    fb_meta = {"fallback_from": listener.name, "fallback_reason": "RECITATION"}
                 said = {int(n): v.upper() for n, v in VERDICT_RE.findall(check_heard(answer)["transcript"])}
                 if set(said) != set(range(1, len(pairs) + 1)):
                     raise ValueError("not every pair was answered")
@@ -1415,8 +1686,9 @@ def recheck_audio(library, vault, training_vault, listener, limit=None, dry_run=
                 continue
             verdicts = [{"edit": i, "audio_has": "neither" if said[n] == "NEITHER" else
                          "intended" if (said[n] == "A") == swap else "heard"} for n, (i, swap, _, _) in enumerate(pairs, 1)]
-            write_label(labels, "recheck", clip, {"schema": RECHECK_SCHEMA_ID, "listener": listener.name, "at": ledger.utc_now(),
-                                                  "step2_sha256": sha256_text(canonical_json(review)), "verdicts": verdicts, **made})
+            write_label(labels, "recheck", clip, {"schema": RECHECK_SCHEMA_ID, "listener": used_listener, "at": ledger.utc_now(),
+                                                  "step2_sha256": sha256_text(canonical_json(review)), "verdicts": verdicts,
+                                                  **fb_meta, **made})
             print(f"  {clip['id']}: " + ", ".join(v["audio_has"] for v in verdicts))
     print(f"recheck-audio: {len(todo) - failed} clips settled, {failed} failed")
     return 1 if failed else 0
@@ -1863,7 +2135,8 @@ def run_engines(vault, training_vault, app, engines, ledger_root, extra, split="
 
 # ------------------------------------------------------------------------------------------------ the background queue
 
-def queue(library, vault, training_vault, listener, reviewer=None, max_clips=60, workers=1, dry_run=False, now=None):
+def queue(library, vault, training_vault, listener, reviewer=None, max_clips=60, workers=1, dry_run=False, now=None,
+          fallback=None):
     """One round of everything that is due, for a scheduled job: deletions, then dictations, then the backlog of recordings,
     then Step 2. It never touches the tailnet listener or the hub's transcription socket."""
     hub, labels, now = training_pull(), vault / "labels", time.time() if now is None else now
@@ -1878,20 +2151,28 @@ def queue(library, vault, training_vault, listener, reviewer=None, max_clips=60,
         already_cost = sum(listener.worst_case(c["dur_s"]) for c in waiting[:max_clips])
         uncut_n = max(0, step1_clips - len(waiting[:max_clips]))
         step1_cost = already_cost + uncut_n * listener.worst_case(float(segments.MAX_S))
+        budget = getattr(listener, "budget", None)
+        cap_note = ""
+        if budget is not None and budget.max_total_usd is not None:
+            rem = max(0.0, budget.max_total_usd - budget.vault_spent)
+            paused = " (cap reached: Step 1 paused; dictations & Step 2 still run)" if rem < listener.worst_case(0.0) else ""
+            cap_note = f"; vault Gemini spend: ${budget.vault_spent:.2f} / ${budget.max_total_usd:.2f} (${rem:.2f} left){paused}"
         step2_note = ""
         if reviewer:
-            due, _ = due_sessions(labels, manifest["clips"], reviewer.model, hub.utc_day(now), given_up(vault))
+            due, _ = due_sessions(labels, manifest["clips"], reviewer.model, hub.utc_day(now), given_up(vault),
+                                  allow_partial=step1_paused_at_cap(vault))
             step2_cost = sum(reviewer.worst_case(step2_input({}, [], t[k:k + STEP2_CHUNK], h))
                              for _, _, h, t in due for k in range(0, len(t), STEP2_CHUNK))
             step2_note = f"; Step 2 ({reviewer.model}): {len(due)} ready sessions, at most about ${step2_cost:.2f}"
         print(f"dry run: {len(unheard)} dictations nobody heard, {len(waiting)} clips without Step 1, {len(todo)} recordings to cut "
               f"({sum(r['source_dur_s'] for r in todo) / 3600:.1f} h); at most {step1_clips} clips would go to {listener.name}, for at most "
-              f"${step1_cost:.2f}{step2_note}; nothing sent or written")
+              f"${step1_cost:.2f}{cap_note}{step2_note}; nothing sent or written")
         return 0
     prune_deleted(library, vault, training_vault, now=now)
     state = read_json(vault / "queue-state.json") or {}
     tries = {step: dict(state.get(step) or {}) for step in ("step1", "step2")}
-    problems, left, rest = [], max_clips, None
+    recitation = set(state.get("recitation") or ())
+    problems, left, rest, total_cap_reached = [], max_clips, None, False
     if permanent:
         if ingest_dictations(vault, training_vault, now):
             problems.append("some dictations couldn't be ingested")
@@ -1912,37 +2193,72 @@ def queue(library, vault, training_vault, listener, reviewer=None, max_clips=60,
         if permanent and heard["heard"]:
             if ingest_dictations(vault, training_vault, now):
                 problems.append("some dictations couldn't be ingested after listening")
+    def persist_state():
+        known = {c["id"] for c in open_manifest(vault)["clips"]}
+        next_state = {step: {k: n for k, n in counts.items() if k in known} for step, counts in tries.items()}
+        kept_recitation = sorted(k for k in recitation if k in known)
+        if kept_recitation:
+            next_state["recitation"] = kept_recitation
+            if isinstance(listener, GeminiListener) and fallback is None:
+                next_state["recitation_no_fallback"] = True
+        if total_cap_reached:
+            next_state["step1_paused_at_cap"] = True
+        write_json(vault / "queue-state.json", next_state)
+
     if left > 0 and not rest:
         def due(manifest):
-            return [c for c in unlabeled(labels, manifest["clips"]) if tries["step1"].get(c["id"], 0) < CLIP_TRIES]
-        # Only as many recordings are cut as this round can label.
-        if ingest_recordings(library, vault, enough=lambda manifest: len(due(manifest)) >= left):
-            problems.append("some recordings couldn't be cut")
-        with listening(training_vault) as ours:
-            if ours:
-                result = hear_clips(vault, labels, due(open_manifest(vault))[:left], listener, workers, still_here(library, vault), tries["step1"])
-                print(f"label: {result['labeled']} labeled, {result['failed']} failed")
-                rest = result["stopped"]
-                if result["failed"]:
-                    problems.append(f"Step 1 failed on {result['failed']} clips")
-                if rest:
-                    problems.append(f"Step 1 stopped: {rest}")
-            else:
-                rest = "listen-auto is listening"
+            skip_recitation = isinstance(listener, GeminiListener) and fallback is None
+            return [c for c in unlabeled(labels, manifest["clips"])
+                    if tries["step1"].get(c["id"], 0) < CLIP_TRIES and not (skip_recitation and c["id"] in recitation)]
+        budget = getattr(listener, "budget", None)
+        total_left = budget.total_left() if budget is not None else None
+        can_cut_more = total_left is None or total_left >= listener.worst_case(float(segments.MAX_S))
+        if can_cut_more:
+            # Only as many recordings are cut as this round can label.
+            if ingest_recordings(library, vault, enough=lambda manifest: len(due(manifest)) >= left):
+                problems.append("some recordings couldn't be cut")
+        pending = due(open_manifest(vault))
+        if total_left is not None and not can_cut_more:
+            batch = [c for c in pending if (c["id"] in recitation and fallback is not None)
+                     or listener.worst_case(c["dur_s"]) <= total_left][:left]
+            if not batch:
+                total_cap_reached = True
+                rest = f"--max-total-usd {budget.max_total_usd:.2f}: ${budget.vault_spent:.2f} spent in vault (cap reached)"
+        else:
+            batch = pending[:left]
+        if batch and not rest:
+            with listening(training_vault) as ours:
+                if ours:
+                    result = hear_clips(vault, labels, batch, listener, workers, still_here(library, vault),
+                                        tries["step1"], fallback=fallback, recitation_blocked=recitation)
+                    print(f"label: {result['labeled']} labeled, {result['failed']} failed")
+                    rest = result["stopped"]
+                    total_cap_reached = bool(result["total_cap_reached"]) or (
+                        budget is not None and budget.total_left() is not None
+                        and budget.total_left() < listener.worst_case(0.0))
+                    if result["failed"]:
+                        problems.append(f"Step 1 failed on {result['failed']} clips")
+                    if rest and not total_cap_reached:
+                        problems.append(f"Step 1 stopped: {rest}")
+                else:
+                    rest = "listen-auto is listening"
     if rest:
         print(f"STOPPED listening: {rest}")
+    persist_state()
     if reviewer:
         lost = {clip_id for clip_id, n in tries["step1"].items() if n >= CLIP_TRIES}
+        if isinstance(listener, GeminiListener) and fallback is None:
+            lost |= recitation
         result = review_sessions(library, vault, labels, open_manifest(vault)["clips"], reviewer, hub.utc_day(now),
-                                 here=still_here(library, vault), tries=tries["step2"], without=lost)
+                                 here=still_here(library, vault), tries=tries["step2"], without=lost,
+                                 allow_partial=total_cap_reached)
         print(f"step2: {result['labeled']} labeled, {result['failed']} failed, {result['waiting']} sessions waiting"
               + (f"\nSTOPPED Step 2: {result['stopped']}" if result["stopped"] else ""))
         if result["failed"]:
             problems.append(f"Step 2 failed on {result['failed']} clips")
         if result["stopped"]:
             problems.append(f"Step 2 stopped: {result['stopped']}")
-    known = {c["id"] for c in open_manifest(vault)["clips"]}
-    write_json(vault / "queue-state.json", {step: {k: n for k, n in counts.items() if k in known} for step, counts in tries.items()})
+    persist_state()
     for problem in problems:
         print(problem)
     return 1 if problems else 0
@@ -2187,6 +2503,7 @@ def main(argv=None):
     hears.add_argument("--codex", help="Codex CLI (default: on PATH, else ~/.local/bin/codex)")
     hears.add_argument("--timeout", type=float, default=LABEL_TIMEOUT, help="seconds to wait for one Codex answer")
     hears.add_argument("--workers", type=int, choices=range(1, 5), default=1, help="clips heard at once")
+    hears.add_argument("--max-total-usd", type=float, default=None, help="hard cumulative Gemini spend cap across this vault")
     reviews.add_argument("--step2-model", default=STEP2_MODEL)
     reviews.add_argument("--claude", help="Claude CLI (default: ~/.local/bin/claude)")
     spends.add_argument("--max-usd", type=float, default=MAX_USD, help=f"most this run may spend, Claude's estimate included (default {MAX_USD:.2f})")
@@ -2225,8 +2542,15 @@ def main(argv=None):
     training_vault = hub.Vault(str(args.training_vault or args.library / "TrainingVault"))
     vault = args.vault or (Path(hub.archive_settings(training_vault)[1]) if args.training_vault is None else args.library / "BenchVault")
     check_location(vault, args.library)
-    dry_run, budget = getattr(args, "dry_run", False), Budget(getattr(args, "max_usd", None))
-    with contextlib.nullcontext() if dry_run else locked(vault):
+    dry_run = getattr(args, "dry_run", False)
+    tracks_gemini = (args.command == "pilot") or (
+        args.command in ("label", "listen", "recheck-audio", "queue") and args.listener == "gemini")
+    sync_spend = tracks_gemini or args.command == "prune-deleted"
+    with contextlib.nullcontext() if dry_run else locked(vault, sync_spend=sync_spend):
+        prior_usd = load_gemini_spend(vault) if tracks_gemini else 0.0
+        on_spend = (lambda total: write_gemini_spend(vault, total)) if (tracks_gemini and not dry_run) else None
+        budget = Budget(getattr(args, "max_usd", None), max_total_usd=getattr(args, "max_total_usd", None),
+                        prior_usd=prior_usd, on_spend=on_spend)
         return command(args, extra, vault, training_vault, budget, dry_run)
 
 
@@ -2254,12 +2578,14 @@ def command(args, extra, vault, training_vault, budget, dry_run):
     if args.command == "pilot":
         return pilot_command(args, vault, training_vault, budget, dry_run)
     listener = make_listener(args, vault, training_vault, budget)
+    fallback = make_recitation_fallback(args, vault, listener)
     if args.command == "queue":
         reviewer = ClaudeReviewer(args.step2_model, budget, args.claude) if args.step2 else None
-        return queue(args.library, vault, training_vault, listener, reviewer, args.max_clips, args.workers, dry_run)
+        return queue(args.library, vault, training_vault, listener, reviewer, args.max_clips, args.workers, dry_run,
+                     fallback=fallback)
     if args.command == "recheck-audio":
-        return recheck_audio(args.library, vault, training_vault, listener, args.limit, dry_run)
-    return label(args.library, vault, training_vault, listener, args.limit, args.workers, dry_run)
+        return recheck_audio(args.library, vault, training_vault, listener, args.limit, dry_run, fallback=fallback)
+    return label(args.library, vault, training_vault, listener, args.limit, args.workers, dry_run, fallback=fallback)
 
 
 def pilot_command(args, vault, training_vault, budget, dry_run):
