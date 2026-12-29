@@ -94,16 +94,17 @@ final class KeyboardTrainingCapture {
         }
     }
 
-    /// Keeps a Warm Session dictation the app staged, now that its text went into a field that
-    /// passes the privacy check. Returns the kept record.
-    func keepWarmDictation(jobID: String, inserted: String, fieldTraits: String, typingModelState: String) -> TrainingDictationRecord? {
+    /// Keeps a Warm Session dictation the app staged, now that its text was typed or offered.
+    /// `fieldTraits`: the field it was said in, nil when another keyboard started it. Returns the kept record.
+    func keepWarmDictation(
+        jobID: String, delivery: KeyboardTrainingDelivery, fieldTraits: String?, typingModelState: String
+    ) -> TrainingDictationRecord? {
         guard isCapturing else {
             discardWarmDictation(jobID: jobID)
             return nil
         }
         let kept = store.keepStagedWarm(jobID: jobID) {
-            $0.insertedText = inserted
-            $0.delivery = "typed"
+            delivery.write(to: &$0)
             $0.fieldTraits = fieldTraits
             $0.typingModelState = typingModelState
         }
@@ -117,7 +118,7 @@ final class KeyboardTrainingCapture {
         queue.async { store.discardStagedWarm(jobID: jobID) }
     }
 
-    /// Keeps a typed dictation and moves its WAV into the day's folder. Returns the kept record
+    /// Keeps a finished dictation and moves its WAV into the day's folder. Returns the kept record
     /// (its `audioFile` nil when the audio couldn't be moved, which then stays the caller's).
     func keepDictation(_ record: TrainingDictationRecord, audio: URL?) -> TrainingDictationRecord? {
         guard isCapturing else { return nil }

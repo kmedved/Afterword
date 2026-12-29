@@ -52,6 +52,21 @@ public enum KeyboardFieldPolicy {
         .creditCardNumber, .creditCardSecurityCode, .telephoneNumber,
     ]
 
+    /// Everything on a payment card. The keys still correct a cardholder's name, but no dictated
+    /// one goes to cleanup or the hub.
+    static let paymentContentTypes: Set<UITextContentType> = [
+        .creditCardNumber, .creditCardSecurityCode, .creditCardName, .creditCardGivenName, .creditCardMiddleName,
+        .creditCardFamilyName, .creditCardExpiration, .creditCardExpirationMonth, .creditCardExpirationYear, .creditCardType,
+    ]
+
+    /// Personal builds treat search boxes and terminal-like fields as ordinary text for cleanup, the
+    /// hub and Training Capture (DEC-101, DEC-125). Distribution builds leave them as heard.
+    #if AFTERWORD_DISTRIBUTION
+    public static let opensSearchAndTerminals = false
+    #else
+    public static let opensSearchAndTerminals = true
+    #endif
+
     /// Return keys of search boxes. (`.go` also ends address bars, but ordinary forms use it too.)
     public static let searchReturnKeys: Set<UIReturnKeyType> = [.search, .google, .yahoo, .route]
 
@@ -63,22 +78,29 @@ public enum KeyboardFieldPolicy {
         return traits.textContentType.map(literalContentTypes.contains) ?? false
     }
 
-    /// Dictation cleanup leaves the transcript as heard: every literal field, plus search
-    /// boxes, number and phone pads, and terminal-like fields (autocorrection off and no
-    /// automatic capitals), where any rewrite would change what was meant.
-    public static func blocksTextCleanup(_ traits: KeyboardFieldTraits) -> Bool {
-        if keepsTextLiteral(traits) { return true }
-        switch traits.keyboardType {
-        case .webSearch, .numberPad, .phonePad, .decimalPad, .asciiCapableNumberPad:
-            return true
-        default:
-            break
-        }
+    /// Search boxes and terminal-like fields (autocorrection off and no automatic capitals): one
+    /// line, where a line break is a Return.
+    public static func isSearchOrTerminal(_ traits: KeyboardFieldTraits) -> Bool {
+        if traits.keyboardType == .webSearch { return true }
         if traits.autocorrectionType == .no && traits.autocapitalizationType == UITextAutocapitalizationType.none {
             return true
         }
         if let returnKey = traits.returnKeyType, searchReturnKeys.contains(returnKey) { return true }
-        if traits.returnKeyType == .go && traits.autocorrectionType == .no { return true }
-        return false
+        return traits.returnKeyType == .go && traits.autocorrectionType == .no
+    }
+
+    /// Dictation goes in as heard, and never to the hub: every literal and payment field, number and
+    /// phone pads, and, unless `opensSearchAndTerminals`, search boxes and terminal-like fields.
+    public static func blocksTextCleanup(
+        _ traits: KeyboardFieldTraits, opensSearchAndTerminals: Bool = KeyboardFieldPolicy.opensSearchAndTerminals
+    ) -> Bool {
+        if keepsTextLiteral(traits) { return true }
+        if let content = traits.textContentType, paymentContentTypes.contains(content) { return true }
+        switch traits.keyboardType {
+        case .numberPad, .phonePad, .decimalPad, .asciiCapableNumberPad:
+            return true
+        default:
+            return !opensSearchAndTerminals && isSearchOrTerminal(traits)
+        }
     }
 }

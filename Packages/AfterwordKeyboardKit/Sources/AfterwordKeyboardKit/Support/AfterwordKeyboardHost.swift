@@ -236,10 +236,15 @@ public final class AfterwordKeyboardHost {
     /// replaced first, the words are joined to the text around them
     /// (`DictationFormatter.insertionText`, keeping personal dictionary terms as written), and
     /// the strip offers Undo. Returns what went in. Verbatim (`style == .verbatim`) keeps the
-    /// dictation's leading tabs and indentation and goes in exactly as written.
+    /// dictation's leading tabs and indentation and goes in exactly as written. A search box or a
+    /// terminal cleanup runs in (personal builds) gets one line, since a line break there is a Return.
     @discardableResult
     public func insertDictation(_ formatted: String, style: DictationStyle? = nil) -> String {
-        let trimmed = Self.insertableText(formatted, style: style)
+        var trimmed = Self.insertableText(formatted, style: style)
+        if KeyboardFieldPolicy.opensSearchAndTerminals,
+           KeyboardFieldPolicy.isSearchOrTerminal(KeyboardFieldTraits(target: keyboard.engine.target)) {
+            trimmed = DictationPipeline.flattenedToOneLine(trimmed)
+        }
         guard !trimmed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
         // The keys may be typing into the emoji search or the translation bar: it goes in the field.
         if keyboard.routedTarget.isSearching { keyboard.closeEmojiPanel() }
@@ -288,7 +293,7 @@ public final class AfterwordKeyboardHost {
         if keyboard.routedTarget.isSearching { keyboard.closeEmojiPanel() }
         keyboard.endTranslationCompose()
         let target = keyboard.engine.target
-        guard KeyboardCapturePolicy.allowsCapture(KeyboardFieldTraits(target: target)),
+        guard KeyboardCapturePolicy.allowsEdit(KeyboardFieldTraits(target: target)),
               DictationEditMode.selectionMatches(target.selectedText, original: originalSelection) else { return nil }
         #if !AFTERWORD_DISTRIBUTION
         if outcomeTracker.current != nil, outcomeFieldStillQualifies() {

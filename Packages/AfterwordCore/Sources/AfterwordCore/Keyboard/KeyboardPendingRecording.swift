@@ -39,6 +39,11 @@ public struct KeyboardPendingRecording: Codable, Equatable, Sendable {
     public var attempts: Int
     /// A transcription of it finished without text (the keyboard said it couldn't transcribe it).
     public var reported: Bool
+    #if !AFTERWORD_DISTRIBUTION
+    /// Its field let it be kept for training as it started, and the tray wasn't tapped: a retry may
+    /// keep it too. A record that doesn't say is never kept.
+    public var keepsForTraining: Bool?
+    #endif
 
     /// How long a later keyboard still transcribes it; after that it is deleted unheard.
     public static let keptFor: TimeInterval = 24 * 60 * 60
@@ -89,6 +94,9 @@ public struct KeyboardPendingRecording: Codable, Equatable, Sendable {
         recordedAt = try container.decode(TimeInterval.self, forKey: .recordedAt)
         attempts = try container.decode(Int.self, forKey: .attempts)
         reported = try container.decode(Bool.self, forKey: .reported)
+        #if !AFTERWORD_DISTRIBUTION
+        keepsForTraining = try container.decodeIfPresent(Bool.self, forKey: .keepsForTraining)
+        #endif
     }
 
     public enum Disposition: Equatable, Sendable {

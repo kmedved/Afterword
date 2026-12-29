@@ -37,21 +37,47 @@ struct KeyboardCapturePolicyTests {
         #expect(!KeyboardCapturePolicy.allowsCapture(with { $0.textContentType = content }))
     }
 
-    @Test("Secure entry, search boxes, address bars, number pads and terminal-like fields are refused")
-    func refusedFields() {
-        #expect(!KeyboardCapturePolicy.allowsCapture(with { $0.isSecureTextEntry = true }))
-        #expect(!KeyboardCapturePolicy.allowsCapture(with { $0.keyboardType = .webSearch }))
-        #expect(!KeyboardCapturePolicy.allowsCapture(with { $0.keyboardType = .URL }))
-        #expect(!KeyboardCapturePolicy.allowsCapture(with { $0.keyboardType = .emailAddress }))
-        #expect(!KeyboardCapturePolicy.allowsCapture(with { $0.keyboardType = .numberPad }))
-        #expect(!KeyboardCapturePolicy.allowsCapture(with { $0.keyboardType = .phonePad }))
-        for key in [UIReturnKeyType.search, .google, .yahoo, .go, .route] {
-            #expect(!KeyboardCapturePolicy.allowsCapture(with { $0.returnKeyType = key }))
+    /// Search boxes, and a terminal's field (autocorrection and capitals off).
+    private var searchAndTerminals: [KeyboardFieldTraits] {
+        [with { $0.keyboardType = .webSearch }]
+            + [UIReturnKeyType.search, .google, .yahoo, .route].map { key in with { $0.returnKeyType = key } }
+            + [
+                with { $0.returnKeyType = .go; $0.autocorrectionType = .no },
+                with { $0.autocorrectionType = .no; $0.autocapitalizationType = UITextAutocapitalizationType.none },
+            ]
+    }
+
+    @Test("Personal builds clean up and keep search boxes and terminal-like fields (DEC-125); distribution builds don't")
+    func searchAndTerminalFields() {
+        #expect(KeyboardFieldPolicy.opensSearchAndTerminals)
+        for field in searchAndTerminals {
+            #expect(!KeyboardFieldPolicy.blocksTextCleanup(field) && KeyboardCapturePolicy.allowsCapture(field), "\(field)")
+            #expect(KeyboardFieldPolicy.blocksTextCleanup(field, opensSearchAndTerminals: false), "\(field)")
+            #expect(!KeyboardCapturePolicy.allowsCapture(field, opensSearchAndTerminals: false), "\(field)")
+            // Voice Edit Mode stays out of them in both.
+            #expect(!KeyboardCapturePolicy.allowsEdit(field), "\(field)")
         }
-        #expect(!KeyboardCapturePolicy.allowsCapture(with {
-            $0.autocorrectionType = .no
-            $0.autocapitalizationType = UITextAutocapitalizationType.none
-        }))
+        let go = with { $0.returnKeyType = .go }
+        #expect(KeyboardCapturePolicy.allowsCapture(go) && !KeyboardCapturePolicy.allowsCapture(go, opensSearchAndTerminals: false))
+        #expect(KeyboardCapturePolicy.allowsEdit(prose))
+    }
+
+    @Test("Secure, code, card, login, address and number fields are refused in both builds, whatever else they look like", arguments: [true, false])
+    func refusedFields(opens: Bool) {
+        func refuses(_ change: (inout KeyboardFieldTraits) -> Void, _ comment: String) {
+            for var field in searchAndTerminals + [prose] {
+                change(&field)
+                #expect(KeyboardFieldPolicy.blocksTextCleanup(field, opensSearchAndTerminals: opens), "cleanup: \(comment)")
+                #expect(!KeyboardCapturePolicy.allowsCapture(field, opensSearchAndTerminals: opens), "capture: \(comment)")
+            }
+        }
+        refuses({ $0.isSecureTextEntry = true }, "secure")
+        for type in [UIKeyboardType.URL, .emailAddress, .numberPad, .phonePad, .decimalPad, .asciiCapableNumberPad] {
+            refuses({ $0.keyboardType = type }, "keyboard \(type.rawValue)")
+        }
+        for content in KeyboardFieldPolicy.literalContentTypes.union(KeyboardFieldPolicy.paymentContentTypes) {
+            refuses({ $0.textContentType = content }, content.rawValue)
+        }
     }
 
     @Test("A finished dictation is kept only in the same known field it started in")
@@ -76,6 +102,77 @@ struct KeyboardCapturePolicyTests {
         #expect(!KeyboardDiagnosticCapture.allowsTypingCapture(field: .webSearch, target: buffer))
         #expect(!KeyboardDiagnosticCapture.allowsTypingCapture(field: .email, target: buffer))
         #expect(!KeyboardDiagnosticCapture.allowsTypingCapture(field: .url, target: buffer))
+    }
+}
+
+// MARK: - Held, retried and translated dictations (DEC-125)
+
+@MainActor
+@Suite("Training Capture: how a dictation left the keyboard")
+struct KeyboardTrainingDeliveryTests {
+    private let prose = KeyboardFieldTraits(keyboardType: .default, isSecureTextEntry: false, returnKeyType: .default)
+    private let password = KeyboardFieldTraits(textContentType: .password, isSecureTextEntry: true)
+    private let field = UUID()
+
+    private func decide(
+        started: KeyboardFieldTraits?, finished: KeyboardFieldTraits, elsewhere: Bool = false,
+        inserted: String?, translates: Bool = false, isSkipped: Bool = false
+    ) -> KeyboardTrainingDelivery? {
+        .decide(
+            started: started, startedIn: field, finished: finished, finishedIn: elsewhere ? UUID() : field,
+            inserted: inserted, translates: translates, isSkipped: isSkipped
+        )
+    }
+
+    @Test("Typed text is kept only from the unchanged field it was said in; a hold on 中 is marked translated")
+    func typed() {
+        #expect(decide(started: prose, finished: prose, inserted: "Hi.") == .typed("Hi."))
+        #expect(decide(started: prose, finished: prose, inserted: "Hi.", translates: true) == .translated("Hi."))
+        #expect(decide(started: prose, finished: prose, elsewhere: true, inserted: "Hi.") == nil)
+        #expect(decide(started: prose, finished: password, inserted: "Hi.") == nil)
+        #expect(decide(started: nil, finished: prose, inserted: "Hi.") == nil)
+        #expect(decide(started: prose, finished: prose, inserted: "") == nil)
+        #expect(decide(started: prose, finished: prose, inserted: "Hi.", isSkipped: true) == nil)
+    }
+
+    @Test("Held text is kept wherever the keyboard is by then, but never to or from a refused field, nor with the tray tapped")
+    func held() {
+        #expect(decide(started: prose, finished: prose, elsewhere: true, inserted: nil) == .held)
+        #expect(decide(started: prose, finished: prose, elsewhere: true, inserted: nil, translates: true) == .held)
+        #expect(decide(started: password, finished: prose, elsewhere: true, inserted: nil) == nil)
+        #expect(decide(started: prose, finished: password, elsewhere: true, inserted: nil) == nil)
+        #expect(decide(started: nil, finished: prose, elsewhere: true, inserted: nil) == nil)
+        #expect(decide(started: prose, finished: prose, elsewhere: true, inserted: nil, isSkipped: true) == nil)
+    }
+
+    @Test("Only typed text claims it went in as it was, and only it is followed for an outcome")
+    func records() {
+        let deliveries: [(KeyboardTrainingDelivery, String, String?)] = [
+            (.typed("Hi."), "typed", "Hi."), (.translated("Hi."), "translated", "Hi."), (.held, "held", nil), (.retried, "retried", nil),
+        ]
+        for (delivery, name, inserted) in deliveries {
+            var record = TrainingDictationRecord(capturedAt: 1, source: .iosKeyboard, rawText: "hi")
+            delivery.write(to: &record)
+            #expect(record.delivery == name && record.insertedText == inserted)
+            #expect(delivery.followsOutcome == (name == "typed"))
+        }
+    }
+
+    @Test("A dictation goes into a terminal or a search box as one line, never pressing Return; prose keeps its lines")
+    func oneLine() {
+        func insert(into field: TestField, style: DictationStyle) -> String {
+            let host = AfterwordKeyboardHost(model: KeyboardDictationModel(), target: field)
+            #expect(host.insertDictation("git status\n\ngit diff\n", style: style) == field.text)
+            return field.text
+        }
+        for style in [DictationStyle.clean, .verbatim] {
+            let terminal = TestField()
+            terminal.autocorrectionType = .no
+            terminal.autocapitalizationType = UITextAutocapitalizationType.none
+            #expect(insert(into: terminal, style: style) == "git status git diff")
+            #expect(insert(into: TestField(keyboardType: .webSearch), style: style) == "git status git diff")
+            #expect(insert(into: TestField(), style: style) == "git status\n\ngit diff")
+        }
     }
 }
 

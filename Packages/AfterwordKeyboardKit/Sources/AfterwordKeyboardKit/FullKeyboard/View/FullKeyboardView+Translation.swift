@@ -125,7 +125,8 @@ extension FullKeyboardView {
     var fieldBlocksTranslation: Bool {
         let field = routedTarget.document
         // An ASCII-only field can't take the Chinese.
-        return KeyboardFieldPolicy.blocksTextCleanup(KeyboardFieldTraits(target: field)) || field.keyboardType == .asciiCapable
+        return KeyboardFieldPolicy.blocksTextCleanup(KeyboardFieldTraits(target: field), opensSearchAndTerminals: false)
+            || field.keyboardType == .asciiCapable
     }
 
     /// Whether 中 shows: on in Settings, in a field that allows it, with the strip showing.

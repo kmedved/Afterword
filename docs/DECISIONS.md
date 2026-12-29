@@ -770,6 +770,16 @@ What it does and how to run it: [ASR_BENCH.md](ASR_BENCH.md). DEC-108 was the fi
 - **Deletions are carried over by comparing,** at every sweep, with the tombstones, generations and ledger already there, so a Forget in the Mac app counts without the app knowing about the corpus. What is forgotten is written down first, for a `bench_vault.py` running at the time.
 - **Not done:** no LaunchAgent for `queue`, and nothing in the app. Neither step has been tried on the owner's audio; `pilot` comes first.
 
+## 42. The iPhone Keyboard Catches Up with DEC-101 (CBT-176 / DEC-125, 2026-12-29)
+
+The keyboard still had exclusions from before personal builds dropped their privacy limits (section 31).
+
+- **Search boxes and terminal-like fields are ordinary text in personal builds:** the hub hears them, cleanup runs with context, and Training Capture keeps them. "Terminal-like" (autocorrection and capitals off) also describes many web and code editors, so the old rule left real writing as heard. One switch, `KeyboardFieldPolicy.opensSearchAndTerminals`, decides for cleanup, the hub and capture; distribution builds have it off and behave as before.
+- **One line there.** A line break in a terminal or a search box is a Return, so every dictation that goes into one, pasted or typed, is flattened to one line, a spoken "new line" included. The cost: a web editor with both off gets one line too.
+- **Still as heard, never sent or kept:** secure, password, code, card, login, email, URL and phone fields, and number pads. Cleanup and the hub used to refuse only a card's number and security code; now they refuse its name and expiry as well, in every build. Postal addresses are still cleaned up but not kept, and now go to the hub from the keyboard as they already did from the warm session.
+- **Unchanged:** Voice Edit Mode and 中 stay out of search boxes and terminals. A rewrite can hold line breaks, and a terminal's selection is its scrollback.
+- **Held, retried and translated dictations are kept,** marked `held`, `retried` or `translated`. They were dropped because nothing says afterwards whether the text was right, but the audio and what the engine heard are as good as any other's. Only `typed` ones get an outcome ([TRAINING_CAPTURE.md](TRAINING_CAPTURE.md#held-retried-and-translated-dictations-dec-125)).
+
 ---
 
 ## 42. A Mac's Live Transcript Is a Temporary Preview (CBT-179 / DEC-129, 2026-12-29)

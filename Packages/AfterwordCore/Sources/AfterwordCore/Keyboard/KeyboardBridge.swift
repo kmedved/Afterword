@@ -117,13 +117,15 @@ public final class KeyboardBridge: @unchecked Sendable {
         blocksCleanup: Bool = false,
         textBefore: String? = nil,
         textAfter: String? = nil,
-        selectedText: String? = nil
+        selectedText: String? = nil,
+        adjust: (inout KeyboardCommand) -> Void = { _ in }
     ) -> KeyboardCommand {
         let style = style ?? preferences.style
-        let command = KeyboardCommand(
+        var command = KeyboardCommand(
             kind: kind, jobID: jobID, style: style, sentAt: sentAt, document: document, blocksCleanup: blocksCleanup,
             textBefore: textBefore, textAfter: textAfter, selectedText: selectedText
         )
+        adjust(&command)
         withExclusiveAccess(onLockFailure: { () }) {
             let queue: [KeyboardCommand] = (unlockedRead(.command) ?? []) + [command]
             unlockedWrite(Array(queue.suffix(Self.commandQueueLimit)), to: .command)

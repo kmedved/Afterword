@@ -54,7 +54,7 @@ struct DictationDeliveryTests {
             isShown: true, currentDocument: elsewhere, warmJobID: "job-1", warmJobDocument: started
         )
         let first = delivery.poll(bridge: bridge, context: context, insert: insert)
-        #expect(first.finishedJobID == "job-1")
+        #expect(first.finishedJobID == "job-1" && first.offeredJobID == "job-1")
         #expect(delivery.offer?.text == "Ship it today.")
         #expect(inserted.isEmpty)
 
@@ -64,7 +64,7 @@ struct DictationDeliveryTests {
         context.warmJobDocument = nil
         for _ in 0..<2 {
             let report = delivery.poll(bridge: bridge, context: context, insert: insert)
-            #expect(report.finishedJobID == nil)
+            #expect(report.finishedJobID == nil && report.offeredJobID == nil)
             #expect(delivery.offer?.id == result.id)
         }
         #expect(inserted.isEmpty)
@@ -91,7 +91,8 @@ struct DictationDeliveryTests {
 
         bridge.publishResult(KeyboardResult(jobID: "job-a", text: "Here.", style: .clean, document: field))
         let context = KeyboardDictationDelivery.Context(isShown: true, currentDocument: field, warmJobID: "job-a", warmJobDocument: field)
-        #expect(delivery.poll(bridge: bridge, context: context, insert: insert).insertedIDs.count == 1)
+        let typed = delivery.poll(bridge: bridge, context: context, insert: insert)
+        #expect(typed.insertedIDs.count == 1 && typed.offeredJobID == nil)
         delivery.poll(bridge: bridge, context: context, insert: insert)
         #expect(inserted == ["Here."])
         #expect(delivery.offer == nil)
@@ -114,7 +115,7 @@ struct DictationDeliveryTests {
 
         let result = KeyboardResult(jobID: "other", text: "From elsewhere.", style: .clean)
         bridge.publishResult(result)
-        delivery.poll(bridge: bridge, context: context, insert: insert)
+        #expect(delivery.poll(bridge: bridge, context: context, insert: insert).offeredJobID == "other")
         #expect(delivery.offer?.held == false)
         delivery.dismiss(bridge: bridge)
         #expect(delivery.offer == nil)
@@ -418,6 +419,34 @@ struct PendingRecordingDurabilityTests {
         let (tried, settlement) = try await retryNext(bridge: bridge, audio: wav.deletingLastPathComponent(), text: "Heard.")
         #expect(settlement == .held)
         #expect(tried.seconds == 2.5)
+    }
+
+    @Test("A retried recording moves to training only when its saved record allows it (DEC-125)", arguments: [true, false, nil])
+    func retriedForTraining(keeps: Bool?) async throws {
+        let store = TrainingStore(root: directory.appendingPathComponent("Training", isDirectory: true))
+        store.updateDevice(creating: TrainingDeviceInfo(platform: "ios", name: "iPhone", enrolled: true), { _ in })
+        var (saved, wav) = try makeRecording(in: directory, bridge: bridge)
+        saved.keepsForTraining = keeps
+        bridge.savePendingRecording(saved)
+
+        var tried: KeyboardPendingRecording?
+        // As the keyboard's own `discard` does.
+        let retry = KeyboardPendingRecordingStore.retry(bridge: bridge, directory: wav.deletingLastPathComponent(), transcribe: { _, record in
+            tried = record
+            return .init(text: "Said earlier.", style: .clean, keep: false)
+        }, discard: { url in
+            guard let tried, tried.keepsForTraining == true, bridge.heldDictation?.text == "Said earlier." else {
+                return KeyboardCaptureFiles.discard(url)
+            }
+            var record = TrainingDictationRecord(id: tried.id, capturedAt: tried.recordedAt, source: .iosKeyboard, rawText: "said earlier")
+            KeyboardTrainingDelivery.retried.write(to: &record)
+            #expect(store.appendDictation(record, audio: url)?.audioFile != nil)
+        })
+        #expect(await (try #require(retry)).value == .held)
+        #expect(tried?.keepsForTraining == keeps)
+        #expect(!FileManager.default.fileExists(atPath: wav.path))
+        #expect(store.summary(now: Date()).audioFiles == (keeps == true ? 1 : 0))
+        #expect(bridge.heldDictation?.text == "Said earlier." && bridge.pendingRecordings.isEmpty)
     }
 
     @Test("A recording this keyboard couldn't transcribe waits for Retry or the next keyboard; the others go on")

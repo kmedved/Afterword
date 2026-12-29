@@ -18,7 +18,9 @@ public enum KeyboardTrainingHooks {
     public static var isDictationCaptureOn: () -> Bool = { false }
     /// The recording panel's tray was tapped: don't keep the dictation under way. Reset at
     /// each new dictation by whoever starts it.
-    public static var skipsCurrentDictation = false
+    public static var skipsCurrentDictation = false { didSet { onSkipChange?() } }
+    /// The dictation under way saves the tray's choice with its recording, for a later keyboard's retry.
+    public static var onSkipChange: (() -> Void)?
 
     /// The keyboard is going away: the stretch of keystrokes under way is finished and handed
     /// to `keepKeystrokes` (with what its autocorrections became) before the caller writes.

@@ -176,7 +176,7 @@ public struct TrainingDictationRecord: Codable, Equatable, Sendable {
     public var rawText: String
     public var formattedText: String?
     public var cleanedText: String?
-    /// What actually went into the field (after contextual spacing and casing); nil when held.
+    /// What actually went into the field (after contextual spacing and casing); nil when held or retried.
     public var insertedText: String?
     public var cleanupTier: String?
     public var cleanupEngine: String?
@@ -190,6 +190,9 @@ public struct TrainingDictationRecord: Codable, Equatable, Sendable {
     /// up on-device, and the provider asked (`DictationCloudProvider.rawValue`). Optional and additive.
     public var cleanupHTTPStatus: Int?
     public var cleanupProvider: String?
+    /// How its text left. The iPhone keyboard: `typed`, `translated` (typed for a hold on 中 to replace
+    /// with Mandarin), `held` (for Paste, or a later keyboard) or `retried` (transcribed again by a later
+    /// keyboard, then held); only `typed` gets an outcome. T3 Tabs: `t3-inbox`. The Mac: how it was inserted.
     public var delivery: String?
     /// Non-PII field traits (keyboard type, return key, autocorrection, capitals, content type).
     public var fieldTraits: String?
