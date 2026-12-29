@@ -195,7 +195,7 @@ struct LiveTranscriptionSessionTests {
         #expect(freshMac?.engineLabel == "Cohere 2.0 (Live)")
         #expect(freshMac?.sessionConfiguration == .general)
         #expect(freshMac?.sessionConfiguration.maxSegmentSeconds == 20.0)
-        // Model-quality rank matches batch Cohere 2B so hub does not redundantly re-transcribe.
+        // Its model is batch Cohere 2B's; what makes its transcript give way is the preview mark (`LivePreviewTests`).
         #expect(TranscriptModelQuality.rank(engine: CohereModelCatalog.engineID, model: freshMac?.modelVariant) == 2)
         #expect(!TranscriptModelQuality.isLower(freshMac?.modelVariant, than: twoB, engine: CohereModelCatalog.engineID))
 

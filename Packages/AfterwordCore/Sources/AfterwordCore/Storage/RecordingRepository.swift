@@ -13,9 +13,11 @@ public struct StoredRecording: Sendable, Equatable, Identifiable {
     public var hasLocalAudio: Bool { audioURL != nil }
 
     public func preferredTranscript(preferredEngineID: String? = nil) -> Transcript? {
-        // A call's transcripts that tell who spoke come before one of both sides mixed (its live preview).
-        let perChannel = transcriptsByEngine.filter { $0.value.audioLayout != nil }
-        let candidates = perChannel.isEmpty ? transcriptsByEngine : perChannel
+        // A live preview is shown only while there is nothing else, and a call's transcripts that tell who spoke come
+        // before one of both sides mixed.
+        let full = transcriptsByEngine.filter { $0.value.isLivePreview != true }
+        let perChannel = full.filter { $0.value.audioLayout != nil }
+        let candidates = !perChannel.isEmpty ? perChannel : full.isEmpty ? transcriptsByEngine : full
         return preferredEngineID.flatMap { candidates[$0] }
             ?? candidates.values.min { ($1.completedAt, $0.engine) < ($0.completedAt, $1.engine) }
     }
@@ -40,12 +42,13 @@ public struct StoredRecording: Sendable, Equatable, Identifiable {
     }
 
     /// Live, has local audio, and either has no transcript from `engineID` yet or (when `preferredModel` is
-    /// given) only one from a lower-quality model, so a hub Mac upgrades e.g. an iPhone Compact transcript. A call whose
-    /// two sides were transcribed mixed (its live preview) still needs one that tells who spoke, from any model.
+    /// given) only one from a lower-quality model, so a hub Mac upgrades e.g. an iPhone Compact transcript. A live
+    /// preview still needs a transcript of the whole recording, and a call whose two sides were transcribed mixed one
+    /// that tells who spoke, from any model.
     public func isReadyForTranscription(engineID: String, preferredModel: String? = nil) -> Bool {
         guard manifest.isLive, audioURL != nil else { return false }
         guard let existing = transcriptsByEngine[engineID] else { return true }
-        if manifest.isCall, existing.audioLayout == nil { return true }
+        if existing.isLivePreview == true || (manifest.isCall && existing.audioLayout == nil) { return true }
         guard let preferredModel else { return false }
         return TranscriptModelQuality.isLower(existing.model, than: preferredModel, engine: engineID)
     }
@@ -226,8 +229,8 @@ public actor FileRecordingRepository {
     /// completions can never recreate deleted recordings.
     ///
     /// `rejectLowerQualityModel` (for automatic work) refuses to replace a transcript made by a higher-quality
-    /// model of the same engine (or one of a call that tells who spoke, by one that doesn't), checked in the same actor
-    /// turn as the write.
+    /// model of the same engine (or one of a call that tells who spoke, by one that doesn't, or any full one by a live
+    /// preview), checked in the same actor turn as the write.
     /// Returns true on the first saved transcript for this recording.
     @discardableResult
     public func saveTranscript(

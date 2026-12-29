@@ -992,8 +992,8 @@ final class AfterwordStore {
             capture.livePCMObserver = nil
             if let transcript = await liveRecordingTranscriber?.finishAndBuildTranscript(recordingID: clip.manifest.id) {
                 do {
-                    // The hub may already have transcribed a call from its two channels. This is only its preview.
-                    let isFirstTranscript = try await repository.saveTranscript(transcript, rejectLowerQualityModel: clip.manifest.isCall)
+                    // The whole recording may already have been transcribed. This is only its preview.
+                    let isFirstTranscript = try await repository.saveTranscript(transcript, rejectLowerQualityModel: true)
                     await cloudSync?.recordTranscriptCreated(recordingID: clip.manifest.id, engineID: transcript.engine)
                     if isFirstTranscript { maybeAutoTitle(recordingID: clip.manifest.id, engineID: transcript.engine) }
                 } catch {

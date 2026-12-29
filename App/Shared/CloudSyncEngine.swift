@@ -206,9 +206,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         /// with an attempt count. Re-fetched directly after each sync pass instead of being lost forever
         /// once the change token advances.
         @OrEmpty var pendingRefetches: [String: Int]
-        /// Last known server `Transcript.grade` (the `model`, marked for a call transcribed channel by channel) per
-        /// Transcript record name, so a lower-quality model's transcript (e.g. iPhone Compact) is never pushed over a
-        /// higher-quality one (e.g. Mac Large v3 Turbo).
+        /// Last known server `Transcript.grade` (the `model`, marked for a call transcribed channel by channel and for a
+        /// live preview) per Transcript record name, so a lower-quality model's transcript (e.g. iPhone Compact) is never
+        /// pushed over a higher-quality one (e.g. Mac Large v3 Turbo).
         @OrEmpty var serverTranscriptModels: [String: String]
         /// Set when the signed-in Apple Account differs from the one this library syncs with. Kept separate from
         /// `isPausedForUserPurge` so resuming after a purge can never upload one account's library to another.
@@ -1562,8 +1562,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             }
             if let serverModel, TranscriptModelQuality.isLower(transcript.grade, than: serverModel, engine: engineKey) {
                 // Never replace a higher-quality transcript (e.g. the Mac's Large v3 Turbo) with a
-                // lower-quality one (e.g. iPhone Compact), nor a call's speakers with its live preview. The local copy
-                // stays on this device.
+                // lower-quality one (e.g. iPhone Compact), nor any full one with a live preview. The local copy stays on
+                // this device.
                 settleTranscript(id, engineKey)
                 log.info("Kept higher-quality CloudKit Transcript \(id) (\(serverModel)) over local \(transcript.model ?? "unknown")")
                 return .drop

@@ -5,21 +5,29 @@ import Foundation
 /// iPhone's Compact model) and to let a hub Mac upgrade lower-quality transcripts.
 ///
 /// A call transcribed channel by channel is better than one transcribed mixed, whatever the models: only it tells who
-/// spoke. `grade` carries that along with the model, so every comparison here and in sync sees it.
+/// spoke. A live preview is worse than any transcript of the whole recording, whatever the models. `grade` carries both
+/// along with the model, so every comparison here and in sync sees them.
 public enum TranscriptModelQuality {
     private static let perChannelMark = "+channels"
+    private static let livePreviewMark = "+preview"
 
-    /// What a transcript is compared by: its model, marked when each channel of a call was transcribed on its own. For
-    /// any other recording it is the model, as older builds compare it.
-    public static func grade(model: String?, audioLayout: RecordingAudioLayout?) -> String? {
-        audioLayout == nil ? model : (model ?? "") + perChannelMark
+    /// What a transcript is compared by: its model, marked for a live preview, or when each channel of a call was
+    /// transcribed on its own. For any other recording it is the model, as older builds compare it.
+    public static func grade(model: String?, audioLayout: RecordingAudioLayout?, isLivePreview: Bool? = nil) -> String? {
+        if isLivePreview == true { return (model ?? "") + livePreviewMark }
+        return audioLayout == nil ? model : (model ?? "") + perChannelMark
     }
 
     private static func isPerChannel(_ grade: String?) -> Bool { grade?.hasSuffix(perChannelMark) == true }
+    private static func isLivePreview(_ grade: String?) -> Bool { grade?.hasSuffix(livePreviewMark) == true }
 
-    /// Higher is better; nil when the engine or model is unknown (callers then fall back to recency).
+    /// Higher is better, and negative for a live preview; nil when the engine or model is unknown (callers then fall
+    /// back to recency).
     public static func rank(engine: String, model grade: String?) -> Int? {
         guard let grade else { return nil }
+        if isLivePreview(grade) {
+            return rank(engine: engine, model: String(grade.dropLast(livePreviewMark.count))).map { $0 - 100 }
+        }
         let model = isPerChannel(grade) ? String(grade.dropLast(perChannelMark.count)) : grade
         switch engine.lowercased() {
         case WhisperModelCatalog.engineID:
@@ -62,9 +70,10 @@ public enum TranscriptModelQuality {
         return localCompletedAt > remoteCompletedAt
     }
 
-    /// True when only `other` was made channel by channel; else only when both models are ranked and `model` ranks
-    /// strictly below `other`.
+    /// True when only `model` is a live preview, or only `other` was made channel by channel; else only when both models
+    /// are ranked and `model` ranks strictly below `other`.
     public static func isLower(_ model: String?, than other: String?, engine: String) -> Bool {
+        if isLivePreview(model) != isLivePreview(other) { return isLivePreview(model) }
         if isPerChannel(model) != isPerChannel(other) { return isPerChannel(other) }
         guard let lhs = rank(engine: engine, model: model),
               let rhs = rank(engine: engine, model: other) else { return false }
@@ -75,6 +84,6 @@ public enum TranscriptModelQuality {
 extension Transcript {
     /// What this transcript is compared with others from the same engine by (`TranscriptModelQuality`).
     public var grade: String? {
-        TranscriptModelQuality.grade(model: model, audioLayout: audioLayout)
+        TranscriptModelQuality.grade(model: model, audioLayout: audioLayout, isLivePreview: isLivePreview)
     }
 }

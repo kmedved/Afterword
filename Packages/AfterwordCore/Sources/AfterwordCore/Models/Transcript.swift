@@ -66,6 +66,10 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
     /// Set when each channel of a recorded call was transcribed on its own, which tells who spoke. Nil for a call's live
     /// preview, made from both channels mixed. Optional; an older build drops it when it re-saves the transcript.
     public private(set) var audioLayout: RecordingAudioLayout?
+    /// True for the transcript a Mac made while recording: a stand-in until the whole recording is transcribed, since the
+    /// live speech detector can skip quiet words. Nil for any other. Optional; an older build drops it when it re-saves
+    /// the transcript.
+    public private(set) var isLivePreview: Bool?
 
     /// The label of the person recording: their own channel of a call, and "this was me" fix-ups.
     public static let meSpeakerLabel = "Me"
@@ -84,10 +88,12 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         speakerNamesModifiedAt: [String: Date]? = nil,
         provenance: TranscriptProvenance? = nil,
         speakerFixups: SpeakerFixups? = nil,
-        audioLayout: RecordingAudioLayout? = nil
+        audioLayout: RecordingAudioLayout? = nil,
+        isLivePreview: Bool? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.audioLayout = audioLayout
+        self.isLivePreview = isLivePreview == true ? true : nil
         self.provenance = provenance
         self.speakerFixups = speakerFixups?.isEmpty == false ? speakerFixups : nil
         self.recordingId = recordingId

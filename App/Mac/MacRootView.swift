@@ -1650,7 +1650,11 @@ private struct MacTranscriptionBar: View {
         if let model = transcript.model, !model.isEmpty { parts.append(model) }
         parts.append(transcript.localeIdentifier)
         parts.append(transcript.completedAt.formatted(date: .abbreviated, time: .shortened))
-        if recording.manifest.isCall, transcript.audioLayout == nil { parts.append("live preview, without speakers") }
+        if recording.manifest.isCall, transcript.audioLayout == nil {
+            parts.append("live preview, without speakers")
+        } else if transcript.isLivePreview == true {
+            parts.append("live preview")
+        }
         return parts.joined(separator: " · ")
     }
 }
