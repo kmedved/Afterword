@@ -179,6 +179,10 @@ Keep these when merging Hex again (they are small edits inside upstream files):
   in `Engine/FullKeyboardEngine.swift` (Hex: 5 and 0.8), measured on the owner's real Duo taps by
   `TypingReplayBenchTests` (docs/DECISIONS.md §25). `FullKeyboardView.simulatedFoldableScreen` is
   that bench's seam for the Duo's screen.
+- **Deeper decoder candidates (CBT-177, not in Distribution):** `Decision.candidates`, off unless
+  `candidateDepth` is set, holds every word `decide`'s search found (`search(everyWord:)`,
+  `afterwordCandidates` in `TypingDecoder+Afterword.swift`). The typing log keeps 20 for a finished
+  word; the replay bench adds one wider search. Neither changes a decision.
 - **Hold space to dictate waits its turn:** `mayHoldSpaceDictate` (`FullKeyboardEngine.swift`, set in
   `FullKeyboardView.swift`) leaves the hold to the trackpad while a dictation is starting, recording
   or transcribing, so a second dictation never replaces the warm job the first one's Done stops.

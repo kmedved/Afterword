@@ -805,6 +805,41 @@ Revises DEC-06, under which the live transcript of anything but a call was final
 
 ---
 
+## 42. Typing Bench: Deeper Candidates and Mid-Word Repairs (CBT-177 / DEC-126, 2026-12-29)
+
+CBT-45 decides on Jan 5 whether TapSpanNet-10M is worth building: only if 25-30% of real misses are words the decoder can't reach at all. The audit's 65% (58 of 89) couldn't say. It read the phone's log, which kept three readings and two near misses, so a word further down the decoder's list looked the same as one that wasn't on it.
+
+- **The list is now kept.** In personal builds the phone logs the decoder's best 20 for each finished word (`candidates`). They come from the search space already runs, and no decision changes. The added time at space isn't measured on the phone.
+- **`typing-replay.py reach` answers for what is already logged.** It decodes each logged miss again from its taps, with a beam of 1,024 against the keyboard's 48. Which words are on the list depends on the taps and keys alone, so it needs neither a full replay nor the 38M model, and takes under a minute once built. The order within the list leaves out that model and the owner's touch offsets.
+
+**The phone's misses, Dec 14 to 28** (152; 145 decoded again, 7 left out because this build doesn't put the unfolded split keyboard's keys where they were logged):
+
+| Where the word meant stood | Misses | Share |
+|---|---|---|
+| 1st to 3rd on the whole list | 59 | 40.7% |
+| 4th or lower | 0 | 0% |
+| **On no list** | **86** | **59.3%** |
+| - one or two edits from what was typed | 27 | 18.6% |
+| - three or more edits | 31 | 21.4% |
+| - a word its word list lacks | 9 | 6.2% |
+| - not asked, e.g. one letter typed | 19 | 13.1% |
+
+- **59.3% is over the bar, but not all of it is TapSpanNet's to win.** Three or more edits are seldom a slip of the thumbs; many may be the owner changing the word. Without them it is 37.9%. The clearest case for a tap model, a known word one or two edits away, is 18.6%, under the bar. 15 of the 86 were in the strip all the same.
+- **A longer list wouldn't help.** No miss stood 4th or lower. For 50 of the 59 the keyboard's own search had the word near the top and still kept what was typed, which is what the learned keep-or-correct gate (2M parameters or fewer) is for. The other 9 turn up only with the wider beam.
+- **How far to trust it:** none of the 86 was among the readings the phone logged. Of all 240 readings logged for misses and wrong fixes, 221 are on the list again; most of the other 19 are capitalised, likely names the phone had learned, which this starts without.
+
+**Mid-word repairs.** The scorecard reads only the letters that stayed, so a slip fixed before space counted as right. A repair is one to three of a word's own letters taken back before its space; more is usually another word, and going back past the space is counted apart. Missed, Wrong fix and Undone are counted as before.
+
+| | Scored | Repaired | Per 100 | Still wrong | Wrong or repaired, per 100 |
+|---|---|---|---|---|---|
+| Folded | 3,542 | 198 | 5.6 | 7 | 10.5 |
+| Unfolded | 472 | 15 | 3.2 | 0 | 10.8 |
+| All | 4,014 | 213 | 5.3 | 7 | 10.5 |
+
+**For CBT-45 on Jan 5:** run `score`, `reach` and `run --typing-lm` again on the log as it is then. `run --typing-lm` types every word and holds the build lock for over half an hour, so give it a time of its own. The learned keep-or-correct gate and the check of upstream Hex stay on that list beside TapSpanNet.
+
+---
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |

@@ -531,6 +531,11 @@ struct TypingDecoder: Sendable {
         /// Single-word near-misses for an unknown token (`cost >= literalCost`, within
         /// `nearMissSlack`), surfaced only as tappable strip suggestions (never auto-replaced).
         var nearMisses: [Reading] = []
+        #if !AFTERWORD_DISTRIBUTION
+        /// Afterword (CBT-177): every reading found for the word, best first, whatever it costs
+        /// (`candidateDepth`). For the typing log and the replay bench only: never offered or applied.
+        var candidates: [Reading] = []
+        #endif
     }
 
     /// Model words and two-word readings never offered (`OffensiveWords`): still scored as
@@ -581,6 +586,14 @@ struct TypingDecoder: Sendable {
     var neural: TypingLMSnapshot?
     /// When true (only while opt-in typing logs record), populates `Decision.neuralDiagnostic`.
     var recordsNeuralDiagnostic = false
+    #if !AFTERWORD_DISTRIBUTION
+    /// Afterword (CBT-177): how many readings `Decision.candidates` keeps; 0 keeps none. Neither
+    /// this nor `candidateBeam` changes what is decided.
+    var candidateDepth = 0
+    /// The beam of one more search for `Decision.candidates` alone (the replay bench). At 0 they
+    /// are what the decision's own search finds.
+    var candidateBeam = 0
+    #endif
 
     /// Learn how I type's average tap offsets (in keycap widths and heights) as points, for
     /// letters with 20 taps or more, shrunk toward the centre while there are few.
@@ -643,7 +656,14 @@ struct TypingDecoder: Sendable {
         // The model's readings with the typing model's own costs first: the neural model's
         // frame may measure from the best of them (`neuralFrame`).
         var own: [(text: String, spatial: Double, lm: Double)] = []
-        for (word, spatial) in search(model, costs, range: 0..<costs.count, limit: parameters.candidates, maxEdits: parameters.maxEdits, skipping: neverSuggest.words)
+        // Afterword (CBT-177): every word the search finds, before it keeps the nearest few.
+        #if !AFTERWORD_DISTRIBUTION
+        var found: [Int: Double] = [:]
+        let keepsFound: (([Int: Double]) -> Void)? = candidateDepth > 0 ? { found = $0 } : nil
+        #else
+        let keepsFound: (([Int: Double]) -> Void)? = nil
+        #endif
+        for (word, spatial) in search(model, costs, range: 0..<costs.count, limit: parameters.candidates, maxEdits: parameters.maxEdits, skipping: neverSuggest.words, everyWord: keepsFound)
         where word != literalIndex && !neverSuggest.follows(word, after: prev) {
             own.append((model.word(word), spatial, lmCost(word, after: prev)))
         }
@@ -784,7 +804,18 @@ struct TypingDecoder: Sendable {
                 .prefix(2)
             )
         }
-        return Decision(replacement: replacement, readings: Array(readings.prefix(3)), literalCost: literalCost, neuralDiagnostic: diagnostic, nearMisses: nearMisses)
+        let decision = Decision(replacement: replacement, readings: Array(readings.prefix(3)), literalCost: literalCost, neuralDiagnostic: diagnostic, nearMisses: nearMisses)
+        #if !AFTERWORD_DISTRIBUTION
+        if candidateDepth > 0 {
+            var deeper = decision
+            deeper.candidates = afterwordCandidates(
+                found: found, scored: readings + nearMisses + every, typed: typed, costs: costs, letters: letters,
+                prev: prev, literalIndex: literalIndex, frame: frame
+            )
+            return deeper
+        }
+        #endif
+        return decision
     }
 
     /// The text with acute, grave, circumflex and diaeresis marks removed (é -> e, ü -> u),
@@ -897,7 +928,8 @@ struct TypingDecoder: Sendable {
     /// leaving out `skipping` (searched through, never found).
     func search<Words: TypingDecoderWords>(
         _ words: Words, _ costs: [[Double]], range: Range<Int>, limit: Int, maxEdits: Int, skipping: Set<Int> = [],
-        beam: Int? = nil, maxTapCostOverride: Double? = nil, allowedCodesPerTap: [Set<Int>]? = nil
+        beam: Int? = nil, maxTapCostOverride: Double? = nil, allowedCodesPerTap: [Set<Int>]? = nil,
+        everyWord: (([Int: Double]) -> Void)? = nil
     ) -> [(Int, Double)] {
         let n = range.count
         let maxDepth = n + maxEdits + 2
@@ -995,6 +1027,7 @@ struct TypingDecoder: Sendable {
             entries.sorted { $0.value == $1.value ? Self.tieOrder($0.key) < Self.tieOrder($1.key) : $0.value < $1.value }
                 .prefix(limit).map { ($0.key, $0.value) }
         }
+        everyWord?(found)
         var top = rank(found)
         if maxEdits > 0, !sameLength.isEmpty {
             var seen = Set(top.map(\.0))

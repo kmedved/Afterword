@@ -245,6 +245,15 @@ final class TypingLogger {
                     ["text": $0.text, "cost": Self.round2($0.cost)] as [String: Any]
                 }
             }
+            #if !AFTERWORD_DISTRIBUTION
+            // CBT-177: the decoder hands on three readings and two near misses, which can't show
+            // whether a word it missed was further down its list.
+            if !decision.candidates.isEmpty {
+                event["candidates"] = decision.candidates.map {
+                    ["text": $0.text, "cost": Self.round2($0.cost)] as [String: Any]
+                }
+            }
+            #endif
             if let diag = decision.neuralDiagnostic {
                 event["neuralScored"] = diag.scored
                 if let delta = diag.deltaLogProb { event["neuralDelta"] = Self.round2(delta) }

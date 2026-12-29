@@ -306,8 +306,10 @@ One stretch of one field's typing, ending at Return (`end` is the text as sent, 
 app clears it), another field, the keyboard hiding, 30 s without an event, or 1,500 events or
 3 minutes. Each stretch repeats the latest key map and geometry first (`repeated`), so it replays
 on its own. `dt` is milliseconds after the stretch's first event; touch `t` is the same uptime
-clock as `uptime`. The text kept at `start`/`end` is up to 4,000 characters each side of the
-cursor (what iOS hands the keyboard), and 600 with each `text` change and word decision.
+clock as `uptime`. A `word_decision` also lists the decoder's best 20 `candidates` (`text`, `cost`)
+in builds with CBT-177, past its three `readings` and two `nearMisses`. The text kept at
+`start`/`end` is up to 4,000 characters each side of the cursor (what iOS hands the keyboard), and
+600 with each `text` change and word decision.
 
 #### `tombstones.jsonl`
 

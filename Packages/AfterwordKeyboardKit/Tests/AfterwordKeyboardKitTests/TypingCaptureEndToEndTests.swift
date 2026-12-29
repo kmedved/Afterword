@@ -48,6 +48,8 @@ final class TypingCaptureEndToEndTests: XCTestCase {
         let decisions = stretch.events.filter { $0["kind"]?.string == "word_decision" }
         XCTAssertEqual(decisions.compactMap { $0["typed"]?.string }, ["i", "said", "teh"])
         XCTAssertEqual(decisions.last?["ctx"]?.string, "i said teh")
+        guard case .array(let candidates)? = decisions.last?["candidates"] else { return XCTFail("no deeper candidates") }
+        XCTAssertGreaterThan(candidates.count, 5, "past the three readings and two near misses")
 
         let words = typing.filter { $0.kind == "decision" }
         XCTAssertEqual(words.compactMap(\.typed), ["i", "said", "teh"], "every word, not a sample")
