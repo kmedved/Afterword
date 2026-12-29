@@ -1373,47 +1373,6 @@ final class MacDictationController: ObservableObject {
                 target.textBefore = context.before
                 target.textAfter = context.after
             }
-            if let handheld = dictation.handheld, self.capturing === dictation,
-               handheld.sendToT3 || (handheld.offerSend && target.appBundleID == "local.t3tabs.desktop") {
-                handheld.composer = await T3HandheldComposer.capture(target, log: self.log)
-                // Only a live paired hold may ask the foreground T3 window to restore its one visible
-                // composer. The request carries no text. A tap or a refusal can only reread the same field.
-                if handheld.composer == nil, target.appBundleID == "local.t3tabs.desktop",
-                   !target.isSecure, !target.isSearchOrURLField, target.selectionLength == 0,
-                   self.capturing === dictation, self.lastAppSwitch <= keyDownAt,
-                   NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processID {
-                    let age = ProcessInfo.processInfo.systemUptime - keyDownAt
-                    let inUse = [CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown].contains {
-                        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < age
-                    }
-                    var restored = false
-                    if !inUse, let focus = handheld.focusComposer { restored = await focus() }
-                    try? await Task.sleep(for: .milliseconds(restored ? 30 : 100))
-                    if self.capturing === dictation, !Task.isCancelled {
-                        let current = await self.inserter.currentTarget(
-                            readsSelection: selectionPolicy, readsSurroundings: restored && readsSurroundings
-                        )
-                        if self.capturing === dictation, current.processID == target.processID,
-                           current.windowTitle == target.windowTitle, restored || self.inserter.isSameTarget(target, current),
-                           let composer = await T3HandheldComposer.capture(current, log: self.log) {
-                            if restored { target = current }
-                            handheld.composer = composer
-                            self.log.info(restored ? "R1 send: verified T3's unique composer" : "R1 send: verified the same editor on second read")
-                        } else {
-                            self.log.info("R1 send: editor unavailable on second read")
-                        }
-                    }
-                }
-                if let composer = handheld.composer {
-                    let context = composer.draft.context
-                    let corrected = (target.textBefore ?? "") != context.before || (target.textAfter ?? "") != context.after
-                    target.textBefore = context.before
-                    target.textAfter = context.after
-                    self.log.info(corrected ? "R1 send: corrected cursor context from T3 draft" : "R1 send: captured T3 composer")
-                } else {
-                    self.log.info("R1 send: could not verify T3 draft")
-                }
-            }
             #endif
             if self.capturing === dictation {
                 self.targetAppName = target.appName
@@ -1647,14 +1606,7 @@ final class MacDictationController: ObservableObject {
         log.info(result == nil ? "DJI: left the draft in T3" : "DJI: pressed T3 send")
     }
 
-    /// On a T3 Send mode tap, indicate whether there is a suitable editor before the user starts speaking.
-    /// The actual press always makes a new check, and the tap never reserves or edits a chat.
-    func handheldT3Ready() async -> Bool {
-        guard preferences.isEnabled, lockDescriptor >= 0, capturing == nil else { return false }
-        let target = await inserter.currentTarget(contextLength: 0)
-        guard let composer = await T3HandheldComposer.capture(target, log: log) else { return false }
-        return await composer.stillUnchanged()
-    }
+    var handheldAvailable: Bool { preferences.isEnabled && lockDescriptor >= 0 && capturing == nil }
 
     /// A handheld's button went down `pressed` seconds ago. False when this Mac is busy with another dictation, or
     /// dictation is off: the device tries again.
@@ -1685,7 +1637,6 @@ final class MacDictationController: ObservableObject {
             // A PM review has its own destination. Switching apps on the Mac is immaterial.
             handheld.delivery = handheld.isLive && released <= HandheldDelivery.onTime && !handheld.wasLocked ? .insert : .detached
         }
-        if released > HandheldDelivery.onTime { handheld.composer = nil }
         dictation.handheldDurationMs = durationMs
         log.info("Handheld dictation from \(handheld.deviceName): \(durationMs) ms, released \(Int(released * 1_000)) ms ago")
         finishCapture(keyUpAt: now - released)
@@ -2033,12 +1984,19 @@ final class MacDictationController: ObservableObject {
         case .some where !inserter.isSameTarget(keyDownTarget, releaseTarget): "Focus changed"
         default: nil
         }
-        let sendNow = dictation.handheld?.sendToT3 == true
-        let offerSend = dictation.handheld?.offerSend == true || dictation.dji != nil
-        let djiComposer = sameTarget && summary.deviceName == "DJI MIC MINI" ? dictation.djiComposer : nil
-        var composer = dictation.handheld?.composer ?? djiComposer
         let nativeChat = dictation.handheld?.chat
-        if keptFor == nil, nativeChat != nil || sendNow || (offerSend && composer != nil) {
+        // A delayed Command-V can paste a previous clipboard image after the clipboard is restored.
+        // All R1 sends and all R1 typing into T3 require a native chat reservation.
+        if keptFor == nil, let handheld = dictation.handheld, handheld.usesCursor, nativeChat == nil {
+            if keyDownTarget.appBundleID == "local.t3tabs.desktop" || releaseTarget.appBundleID == "local.t3tabs.desktop"
+                || NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "local.t3tabs.desktop" {
+                keptFor = "T3 editor unavailable"
+            } else if handheld.sendToT3 {
+                keptFor = "Outside T3, tap, speak, tap"
+            }
+        }
+        var composer = sameTarget && summary.deviceName == "DJI MIC MINI" ? dictation.djiComposer : nil
+        if keptFor == nil, nativeChat != nil || (dictation.dji != nil && composer != nil) {
             var refusal: String?
             let unchanged = nativeChat != nil ? true : await composer?.stillUnchanged() == true
             if unchanged, let pressed = dictation.timings.keyDown, !output.isSelectionRewrite, lastAppSwitch <= pressed {
@@ -2046,13 +2004,10 @@ final class MacDictationController: ObservableObject {
                 if [CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown].contains(where: {
                     CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < age
                 }) { refusal = "The Mac was in use" }
-            } else if sendNow, let bundle = keyDownTarget.appBundleID, bundle != "local.t3tabs.desktop" {
-                refusal = "Hold sends in T3 only. Tap twice to dictate"
             } else {
                 refusal = "Check the T3 draft and cursor"
             }
-            // A normal tap still types when T3 confirmation is unavailable.
-            if sendNow || nativeChat != nil { keptFor = refusal }
+            if nativeChat != nil { keptFor = refusal }
             else if refusal != nil { composer = nil }
         }
         // Once T3 has reserved an editor, never follow this request with a paste or a second send.
@@ -2145,15 +2100,7 @@ final class MacDictationController: ObservableObject {
                 dictation.timings.insertEnd = ProcessInfo.processInfo.systemUptime
                 insertion = outcome == .accessibility ? .accessibility : .paste
                 #if AFTERWORD_OWNER_BUILD
-                if sendNow, let composer {
-                    submission = await composer.submit(text, log: log)
-                    switch submission {
-                    case .submitted(confirmed: true): log.info("R1 send: T3 cleared the submitted draft")
-                    case .submitted(confirmed: false): log.info("R1 send: T3 submission unconfirmed")
-                    default: log.info("R1 send: left a draft")
-                    }
-                } else if offerSend, dictation.handheld?.isLive != false,
-                          let composer, let pressed = dictation.timings.keyDown {
+                if dictation.dji != nil, let composer, let pressed = dictation.timings.keyDown {
                     let send: @MainActor () async -> HandheldOutcome? = { [weak self] in
                         guard let self, self.preferences.isEnabled, self.lockDescriptor >= 0, self.capturing == nil,
                               self.lastAppSwitch <= pressed, !Task.isCancelled,
@@ -2162,8 +2109,7 @@ final class MacDictationController: ObservableObject {
                               session["CGSSessionScreenIsLocked"] as? Bool != true else { return nil }
                         return await composer.submit(text, requireCaret: true, log: self.log)
                     }
-                    if let handheld = dictation.handheld { handheld.sendDraft = send }
-                    else { dictation.sendDJIDraft = send }
+                    dictation.sendDJIDraft = send
                 }
                 #endif
                 resultPhase = output.isSelectionRewrite ? .edited(outcome) : .inserted(outcome)

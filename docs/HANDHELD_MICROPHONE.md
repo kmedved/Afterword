@@ -46,13 +46,14 @@ dialog, conflicting input or selection is active. The editor keeps the original 
 Afterword receives short snippets around that caret for spacing. It transcribes as usual, including the
 non-activating live preview even if the library is hidden. On delivery, T3 compares the reservation, inserts the
 plain text once and, for a hold, activates the ordinary submit control. It never activates Stop or Resume.
-A lost acknowledgement means check T3. A reserved edit never falls back to keyboard events or a paste.
+A lost acknowledgement means check T3. All R1 holds and all R1 typing in T3 require this direct
+connection. If T3 cannot confirm the editor, Afterword keeps the words in dictation history when
+enabled. It never tries to paste or press a key in T3. **Copy** is still a separate, explicit action.
 
 The desktop-wide Secure Input signal can be stale. The signed foreground chat takes an app message and
 doesn't use system typing. Password fields and all system insertion paths retain their protection.
 Without a confirmed chat, a paired R1 advertising `earlyBlock` gets a `blocked` reply when Secure Input is
-already active on an unlocked Mac, before any audio leaves the handheld. Earlier clients keep their cursor
-checks. Recording timing reported by the R1 never relaxes the delivery checks.
+already active on an unlocked Mac, before any audio leaves the handheld. Recording timing reported by the R1 never relaxes the delivery checks.
 
 With Training Capture enabled, eligible R1 insertions follow the [Mac push-to-talk capture policy](TRAINING_CAPTURE.md).
 The training record identifies the microphone with `micReason: "rabbit-r1"`. The record includes only the dictated addition
