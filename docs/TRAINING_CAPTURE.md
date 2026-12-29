@@ -41,9 +41,9 @@ from home send to the hub too, over HTTPS on the tailnet, with the home pull kep
 
 | | Where it comes from | Kept |
 | --- | --- | --- |
-| Keyboard dictation | `KeyboardLocalDictation` (in-keyboard engines), typed into the field it started in | WAV (moved, never copied), raw → formatted → cleaned → **actually inserted** text, engine and cleanup details, non-PII field traits |
-| Warm Session dictation | `PhoneDictationSessionService`, typed by the keyboard into the field it started in (`source: "ios-warm-session"`, DEC-44) | the app's WAV (moved at the microphone's rate), raw → formatted → cleaned → **actually inserted** text, engine, cleanup outcome and non-PII field traits. Older records can still carry `promptMode: "whisper"`. |
-| Dictation outcome | `DictationOutcomeTracker` (`AfterwordKeyboardKit`) | `unchanged`, `edited` (the dictation's final text only), `undone`, `redictated`, `unknown` |
+| Keyboard dictation | `KeyboardLocalDictation` (in-keyboard engines): typed into the field it started in, held for Paste, or [transcribed again by a later keyboard](#held-retried-and-translated-dictations-dec-125) | WAV (moved, never copied), raw → formatted → cleaned → **actually inserted** text, engine and cleanup details, non-PII field traits |
+| Warm Session dictation | `PhoneDictationSessionService`, typed by the keyboard into the field it started in, or offered for Paste (`source: "ios-warm-session"`, DEC-44) | the app's WAV (moved at the microphone's rate), raw → formatted → cleaned → **actually inserted** text, engine, cleanup outcome and non-PII field traits. Older records can still carry `promptMode: "whisper"`. |
+| Dictation outcome | `DictationOutcomeTracker` (`AfterwordKeyboardKit`), for `delivery: "typed"` only | `unchanged`, `edited` (the dictation's final text only), `undone`, `redictated`, `unknown` |
 | Keyboard typing | `TypingLogger`'s word decisions and corrections (`typing.jsonl`) | **every** word's decision with its taps, the word before it, the text before the cursor (what the typing model read, up to 400 characters) and what the strip showed; every autocorrection, undo (strip, Backspace, retroactive, erase-and-retype), hand fix, retype, strip pick and kept-typed pick; and `autocorrect_kept` for each autocorrection still in the field when it was sent, left or hidden (DEC-22) |
 | Keyboard keystrokes | `TypingKeystrokeRecorder` (`keystrokes.jsonl`) | every event the typing log sees, in stretches of one field's typing: the key map, each touch (position, time, radius, key, the key under it), every edit, what the strip showed, each word's decision with the text before the cursor, the field's text when the stretch began, whenever it changed, and as it was left, and the field's traits; in **every** field the keys type in, passwords and keys included (DEC-22) |
 | Mac push-to-talk | `MacDictationController`, inserted into the target it started in | 16 kHz WAV, raw → formatted → cleaned → inserted text, engine, app bundle ID (no outcome: the Mac can't see later edits) |
@@ -61,11 +61,10 @@ never see those.) The opt-in diagnostics files keep their own check below.
 **Dictations are never kept** (checked before anything is written, and again when a record is
 finalized — `KeyboardCapturePolicy`): secure fields; every literal field (`KeyboardFieldPolicy`); every content
 type `TypingJournal` refuses to learn from (passwords, codes, usernames, emails, URLs, phone
-numbers, postal addresses, every payment-card field); search fields (`.webSearch`, Return = Search,
-Go, Google, Yahoo or Route); number and phone pads; terminal-like fields; unknown traits; a field or
-document that changed while dictating; dictations held for Paste (not typed into their field);
-recordings retried in a later keyboard (their field is unknown); and Warm Session dictations the
-keyboard didn't start, or didn't type in by itself (their clip, held in `.warm/`, is dropped). On the Mac: secure inputs, a
+numbers, postal addresses, every payment-card field); number and phone pads; unknown traits; a dictation
+typed into a field whose traits changed while it was spoken; one held while the keyboard shows one of
+these fields; and one kept out with the tray. Search boxes and terminal-like fields (autocorrection and
+capitals off) are kept since DEC-125. On the Mac: secure inputs, a
 target that changed between key-down and release, Afterword itself, and every app on
 `DictationPrivacyDenyList`.
 
@@ -73,6 +72,23 @@ Outcomes are tracked in memory only while the dictation's field is the active on
 keeps short anchors from the text either side of the dictation **in memory**; they are never
 written. Anything ambiguous is `unknown` — a dictation nobody touched is never treated as approval
 unless the keyboard saw it still in place.
+
+### Held, retried and translated dictations (DEC-125)
+
+`delivery` says how the text left the keyboard, and only `typed` gets an outcome, so nothing else is
+ever counted as kept or edited:
+
+| `delivery` | What happened | `insertedText` |
+| --- | --- | --- |
+| `typed` | Typed as it finished, into the field it was said in | what went in |
+| `translated` | The same, for a hold on 中, whose Mandarin then replaces it | the English that went in |
+| `held` | The keyboard hid or the field changed: held for the next keyboard, or offered for Paste. What became of it isn't recorded | none |
+| `retried` | A later keyboard transcribed the recording again (without cleanup), then held the text | none |
+
+A retried recording's field is long gone, so its saved record carries the answer from when it was said
+(`KeyboardPendingRecording.keepsForTraining`: the field allowed it, and the tray wasn't tapped); one that
+doesn't say isn't kept. Never kept: a hold that couldn't be saved, a Voice Edit Mode rewrite that found its
+selection changed, and what Afterword's own Try Again hears, which is only shown to copy.
 
 ## Retention
 
@@ -94,8 +110,9 @@ unless the keyboard saw it still in place.
 - The iPhone, and a Mac that hands off, delete a clip's audio as soon as the hub's receipt says it
   was collected (same device and generation; the hub's copy is the one kept). The hub's sweep
   never reclaims the copies it collected, and never its own capture.
-- A dictation is kept only if it passes `KeyboardCapturePolicy` when it starts **and** when it
-  finishes (same field, same allowed traits); the opt-in diagnostics follow the same rule.
+- A typed dictation is kept only if it passes `KeyboardCapturePolicy` when it starts **and** when it
+  finishes (same field, same allowed traits); the opt-in diagnostics follow the same rule. A held one
+  needs both fields allowed, not the same one.
 - **Approved text-only test cases** (`training-pull.py promote`) may outlive the window. Their cap
   is configurable on the Mac: 0 (off), 100, 250, 500, 1,000 or 2,000. **Default: 500.** Audio is
   never promoted and never kept past the window.
@@ -187,7 +204,8 @@ in, and the hub drops every record from an older generation once it sees a newer
 `delivery`: `typed` (went into the field) on the iPhone, `accessibility` or `paste` on the Mac.
 `insertedText` is what actually went into the field after contextual spacing and casing.
 `cleanupRejectedText` (optional; CBT-163) is the reply the cleanup guard turned down, with why in
-`cleanupReason`; what went in is `formattedText`.
+`cleanupReason`; what went in is `formattedText`. With `cleanupStatus` `applied` (CBT-174), the guard put back only the
+sentences it turned down, and what went in is `cleanedText`.
 `audioFile` is null when no audio was kept.
 `zeroSeconds` and `missingSeconds` (absent when the capture didn't measure them) are the audio the
 capture lost to an interruption, such as another app taking the audio session: seconds of exact-zero
@@ -288,8 +306,10 @@ One stretch of one field's typing, ending at Return (`end` is the text as sent, 
 app clears it), another field, the keyboard hiding, 30 s without an event, or 1,500 events or
 3 minutes. Each stretch repeats the latest key map and geometry first (`repeated`), so it replays
 on its own. `dt` is milliseconds after the stretch's first event; touch `t` is the same uptime
-clock as `uptime`. The text kept at `start`/`end` is up to 4,000 characters each side of the
-cursor (what iOS hands the keyboard), and 600 with each `text` change and word decision.
+clock as `uptime`. A `word_decision` also lists the decoder's best 20 `candidates` (`text`, `cost`)
+in builds with CBT-177, past its three `readings` and two `nearMisses`. The text kept at
+`start`/`end` is up to 4,000 characters each side of the cursor (what iOS hands the keyboard), and
+600 with each `text` change and word decision.
 
 #### `tombstones.jsonl`
 
@@ -635,7 +655,7 @@ Connected Macs receive their own `hub.json` token over their existing restricted
 | Mac | 1.2 s | 350 ms |
 
 - **The hub also cleans up**, when the device's cleanup is a cloud model's: `cleanup` carries the device's settings, dictionary and what is around the cursor, and the hub adds `/v1/context`'s answer as `hubContext`. `Afterword-Mac` lets go of the GPU, formats the text and asks the provider over its own warm connection and with its own keys, stopping 300 ms before the device's deadline so the raw text still arrives. The first chunk already woke the model and opened that connection.
-- **The device uses `cleanedText` as it is.** When the hub's provider failed, was late or is paused, Automatic runs Fast Local on the raw text. When the hub has no key, the device asks its own cloud model.
+- **The device uses `cleanedText` as it is.** When the hub's provider failed, was late or is paused, Automatic runs Fast Local on the raw text. When the hub has no key, or its keys are all paused and the device has one, the device asks its own cloud model.
 - **On `409`, `503`, a network that falls 8 s behind, or no hub**, the upload ends and the local model has the dictation at once. A device waits for a hub only if it answered when last asked. Verbatim, a dictation with an engine chosen by name, and Edit Mode's cleanup stay on the device.
 - **The listener holds streams in memory only:** 8 at once, 10 MiB each and 24 MiB together, dropped after 30 s without a chunk or 330 s in all. It needs both `install-listener` run again and the hub's Mac app updated; until then a chunk gets `404` and the local model has the dictation.
 
@@ -678,13 +698,13 @@ the latest copy of each file, for **7 days**; Delete Everything on the hub (from
 ### Warm Session clips
 
 Whisper Mode is retired. When capture is on in a personal build, the app moves eligible Warm
-Session audio to `.warm/<job id>.wav` with a draft record before publishing the text. Dictations
-that start in a search or URL field are excluded. The keyboard that started the job keeps it
-(`source: "ios-warm-session"`, through `appendDictation`,
-so the WAV is moved again, never copied) only when the text went in by itself, into the field it
-started in, which still passes `KeyboardCapturePolicy`, and the tray wasn't tapped; it then tracks
-the outcome like any keyboard dictation. Otherwise the clip is dropped at once, and anything left
-in `.warm/` (a keyboard iOS ended meanwhile) is deleted after an hour. A hold on 中 is never kept.
+Session audio to `.warm/<job id>.wav` with a draft record before publishing the text: only when the
+keyboard's command said the field allows it, and its tray wasn't tapped by Stop. The keyboard keeps it
+(`source: "ios-warm-session"`, through `appendDictation`, so the WAV is moved again, never copied) as
+`typed` or `translated` when the text went in by itself, into the field it started in, which still passes
+`KeyboardCapturePolicy`, and tracks a typed one's outcome like any keyboard dictation. Only the keyboard
+that started it can say that much. Text offered for Paste is kept as `held`, whichever keyboard started it. Otherwise the clip is dropped at once, and
+anything left in `.warm/` (no keyboard came up while the text was on offer) is deleted after an hour.
 
 ### T3 Tabs clips (DEC-72)
 

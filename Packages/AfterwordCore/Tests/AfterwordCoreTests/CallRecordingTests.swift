@@ -323,7 +323,7 @@ struct CallRecordingTests {
             #expect(isReady(call, with: preview(of: call.id, at: 100), preferring: model))
             #expect(!isReady(call, with: perChannel(of: call.id, model: CohereModelCatalog.cohere2BID, at: 200), preferring: model))
         }
-        // Any other recording keeps its live transcript.
+        // Any other recording keeps a transcript not marked as a live preview.
         let voice = manifest(isCall: false)
         #expect(!isReady(voice, with: preview(of: voice.id, at: 100), preferring: CohereModelCatalog.cohere2BID))
     }

@@ -86,6 +86,9 @@ public final class KeyboardDictationDelivery {
         public fileprivate(set) var insertedDiagnostics: [String: RecentDictationDiagnostic] = [:]
         /// What the hub has of that job's dictation.
         public fileprivate(set) var finishedJobHubDictation: HubHeardDictation?
+        /// The warm-session job whose result is offered as Paste dictation: this keyboard's as it's
+        /// first offered, another keyboard's on every poll.
+        public fileprivate(set) var offeredJobID: String?
 
         fileprivate mutating func noteInsertion(_ id: String, diagnostic: RecentDictationDiagnostic?) {
             guard var diagnostic else { return }
@@ -178,6 +181,9 @@ public final class KeyboardDictationDelivery {
                     } else {
                         offeredResultIDs.insert(result.id)
                         next = Offer(result)
+                        #if !AFTERWORD_DISTRIBUTION
+                        report.offeredJobID = result.jobID
+                        #endif
                     }
                 } else if result.replacedSelection != nil {
                     // A rewrite belongs only to the selection its own keyboard captured.
@@ -185,6 +191,9 @@ public final class KeyboardDictationDelivery {
                 } else {
                     // Another keyboard's job, or one this keyboard never saw start: offered.
                     next = Offer(result)
+                    #if !AFTERWORD_DISTRIBUTION
+                    report.offeredJobID = result.jobID
+                    #endif
                 }
             }
         }

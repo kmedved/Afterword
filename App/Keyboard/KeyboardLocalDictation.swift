@@ -102,6 +102,7 @@ final class KeyboardLocalDictation {
     private var pcm: KeyboardPCMFile?
     private var isCommitted = false
     private var style: DictationStyle = .clean
+    /// Its field leaves dictation as heard (`KeyboardFieldPolicy.blocksTextCleanup`): no cleanup, and nothing to the hub.
     private var isSearchOrURLField = false
     /// Nothing of this dictation is kept (diagnostics, training): its field failed
     /// `KeyboardCapturePolicy` when it started.
@@ -116,10 +117,11 @@ final class KeyboardLocalDictation {
     /// Currently selected text when Select-to-Rewrite Edit Mode is active (nil in literal/secure fields).
     private var selectedText: String?
     #if AFTERWORD_OWNER_BUILD
-    /// Set by the controller as it types this dictation, once its field passes the privacy check
-    /// again: what went in, for Training Capture. Nil: not kept.
-    var trainingInsertion: String?
-    /// A dictation was kept for training: the controller follows what becomes of it.
+    /// How this dictation's text left the keyboard, for Training Capture. Nil: not kept. The controller
+    /// decides as it types or holds it, once its field passes the privacy check again; with the
+    /// controller gone, it's held.
+    var trainingDelivery: KeyboardTrainingDelivery?
+    /// A dictation typed as it was said was kept for training: the controller follows what becomes of it.
     var onTrainingKept: ((TrainingDictationRecord) -> Void)?
     /// This dictation on its way to the hub while it's spoken, from its tap until the transcription task takes it.
     private var hubStream: HubStreamingSession?
@@ -316,6 +318,9 @@ final class KeyboardLocalDictation {
         self.selectedText = (blocksCapture || isSearchOrURLField) ? nil : selectedText
         isCommitted = true
         committedAt = .now
+        #if AFTERWORD_OWNER_BUILD
+        KeyboardTrainingHooks.onSkipChange = { [weak self] in self?.checkpoint() }
+        #endif
         logStartTimeline()
         phase = pcm == nil ? .starting : .recording
         checkpoint()
@@ -345,10 +350,10 @@ final class KeyboardLocalDictation {
 
     #if AFTERWORD_OWNER_BUILD
     /// Starts sending the dictation to the hub, what was heard before the tap first. Never for Verbatim: the hub's
-    /// model always cleans up as it transcribes.
+    /// model always cleans up as it transcribes. The field rule is cleanup's, as in the warm session.
     private func startHubStream(_ preferences: KeyboardPreferences) {
         defer { armedAudio = Data() }
-        guard preferences.automaticEngine, style != .verbatim, !blocksCapture, calibration == nil, isKeyboardShown(),
+        guard preferences.automaticEngine, style != .verbatim, !isSearchOrURLField, calibration == nil, isKeyboardShown(),
               let endpoint = KeyboardTrainingCapture.shared?.store.hubEndpoint() else { return }
         let stream = HubStreamingSession(endpoint: endpoint)
         if let pcm, !armedAudio.isEmpty { stream.appendInt16(armedAudio, sampleRate: pcm.sampleRate) }
@@ -445,13 +450,14 @@ final class KeyboardLocalDictation {
     /// and again with the length so far as the keyboard hides.
     private func checkpoint(hiding: Bool = false) {
         guard isCommitted, let pcm else { return }
-        let record = KeyboardPendingRecording(
+        var record = KeyboardPendingRecording(
             id: checkpointRecord?.id ?? UUID().uuidString,
             fileName: pcm.url.lastPathComponent, document: jobDocument, style: style,
             blocksCleanup: isSearchOrURLField,
             isEdit: selectedText?.contains(where: { !$0.isWhitespace }) == true,
             seconds: pcm.duration
         )
+        noteTraining(in: &record)
         checkpointRecord = record
         KeyboardPendingRecordingStore.begin(record, bridge: heldDictationBridge() ?? retainedBridge)
         guard hiding else { return }
@@ -459,6 +465,14 @@ final class KeyboardLocalDictation {
             "checkpoint": "hide",
             "audio": KeyboardDiagnosticsLine.seconds(record.seconds, places: 1),
         ]))
+    }
+
+    /// Whether a later keyboard's retry may keep the recording for training (personal builds). Not a
+    /// Mic Calibration sentence, whose reference isn't saved with it.
+    private func noteTraining(in record: inout KeyboardPendingRecording) {
+        #if AFTERWORD_OWNER_BUILD
+        record.keepsForTraining = !blocksCapture && calibration == nil && !KeyboardTrainingHooks.skipsCurrentDictation
+        #endif
     }
 
     /// iOS warned about memory: the idle web view (and its content process) goes. A dictation
@@ -880,7 +894,7 @@ final class KeyboardLocalDictation {
         selectedText = nil
         // The checkpoint's record with its final length, saved before anything else: if no engine
         // can transcribe it now, or iOS ends the keyboard mid-way, the next keyboard does.
-        let record = KeyboardPendingRecording(
+        var pending = KeyboardPendingRecording(
             id: checkpoint?.id ?? UUID().uuidString,
             fileName: url.lastPathComponent,
             document: document,
@@ -889,6 +903,8 @@ final class KeyboardLocalDictation {
             isEdit: context.selectedText?.contains(where: { !$0.isWhitespace }) == true,
             seconds: pcm.duration
         )
+        noteTraining(in: &pending)
+        let record = pending
         KeyboardPendingRecordingStore.begin(record, bridge: bridge)
         if !Self.memoryDecision(for: .transcription).isAllowed {
             // The idle web view's memory goes first: a dictation is worth more than a warm microphone.
@@ -984,12 +1000,22 @@ final class KeyboardLocalDictation {
             var typed = false
             var finishedAllowsCapture = false
             #if AFTERWORD_OWNER_BUILD
-            var trainingInsertion: String?
+            var settled = record
+            // Its tray may have been tapped since Stop.
+            let isSkipped = KeyboardTrainingHooks.skipsCurrentDictation
+            if isSkipped { settled.keepsForTraining = false }
+            var trainingDelivery: KeyboardTrainingDelivery?
+            if case .text = outcome, !context.blocksCapture, !isSkipped { trainingDelivery = .held }
+            #else
+            let settled = record
             #endif
             if let self {
                 self.transcription = nil
                 self.finishIdle()
                 self.finishedFieldAllowsCapture = false
+                #if AFTERWORD_OWNER_BUILD
+                self.trainingDelivery = trainingDelivery
+                #endif
                 typed = self.onOutcome?(outcome) ?? false
                 #if AFTERWORD_OWNER_BUILD
                 if typed, var diagnostic = pipelineDiagnostic {
@@ -1019,8 +1045,8 @@ final class KeyboardLocalDictation {
                     }
                 }
                 #if AFTERWORD_OWNER_BUILD
-                trainingInsertion = self.trainingInsertion
-                self.trainingInsertion = nil
+                trainingDelivery = self.trainingDelivery
+                self.trainingDelivery = nil
                 #endif
             }
             // The text is made safe (typed, or held and read back) before the WAV goes; the
@@ -1062,21 +1088,24 @@ final class KeyboardLocalDictation {
                 }
             }
             settlement = KeyboardPendingRecordingStore.settle(
-                record,
+                settled,
                 delivery: delivery,
                 bridge: bridge,
                 discard: { wavURL in
                     #if AFTERWORD_OWNER_BUILD
-                    // Training first: the WAV is moved into its day folder, never copied.
-                    if typed, !keepsNothing, let trainingInsertion, let training = KeyboardTrainingCapture.shared {
+                    // Training first: the WAV is moved into its day folder, never copied. A hold that
+                    // isn't on disk was lost, not held.
+                    var isDelivered = typed
+                    if case .hold(let held) = delivery { isDelivered = bridge?.heldDictation?.id == held.id }
+                    if isDelivered, let trainingDelivery, let training = KeyboardTrainingCapture.shared {
                         var keptRecord = Self.trainingRecord(
                             record: record, finished: finished, context: context, ledger: ledger,
-                            sampleRate: sampleRate, inserted: trainingInsertion,
+                            sampleRate: sampleRate, delivery: trainingDelivery,
                             sound: sound, microphone: mic, route: route
                         )
                         keptRecord.calibration = calibration?.trainingTag(calibrationResult)
                         let kept = training.keepDictation(keptRecord, audio: wavURL)
-                        keptForTraining = kept
+                        if trainingDelivery.followsOutcome { keptForTraining = kept }
                         if kept?.audioFile != nil { return }
                     }
                     #endif
@@ -1174,7 +1203,7 @@ final class KeyboardLocalDictation {
     private static let notKept = Outcome.failed("Couldn't keep the dictation. Dictate it again")
 
     /// Whether this dictation's loudness is measured for Training Capture (personal builds).
-    private static func keepsForTraining(blocksCapture: Bool) -> Bool {
+    static func keepsForTraining(blocksCapture: Bool) -> Bool {
         #if AFTERWORD_OWNER_BUILD
         return !blocksCapture && (KeyboardTrainingCapture.shared?.isCapturing ?? false)
         #else
@@ -1183,19 +1212,23 @@ final class KeyboardLocalDictation {
     }
 
     #if AFTERWORD_OWNER_BUILD
-    /// The training record for a typed dictation (`docs/TRAINING_CAPTURE.md`).
-    private static func trainingRecord(
+    /// The training record for a finished dictation (`docs/TRAINING_CAPTURE.md`). A retried one has no
+    /// capture details: another keyboard, or the warm session, recorded it.
+    static func trainingRecord(
         record: KeyboardPendingRecording,
         finished: Finished,
         context: KeyboardTranscriptionContext,
-        ledger: KeyboardCaptureChunkLedger,
-        sampleRate: Double?,
-        inserted: String,
-        sound: MicCalibrationSoundProfile.Measurement?,
-        microphone: KeyboardMicrophoneSetting.Choice,
-        route: KeyboardWebCapture.RouteInfo?
+        ledger: KeyboardCaptureChunkLedger? = nil,
+        sampleRate: Double? = nil,
+        delivery: KeyboardTrainingDelivery,
+        sound: MicCalibrationSoundProfile.Measurement? = nil,
+        microphone: KeyboardMicrophoneSetting.Choice? = nil,
+        route: KeyboardWebCapture.RouteInfo? = nil
     ) -> TrainingDictationRecord {
-        var kept = TrainingDictationRecord(id: record.id, capturedAt: record.recordedAt, source: .iosKeyboard, rawText: finished.rawText)
+        var kept = TrainingDictationRecord(
+            id: record.id, capturedAt: record.recordedAt,
+            source: record.place == .appGroup ? .iosWarmSession : .iosKeyboard, rawText: finished.rawText
+        )
         kept.selectedEngine = finished.selectedLabel
         kept.actualEngine = finished.engineID
         kept.fallbackReason = finished.fallback
@@ -1203,9 +1236,9 @@ final class KeyboardLocalDictation {
         kept.style = record.style.rawValue
         kept.audioSeconds = record.seconds
         kept.sampleRate = sampleRate.map { Int($0.rounded()) }
-        kept.chunks = ledger.received
-        kept.droppedChunks = ledger.droppedChunks
-        kept.captureComplete = context.capture?.complete ?? ledger.isComplete
+        kept.chunks = ledger?.received
+        kept.droppedChunks = ledger?.droppedChunks
+        kept.captureComplete = context.capture?.complete ?? ledger?.isComplete
         kept.zeroSeconds = context.capture.map { KeyboardTranscriptionContext.Capture.rounded($0.zeroSeconds) }
         kept.missingSeconds = context.capture?.missingSeconds.map(KeyboardTranscriptionContext.Capture.rounded)
         kept.missingAtStopSeconds = context.capture?.missingAtStopSeconds.map(KeyboardTranscriptionContext.Capture.rounded)
@@ -1214,7 +1247,6 @@ final class KeyboardLocalDictation {
         }
         kept.formattedText = finished.formattedText
         kept.cleanedText = finished.cleanedText
-        kept.insertedText = inserted
         kept.cleanupTier = finished.cleanupTier
         kept.cleanupEngine = finished.cleanupEngine
         kept.cleanupStatus = finished.cleanupStatus
@@ -1223,14 +1255,14 @@ final class KeyboardLocalDictation {
         kept.cleanupRejectedText = finished.cleanupRejectedText
         kept.cleanupHTTPStatus = finished.cleanupHTTPStatus
         kept.cleanupProvider = finished.cleanupProvider
-        kept.delivery = "typed"
+        delivery.write(to: &kept)
         kept.fieldTraits = context.fieldTraits
         kept.typingModelState = context.typingState
         kept.totalMs = finished.totalMs
         // Passive microphone telemetry (CBT-103): what the hub's nightly and blind listening read.
         kept.callBandDropDB = sound?.callBandDropDB.map { ($0 * 10).rounded() / 10 }
-        kept.micReason = microphone.reason
-        kept.voiceProcessingRequested = microphone.headset != nil ? microphone.voiceProcessing : nil
+        kept.micReason = microphone?.reason
+        kept.voiceProcessingRequested = microphone?.headset != nil ? microphone?.voiceProcessing : nil
         if route?.echoCancellation != nil || route?.noiseSuppression != nil {
             kept.voiceProcessingApplied = route?.echoCancellation == true || route?.noiseSuppression == true
         }
@@ -1411,6 +1443,8 @@ final class KeyboardLocalDictation {
         var hubReason: String?
         /// What the hub made of its text, when that text won.
         var hubCleanup: HubPipelinedCleanup?
+        /// The hub settled the cloud part of this cleanup (`HubPipelinedCleanup.triedCloud`).
+        var hubTriedCloud = false
         var hubDictation: HubHeardDictation?
         #endif
 
@@ -1467,8 +1501,11 @@ final class KeyboardLocalDictation {
             rawCaptured = raw
             let cleanupTier = preferences.effectiveHostCleanupTier
             #if AFTERWORD_OWNER_BUILD
-            let hubTriedCloud = !isEditMode && trace.hubCleanup?.triedCloud == true
-            let prepared = isEditMode ? nil : trace.hubCleanup?.prepared(for: cleanupTier)
+            let deviceHasKey = trace.hubCleanup?.isPaused == true
+                && ProviderKeyStore.hasKey(for: preferences.hostCloudModel, isAutomatic: cleanupTier == .automatic)
+            let hubTriedCloud = !isEditMode && trace.hubCleanup?.triedCloud(deviceHasKey: deviceHasKey) == true
+            trace.hubTriedCloud = hubTriedCloud
+            let prepared = isEditMode ? nil : trace.hubCleanup?.prepared(for: cleanupTier, deviceHasKey: deviceHasKey)
             // The provider that refused the hub, even when Fast Local then cleans up here: the strip says so.
             if !isEditMode, let hub = trace.hubCleanup {
                 trace.cleanupEngine = hub.engine
@@ -1675,8 +1712,7 @@ final class KeyboardLocalDictation {
             let provider = trace.cleanupEngine == "fast-local" ? "local"
                 : trace.cleanupEngine == "apple-fm" ? "apple"
                 : trace.cleanupEngine.flatMap(CloudTextModel.init(rawValue:))?.provider.rawValue ?? trace.cleanupProvider
-            let hubContext = trace.hubCleanup?.reason == CloudTextError.label(for: CloudTextError.missingAPIKey)
-                ? nil : trace.hubCleanup?.context
+            let hubContext = trace.hubTriedCloud || trace.hubCleanup?.finalText != nil ? trace.hubCleanup?.context : nil
             finished.pipelineDiagnostic = .init(
                 winner: winner,
                 audioSeconds: record.seconds,
@@ -2007,10 +2043,10 @@ struct KeyboardTranscriptionContext: Sendable {
     let flush: Double?
     /// Nil for a retried recording.
     let capture: Capture?
-    /// True when the active text field is a URL, email, search, code/SSH, or numeric field.
+    /// The field leaves dictation as heard (`KeyboardFieldPolicy.blocksTextCleanup`).
     let isSearchOrURLField: Bool
     /// Nothing of it may be kept (`KeyboardCapturePolicy`): true unless its field passed when it
-    /// started, so a retried recording (its field unknown) is never kept.
+    /// started. A retried recording's own record says so instead (`keepsForTraining`).
     let blocksCapture: Bool
     /// Its loudness is measured (diagnostics or training keep it).
     let measuresLevels: Bool
@@ -2336,7 +2372,13 @@ enum KeyboardPendingRecordings {
             bridge: bridge,
             again: again,
             transcribe: { url, record in
-                let context = KeyboardTranscriptionContext(peak: nil, typingState: typingState, isSearchOrURLField: record.blocksCleanup)
+                var measuresLevels = false
+                #if AFTERWORD_OWNER_BUILD
+                measuresLevels = KeyboardLocalDictation.keepsForTraining(blocksCapture: record.keepsForTraining != true)
+                #endif
+                let context = KeyboardTranscriptionContext(
+                    peak: nil, typingState: typingState, isSearchOrURLField: record.blocksCleanup, measuresLevels: measuresLevels
+                )
                 guard let finished = await KeyboardLocalDictation.transcribe(
                     url, record: record, preferences: preferences, context: context, retry: true
                 ) else { return nil }
@@ -2359,8 +2401,30 @@ enum KeyboardPendingRecordings {
                 } else {
                     settled(nil)
                 }
+            },
+            discard: { url in
+                #if AFTERWORD_OWNER_BUILD
+                if keepForTraining(url, box: box, bridge: bridge, typingState: typingState) { return }
+                #endif
+                KeyboardCaptureFiles.discard(url)
             }
         )
         return task != nil
     }
+
+    #if AFTERWORD_OWNER_BUILD
+    /// Keeps a retried recording for training once its text is held, if its record allows it. Returns
+    /// whether its WAV was moved. Set-apart WAVs are never archived because saving their latest
+    /// metadata (including a tray exclusion) failed.
+    private static func keepForTraining(_ url: URL, box: Box, bridge: KeyboardBridge?, typingState: String) -> Bool {
+        guard !url.lastPathComponent.hasSuffix(".set-apart.wav"),
+              let finished = box.finished, let record = box.record, record.keepsForTraining == true,
+              case .text(let text, _) = finished.outcome, bridge?.heldDictation?.text == text else { return false }
+        let kept = KeyboardLocalDictation.trainingRecord(
+            record: record, finished: finished,
+            context: KeyboardTranscriptionContext(peak: nil, typingState: typingState), delivery: .retried
+        )
+        return KeyboardTrainingCapture.shared?.keepDictation(kept, audio: url)?.audioFile != nil
+    }
+    #endif
 }

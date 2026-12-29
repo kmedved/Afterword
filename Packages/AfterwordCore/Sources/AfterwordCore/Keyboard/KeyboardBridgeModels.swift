@@ -47,8 +47,9 @@ public struct KeyboardCommand: Codable, Equatable, Sendable {
     public var sentAt = Date().timeIntervalSince1970
     /// The field the dictation started in, carried to its result.
     public var document: UUID?
-    /// The field leaves dictation as heard (`KeyboardFieldPolicy.blocksTextCleanup`: logins,
-    /// URLs, search boxes, number pads, terminals), so the app runs no cleanup tier on it.
+    /// The field leaves dictation as heard (`KeyboardFieldPolicy.blocksTextCleanup`: logins, URLs,
+    /// cards, number pads, and in distribution builds search boxes and terminals), so the app runs
+    /// no cleanup tier on it and streams none of it to the hub.
     public var blocksCleanup = false
     /// The field's text on each side of the cursor as the dictation started, for its cleanup. Nil in a field
     /// nothing may be kept of.
@@ -56,6 +57,10 @@ public struct KeyboardCommand: Codable, Equatable, Sendable {
     public var textAfter: String?
     /// Currently selected text when Select-to-Rewrite Edit Mode is on (nil in literal/secure fields).
     public var selectedText: String?
+    #if !AFTERWORD_DISTRIBUTION
+    /// Start: the field lets its dictation be kept for training. Stop: false once the tray was tapped.
+    public var keepsForTraining: Bool?
+    #endif
 
     /// Commands older than this are ignored by the app (it was suspended when it was sent).
     public static let staleAfter: TimeInterval = 15
@@ -276,6 +281,9 @@ public struct KeyboardHandoffIntent: Codable, Equatable, Sendable {
     public let textBefore: String?
     public let textAfter: String?
     public let selectedText: String?
+    #if !AFTERWORD_DISTRIBUTION
+    public var keepsForTraining: Bool?
+    #endif
 
     public init(
         id: String,

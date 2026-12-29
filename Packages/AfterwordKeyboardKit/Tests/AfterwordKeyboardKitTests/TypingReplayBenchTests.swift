@@ -26,6 +26,9 @@ final class TypingReplayBenchTests: XCTestCase {
             let live: String
             let label: String?
             let labelKind: String
+            /// How the phone's log says it was typed: "clean", "repaired" (one to three letters taken
+            /// back before space), "rewritten", "afterSpace" or "untraced" (`typing-replay.py`).
+            let backspaced: String?
             let viewWidth: Double
             let viewHeight: Double
             let keys: [String: [Double]]
@@ -79,8 +82,97 @@ final class TypingReplayBenchTests: XCTestCase {
         /// The word meant was among the strip's suggestions as the last letter went in.
         var offered = false
         var missClass: String?
+        /// For a miss or a wrong fix: where the word meant stood in the decoder's list.
+        var reach: Reach?
         var reverted = false
         var micros: Double = 0
+    }
+
+    /// Where the word meant stood among everything the decoder can read from a word's taps (CBT-177).
+    struct Reach: Equatable, Sendable {
+        /// Among the three readings and two near misses the decoder hands on, all the phone's log kept.
+        var logged = false
+        /// Its place in the whole list, from 1, by the decoder's own cost; nil when it isn't there.
+        var rank: Int?
+        /// The same on the list the search the keyboard ships with finds, whose first 20 the phone's log
+        /// keeps since CBT-177; nil with a `rank` means only a wider search finds it.
+        var shippedRank: Int?
+        /// The decoder reads words of two letters or more, each with its tap.
+        var decoded = true
+        /// Every word of it is in the decoder's word list or the owner's own words.
+        var known = true
+        /// How many letters added, dropped, changed or swapped turn what was typed into it. Three or more is
+        /// seldom a slip of the thumbs.
+        var edits = 1
+        /// The strip showed it all the same (a completion, or the dictionary's guess).
+        var offered = false
+    }
+
+    /// The beam that stands for "anywhere in the decoder's reach": the keyboard's own is 48.
+    static let reachBeam = 1_024
+
+    /// `search` decoded with every reading kept as its `candidates`, best first; `beam` 0 is the search it ships with.
+    static func everything(in search: SuggestionSearch, beam: Int) -> TypingDecoder.Decision? {
+        var wide = search
+        wide.decoder?.candidateDepth = .max
+        wide.decoder?.candidateBeam = beam
+        return wide.decide(valid: wide.valid)
+    }
+
+    /// Where `meant` stood when `search`, the word as space was about to read it, is decoded again: as shipped, and
+    /// in `wide`, everything a search of `reachBeam` finds.
+    static func reach(of meant: String, in search: SuggestionSearch, wide: [TypingDecoder.Reading], offered: Bool = false) -> Reach {
+        func holds(_ readings: [TypingDecoder.Reading]) -> Int? {
+            readings.firstIndex { normalized($0.text) == meant }.map { $0 + 1 }
+        }
+        var out = Reach()
+        out.edits = edits(from: normalized(search.token), to: meant)
+        out.offered = offered
+        out.known = meant.split(separator: " ").allSatisfy { part in
+            guard let decoder = search.decoder, let codes = decoder.model.encode(String(part)) else { return false }
+            return decoder.model.index(ofCodes: codes) != nil || decoder.userWords.index(of: codes) != nil
+        }
+        guard let shipped = everything(in: search, beam: 0) else {
+            out.decoded = false
+            return out
+        }
+        out.logged = holds(shipped.readings + shipped.nearMisses) != nil
+        out.rank = holds(wide)
+        out.shippedRank = holds(shipped.candidates)
+        return out
+    }
+
+    /// Letters added, dropped, changed, or swapped with their neighbour, to turn `typed` into `meant`.
+    static func edits(from typed: String, to meant: String) -> Int {
+        let t = Array(typed), m = Array(meant)
+        var d = (0...t.count).map { i in (0...m.count).map { j in i == 0 ? j : j == 0 ? i : 0 } }
+        for i in t.indices {
+            for j in m.indices {
+                d[i + 1][j + 1] = min(d[i][j + 1] + 1, d[i + 1][j] + 1, d[i][j] + (t[i] == m[j] ? 0 : 1))
+                if i > 0, j > 0, t[i] == m[j - 1], t[i - 1] == m[j] { d[i + 1][j + 1] = min(d[i + 1][j + 1], d[i - 1][j - 1] + 1) }
+            }
+        }
+        return d[t.count][m.count]
+    }
+
+    /// Counts of `reaches` by where the word meant stood. The four `absent…` after `absent` add up to it;
+    /// `pastShippedBeam` and `absentOffered` are parts of the ones above them.
+    static func reachCounts(_ reaches: [Reach]) -> [String: Int] {
+        func ranked(_ range: ClosedRange<Int>) -> Int { reaches.filter { $0.rank.map(range.contains) ?? false }.count }
+        let absent = reaches.filter { $0.rank == nil }
+        return [
+            "words": reaches.count,
+            "notLogged": reaches.filter { !$0.logged }.count,
+            "notInDeeperLog": reaches.filter { ($0.shippedRank ?? .max) > TypingDecoder.loggedCandidates }.count,
+            "rank1to3": ranked(1...3), "rank4to10": ranked(4...10), "rank11to20": ranked(11...20), "rankPast20": ranked(21...Int.max),
+            "absent": absent.count,
+            "pastShippedBeam": reaches.filter { $0.rank != nil && $0.shippedRank == nil }.count,
+            "absentNotDecoded": absent.filter { !$0.decoded }.count,
+            "absentUnknownWord": absent.filter { $0.decoded && !$0.known }.count,
+            "absentNear": absent.filter { $0.decoded && $0.known && $0.edits < 3 }.count,
+            "absentFar": absent.filter { $0.decoded && $0.known && $0.edits >= 3 }.count,
+            "absentOffered": absent.filter(\.offered).count,
+        ]
     }
 
     static func normalized(_ word: String) -> String {
@@ -109,6 +201,95 @@ final class TypingReplayBenchTests: XCTestCase {
         if let out = env["AFTERWORD_TYPING_REPLAY_OUT"], !out.isEmpty {
             try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]).write(to: URL(fileURLWithPath: out))
         }
+    }
+
+    /// The phone's own misses and wrong fixes, as `scripts/typing-replay.py reach` hands them over.
+    struct Misses: Decodable {
+        struct Miss: Decodable, Sendable {
+            let before: String
+            let typed: String
+            let taps: [[Double]]
+            let meant: String
+            let kind: String
+            let group: String
+            let posture: String
+            let layoutWidth: Double
+            let layoutHeight: Double
+            let keys: [String: [Double]]
+            /// The readings and near misses the phone logged: on the list again if this reads the taps as it did.
+            let handedOn: [String]
+            let offered: Bool
+        }
+        let misses: [Miss]
+    }
+
+    /// CBT-177: where the word meant stood in the decoder's list, for each miss in the phone's log, read
+    /// from its logged taps alone. Seconds, where the replay types every word: which words are on the
+    /// list depends on the taps and the keys, not on what came before; only their order also takes the
+    /// 38M model and the owner's touch offsets, which this leaves out.
+    @MainActor
+    func testReachOfLoggedMisses() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["AFTERWORD_TYPING_MISSES"], !path.isEmpty else {
+            throw XCTSkip("run scripts/typing-replay.py reach on the hub: it reads the vault and sets TEST_RUNNER_AFTERWORD_TYPING_MISSES")
+        }
+        let misses = try JSONDecoder().decode(Misses.self, from: Data(contentsOf: URL(fileURLWithPath: path))).misses
+        Self.forgetLearnedWords()
+        let corrector = AutocorrectEngine()
+        corrector.decoder = TypingDecoder(model: try XCTUnwrap(TypingDecoderModel.bundled))
+        let words: [(miss: Misses.Miss, search: SuggestionSearch)] = misses.compactMap { miss in
+            guard let layout = Self.layout(of: miss) else { return nil }
+            corrector.decoderKeys = TypingDecoder.Keys(layout: layout)
+            corrector.decoderTaps = miss.taps.map { CGPoint(x: $0[0], y: $0[1]) }
+            return (miss, corrector.suggestionSearch(token: miss.typed, before: miss.before + miss.typed, predictionModel: nil))
+        }
+        // Four at a time: a wide search takes a good part of a second in a Debug build.
+        let read = await withTaskGroup(of: [(miss: Misses.Miss, reach: Reach, again: Int)].self) { tasks in
+            for first in 0..<4 {
+                let share = stride(from: first, to: words.count, by: 4).map { words[$0] }
+                tasks.addTask {
+                    share.map { miss, search in
+                        let wide = Self.everything(in: search, beam: Self.reachBeam)?.candidates ?? []
+                        let list = Set(wide.map { Self.normalized($0.text) })
+                        return (
+                            miss, Self.reach(of: Self.normalized(miss.meant), in: search, wide: wide, offered: miss.offered),
+                            miss.handedOn.filter { list.contains(Self.normalized($0)) }.count
+                        )
+                    }
+                }
+            }
+            var read: [(miss: Misses.Miss, reach: Reach, again: Int)] = []
+            for await share in tasks { read += share }
+            return read
+        }
+        var reaches: [String: [String: [Reach]]] = [:]
+        for (miss, reach, _) in read {
+            for group in [miss.group, "all"] { reaches[miss.kind, default: [:]][group, default: []].append(reach) }
+        }
+        let report: [String: Any] = [
+            "schema": "afterword.typing-replay.reach", "v": 1,
+            "reach": reaches.mapValues { $0.mapValues(Self.reachCounts) },
+            "handedOn": words.map(\.miss.handedOn.count).reduce(0, +), "handedOnAgain": read.map(\.again).reduce(0, +),
+            "otherLayout": misses.count - words.count,
+        ]
+        let out = try XCTUnwrap(env["AFTERWORD_TYPING_REPLAY_OUT"])
+        try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]).write(to: URL(fileURLWithPath: out))
+    }
+
+    /// The Duo's keys as they were for `miss`, or nil when these aren't where the phone logged them.
+    @MainActor
+    static func layout(of miss: Misses.Miss) -> KeyboardLayout? {
+        let postures: [String: KeyboardPosture] = ["cover": .cover, "unfoldedWide": .unfoldedWide, "unfoldedTall": .unfoldedTall]
+        guard let posture = postures[miss.posture] else { return nil }
+        for (showsEmoji, inset) in [(true, 7.0), (false, 7), (true, 0), (false, 0)] {
+            let layout = KeyboardLayout(
+                width: miss.layoutWidth, showsGlobe: true, showsEmoji: showsEmoji, posture: posture,
+                windowInset: inset, availableHeight: CGFloat(miss.layoutHeight)
+            )
+            // A split keyboard has two space bars, and the log's key map names both alike.
+            if layoutMatches(layout, recorded: layout.isSplit ? miss.keys.filter { $0.key != "space" } : miss.keys) { return layout }
+        }
+        return nil
     }
 
     /// The release's typing model, installed in a scratch folder, when the run asks for it.
@@ -200,6 +381,10 @@ final class TypingReplayBenchTests: XCTestCase {
                 let typed: String? = buffer.text.hasPrefix(word.before)
                     ? String(buffer.text.dropFirst(word.before.count))
                     : Self.lastWords(buffer.text, count: 1)
+                // The word as space is about to read it, decoded again below only if it's missed.
+                let asTyped = AutocorrectEngine.currentToken(in: buffer.text).map {
+                    engine.autocorrect.suggestionSearch(token: $0, before: buffer.text, predictionModel: nil)
+                }
                 touch += 1
                 clock += 0.16
                 // The space touch as it went: down where it landed, a slide to where it lifted.
@@ -234,6 +419,11 @@ final class TypingReplayBenchTests: XCTestCase {
                             typed: letters, label: want, taps: word.taps, layout: engine.layout,
                             typedKnown: engine.autocorrect.knowsAsTyped(letters), labelKnown: engine.autocorrect.knowsAsTyped(want),
                             offered: result.offered)
+                        result.reach = asTyped.map {
+                            Self.reach(
+                                of: want, in: $0, wide: Self.everything(in: $0, beam: Self.reachBeam)?.candidates ?? [],
+                                offered: result.offered)
+                        }
                     }
                     // You took back a correction of a word you typed right, as on the phone: the
                     // keyboard learns to keep it for the words that follow.
@@ -318,6 +508,24 @@ final class TypingReplayBenchTests: XCTestCase {
                 "wrong": per100(.missed) + per100(.wrongFix) + per100(.undone),
             ]
         }
+        // The words by how the phone's log says they were typed, with what the replay made of them.
+        let typedHow = words.map { $0.backspaced ?? "untraced" }
+        func backspaced(_ rows: [WordResult], only: Set<Int>?) -> [String: Any] {
+            let picked = scoredIndices.filter { only?.contains($0) ?? true }
+            func group(_ indices: [Int]) -> [String: Int] {
+                ["words": indices.count, "wrong": indices.filter { rows[$0].outcome?.isWrong == true }.count]
+            }
+            var out: [String: Any] = group(picked)
+            for how in ["clean", "repaired", "rewritten", "afterSpace", "untraced"] { out[how] = group(picked.filter { typedHow[$0] == how }) }
+            return out
+        }
+        func reached(_ rows: [WordResult], only: Set<Int>?) -> [String: Any] {
+            func counts(_ outcome: Outcome) -> [String: Int] {
+                reachCounts(rows.indices.filter { rows[$0].outcome == outcome && (only?.contains($0) ?? true) }.compactMap { rows[$0].reach })
+            }
+            return ["missed": counts(.missed), "wrongFix": counts(.wrongFix)]
+        }
+        let halves: [(String, Set<Int>?)] = [("training", Set(scoredIndices).subtracting(holdout)), ("holdout", holdout), ("all", nil)]
         var configs: [[String: Any]] = []
         for (index, config) in Self.configs.enumerated() {
             let rows = results[index]
@@ -335,6 +543,8 @@ final class TypingReplayBenchTests: XCTestCase {
                 }
                 return counts
             }
+            let typedCounts = Dictionary(uniqueKeysWithValues: halves.map { ($0.0, backspaced(rows, only: $0.1)) })
+            let reachedCounts = Dictionary(uniqueKeysWithValues: halves.map { ($0.0, reached(rows, only: $0.1)) })
             let offeredMissed = holdout.filter { rows[$0].outcome == .missed && rows[$0].offered }.count
             configs.append([
                 "offeredWhenMissedHoldout": offeredMissed,
@@ -347,6 +557,8 @@ final class TypingReplayBenchTests: XCTestCase {
                     "training": paired(scoredIndices.filter { !holdout.contains($0) }),
                     "holdout": paired(holdout.sorted()), "all": paired(scoredIndices),
                 ],
+                "backspaced": typedCounts,
+                "reach": reachedCounts,
                 "changedPreviousWord": rows.filter(\.changedBefore).count,
                 "revertedUndone": rows.filter(\.reverted).count,
             ])

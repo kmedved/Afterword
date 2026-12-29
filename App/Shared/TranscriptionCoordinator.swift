@@ -195,8 +195,10 @@ final class TranscriptionCoordinator {
     private var needsAnotherDrain = false
     private var isTerminating = false
     /// Drains are held until `startup()` has recovered an interrupted attempt from the previous launch;
-    /// otherwise crash recovery would mistake a job started earlier in this launch for a crashed one.
+    /// otherwise a job that crashed the last launch could run again without its crash being counted.
     private var hasStartedUp = false
+    /// The recovery couldn't be saved (disk full). The next request for work tries it again.
+    private var startupNeedsRetry = false
     /// Set by the iOS background-task expiration handler for the current job. Optional speaker identification
     /// may swallow the cancellation and still return a transcript; the queue must stop regardless.
     private var didExpireBackgroundTime = false
@@ -390,13 +392,13 @@ final class TranscriptionCoordinator {
             if let interrupted = try await queue.recoverFromInterruptedLaunch() {
                 log.warning("Recovered interrupted transcription attempt for \(interrupted.key.recordingId) (\(interrupted.key.engineId))")
             }
+            hasStartedUp = true
         } catch {
-            log.error("Failed recovering transcription queue: \(error)")
+            log.error("Failed recovering transcription queue; nothing is transcribed until it can be saved: \(error)")
         }
-        hasStartedUp = true
         await refreshEngines()
         await refreshPublishedQueueState()
-        scheduleDrain()
+        if hasStartedUp { scheduleDrain() } else { startupNeedsRetry = true }
     }
 
     func clearEnhancementFallbackNotice() {
@@ -836,7 +838,13 @@ final class TranscriptionCoordinator {
         guard !isTerminating else { return }
         needsAnotherDrain = true
         // `startup()` drains once crash recovery is done; nothing may start an attempt before that.
-        guard hasStartedUp else { return }
+        guard hasStartedUp else {
+            if startupNeedsRetry {
+                startupNeedsRetry = false
+                Task { await startup() }
+            }
+            return
+        }
         guard !workerLoopRunning else { return }
         workerLoopRunning = true
         isWorkerRunning = true

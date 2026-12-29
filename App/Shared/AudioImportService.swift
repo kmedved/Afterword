@@ -103,9 +103,9 @@ enum AudioImportService {
 
             let preferredTitle = (titleOverride ?? sourceURL.deletingPathExtension().lastPathComponent)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            // The time an MP4 or QuickTime file says it was made, as for bulk imports; otherwise today.
+            // The time an MP4 or QuickTime file says it was made; otherwise today.
             let recordedAt = MediaInspector.isMP4Family(sourceURL)
-                ? (try? MediaInspector.inspectMP4(sourceURL, hashPayload: false))?.creationTime
+                ? (try? MediaInspector.mp4CreationTime(sourceURL))
                     .map { RecordedAtEvidence(date: $0, source: .mvhd, confidence: .medium) }
                 : nil
             let manifest = RecordingManifest(
@@ -137,8 +137,7 @@ enum AudioImportService {
     }
 
     /// Decodes a file kept as-is to its end and throws `.truncatedAudio` when the frames decoded fall well short
-    /// of the container's frame count (AAC priming/remainder can shave a few frames, so half a second is allowed,
-    /// as in the recording importer's `AudioAnalyzer`).
+    /// of the container's frame count (AAC priming/remainder can shave a few frames, so half a second is allowed).
     private static func verifyDecodesToEnd(_ url: URL) throws {
         let file: AVAudioFile
         do {

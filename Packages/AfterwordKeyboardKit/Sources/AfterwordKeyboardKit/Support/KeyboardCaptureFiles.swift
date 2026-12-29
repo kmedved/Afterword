@@ -33,6 +33,21 @@ public enum KeyboardCaptureFiles {
         lock.withLock { protected.contains(key(url)) }
     }
 
+    /// The name of a WAV set apart (`setApart`).
+    static func setApartURL(_ url: URL) -> URL {
+        url.deletingPathExtension().appendingPathExtension("set-apart.wav")
+    }
+
+    /// Renames a WAV whose record couldn't be saved, so any later keyboard still knows that only the strip's Retry may
+    /// transcribe it. A full disk allows that, unlike a file beside it. Returns whether it could.
+    static func setApart(_ url: URL) -> Bool {
+        let renamed = setApartURL(url)
+        guard (try? FileManager.default.moveItem(at: url, to: renamed)) != nil else { return false }
+        protect(renamed)
+        unprotect(url)
+        return true
+    }
+
     /// Deletes a capture file that is done with, and stops protecting it.
     public static func discard(_ url: URL) {
         try? FileManager.default.removeItem(at: url)

@@ -357,7 +357,7 @@ public final class KeyboardDiagnosticCapture: @unchecked Sendable {
     }
 
     /// Privacy firewall: only ordinary text fields (`KeyboardCapturePolicy`), never secure,
-    /// credential, OTP, card, address, literal or search fields.
+    /// credential, OTP, card, address or literal fields, nor the keys' search fields.
     @MainActor
     static func allowsTypingCapture(field: KeyboardFieldKind, target: KeyboardTextTarget) -> Bool {
         guard field == .text else { return false }

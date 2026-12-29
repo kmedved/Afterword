@@ -135,7 +135,7 @@ final class MacLiveRecordingTranscriber {
     }
 
     /// Drains any buffered audio, commits the final open utterance, and builds a ready-to-save
-    /// `Transcript` (or `nil` if no speech was detected).
+    /// `Transcript` (or `nil` if no speech was detected), marked as a live preview.
     func finishAndBuildTranscript(recordingID: UUID) async -> Transcript? {
         guard isActive, let liveSession = session, let engineID = activeEngineID else {
             cancel()
@@ -159,7 +159,8 @@ final class MacLiveRecordingTranscriber {
                     model: variant,
                     localeIdentifier: localeID,
                     completedAt: Date(),
-                    segments: summary.segments
+                    segments: summary.segments,
+                    isLivePreview: true
                 )
             }
         } catch {

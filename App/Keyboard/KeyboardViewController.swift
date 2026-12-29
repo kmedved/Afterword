@@ -106,10 +106,13 @@ final class KeyboardViewController: UIInputViewController {
 
     /// The field an in-keyboard dictation started in, for the second privacy check (diagnostics,
     /// and Training Capture in personal builds) as it finishes.
-    private var captureStart: (traits: KeyboardFieldTraits, document: UUID?)?
+    /// `translates`: a hold on 中 started it, so it goes in as Mandarin.
+    private var captureStart: (traits: KeyboardFieldTraits, document: UUID?, translates: Bool)?
     #if AFTERWORD_OWNER_BUILD
-    /// The field a warm-session dictation started in, for the same check before its clip is kept.
-    private var warmCaptureStart: (job: String, traits: KeyboardFieldTraits, document: UUID?)?
+    /// The same for a warm-session dictation, before its clip is kept.
+    private var warmCaptureStart: (job: String, traits: KeyboardFieldTraits, document: UUID?, translates: Bool)?
+    /// Another keyboard's job whose clip this one settled as its result was first offered.
+    private var offeredClipJobID: String?
     #endif
 
     // MARK: - Lifecycle
@@ -919,16 +922,15 @@ final class KeyboardViewController: UIInputViewController {
             let local = makeLocalDictation()
             local.jobDocument = localJobDocument
             let traits = KeyboardFieldTraits(textDocumentProxy)
-            captureStart = (traits, localJobDocument)
+            captureStart = (traits, localJobDocument, model.translatesNextDictation)
             #if AFTERWORD_OWNER_BUILD
-            // A hold on 中 turns this dictation into Mandarin: nothing to learn from.
-            KeyboardTrainingHooks.skipsCurrentDictation = model.translatesNextDictation
+            KeyboardTrainingHooks.skipsCurrentDictation = false
             #endif
             if !local.begin(
                 style: model.style,
                 isSearchOrURLField: isSearchOrURLTarget,
                 blocksCapture: !KeyboardCapturePolicy.allowsCapture(traits),
-                fieldTraits: nonPIIFieldTraitsSummary,
+                fieldTraits: Self.summary(of: traits),
                 textAround: textAroundCursor,
                 selectedText: selectionForEdit
             ) {
@@ -944,16 +946,15 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// True when the active host text field is a URL bar, search box, email/username/OTP field,
-    /// code/SSH terminal (`autocorrectionType == .no && autocapitalizationType == .none`), or
-    /// number pad where LLM text cleanup should never rewrite what the user dictated. Shared
-    /// with the keys' literal typing (`KeyboardFieldPolicy`), so typing and dictation agree.
+    /// True when the active host text field leaves dictation as heard: a login, URL, email, code or
+    /// card field, a number pad, and in distribution builds a search box or terminal. Shared with the
+    /// keys' literal typing (`KeyboardFieldPolicy`), so typing and dictation agree.
     private var isSearchOrURLTarget: Bool {
         KeyboardFieldPolicy.blocksTextCleanup(KeyboardFieldTraits(textDocumentProxy))
     }
 
     /// What the field holds on each side of the cursor, for cleanup: as much as iOS gives, up to what a model gets.
-    /// Nothing with the switch off, or from a field nothing may be kept of (passwords, codes, search, addresses).
+    /// Nothing with the switch off, or from a field nothing may be kept of (passwords, codes, addresses).
     private var textAroundCursor: (before: String?, after: String?) {
         let proxy = textDocumentProxy
         guard preferences.hostSendsSurroundingContext,
@@ -980,8 +981,7 @@ final class KeyboardViewController: UIInputViewController {
     private var editModeApplies: Bool {
         preferences.editModeEnabled
             && !model.translatesNextDictation
-            && !isSearchOrURLTarget
-            && KeyboardCapturePolicy.allowsCapture(KeyboardFieldTraits(textDocumentProxy))
+            && KeyboardCapturePolicy.allowsEdit(KeyboardFieldTraits(textDocumentProxy))
     }
 
     /// A selection Voice Edit Mode would rewrite but can't safely replace (`KeyboardSelectionGuard`): says so, and drops
@@ -997,13 +997,12 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     /// Privacy-safe summary of `UITextInputTraits` (never text) for keyboard diagnostics.
-    private var nonPIIFieldTraitsSummary: String {
-        let proxy = textDocumentProxy
-        let kb = proxy.keyboardType?.rawValue ?? -1
-        let ret = proxy.returnKeyType?.rawValue ?? -1
-        let ac = proxy.autocorrectionType?.rawValue ?? -1
-        let cap = proxy.autocapitalizationType?.rawValue ?? -1
-        let ct = proxy.textContentType?.rawValue ?? "none"
+    private static func summary(of traits: KeyboardFieldTraits) -> String {
+        let kb = traits.keyboardType?.rawValue ?? -1
+        let ret = traits.returnKeyType?.rawValue ?? -1
+        let ac = traits.autocorrectionType?.rawValue ?? -1
+        let cap = traits.autocapitalizationType?.rawValue ?? -1
+        let ct = traits.textContentType?.rawValue ?? "none"
         return "kb=\(kb),ret=\(ret),ac=\(ac),cap=\(cap),ct=\(ct)"
     }
 
@@ -1024,7 +1023,11 @@ final class KeyboardViewController: UIInputViewController {
         if let local = localDictation, local.isVisible {
             local.stop()
         } else if let job = warmJobID, let bridge {
-            bridge.send(.stop, jobID: job, style: model.style)
+            bridge.send(.stop, jobID: job, style: model.style) { command in
+                #if AFTERWORD_OWNER_BUILD
+                if KeyboardTrainingHooks.skipsCurrentDictation { command.keepsForTraining = false }
+                #endif
+            }
             KeyboardBridgeSignal.command.post()
         }
     }
@@ -1066,16 +1069,20 @@ final class KeyboardViewController: UIInputViewController {
         warmJobSentAt = Date().timeIntervalSince1970
         warmJobDocument = currentDocument
         #if AFTERWORD_OWNER_BUILD
-        warmCaptureStart = (job, KeyboardFieldTraits(textDocumentProxy), currentDocument)
-        // A hold on 中 turns this dictation into Mandarin: nothing to learn from.
-        KeyboardTrainingHooks.skipsCurrentDictation = model.translatesNextDictation
+        let traits = KeyboardFieldTraits(textDocumentProxy)
+        warmCaptureStart = (job, traits, currentDocument, model.translatesNextDictation)
+        KeyboardTrainingHooks.skipsCurrentDictation = false
         #endif
         let around = textAroundCursor
         bridge.send(
             .start, jobID: job, style: model.style, sentAt: warmJobSentAt, document: warmJobDocument,
             blocksCleanup: isSearchOrURLTarget, textBefore: around.before, textAfter: around.after,
             selectedText: selectionForEdit
-        )
+        ) { command in
+            #if AFTERWORD_OWNER_BUILD
+            command.keepsForTraining = KeyboardCapturePolicy.allowsCapture(traits)
+            #endif
+        }
         KeyboardBridgeSignal.command.post()
         setPhase(.starting)
         schedulePoll()
@@ -1095,20 +1102,25 @@ final class KeyboardViewController: UIInputViewController {
         let now = Date().timeIntervalSince1970
         let document = currentDocument
         let around = textAroundCursor
-        guard bridge.registerHandoff(
-            KeyboardHandoffIntent(
-                id: job, createdAt: now, document: document, blocksCleanup: isSearchOrURLTarget,
-                textBefore: around.before, textAfter: around.after, selectedText: selectionForEdit
-            ),
-            at: Date(timeIntervalSince1970: now)
-        ) else {
+        let handoff = KeyboardHandoffIntent(
+            id: job, createdAt: now, document: document, blocksCleanup: isSearchOrURLTarget,
+            textBefore: around.before, textAfter: around.after, selectedText: selectionForEdit
+        )
+        #if AFTERWORD_OWNER_BUILD
+        let traits = KeyboardFieldTraits(textDocumentProxy)
+        var intent = handoff
+        intent.keepsForTraining = KeyboardCapturePolicy.allowsCapture(traits)
+        #else
+        let intent = handoff
+        #endif
+        guard bridge.registerHandoff(intent, at: Date(timeIntervalSince1970: now)) else {
             showFailure("Open Afterword to dictate")
             return
         }
         Self.handoffJob = (job, document)
         #if AFTERWORD_OWNER_BUILD
-        warmCaptureStart = (job, KeyboardFieldTraits(textDocumentProxy), document)
-        KeyboardTrainingHooks.skipsCurrentDictation = model.translatesNextDictation
+        warmCaptureStart = (job, traits, document, model.translatesNextDictation)
+        KeyboardTrainingHooks.skipsCurrentDictation = false
         #endif
         let request = KeyboardLaunchRequest.startRecording(jobID: job, requestedAt: now, style: model.style)
         let opening = ContainingAppOpener.open(request.url, from: self) { [weak self] opened in
@@ -1132,10 +1144,11 @@ final class KeyboardViewController: UIInputViewController {
     private func finishLocal(_ outcome: KeyboardLocalDictation.Outcome) -> Bool {
         var typed = false
         // The second privacy check: still the field it started in, with the same allowed traits.
-        let finishedAllowsCapture = captureStart.map {
+        let start = captureStart
+        let finishedTraits = KeyboardFieldTraits(textDocumentProxy)
+        let finishedAllowsCapture = start.map {
             KeyboardCapturePolicy.allowsFinishedCapture(
-                started: $0.traits, startedIn: $0.document,
-                finished: KeyboardFieldTraits(textDocumentProxy), finishedIn: currentDocument
+                started: $0.traits, startedIn: $0.document, finished: finishedTraits, finishedIn: currentDocument
             )
         } ?? false
         captureStart = nil
@@ -1143,18 +1156,15 @@ final class KeyboardViewController: UIInputViewController {
         switch outcome {
         case .text(let text, let style):
             typed = KeyboardDocument.autoInserts(isShown: isShown, started: localJobDocument, current: currentDocument)
-            if typed, let host {
-                let inserted = host.insertDictation(text, style: style)
-                #if AFTERWORD_OWNER_BUILD
-                // Kept only if it went into the field it started in, which still passes the
-                // privacy check, and the recording panel's tray wasn't tapped.
-                if !inserted.isEmpty, !KeyboardTrainingHooks.skipsCurrentDictation, finishedAllowsCapture {
-                    localDictation?.trainingInsertion = inserted
-                }
-                #else
-                _ = inserted
-                #endif
-            }
+            let inserted = typed ? host?.insertDictation(text, style: style) ?? "" : nil
+            #if AFTERWORD_OWNER_BUILD
+            localDictation?.trainingDelivery = KeyboardTrainingDelivery.decide(
+                started: start?.traits, startedIn: start?.document, finished: finishedTraits, finishedIn: currentDocument,
+                inserted: inserted, translates: start?.translates == true, isSkipped: KeyboardTrainingHooks.skipsCurrentDictation
+            )
+            #else
+            _ = inserted
+            #endif
             // Otherwise (hidden, or now in another or an unnamed field) it's held and offered as
             // Paste dictation rather than typed into a field it wasn't meant for.
             // Stop to the text in the field, timed in the keyboard (never the text itself).
@@ -1224,10 +1234,17 @@ final class KeyboardViewController: UIInputViewController {
                 RecentDictationDiagnostics.record(diagnostic, in: KeyboardKitStorage.defaults)
             }
         }
+        // Another keyboard's job (iOS ended it, or it hid): its clip is settled once, as it's first offered.
+        if let job = report.offeredJobID, job != report.finishedJobID, job != offeredClipJobID {
+            offeredClipJobID = job
+            settleWarmTraining(job: job, inserted: nil, isOffered: true)
+        }
         #endif
         if let job = report.finishedJobID {
             #if AFTERWORD_OWNER_BUILD
-            settleWarmTraining(job: job, inserted: report.finishedJobInserted ? inserted.first : nil)
+            settleWarmTraining(
+                job: job, inserted: report.finishedJobInserted ? inserted.first : nil, isOffered: report.offeredJobID == job
+            )
             #endif
             // It went into the field it started in, so this field's traits are that one's.
             if report.finishedJobInserted, let text = inserted.first,
@@ -1249,26 +1266,26 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     #if AFTERWORD_OWNER_BUILD
-    /// Keeps the warm session's clip for a dictation this keyboard started (`docs/TRAINING_CAPTURE.md`)
-    /// only if its text went in by itself, into the field it started in, which still passes the
-    /// privacy check, and the tray wasn't tapped; otherwise the app's staged clip is dropped.
-    private func settleWarmTraining(job: String, inserted: String?) {
+    /// Keeps the warm session's clip for a finished dictation (`KeyboardTrainingDelivery.decide`), or
+    /// drops it: also when its text was neither typed nor offered here (another keyboard took it, or
+    /// an edit's selection changed). The app stages a clip only when the field it was said in allows
+    /// it, which is all this keyboard knows of one it didn't start.
+    private func settleWarmTraining(job: String, inserted: String?, isOffered: Bool) {
         guard let capture = KeyboardTrainingCapture.shared else { return }
         let start = warmCaptureStart?.job == job ? warmCaptureStart : nil
-        warmCaptureStart = nil
-        let allowed = start.map {
-            KeyboardCapturePolicy.allowsFinishedCapture(
-                started: $0.traits, startedIn: $0.document,
-                finished: KeyboardFieldTraits(textDocumentProxy), finishedIn: currentDocument
-            )
-        } ?? false
-        guard let inserted, !inserted.isEmpty, allowed, !KeyboardTrainingHooks.skipsCurrentDictation else {
+        if start != nil { warmCaptureStart = nil }
+        let traits = KeyboardFieldTraits(textDocumentProxy)
+        guard inserted != nil || isOffered, let delivery = KeyboardTrainingDelivery.decide(
+            started: start?.traits ?? traits, startedIn: start?.document, finished: traits, finishedIn: currentDocument,
+            inserted: inserted, translates: start?.translates == true, isSkipped: KeyboardTrainingHooks.skipsCurrentDictation
+        ) else {
             capture.discardWarmDictation(jobID: job)
             return
         }
-        if let kept = capture.keepWarmDictation(jobID: job, inserted: inserted, fieldTraits: nonPIIFieldTraitsSummary, typingModelState: typingModelState) {
-            host?.trackDictationOutcome(id: kept.id, capturedAt: kept.capturedAt)
-        }
+        let kept = capture.keepWarmDictation(
+            jobID: job, delivery: delivery, fieldTraits: start.map { Self.summary(of: $0.traits) }, typingModelState: typingModelState
+        )
+        if let kept, delivery.followsOutcome { host?.trackDictationOutcome(id: kept.id, capturedAt: kept.capturedAt) }
     }
     #endif
 

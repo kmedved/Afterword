@@ -153,7 +153,7 @@ iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual
   - **Pause / stop commit (`1.0 s` silence) with trailing-silence retention:** Runs one final timestamped pass over the entire utterance **including trailing silent frames** (so quiet final words missed by energy VAD are not chopped off), emits `final` with absolute offsets (`segStart + word.start`), clears the partial, and drops noise bursts `< 0.25 s`.
   - **Forced word-boundary commit (`2.0 s` holdback):** When nonstop speech reaches `maxSegment`, runs with word timestamps, commits words with `end <= duration - 2.0 s`, slices raw PCM at `int(keep[-1].end * 16000)`, resets `silence = 0`, and carries the trailing `~2 s` into the next open segment (or drops all but the last `2.0 s` if nothing was recognizable). Cap live `FV Nano 8-bit` at **`15.0 s`** (`~13 s` commits) so every live partial and commit stays inside Nano's fast `5 s / 15 s` ANE encoder shapes (`60–139 ms`) and never triggers the slower `35 s` shape mid-speech (`20.0 s` remains optimal for offline batch VAD and `2B`).
   - **Cross-boundary stitching:** Track `continuing = !endsWithTerminalPunctuation([.!?。？！])`; while `continuing`, lowercase the first character of the next segment's partials and commit only when `len > 1 && first.isUpper && second.isLower && !startsWith("I'")` (preserving `"I'"`, acronyms, and inner-caps), and omit spaces between adjacent CJK characters.
-  - **Dual consumers:** Powers both **live Mac dictation HUD preview** (Phase 5) and **opt-in live transcription while recording on Mac** (parallel 16 kHz PCM tap alongside `AudioCaptureService`, leaving v1's crash-safe `.aac` archive untouched; Stop produces an immediate timestamped transcript while the M5 Max hub can still run `Cohere 2B` + diarization afterward as a separate `tx-<uuid>-…` record).
+  - **Dual consumers:** Powers both **live Mac dictation HUD preview** (Phase 5) and **opt-in live transcription while recording on Mac** (parallel 16 kHz PCM tap alongside `AudioCaptureService`, leaving v1's crash-safe `.aac` archive untouched; Stop produces an immediate timestamped transcript, since DEC-129 only a temporary preview that the hub's transcript of the whole recording replaces: [section 42](#42-a-macs-live-transcript-is-a-temporary-preview-cbt-179--dec-129-2026-12-29)).
 - **`Cohere Transcribe 2 (2B)`:** Top-accuracy opt-in batch engine on the always-on **M5 Max** compute hub (runs on GPU, 29–33× RT, ~2 min/hr, zero ANE contention).
 - **`Cohere 2.0 Nano`:** Opt-in Mac recording engine (~110× RT) and explicit opt-in dictation choice (never silent fallback; Parakeet remains Mac Studio dictation default). Defer iPhone until physically tested.
 - **Multi-engine transcript diff view:** Because Afterword already persists separate `tx-<uuid>-<engine>` records per engine, add an inline word-level diff toggle when a recording has transcripts from two or more engines (e.g., comparing `cohere` against `parakeet` or `whisperkit`).
@@ -769,6 +769,74 @@ What it does and how to run it: [ASR_BENCH.md](ASR_BENCH.md). DEC-108 was the fi
 - **Dictations can outlive the window (DEC-122),** by a setting that is off until chosen and can be turned back. Copies are made at every sweep, not just before expiry, because the Mac app sweeps the vault too and knows nothing of the archive. The app also rewrites `settings.json` without the setting, so it is kept in a file of its own as well. Flipping back never deletes the archive.
 - **Deletions are carried over by comparing,** at every sweep, with the tombstones, generations and ledger already there, so a Forget in the Mac app counts without the app knowing about the corpus. What is forgotten is written down first, for a `bench_vault.py` running at the time.
 - **Not done:** no LaunchAgent for `queue`, and nothing in the app. Neither step has been tried on the owner's audio; `pilot` comes first.
+
+## 42. The iPhone Keyboard Catches Up with DEC-101 (CBT-176 / DEC-125, 2026-12-29)
+
+The keyboard still had exclusions from before personal builds dropped their privacy limits (section 31).
+
+- **Search boxes and terminal-like fields are ordinary text in personal builds:** the hub hears them, cleanup runs with context, and Training Capture keeps them. "Terminal-like" (autocorrection and capitals off) also describes many web and code editors, so the old rule left real writing as heard. One switch, `KeyboardFieldPolicy.opensSearchAndTerminals`, decides for cleanup, the hub and capture; distribution builds have it off and behave as before.
+- **One line there.** A line break in a terminal or a search box is a Return, so every dictation that goes into one, pasted or typed, is flattened to one line, a spoken "new line" included. The cost: a web editor with both off gets one line too.
+- **Still as heard, never sent or kept:** secure, password, code, card, login, email, URL and phone fields, and number pads. Cleanup and the hub used to refuse only a card's number and security code; now they refuse its name and expiry as well, in every build. Postal addresses are still cleaned up but not kept, and now go to the hub from the keyboard as they already did from the warm session.
+- **Unchanged:** Voice Edit Mode and 中 stay out of search boxes and terminals. A rewrite can hold line breaks, and a terminal's selection is its scrollback.
+- **Held, retried and translated dictations are kept,** marked `held`, `retried` or `translated`. They were dropped because nothing says afterwards whether the text was right, but the audio and what the engine heard are as good as any other's. Only `typed` ones get an outcome ([TRAINING_CAPTURE.md](TRAINING_CAPTURE.md#held-retried-and-translated-dictations-dec-125)).
+
+---
+
+## 43. A Mac's Live Transcript Is a Temporary Preview (CBT-179 / DEC-129, 2026-12-29)
+
+Revises DEC-06, under which the live transcript of anything but a call was final: saved under the hub's engine and model, it kept the hub from transcribing the recording. But the live speech detector goes by loudness and can skip quiet speech, which then stayed missing.
+
+- **Every live transcript is marked** (`Transcript.isLivePreview`) and gives way to any transcript of the whole recording by the same engine, whatever the models: in the queue, when saving, and in both directions of sync. A preview never replaces a full transcript. A call's channels still outrank everything mixed (section 39).
+- **The hub transcribes the recording as if it had no transcript.** Until then the Mac shows "live preview", and Identify Speakers is off, since its work would be thrown away.
+- **No new CloudKit field.** The mark is in the transcript's JSON, and a preview's `Transcript.model` on the server ends in `+preview`, so the two can be compared without opening the file. An older build ignores both, and drops the mark if it re-saves the transcript.
+- **Live transcripts saved before this aren't marked** and stay as they are.
+
+---
+
+## 44. Recording from Outside the App, Mac Shortcuts, and Search That Opens at the Words (CBT-175 / DEC-132, 2026-12-29)
+
+- **The iPhone starts and stops a recording from Siri, Shortcuts, the Action Button, Control Center and the Lock Screen.** Start and Toggle are `AudioRecordingIntent`s that open the app and go through the same dispatcher as the Watch's (`QuickCapture`), so capture, limits and crash recovery are the app's own. Stop runs without opening it.
+- **A Live Activity runs for as long as the recording does,** with the clock and Stop. It isn't optional: AppIntents crashes the app when an `AudioRecordingIntent` returns while recording without one. So Start and Toggle are `LiveActivityIntent`s too, which lets them start it before the app is in front, and with Live Activities off for Afterword they record and end in an error instead of returning. One left behind by a killed app is taken down at the next launch.
+- **`Afterword-iPhoneWidgets` has no entitlements at all, so no App Group** (DEC-111: the App Store Connect key can't bind the group to a new App ID). It never needs the app's data: the control and Stop run in the app, the Lock Screen widget opens `afterword://record`, and the Live Activity is handed its start time. The cost: the control can't show whether a recording is running, so it is a button and not a switch.
+- **The Mac has Start, Stop, Toggle, Search Recordings and Get Latest Transcript** in Shortcuts, in personal and distribution builds. They run in the app without bringing it forward, as plain `AppIntent`s.
+- **A search result opens at the line that has the words.** The list shows the line and its time; the recording scrolls to it, steps through the others and has Play cued to it. Cueing loads nothing: no audio session, no iCloud download, until Play. When only another engine's transcript has the words, that one is shown.
+- **Left out:** Markdown auto-export and free-text transcript editing.
+- **Still to check on an iPhone:** the control, the Action Button and the Live Activity while locked.
+
+---
+
+## 45. Typing Bench: Deeper Candidates and Mid-Word Repairs (CBT-177 / DEC-126, 2026-12-29)
+
+CBT-45 decides on Jan 5 whether TapSpanNet-10M is worth building: only if 25-30% of real misses are words the decoder can't reach at all. The audit's 65% (58 of 89) couldn't say. It read the phone's log, which kept three readings and two near misses, so a word further down the decoder's list looked the same as one that wasn't on it.
+
+- **The list is now kept.** In personal builds the phone logs the decoder's best 20 for each finished word (`candidates`). They come from the search space already runs, and no decision changes. The added time at space isn't measured on the phone.
+- **`typing-replay.py reach` answers for what is already logged.** It decodes each logged miss again from its taps, with a beam of 1,024 against the keyboard's 48. Which words are on the list depends on the taps and keys alone, so it needs neither a full replay nor the 38M model, and takes under a minute once built. The order within the list leaves out that model and the owner's touch offsets.
+
+**The phone's misses, Dec 14 to 28** (152; 145 decoded again, 7 left out because this build doesn't put the unfolded split keyboard's keys where they were logged):
+
+| Where the word meant stood | Misses | Share |
+|---|---|---|
+| 1st to 3rd on the whole list | 59 | 40.7% |
+| 4th or lower | 0 | 0% |
+| **On no list** | **86** | **59.3%** |
+| - one or two edits from what was typed | 27 | 18.6% |
+| - three or more edits | 31 | 21.4% |
+| - a word its word list lacks | 9 | 6.2% |
+| - not asked, e.g. one letter typed | 19 | 13.1% |
+
+- **59.3% is over the bar, but not all of it is TapSpanNet's to win.** Three or more edits are seldom a slip of the thumbs; many may be the owner changing the word. Without them it is 37.9%. The clearest case for a tap model, a known word one or two edits away, is 18.6%, under the bar. 15 of the 86 were in the strip all the same.
+- **A longer list wouldn't help.** No miss stood 4th or lower. For 50 of the 59 the keyboard's own search had the word near the top and still kept what was typed, which is what the learned keep-or-correct gate (2M parameters or fewer) is for. The other 9 turn up only with the wider beam.
+- **How far to trust it:** none of the 86 was among the readings the phone logged. Of all 240 readings logged for misses and wrong fixes, 221 are on the list again; most of the other 19 are capitalised, likely names the phone had learned, which this starts without.
+
+**Mid-word repairs.** The scorecard reads only the letters that stayed, so a slip fixed before space counted as right. A repair is one to three of a word's own letters taken back before its space; more is usually another word, and going back past the space is counted apart. Missed, Wrong fix and Undone are counted as before.
+
+| | Scored | Repaired | Per 100 | Still wrong | Wrong or repaired, per 100 |
+|---|---|---|---|---|---|
+| Folded | 3,542 | 198 | 5.6 | 7 | 10.5 |
+| Unfolded | 472 | 15 | 3.2 | 0 | 10.8 |
+| All | 4,014 | 213 | 5.3 | 7 | 10.5 |
+
+**For CBT-45 on Jan 5:** run `score`, `reach` and `run --typing-lm` again on the log as it is then. `run --typing-lm` types every word and holds the build lock for over half an hour, so give it a time of its own. The learned keep-or-correct gate and the check of upstream Hex stay on that list beside TapSpanNet.
 
 ---
 

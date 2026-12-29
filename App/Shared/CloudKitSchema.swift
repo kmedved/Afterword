@@ -231,7 +231,10 @@ enum CloudKitSchema {
             action: .deleteSelf
         )
         record["engine"] = transcript.engine
-        record["model"] = transcript.model
+        // Marked for a live preview, so `transcriptGrade(of:)` sees it without a field of its own.
+        record["model"] = TranscriptModelQuality.grade(
+            model: transcript.model, audioLayout: nil, isLivePreview: transcript.isLivePreview
+        )
         record["audioLayout"] = transcript.audioLayout?.rawValue
         record["localeIdentifier"] = transcript.localeIdentifier
         record["completedAt"] = transcript.completedAt

@@ -54,7 +54,7 @@ struct DictationDeliveryTests {
             isShown: true, currentDocument: elsewhere, warmJobID: "job-1", warmJobDocument: started
         )
         let first = delivery.poll(bridge: bridge, context: context, insert: insert)
-        #expect(first.finishedJobID == "job-1")
+        #expect(first.finishedJobID == "job-1" && first.offeredJobID == "job-1")
         #expect(delivery.offer?.text == "Ship it today.")
         #expect(inserted.isEmpty)
 
@@ -64,7 +64,7 @@ struct DictationDeliveryTests {
         context.warmJobDocument = nil
         for _ in 0..<2 {
             let report = delivery.poll(bridge: bridge, context: context, insert: insert)
-            #expect(report.finishedJobID == nil)
+            #expect(report.finishedJobID == nil && report.offeredJobID == nil)
             #expect(delivery.offer?.id == result.id)
         }
         #expect(inserted.isEmpty)
@@ -91,7 +91,8 @@ struct DictationDeliveryTests {
 
         bridge.publishResult(KeyboardResult(jobID: "job-a", text: "Here.", style: .clean, document: field))
         let context = KeyboardDictationDelivery.Context(isShown: true, currentDocument: field, warmJobID: "job-a", warmJobDocument: field)
-        #expect(delivery.poll(bridge: bridge, context: context, insert: insert).insertedIDs.count == 1)
+        let typed = delivery.poll(bridge: bridge, context: context, insert: insert)
+        #expect(typed.insertedIDs.count == 1 && typed.offeredJobID == nil)
         delivery.poll(bridge: bridge, context: context, insert: insert)
         #expect(inserted == ["Here."])
         #expect(delivery.offer == nil)
@@ -114,7 +115,7 @@ struct DictationDeliveryTests {
 
         let result = KeyboardResult(jobID: "other", text: "From elsewhere.", style: .clean)
         bridge.publishResult(result)
-        delivery.poll(bridge: bridge, context: context, insert: insert)
+        #expect(delivery.poll(bridge: bridge, context: context, insert: insert).offeredJobID == "other")
         #expect(delivery.offer?.held == false)
         delivery.dismiss(bridge: bridge)
         #expect(delivery.offer == nil)
@@ -200,9 +201,12 @@ private final class Gate {
 
 private extension KeyboardPendingRecording {
     /// Itself as a retry sees it: one more attempt begun.
-    var retried: KeyboardPendingRecording {
+    var retried: KeyboardPendingRecording { retried(reported: reported) }
+
+    func retried(reported: Bool) -> KeyboardPendingRecording {
         var record = self
         record.attempts += 1
+        record.reported = reported
         return record
     }
 }
@@ -418,6 +422,34 @@ struct PendingRecordingDurabilityTests {
         let (tried, settlement) = try await retryNext(bridge: bridge, audio: wav.deletingLastPathComponent(), text: "Heard.")
         #expect(settlement == .held)
         #expect(tried.seconds == 2.5)
+    }
+
+    @Test("A retried recording moves to training only when its saved record allows it (DEC-125)", arguments: [true, false, nil])
+    func retriedForTraining(keeps: Bool?) async throws {
+        let store = TrainingStore(root: directory.appendingPathComponent("Training", isDirectory: true))
+        store.updateDevice(creating: TrainingDeviceInfo(platform: "ios", name: "iPhone", enrolled: true), { _ in })
+        var (saved, wav) = try makeRecording(in: directory, bridge: bridge)
+        saved.keepsForTraining = keeps
+        bridge.savePendingRecording(saved)
+
+        var tried: KeyboardPendingRecording?
+        // As the keyboard's own `discard` does.
+        let retry = KeyboardPendingRecordingStore.retry(bridge: bridge, directory: wav.deletingLastPathComponent(), transcribe: { _, record in
+            tried = record
+            return .init(text: "Said earlier.", style: .clean, keep: false)
+        }, discard: { url in
+            guard let tried, tried.keepsForTraining == true, bridge.heldDictation?.text == "Said earlier." else {
+                return KeyboardCaptureFiles.discard(url)
+            }
+            var record = TrainingDictationRecord(id: tried.id, capturedAt: tried.recordedAt, source: .iosKeyboard, rawText: "said earlier")
+            KeyboardTrainingDelivery.retried.write(to: &record)
+            #expect(store.appendDictation(record, audio: url)?.audioFile != nil)
+        })
+        #expect(await (try #require(retry)).value == .held)
+        #expect(tried?.keepsForTraining == keeps)
+        #expect(!FileManager.default.fileExists(atPath: wav.path))
+        #expect(store.summary(now: Date()).audioFiles == (keeps == true ? 1 : 0))
+        #expect(bridge.heldDictation?.text == "Said earlier." && bridge.pendingRecordings.isEmpty)
     }
 
     @Test("A recording this keyboard couldn't transcribe waits for Retry or the next keyboard; the others go on")
@@ -731,7 +763,10 @@ struct PendingRecordingDurabilityTests {
 
     // MARK: Records that can't be saved
 
-    @Test("A phrase the keyboard said it couldn't transcribe never types itself in when that can't be saved, and is called kept only if it is", arguments: [5.0, 120])
+    /// Where a WAV is once it's set apart.
+    private func apart(_ wav: URL) -> URL { KeyboardCaptureFiles.setApartURL(wav) }
+
+    @Test("A phrase the keyboard said it couldn't transcribe is kept when that can't be saved, and never types itself in", arguments: [5.0, 120])
     func unsavedReport(secondsAgo: TimeInterval) async throws {
         let audio = directory.appendingPathComponent("audio", isDirectory: true)
         try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
@@ -745,19 +780,22 @@ struct PendingRecordingDurabilityTests {
         try refuseWrites(to: bridge)
         let isKept = KeyboardPendingRecordingStore.end(record, bridge: bridge, keep: true, directory: audio)
         try refuseWrites(to: bridge, false)
-        // The record still says it may type itself in for a minute: only after that is it safe to keep.
-        #expect(isKept == (secondsAgo > KeyboardPendingRecording.insertsWithin))
-        #expect(FileManager.default.fileExists(atPath: wav.path) == isKept)
+        // The record still says it may type itself in for a minute. Until then the WAV is set apart: it waits for Retry.
+        let isApart = secondsAgo <= KeyboardPendingRecording.insertsWithin
+        #expect(isKept)
+        #expect(FileManager.default.fileExists(atPath: isApart ? apart(wav).path : wav.path))
+        #expect(bridge.pendingRecordings.map { $0.insertDocument() != nil } == [isApart])
 
-        // This keyboard's next retry, or a new one's: it goes by what's on disk either way.
+        // This keyboard's next retry, or a new one's: neither starts by itself, nor types.
         KeyboardPendingRecordingStore.keyboardAppeared()
-        #expect(KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: audio) == isKept)
-        guard KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: audio) else { return }
-        #expect(try await retryNext(bridge: bridge, audio: audio, text: "Said again since.").1 == .held)
+        #expect(KeyboardPendingRecordingStore.savedRecording(bridge: bridge, directory: audio)?.id == record.id)
+        #expect(KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: audio) != isApart)
+        #expect(try await retryNext(bridge: bridge, audio: audio, again: isApart, text: "Said again since.").1 == .held)
         #expect(bridge.heldDictation?.text == "Said again since." && bridge.heldDictation?.document == nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: audio.path).isEmpty && bridge.pendingRecordings.isEmpty)
     }
 
-    @Test("A last try whose text can't be held, nor its attempt given back, isn't called kept while the next sweep deletes it")
+    @Test("A last try whose text can't be held, nor its attempt given back, is kept from the next sweep for Retry")
     func unsavedAttempt() async throws {
         let (_, wav) = try makeRecording(in: directory, bridge: bridge, attempts: KeyboardPendingRecording.maxAttempts - 1)
         let audio = wav.deletingLastPathComponent()
@@ -765,11 +803,32 @@ struct PendingRecordingDurabilityTests {
             try? refuseWrites(to: bridge)
             return .init(text: "Words.", style: .clean, keep: false)
         })
-        #expect(await (try #require(started)).value == .discarded)
+        #expect(await (try #require(started)).value == .holdFailed)
         try refuseWrites(to: bridge, false)
+        #expect(bridge.pendingRecordings.map(\.attempts) == [KeyboardPendingRecording.maxAttempts])
         #expect(KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge, directory: audio))
-        #expect(!FileManager.default.fileExists(atPath: wav.path))
-        #expect(bridge.pendingRecordings.isEmpty)
+        KeyboardCaptureFiles.sweepStale(in: audio)
+        #expect(FileManager.default.fileExists(atPath: apart(wav).path))
+        #expect(!KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: audio))
+        #expect(try await retryNext(bridge: bridge, audio: audio, again: true, text: "Words.").1 == .held)
+        #expect(!FileManager.default.fileExists(atPath: apart(wav).path) && bridge.pendingRecordings.isEmpty)
+    }
+
+    @Test("A set-apart WAV no record names is found by the next keyboard, for a day")
+    func setApartWithoutARecord() async throws {
+        let audio = directory.appendingPathComponent("audio", isDirectory: true)
+        try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
+        let wavs = [KeyboardCaptureFiles.makeURL(in: audio), KeyboardCaptureFiles.makeURL(in: audio)]
+        for wav in wavs { try Data(repeating: 1, count: 4096).write(to: apart(wav)) }
+        let expired = Date(timeIntervalSinceNow: -KeyboardPendingRecording.keptFor - 60)
+        try FileManager.default.setAttributes([.creationDate: expired], ofItemAtPath: apart(wavs[1]).path)
+
+        #expect(KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge, directory: audio))
+        KeyboardCaptureFiles.sweepStale(in: audio)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: audio.path) == [apart(wavs[0]).lastPathComponent])
+        #expect(!KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: audio))
+        #expect(try await retryNext(bridge: bridge, audio: audio, again: true, text: "Words.").1 == .held)
+        #expect(bridge.heldDictation?.document == nil && bridge.pendingRecordings.isEmpty)
     }
 
     /// The App Group can be read, but takes no writes (as with a full disk).
@@ -784,8 +843,8 @@ struct PendingRecordingDurabilityTests {
         try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: true)
     }
 
-    @Test("A dictation is kept only while a record of it is on disk, from now or from before", arguments: [false, true])
-    func keptNeedsARecord(heard: Bool) throws {
+    @Test("A dictation is kept with the record it had, or set apart when it never had one", arguments: [false, true])
+    func keptWithoutARecord(heard: Bool) async throws {
         var logged: [String] = []
         KeyboardPendingRecordingStore.log = { action, _ in logged.append(action) }
         defer { KeyboardPendingRecordingStore.log = { _, _ in } }
@@ -807,11 +866,38 @@ struct PendingRecordingDurabilityTests {
         let unsaved = KeyboardPendingRecording(fileName: wav.lastPathComponent, document: nil, style: .clean, seconds: 2)
         KeyboardPendingRecordingStore.begin(unsaved, bridge: bridge, directory: audio)
         #expect(logged == ["unsaved"])
-        #expect(KeyboardPendingRecordingStore.settle(unsaved, delivery: delivery, bridge: bridge, directory: audio) == .discarded)
-        #expect(!FileManager.default.fileExists(atPath: wav.path))
-        #expect(!logged.contains("kept"))
+        #expect(KeyboardPendingRecordingStore.settle(unsaved, delivery: delivery, bridge: bridge, directory: audio) == (heard ? .holdFailed : .kept))
+        #expect(FileManager.default.fileExists(atPath: apart(wav).path) && KeyboardCaptureFiles.isProtected(apart(wav)))
         #expect(bridge.pendingRecordings.map(\.id) == [saved.id])
-        KeyboardCaptureFiles.discard(savedWAV)
+
+        // Its turn comes, still without a record: what was said about it is remembered, and ✕ deletes it.
+        KeyboardPendingRecordingStore.discardSaved(id: saved.id, bridge: bridge, directory: audio)
+        #expect(!FileManager.default.fileExists(atPath: savedWAV.path))
+        #expect(try await retryNext(bridge: bridge, audio: audio, again: true, text: nil).0 == unsaved.retried(reported: true))
+        #expect(FileManager.default.fileExists(atPath: apart(wav).path))
+        KeyboardPendingRecordingStore.discardSaved(id: unsaved.id, bridge: bridge, directory: audio)
+        #expect(!FileManager.default.fileExists(atPath: apart(wav).path))
+    }
+
+    @Test("A failed tray-exclusion write sets the WAV apart instead of trusting a stale keepsForTraining checkpoint")
+    func failedTrainingExclusionSetsAsideWAV() async throws {
+        let audio = directory.appendingPathComponent("audio", isDirectory: true)
+        try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
+        let wav = KeyboardCaptureFiles.makeURL(in: audio)
+        try Data(repeating: 1, count: 4096).write(to: wav)
+        var record = KeyboardPendingRecording(
+            fileName: wav.lastPathComponent, document: nil, style: .clean, seconds: 4,
+            recordedAt: Date().timeIntervalSince1970 - 120
+        )
+        record.keepsForTraining = true
+        KeyboardPendingRecordingStore.begin(record, bridge: bridge, directory: audio)
+        record.keepsForTraining = false
+        try refuseWrites(to: bridge)
+        let kept = KeyboardPendingRecordingStore.end(record, bridge: bridge, keep: true, directory: audio)
+        try refuseWrites(to: bridge, false)
+        #expect(kept)
+        #expect(!FileManager.default.fileExists(atPath: wav.path))
+        #expect(FileManager.default.fileExists(atPath: apart(wav).path))
     }
 
     // MARK: The warm session's failed dictations

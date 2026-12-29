@@ -1,12 +1,23 @@
 import Foundation
 
-/// Quick-capture actions triggered on Apple Watch from App Intents (Action Button / Siri / Shortcuts)
-/// or from a Watch face complication deep link (`afterword-watch://...`).
-public enum WatchQuickCaptureAction: String, Sendable, Equatable, Codable {
+/// Quick-capture actions triggered from App Intents (Action Button, Control Center, Siri, Shortcuts) or from the link
+/// of a Watch face complication (`afterword-watch://...`) or the iPhone's Lock Screen widget (`afterword://...`).
+public enum QuickCaptureAction: String, Sendable, Equatable, Codable {
     case startRecording
     case stopRecording
     case toggleRecording
+    /// Apple Watch only.
     case openOutbox
+
+    /// What a link's host asks for, on the Watch and the iPhone alike.
+    fileprivate init?(recordingHost host: String?) {
+        switch host?.lowercased() {
+        case "record", "start": self = .startRecording
+        case "stop": self = .stopRecording
+        case "toggle": self = .toggleRecording
+        default: return nil
+        }
+    }
 }
 
 /// Top-level pages presented by the Watch app.
@@ -16,7 +27,7 @@ public enum WatchQuickCapturePage: String, Sendable, Equatable, Codable {
 }
 
 /// Pure transition decision produced before mutating audio capture state.
-public enum WatchQuickCaptureDecision: String, Sendable, Equatable {
+public enum QuickCaptureDecision: String, Sendable, Equatable {
     case start
     case alreadyRecording
     case stop
@@ -25,8 +36,8 @@ public enum WatchQuickCaptureDecision: String, Sendable, Equatable {
     case openOutbox
 }
 
-/// Terminal outcome returned after handling a Watch quick-capture trigger.
-public enum WatchQuickCaptureOutcome: String, Sendable, Equatable {
+/// Terminal outcome returned after handling a quick-capture trigger.
+public enum QuickCaptureOutcome: String, Sendable, Equatable {
     case started
     case alreadyRecording
     case stopped
@@ -46,35 +57,36 @@ public enum WatchQuickCaptureURL {
     public static let outboxURL = URL(string: "afterword-watch://outbox")!
 
     /// Parses an incoming Watch quick-capture URL. Unknown schemes or hosts return `nil`.
-    public static func parse(_ url: URL) -> WatchQuickCaptureAction? {
+    public static func parse(_ url: URL) -> QuickCaptureAction? {
         guard url.scheme?.lowercased() == scheme else { return nil }
-        switch url.host?.lowercased() {
-        case "record", "start":
-            return .startRecording
-        case "stop":
-            return .stopRecording
-        case "toggle":
-            return .toggleRecording
-        case "outbox":
-            return .openOutbox
-        default:
-            return nil
-        }
+        if url.host?.lowercased() == "outbox" { return .openOutbox }
+        return QuickCaptureAction(recordingHost: url.host)
     }
 }
 
-/// Pure, idempotent decision logic for Watch quick-capture triggers.
-public enum WatchQuickCapturePlanner {
+/// The iPhone's recording links, opened by its Lock Screen widget. The app's other links (`afterword://keyboard/...`,
+/// `afterword://import-shared`) are none of these.
+public enum PhoneQuickCaptureURL {
+    public static let recordURL = URL(string: "afterword://record")!
+
+    public static func parse(_ url: URL) -> QuickCaptureAction? {
+        guard url.scheme?.lowercased() == KeyboardLaunchRequest.scheme else { return nil }
+        return QuickCaptureAction(recordingHost: url.host)
+    }
+}
+
+/// Pure, idempotent decision logic for quick-capture triggers.
+public enum QuickCapturePlanner {
     /// The Action Button and the on-screen button can both be pressed to start the same recording. Whichever
     /// arrives second, within this long of the start, must not stop it.
     public static let sameStartWindow: Duration = .seconds(1)
 
     public static func resolve(
-        action: WatchQuickCaptureAction,
+        action: QuickCaptureAction,
         isRecording: Bool,
         isTransitioning: Bool,
         justStarted: Bool = false
-    ) -> WatchQuickCaptureDecision {
+    ) -> QuickCaptureDecision {
         switch action {
         case .openOutbox:
             return .openOutbox
@@ -93,23 +105,23 @@ public enum WatchQuickCapturePlanner {
     }
 }
 
-/// Serializes Watch quick-capture triggers so rapid Action Button presses, complication taps,
+/// Serializes quick-capture triggers so rapid Action Button presses, complication or control taps,
 /// or overlapping intent + URL launches never double-start or race an in-flight capture transition.
 @MainActor
-public final class WatchQuickCaptureDispatcher {
+public final class QuickCaptureDispatcher {
     private var isHandlingAction = false
 
     public init() {}
 
     public func handle(
-        _ action: WatchQuickCaptureAction,
+        _ action: QuickCaptureAction,
         isRecording: () -> Bool,
         isTransitioning: () -> Bool,
         justStarted: () -> Bool = { false },
-        selectPage: (WatchQuickCapturePage) -> Void,
+        selectPage: (WatchQuickCapturePage) -> Void = { _ in },
         startRecording: () async -> Bool,
-        stopRecording: () async -> Void
-    ) async -> WatchQuickCaptureOutcome {
+        stopRecording: () async -> Bool
+    ) async -> QuickCaptureOutcome {
         if action == .openOutbox {
             selectPage(.outbox)
             return .openedOutbox
@@ -123,7 +135,7 @@ public final class WatchQuickCaptureDispatcher {
             return .busy
         }
 
-        let decision = WatchQuickCapturePlanner.resolve(
+        let decision = QuickCapturePlanner.resolve(
             action: action,
             isRecording: isRecording(),
             isTransitioning: isTransitioning(),
@@ -155,8 +167,8 @@ public final class WatchQuickCaptureDispatcher {
             isHandlingAction = true
             defer { isHandlingAction = false }
             selectPage(.record)
-            await stopRecording()
-            return isRecording() ? .failed : .stopped
+            let saved = await stopRecording()
+            return (saved && !isRecording()) ? .stopped : .failed
         }
     }
 }

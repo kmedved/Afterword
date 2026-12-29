@@ -16,7 +16,7 @@ struct StartRecordingIntent: AudioRecordingIntent {
     static let openAppWhenRun: Bool = true
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        let outcome = await AfterwordStore.shared.handleWatchQuickCapture(.startRecording)
+        let outcome = await AfterwordStore.shared.handleQuickCapture(.startRecording)
         switch outcome {
         case .started:
             return .result(dialog: "Recording started.")
@@ -43,7 +43,7 @@ struct ToggleRecordingIntent: AudioRecordingIntent {
     static let openAppWhenRun: Bool = true
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        let outcome = await AfterwordStore.shared.handleWatchQuickCapture(.toggleRecording)
+        let outcome = await AfterwordStore.shared.handleQuickCapture(.toggleRecording)
         switch outcome {
         case .started:
             return .result(dialog: "Recording started.")
@@ -74,7 +74,7 @@ struct StopRecordingIntent: AppIntent {
     static let openAppWhenRun: Bool = false
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        let outcome = await AfterwordStore.shared.handleWatchQuickCapture(.stopRecording)
+        let outcome = await AfterwordStore.shared.handleQuickCapture(.stopRecording)
         switch outcome {
         case .stopped:
             return .result(dialog: "Recording saved.")

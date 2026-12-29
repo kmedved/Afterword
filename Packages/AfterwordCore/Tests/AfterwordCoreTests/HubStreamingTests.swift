@@ -346,21 +346,26 @@ struct HubStreamingTests {
             HubPipelinedCleanup(formattedText: "Formatted.", cleanedText: text, status: status, ms: 90, reason: reason)
         }
         for tier in [DictationCleanupTier.automatic, .anthropicCloud] {
-            #expect(hub(.applied, "Cleaned.").prepared(for: tier)?.cleaned.text == "Cleaned.")
-            #expect(hub(.skipped, "Sounds good.").prepared(for: tier)?.cleaned.text == "Sounds good.")
+            #expect(hub(.applied, "Cleaned.").prepared(for: tier, deviceHasKey: true)?.cleaned.text == "Cleaned.")
+            #expect(hub(.skipped, "Sounds good.").prepared(for: tier, deviceHasKey: true)?.cleaned.text == "Sounds good.")
             // No key on the hub: the device asks its own cloud model.
             let unkeyed = hub(.failed, reason: CloudTextError.label(for: CloudTextError.missingAPIKey))
-            #expect(!unkeyed.triedCloud && unkeyed.prepared(for: tier) == nil)
+            #expect(!unkeyed.triedCloud(deviceHasKey: true) && unkeyed.prepared(for: tier, deviceHasKey: true) == nil)
+            // Its keys are paused: a device with one of its own asks. Without one, the hub's pause stands.
+            let paused = HubPipelinedCleanup(formattedText: "Formatted.", status: .failed, reason: "backed_off_google", isPaused: true)
+            #expect(!paused.triedCloud(deviceHasKey: true) && paused.prepared(for: tier, deviceHasKey: true) == nil)
+            #expect(paused.triedCloud(deviceHasKey: false))
+            #expect((paused.prepared(for: tier, deviceHasKey: false) == nil) == (tier == .automatic))
         }
         // Late or unavailable provider: Automatic goes on to Fast Local; a model asked for by name isn't asked twice.
-        #expect(hub(.timedOut).triedCloud && hub(.timedOut).prepared(for: .automatic) == nil)
+        #expect(hub(.timedOut).triedCloud(deviceHasKey: true) && hub(.timedOut).prepared(for: .automatic, deviceHasKey: true) == nil)
         let billed = HubPipelinedCleanup(formattedText: "Formatted.", status: .failed, ms: 90, reason: "http_402", httpStatus: 402, fallbackToLocal: true)
-        #expect(billed.triedCloud && billed.prepared(for: .automatic) == nil)
+        #expect(billed.triedCloud(deviceHasKey: true) && billed.prepared(for: .automatic, deviceHasKey: true) == nil)
         // Guard rejection / refusal: cloud answered, so Automatic keeps the deterministic formatter instead of a second rewrite.
         let guardRejected = hub(.failed, reason: "negation_dropped")
-        #expect(guardRejected.triedCloud && !guardRejected.fallbackToLocal)
-        #expect(guardRejected.prepared(for: .automatic)?.cleaned.text == "Formatted.")
-        let named = hub(.timedOut).prepared(for: .anthropicCloud)
+        #expect(guardRejected.triedCloud(deviceHasKey: true) && !guardRejected.fallbackToLocal)
+        #expect(guardRejected.prepared(for: .automatic, deviceHasKey: true)?.cleaned.text == "Formatted.")
+        let named = hub(.timedOut).prepared(for: .anthropicCloud, deviceHasKey: true)
         #expect(named?.cleaned.text == "Formatted." && named?.cleaned.outcome == .timedOut)
     }
 
@@ -419,6 +424,7 @@ struct HubStreamingTests {
         let paused = try #require(await pipeline(failures: failures, asked: named) { _ in (200, good) }
             .run("fix the shock walk", for: request(tier: .anthropicCloud)))
         #expect(named.providers.isEmpty && paused.status == .failed && paused.isPaused && paused.finalText == nil)
+        #expect(!paused.triedCloud(deviceHasKey: true))
         // Why it's paused goes back to the device.
         #expect(paused.failure?.message == "Google rejected the API key" && cleaned.failure == nil)
         #expect(try JSONDecoder().decode(HubPipelinedCleanup.self, from: JSONEncoder().encode(paused)) == paused)

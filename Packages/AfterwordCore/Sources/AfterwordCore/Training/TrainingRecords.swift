@@ -176,20 +176,23 @@ public struct TrainingDictationRecord: Codable, Equatable, Sendable {
     public var rawText: String
     public var formattedText: String?
     public var cleanedText: String?
-    /// What actually went into the field (after contextual spacing and casing); nil when held.
+    /// What actually went into the field (after contextual spacing and casing); nil when held or retried.
     public var insertedText: String?
     public var cleanupTier: String?
     public var cleanupEngine: String?
     public var cleanupStatus: String?
     public var cleanupMs: Int?
     public var cleanupReason: String?
-    /// The cleanup a guard turned down (`cleanupReason` says why); the text that went in is the formatter's. Optional
-    /// and additive.
+    /// The cleanup a guard turned down (`cleanupReason` says why); the text that went in is the formatter's, or when
+    /// `cleanupStatus` is "applied", the formatter's in only the sentences it got wrong. Optional and additive.
     public var cleanupRejectedText: String?
     /// The HTTP status a cloud cleanup attempt failed with (401, 402, 429, 5xx…), even when Automatic then cleaned
     /// up on-device, and the provider asked (`DictationCloudProvider.rawValue`). Optional and additive.
     public var cleanupHTTPStatus: Int?
     public var cleanupProvider: String?
+    /// How its text left. The iPhone keyboard: `typed`, `translated` (typed for a hold on 中 to replace
+    /// with Mandarin), `held` (for Paste, or a later keyboard) or `retried` (transcribed again by a later
+    /// keyboard, then held); only `typed` gets an outcome. T3 Tabs: `t3-inbox`. The Mac: how it was inserted.
     public var delivery: String?
     /// Non-PII field traits (keyboard type, return key, autocorrection, capitals, content type).
     public var fieldTraits: String?

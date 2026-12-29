@@ -82,12 +82,12 @@ struct IdentifySpeakersButton: View {
 
     var body: some View {
         if let transcript {
-            let isProvisionalCallPreview = isCall && transcript.audioLayout != .stereoMeOthers
+            let isPreview = transcript.isLivePreview == true || (isCall && transcript.audioLayout != .stereoMeOthers)
             Button("Identify Speakers", systemImage: "person.2") {
                 Task { await store.identifySpeakers(recordingID: recordingID, engineID: transcript.engine) }
             }
             .disabled(
-                isProvisionalCallPreview
+                isPreview
                 || transcript.segments.isEmpty
                 || store.transcription?.activeDiarizationRecordingID != nil
                 || store.transcription?.activeAttempt != nil
@@ -915,7 +915,14 @@ struct SegmentSpeakerMenu: View {
 
     private func assign(_ speaker: String?) {
         Task {
-            await store.reassignSegment(recordingID: recordingID, engineID: transcript.engine, segmentIndex: segment.index, to: speaker)
+            await store.reassignSegment(
+                recordingID: recordingID,
+                engineID: transcript.engine,
+                segmentIndex: segment.index,
+                to: speaker,
+                expectedStartMs: segment.startMs,
+                expectedText: segment.text
+            )
         }
     }
 }

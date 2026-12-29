@@ -14,6 +14,8 @@
 	<false/>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Afterword transcribes recordings and dictation with Apple's on-device speech recognition. Audio stays on your iPhone.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

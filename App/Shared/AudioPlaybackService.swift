@@ -41,7 +41,8 @@ final class AudioPlaybackService: NSObject, AVAudioPlayerDelegate {
             return nil
         }
         let ms = Int((currentTimeSeconds * 1_000.0).rounded())
-        if let exact = transcript.segments.first(where: { ms >= $0.startMs && ms <= $0.endMs }) {
+        // A segment that starts where the one before it ends is the one being played.
+        if let exact = transcript.segments.first(where: { ms >= $0.startMs && ms < $0.endMs }) {
             return exact.index
         }
         if isPlaying || currentTimeSeconds > 0 {

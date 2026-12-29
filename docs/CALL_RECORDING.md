@@ -49,7 +49,7 @@ Afterword.
   Names, fix-ups, summaries, titles and exports see ordinary speakers.
 - A side with nothing in it isn't given to the engine, which could make up words.
 - **Live transcription while recording** hears both sides mixed. It is saved right away as a preview without speakers
-  (`Transcript.audioLayout` is nil), and the hub still transcribes the channels and replaces it.
+  (`Transcript.isLivePreview`, and `audioLayout` is nil), and the hub still transcribes the channels and replaces it.
 
 ## Checks
 

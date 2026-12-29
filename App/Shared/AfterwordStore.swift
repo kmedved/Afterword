@@ -73,15 +73,16 @@ final class AfterwordStore {
     private(set) var watchTransfer: WatchTransferService?
     #endif
 
+    @ObservationIgnored private let quickCapture = QuickCaptureDispatcher()
+    @ObservationIgnored private var recordingBegan: ContinuousClock.Instant?
+    /// A tap or toggle this soon after a start was meant to start that same recording, not to stop it.
+    var recordingJustStarted: Bool {
+        recordingBegan.map { .now - $0 < QuickCapturePlanner.sameStartWindow } ?? false
+    }
+
     #if os(watchOS)
     /// Active top-level page in `WatchRootView`; intents and complication deep links jump here.
     var watchSelectedPage: WatchQuickCapturePage = .record
-    @ObservationIgnored private let watchQuickCapture = WatchQuickCaptureDispatcher()
-    @ObservationIgnored private var watchRecordingBegan: ContinuousClock.Instant?
-    /// A tap or toggle this soon after a start was meant to start that same recording, not to stop it.
-    var watchRecordingJustStarted: Bool {
-        watchRecordingBegan.map { .now - $0 < WatchQuickCapturePlanner.sameStartWindow } ?? false
-    }
     @ObservationIgnored private let watchComplicationStore = WatchComplicationSnapshotStore.mainBundleAppGroup()
     #endif
 
@@ -93,6 +94,10 @@ final class AfterwordStore {
     var keyboardSetupRequested = false
     /// The keyboard opened Afterword to dictate, and that dictation hasn't ended yet.
     var keyboardHandoffRequested = false
+    /// Goes up when a control, the Lock Screen, the Action Button or Siri starts a recording, to bring its controls on
+    /// screen.
+    private(set) var quickCaptureStarts = 0
+    @ObservationIgnored private let recordingActivity: PhoneRecordingActivity
     #endif
 
     #if os(macOS)
@@ -120,6 +125,8 @@ final class AfterwordStore {
     private var macModelAutoDownloads: Set<String> = []
     #endif
     #if !os(watchOS)
+    /// Where Play starts a recording that isn't loaded yet: at the words searched for (`cuePlayback`).
+    private var playbackCue: (recordingID: UUID, milliseconds: Int)?
     /// One download per recording; later callers await the same task instead of being dropped.
     private var downloadTasks: [UUID: Task<StoredRecording?, Never>] = [:]
     /// Recordings whose audio a request is about to use (between download and queueing), never evicted.
@@ -158,7 +165,7 @@ final class AfterwordStore {
     private var dictationExchange: Task<Bool, Never>?
     #endif
     #if os(macOS)
-    /// Picks up `afterword-import` commits and upload approvals made while the app runs (docs/IMPORT.md).
+    /// Picks up what a second copy of the app records or imports in this library while this one runs.
     private var importChangeWatcher: ImportLibraryChangeWatcher?
     private static let lastTrashPurgeKey = "afterword.mac.lastExpiredTrashPurgeAt"
     private var isPurgingExpiredTrash = false
@@ -197,6 +204,7 @@ final class AfterwordStore {
             indexURL: baseRoot.appendingPathComponent("AudioCacheIndex.json"),
             maxCacheBytes: settings.iPhoneAudioCacheLimitBytes
         )
+        self.recordingActivity = PhoneRecordingActivity(log: log)
         #endif
 
         bindSubservices()
@@ -218,16 +226,25 @@ final class AfterwordStore {
             try await self.handleFinalizedCapture(clip)
         }
         #if os(iOS)
-        // Backstop for any capture path that doesn't go through `startRecording`.
-        capture.onRecordingStarted = { [weak self] in self?.dictationSession?.yieldToRecording() }
+        capture.onRecordingStarted = { [weak self] in
+            guard let self else { return }
+            recordingBegan = .now
+            // Backstop for any capture path that doesn't go through `startRecording`.
+            dictationSession?.yieldToRecording()
+            recordingActivity.start(at: capture.startedAt ?? .now)
+        }
+        capture.onRecordingEnded = { [weak self] in self?.recordingActivity.end() }
         #elseif os(watchOS)
         capture.onRecordingStarted = { [weak self] in
-            self?.watchRecordingBegan = .now
+            self?.recordingBegan = .now
             self?.syncWatchComplicationSnapshot()
         }
         capture.onRecordingEnded = { [weak self] in self?.syncWatchComplicationSnapshot() }
         #else
-        capture.onRecordingStarted = { [weak self] in self?.calls?.recordingStarted() }
+        capture.onRecordingStarted = { [weak self] in
+            self?.recordingBegan = .now
+            self?.calls?.recordingStarted()
+        }
         capture.onRecordingEnded = { [weak self] in self?.calls?.recordingEnded() }
         #endif
         #if !os(watchOS)
@@ -275,6 +292,7 @@ final class AfterwordStore {
         // Clear any stale `isRecording = true` left in the shared snapshot by a prior crash/kill.
         syncWatchComplicationSnapshot()
         #elseif os(iOS)
+        recordingActivity.endLeftovers()
         do {
             let service = try WatchTransferService(
                 repository: repository,
@@ -871,23 +889,7 @@ final class AfterwordStore {
             log.info("Ignoring unsupported Watch URL \(url.absoluteString)")
             return
         }
-        _ = await handleWatchQuickCapture(action)
-    }
-
-    @discardableResult
-    func handleWatchQuickCapture(_ action: WatchQuickCaptureAction) async -> WatchQuickCaptureOutcome {
-        startServices()
-        let outcome = await watchQuickCapture.handle(
-            action,
-            isRecording: { self.capture.isRecording },
-            isTransitioning: { self.capture.isTransitioning },
-            justStarted: { self.watchRecordingJustStarted },
-            selectPage: { self.watchSelectedPage = $0 },
-            startRecording: { await self.startRecording() },
-            stopRecording: { await self.stopRecording() }
-        )
-        log.info("Watch quick-capture \(action.rawValue) -> \(outcome.rawValue)")
-        return outcome
+        await handleQuickCapture(action)
     }
 
     private func syncWatchComplicationSnapshot() {
@@ -904,6 +906,38 @@ final class AfterwordStore {
     #endif
 
     // MARK: - Capture Actions
+
+    /// What an App Intent (Action Button, Control Center, Siri, Shortcuts), a widget or a complication asked for.
+    @discardableResult
+    func handleQuickCapture(_ action: QuickCaptureAction) async -> QuickCaptureOutcome {
+        startServices()
+        #if os(watchOS)
+        let selectPage: (WatchQuickCapturePage) -> Void = { self.watchSelectedPage = $0 }
+        #else
+        let selectPage: (WatchQuickCapturePage) -> Void = { _ in }
+        #endif
+        let outcome = await quickCapture.handle(
+            action,
+            isRecording: { self.capture.isRecording },
+            isTransitioning: { self.capture.isTransitioning },
+            justStarted: { self.recordingJustStarted },
+            selectPage: selectPage,
+            startRecording: { await self.startRecording() },
+            stopRecording: { await self.stopRecording() }
+        )
+        #if os(iOS)
+        if outcome == .started || outcome == .alreadyRecording { quickCaptureStarts += 1 }
+        #endif
+        log.info("Quick capture \(action.rawValue) -> \(outcome.rawValue)")
+        return outcome
+    }
+
+    #if os(iOS)
+    /// Whether the recording going on has its Live Activity, which it has unless they are off for Afterword.
+    func showRecordingActivity() -> Bool {
+        recordingActivity.isShown(since: capture.startedAt ?? .now)
+    }
+    #endif
 
     #if !os(watchOS)
     /// Resolved concrete default engine ID (`settings.defaultEngineID`, resolving `"auto"` to the
@@ -955,8 +989,9 @@ final class AfterwordStore {
         return started
     }
 
-    func stopRecording() async {
-        _ = await capture.stopRecording(reason: .userStopped)
+    @discardableResult
+    func stopRecording() async -> Bool {
+        await capture.stopRecording(reason: .userStopped) != nil
     }
 
     func startFollowUpAfterInterruption() async {
@@ -992,8 +1027,8 @@ final class AfterwordStore {
             capture.livePCMObserver = nil
             if let transcript = await liveRecordingTranscriber?.finishAndBuildTranscript(recordingID: clip.manifest.id) {
                 do {
-                    // The hub may already have transcribed a call from its two channels. This is only its preview.
-                    let isFirstTranscript = try await repository.saveTranscript(transcript, rejectLowerQualityModel: clip.manifest.isCall)
+                    // The whole recording may already have been transcribed. This is only its preview.
+                    let isFirstTranscript = try await repository.saveTranscript(transcript, rejectLowerQualityModel: true)
                     await cloudSync?.recordTranscriptCreated(recordingID: clip.manifest.id, engineID: transcript.engine)
                     if isFirstTranscript { maybeAutoTitle(recordingID: clip.manifest.id, engineID: transcript.engine) }
                 } catch {
@@ -1194,8 +1229,8 @@ final class AfterwordStore {
     }
 
     #if os(macOS)
-    /// `afterword-import` committed recordings or approved a batch for upload while the app was running: reconcile so
-    /// they appear, and queue (gated, paced) uploads without waiting for a relaunch.
+    /// A second copy of the app recorded or imported something in this library: reconcile so it appears, and queue its
+    /// upload without waiting for a relaunch.
     func handleExternalImportChange() async {
         log.info("Import change signalled; reconciling library and sync")
         await cloudSync?.reconcileAfterExternalImportChange()
@@ -1335,7 +1370,29 @@ final class AfterwordStore {
     // MARK: - Playback & On-Demand Audio
 
     func playOrToggle(recording: StoredRecording, seekToMilliseconds: Int? = nil) async {
-        await startPlayback(recording: recording, seekToMilliseconds: seekToMilliseconds, autoPlay: true)
+        await startPlayback(recording: recording, seekToMilliseconds: seekToMilliseconds ?? cue(for: recording.id), autoPlay: true)
+    }
+
+    /// Puts a recording's playhead at a moment without playing or loading anything: loading takes the audio session
+    /// from whatever else is playing, and may download the audio first. With nil, Play starts at the beginning again.
+    func cuePlayback(of recordingID: UUID, atMilliseconds ms: Int?) {
+        if let ms {
+            playbackCue = (recordingID, ms)
+            if playback.loadedRecordingID == recordingID { playback.seek(toSeconds: TimeInterval(ms) / 1_000) }
+        } else if playbackCue?.recordingID == recordingID {
+            playbackCue = nil
+        }
+    }
+
+    /// Where a recording's playhead is, or where Play will start it.
+    func playheadSeconds(of recordingID: UUID) -> TimeInterval {
+        if playback.loadedRecordingID == recordingID { return playback.currentTimeSeconds }
+        return cue(for: recordingID).map { TimeInterval($0) / 1_000 } ?? 0
+    }
+
+    private func cue(for recordingID: UUID) -> Int? {
+        guard playback.loadedRecordingID != recordingID, let playbackCue, playbackCue.recordingID == recordingID else { return nil }
+        return playbackCue.milliseconds
     }
 
     /// Moves the playhead without starting playback (e.g. scrubbing a recording that isn't playing).
@@ -1748,9 +1805,23 @@ final class AfterwordStore {
 
     /// Moves one segment to another speaker (`Transcript.meSpeakerLabel` for the person recording, an existing
     /// speaker label, or a real name), or back to its diarized speaker with nil.
-    func reassignSegment(recordingID: UUID, engineID: String, segmentIndex: Int, to speaker: String?) async {
+    func reassignSegment(
+        recordingID: UUID,
+        engineID: String,
+        segmentIndex: Int,
+        to speaker: String?,
+        expectedStartMs: Int? = nil,
+        expectedText: String? = nil
+    ) async {
         var resolvedDisplayName: String?
         let saved = await editSpeakers(recordingID: recordingID, engineID: engineID, action: "change the speaker") { transcript in
+            if let expectedStartMs, let expectedText {
+                guard let seg = transcript.segments.first(where: { $0.index == segmentIndex }),
+                      seg.startMs == expectedStartMs, seg.text == expectedText else {
+                    bannerMessage = "The transcript updated — select the line again to change its speaker."
+                    return transcript
+                }
+            }
             let target: String? = speaker.flatMap { raw in
                 let speakers = transcript.orderedSpeakers
                 if speakers.contains(raw) {
@@ -1803,6 +1874,10 @@ final class AfterwordStore {
                   !recording.manifest.isTombstoned,
                   let transcript = recording.transcriptsByEngine[engineID] else {
                 bannerMessage = "Could not find that transcript to \(action)."
+                return false
+            }
+            if transcript.isLivePreview == true {
+                bannerMessage = "Wait for full transcription before changing speakers."
                 return false
             }
             let updated = change(transcript)
@@ -2247,6 +2322,8 @@ final class AfterwordStore {
         if url.host?.lowercased() == "import-shared" {
             startServices()
             await ingestSharedInboxIfNeeded()
+        } else if let action = PhoneQuickCaptureURL.parse(url) {
+            await handleQuickCapture(action)
         } else if let request = KeyboardLaunchRequest(url: url) {
             startServices()
             switch request {

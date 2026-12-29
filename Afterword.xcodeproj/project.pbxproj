@@ -149,6 +149,18 @@
 		AF0000000000000000000D14 /* CohereNanoInstaller.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000D04 /* CohereNanoInstaller.swift */; };
 		AF0000000000000000000D21 /* CohereNanoModelStore.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000D01 /* CohereNanoModelStore.swift */; };
 		AF0000000000000000000D24 /* KeyboardCohereNano.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000D05 /* KeyboardCohereNano.swift */; };
+		AF00000000000000000C1010 /* PhoneRecordingIntents.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000C1003 /* PhoneRecordingIntents.swift */; };
+		AF00000000000000000C1011 /* AfterwordPhoneWidgets.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000C1002 /* AfterwordPhoneWidgets.swift */; };
+		AF00000000000000000C1012 /* AfterwordCore in Frameworks */ = { isa = PBXBuildFile; productRef = AF00000000000000000C1020 /* AfterwordCore */; };
+		AF00000000000000000C1013 /* PrivacyInfo.xcprivacy in Resources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000E01 /* PrivacyInfo.xcprivacy */; };
+		AF00000000000000000C1014 /* Afterword-iPhoneWidgets.appex in Embed Foundation Extensions */ = { isa = PBXBuildFile; fileRef = AF00000000000000000C1006 /* Afterword-iPhoneWidgets.appex */; settings = { ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AF00000000000000000C1015 /* PhoneRecordingIntents.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000C1003 /* PhoneRecordingIntents.swift */; };
+		AF00000000000000000C1016 /* PhoneShortcuts.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000C1007 /* PhoneShortcuts.swift */; };
+		AF00000000000000000C1017 /* RecordingIntentRunner.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000C1008 /* RecordingIntentRunner.swift */; };
+		AF00000000000000000C1018 /* RecordingIntentRunner.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000C1008 /* RecordingIntentRunner.swift */; };
+		AF00000000000000000C1019 /* MacShortcuts.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000C1009 /* MacShortcuts.swift */; };
+		AF00000000000000000C101A /* TranscriptSearchViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000C100A /* TranscriptSearchViews.swift */; };
+		AF00000000000000000C101B /* TranscriptSearchViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000C100A /* TranscriptSearchViews.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -180,6 +192,13 @@
 			remoteGlobalIDString = AF00000000000000000B1030;
 			remoteInfo = "Afterword-WatchWidgets";
 		};
+		AF00000000000000000C1022 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AF0000000000000000000500 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AF00000000000000000C1030;
+			remoteInfo = "Afterword-iPhoneWidgets";
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -200,6 +219,7 @@
 			files = (
 				AF0000000000000000000109 /* Afterword-Share.appex in Embed Foundation Extensions */,
 				AF000000000000000000010D /* Afterword-Keyboard.appex in Embed Foundation Extensions */,
+				AF00000000000000000C1014 /* Afterword-iPhoneWidgets.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -315,6 +335,15 @@
 		AF0000000000000000000024 /* Afterword-Share.appex */ = { isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "Afterword-Share.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AF0000000000000000000030 /* Afterword-Keyboard.appex */ = { isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "Afterword-Keyboard.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AF00000000000000000B1006 /* Afterword-WatchWidgets.appex */ = { isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "Afterword-WatchWidgets.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
+		AF00000000000000000C1002 /* AfterwordPhoneWidgets.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AfterwordPhoneWidgets.swift"; sourceTree = "<group>"; };
+		AF00000000000000000C1003 /* PhoneRecordingIntents.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PhoneRecordingIntents.swift"; sourceTree = "<group>"; };
+		AF00000000000000000C1004 /* iPhoneWidgets-Info.plist */ = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "iPhoneWidgets-Info.plist"; sourceTree = "<group>"; };
+		AF00000000000000000C1005 /* iPhoneWidgets.entitlements */ = { isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "iPhoneWidgets.entitlements"; sourceTree = "<group>"; };
+		AF00000000000000000C1007 /* PhoneShortcuts.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PhoneShortcuts.swift"; sourceTree = "<group>"; };
+		AF00000000000000000C100A /* TranscriptSearchViews.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TranscriptSearchViews.swift"; sourceTree = "<group>"; };
+		AF00000000000000000C1008 /* RecordingIntentRunner.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "RecordingIntentRunner.swift"; sourceTree = "<group>"; };
+		AF00000000000000000C1009 /* MacShortcuts.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacShortcuts.swift"; sourceTree = "<group>"; };
+		AF00000000000000000C1006 /* Afterword-iPhoneWidgets.appex */ = { isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "Afterword-iPhoneWidgets.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -369,6 +398,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AF00000000000000000C1026 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AF00000000000000000C1012 /* AfterwordCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -381,6 +418,8 @@
 				AF00000000000000000B1003 /* Watch.entitlements */,
 				AF00000000000000000B1004 /* WatchWidgets-Info.plist */,
 				AF00000000000000000B1005 /* WatchWidgets.entitlements */,
+				AF00000000000000000C1004 /* iPhoneWidgets-Info.plist */,
+				AF00000000000000000C1005 /* iPhoneWidgets.entitlements */,
 				AF000000000000000000001D /* Mac-Info.plist */,
 				AF000000000000000000001E /* iPhone.entitlements */,
 				AF000000000000000000001F /* Mac.entitlements */,
@@ -404,6 +443,8 @@
 		AF0000000000000000000803 /* Shared */ = {
 			isa = PBXGroup;
 			children = (
+				AF00000000000000000C1008 /* RecordingIntentRunner.swift */,
+				AF00000000000000000C100A /* TranscriptSearchViews.swift */,
 				AF0000000000000000000F30 /* RecentDictationsView.swift */,
 				AF0000000000000000000002 /* AppLog.swift */,
 				AF0000000000000000000C02 /* SharedSpeechModels.swift */,
@@ -455,6 +496,7 @@
 		AF0000000000000000000804 /* Mac */ = {
 			isa = PBXGroup;
 			children = (
+				AF00000000000000000C1009 /* MacShortcuts.swift */,
 				AF000000000000000000000F /* LoginItemService.swift */,
 				AF0000000000000000000011 /* MacRootView.swift */,
 				AF000000000000000000004B /* MacLiveRecordingTranscriber.swift */,
@@ -504,6 +546,7 @@
 		AF0000000000000000000805 /* iPhone */ = {
 			isa = PBXGroup;
 			children = (
+				AF00000000000000000C1007 /* PhoneShortcuts.swift */,
 				AF000000000000000000000D /* iPhoneRootView.swift */,
 				AF0000000000000000000031 /* PhoneDictationSessionService.swift */,
 				AF0000000000000000000032 /* iPhoneKeyboardSettingsView.swift */,
@@ -572,6 +615,7 @@
 				AF0000000000000000000805 /* iPhone */,
 				AF0000000000000000000806 /* Watch */,
 				AF00000000000000000B1021 /* WatchWidgets */,
+				AF00000000000000000C1021 /* iPhoneWidgets */,
 				AF000000000000000000080A /* ShareExtension */,
 				AF000000000000000000080C /* Keyboard */,
 				AF000000000000000000080B /* Resources */,
@@ -588,6 +632,7 @@
 				AF0000000000000000000024 /* Afterword-Share.appex */,
 				AF0000000000000000000030 /* Afterword-Keyboard.appex */,
 				AF00000000000000000B1006 /* Afterword-WatchWidgets.appex */,
+				AF00000000000000000C1006 /* Afterword-iPhoneWidgets.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -599,6 +644,15 @@
 				AF0000000000000000000808 /* Products */,
 				AF0000000000000000000E07 /* THIRD_PARTY_NOTICES.md */,
 			);
+			sourceTree = "<group>";
+		};
+		AF00000000000000000C1021 /* iPhoneWidgets */ = {
+			isa = PBXGroup;
+			children = (
+				AF00000000000000000C1002 /* AfterwordPhoneWidgets.swift */,
+				AF00000000000000000C1003 /* PhoneRecordingIntents.swift */,
+			);
+			path = iPhoneWidgets;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -620,6 +674,7 @@
 				AF0000000000000000000303 /* PBXTargetDependency */,
 				AF0000000000000000000306 /* PBXTargetDependency */,
 				AF0000000000000000000308 /* PBXTargetDependency */,
+				AF00000000000000000C1023 /* PBXTargetDependency */,
 			);
 			name = "Afterword-iPhone";
 			packageProductDependencies = (
@@ -727,6 +782,24 @@
 			productReference = AF00000000000000000B1006 /* Afterword-WatchWidgets.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		AF00000000000000000C1030 /* Afterword-iPhoneWidgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AF00000000000000000C1031 /* Build configuration list for PBXNativeTarget "Afterword-iPhoneWidgets" */;
+			buildPhases = (
+				AF00000000000000000C1025 /* Sources */,
+				AF00000000000000000C1026 /* Frameworks */,
+				AF00000000000000000C1027 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = "Afterword-iPhoneWidgets";
+			packageProductDependencies = (
+				AF00000000000000000C1020 /* AfterwordCore */,
+			);
+			productName = "Afterword-iPhoneWidgets";
+			productReference = AF00000000000000000C1006 /* Afterword-iPhoneWidgets.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -742,6 +815,7 @@
 					AF0000000000000000000604 = { ProvisioningStyle = Automatic; SystemCapabilities = { com.apple.ApplicationGroups.iOS = { enabled = 1; }; }; };
 					AF0000000000000000000605 = { ProvisioningStyle = Automatic; SystemCapabilities = { com.apple.ApplicationGroups.iOS = { enabled = 1; }; }; };
 					AF00000000000000000B1030 = { ProvisioningStyle = Automatic; SystemCapabilities = { com.apple.ApplicationGroups.iOS = { enabled = 1; }; }; };
+					AF00000000000000000C1030 = { ProvisioningStyle = Automatic; };
 				};
 			};
 			buildConfigurationList = AF0000000000000000000901 /* Build configuration list for PBXProject "Afterword" */;
@@ -766,6 +840,7 @@
 				AF0000000000000000000604 /* Afterword-Share */,
 				AF0000000000000000000605 /* Afterword-Keyboard */,
 				AF00000000000000000B1030 /* Afterword-WatchWidgets */,
+				AF00000000000000000C1030 /* Afterword-iPhoneWidgets */,
 			);
 		};
 /* End PBXProject section */
@@ -821,6 +896,14 @@
 			buildActionMask = 2147483647;
 			files = (
 				AF00000000000000000B1013 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AF00000000000000000C1027 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AF00000000000000000C1013 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -916,6 +999,10 @@
 				AF0000000000000000000214 /* SharedInboxService.swift in Sources */,
 				AF0000000000000000000215 /* PhoneDictationSessionService.swift in Sources */,
 				AF0000000000000000000216 /* iPhoneKeyboardSettingsView.swift in Sources */,
+				AF00000000000000000C1015 /* PhoneRecordingIntents.swift in Sources */,
+				AF00000000000000000C1016 /* PhoneShortcuts.swift in Sources */,
+				AF00000000000000000C1017 /* RecordingIntentRunner.swift in Sources */,
+				AF00000000000000000C101A /* TranscriptSearchViews.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -962,6 +1049,9 @@
 				AF000000000000000000024E /* MacMenuBarView.swift in Sources */,
 				AF0000000000000000000F11 /* MacEngineVerifier.swift in Sources */,
 				AF000000000000000000024F /* MacSettingsView.swift in Sources */,
+				AF00000000000000000C1019 /* MacShortcuts.swift in Sources */,
+				AF00000000000000000C1018 /* RecordingIntentRunner.swift in Sources */,
+				AF00000000000000000C101B /* TranscriptSearchViews.swift in Sources */,
 				AF0000000000000000000280 /* MacDictationController.swift in Sources */,
 				AF0000000000000000000281 /* MacDictationHUD.swift in Sources */,
 				AF0000000000000000000282 /* MacDictationSettingsView.swift in Sources */,
@@ -1027,6 +1117,15 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AF00000000000000000C1025 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AF00000000000000000C1011 /* AfterwordPhoneWidgets.swift in Sources */,
+				AF00000000000000000C1010 /* PhoneRecordingIntents.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -1049,6 +1148,11 @@
 			isa = PBXTargetDependency;
 			target = AF00000000000000000B1030 /* Afterword-WatchWidgets */;
 			targetProxy = AF00000000000000000B1022 /* PBXContainerItemProxy */;
+		};
+		AF00000000000000000C1023 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AF00000000000000000C1030 /* Afterword-iPhoneWidgets */;
+			targetProxy = AF00000000000000000C1022 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -1291,6 +1395,39 @@
 			};
 			name = Release;
 		};
+		AF00000000000000000C1032 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID).widgets";
+				CODE_SIGN_ENTITLEMENTS = App/Config/iPhoneWidgets.entitlements;
+				INFOPLIST_FILE = "App/Config/iPhoneWidgets-Info.plist";
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				SKIP_INSTALL = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+			};
+			name = Debug;
+		};
+		AF00000000000000000C1033 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				DEPLOYMENT_POSTPROCESSING = YES;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(AFTERWORD_BUNDLE_ID).widgets";
+				CODE_SIGN_ENTITLEMENTS = App/Config/iPhoneWidgets.entitlements;
+				INFOPLIST_FILE = "App/Config/iPhoneWidgets-Info.plist";
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				SKIP_INSTALL = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -1333,6 +1470,12 @@
 		AF00000000000000000B1031 /* Build configuration list for PBXNativeTarget "Afterword-WatchWidgets" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (AF00000000000000000B1032 /* Debug */, AF00000000000000000B1033 /* Release */,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		AF00000000000000000C1031 /* Build configuration list for PBXNativeTarget "Afterword-iPhoneWidgets" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (AF00000000000000000C1032 /* Debug */, AF00000000000000000C1033 /* Release */,);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
@@ -1390,6 +1533,11 @@
 			productName = AfterwordCore;
 		};
 		AF00000000000000000B1020 /* AfterwordCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AF0000000000000000000400 /* AfterwordCore */;
+			productName = AfterwordCore;
+		};
+		AF00000000000000000C1020 /* AfterwordCore */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = AF0000000000000000000400 /* AfterwordCore */;
 			productName = AfterwordCore;

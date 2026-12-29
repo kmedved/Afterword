@@ -206,9 +206,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         /// with an attempt count. Re-fetched directly after each sync pass instead of being lost forever
         /// once the change token advances.
         @OrEmpty var pendingRefetches: [String: Int]
-        /// Last known server `Transcript.grade` (the `model`, marked for a call transcribed channel by channel) per
-        /// Transcript record name, so a lower-quality model's transcript (e.g. iPhone Compact) is never pushed over a
-        /// higher-quality one (e.g. Mac Large v3 Turbo).
+        /// Last known server `Transcript.grade` (the `model`, marked for a call transcribed channel by channel and for a
+        /// live preview) per Transcript record name, so a lower-quality model's transcript (e.g. iPhone Compact) is never
+        /// pushed over a higher-quality one (e.g. Mac Large v3 Turbo).
         @OrEmpty var serverTranscriptModels: [String: String]
         /// Set when the signed-in Apple Account differs from the one this library syncs with. Kept separate from
         /// `isPausedForUserPurge` so resuming after a purge can never upload one account's library to another.
@@ -612,8 +612,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         if let engine { enqueuePendingChanges(on: engine) }
     }
 
-    /// `afterword-import` added recordings or approved a batch outside the app: rescan the library (as at launch) and
-    /// send whatever the upload gate now allows.
+    /// A second copy of the app added recordings: rescan the library (as at launch) and send whatever the upload gate
+    /// allows.
     func reconcileAfterExternalImportChange() async {
         await reconcileUnsyncedLocalData()
         await sendPending()
@@ -1024,8 +1024,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         var didMutate = false
         for rec in recordings {
             let parentID = CloudKitSchema.RecordKind.recording(rec.id).recordID
-            // An edit saved here that never got as far as `dirtyRecordings` (the app quit in between, or the importer made
-            // it) shows as a difference from what the server last held.
+            // An edit saved here that never got as far as `dirtyRecordings` (the app quit in between, or a second copy
+            // made it) shows as a difference from what the server last held.
             if hasCachedServerRecord(parentID), !state.dirtyRecordings.contains(rec.id), !state.pendingPurges.contains(rec.id) {
                 let server = cachedServerManifest(rec.id)
                 if let server, server.isTombstoned == rec.manifest.isTombstoned {
@@ -1077,10 +1077,15 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 }
             }
 
-            // Both Mac and iPhone transcribe (and rename speakers) locally, so either may hold an unsent transcript.
+            // Both Mac and iPhone transcribe (and rename speakers) locally, so either may hold an unsent transcript
+            // (including a full transcript that replaced a cached server preview before its dirty bit was persisted).
             for transcript in rec.transcriptsByEngine.values {
                 let txID = CloudKitSchema.RecordKind.transcript(recordingID: rec.id, engineKey: transcript.engine).recordID
-                if !hasCachedServerRecord(txID) {
+                let serverGrade = state.serverTranscriptModels[txID.recordName]
+                let upgradesServer = serverGrade.map {
+                    TranscriptModelQuality.isLower($0, than: transcript.grade, engine: transcript.engine)
+                } ?? false
+                if !hasCachedServerRecord(txID) || upgradesServer {
                     markTranscriptDirty(rec.id, transcript.engine)
                     didMutate = true
                 }
@@ -1562,8 +1567,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             }
             if let serverModel, TranscriptModelQuality.isLower(transcript.grade, than: serverModel, engine: engineKey) {
                 // Never replace a higher-quality transcript (e.g. the Mac's Large v3 Turbo) with a
-                // lower-quality one (e.g. iPhone Compact), nor a call's speakers with its live preview. The local copy
-                // stays on this device.
+                // lower-quality one (e.g. iPhone Compact), nor any full one with a live preview. The local copy stays on
+                // this device.
                 settleTranscript(id, engineKey)
                 log.info("Kept higher-quality CloudKit Transcript \(id) (\(serverModel)) over local \(transcript.model ?? "unknown")")
                 return .drop

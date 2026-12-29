@@ -94,16 +94,16 @@ public struct DictationCleanupResult: Sendable {
     public var text: String
     public var outcome: DictationCleanupOutcome
     public var milliseconds = 0
-    /// Why it didn't apply ("deadline", "http_401", "over_trimmed"), for logs and training records; never any
-    /// dictated text.
+    /// Why it didn't apply ("deadline", "http_401", "over_trimmed"), or didn't in every sentence (then `outcome` is
+    /// `applied`), for logs and training records; never any dictated text.
     public var reason: String?
     /// What the stage threw.
     public var error: (any Error)?
     /// Whether the on-device model had yet to answer in this process, for the keyboard's log.
     public var wasCold: Bool?
     #if !AFTERWORD_DISTRIBUTION
-    /// What the model wrote and a guard turned down, for Training Capture: only it says whether the guard stopped a
-    /// mistake or a good repair.
+    /// What the model wrote and a guard turned down, whole or in some sentences, for Training Capture: only it says
+    /// whether the guard stopped a mistake or a good repair.
     public var rejectedText: String?
     #endif
 }
@@ -193,8 +193,8 @@ public struct DictationCleanup: Sendable {
     }
 
     /// `reply` with the dictionary's spellings and the style restored, or the formatter's text when the guard
-    /// rejects it. A Select-to-Rewrite strips accidental meta-preambles/fences and validates Edit Mode safety
-    /// guardrails without forcing dictation style/dictionary overrides.
+    /// rejects it: of a longer dictation, only the sentences it got wrong. A Select-to-Rewrite strips accidental
+    /// meta-preambles/fences and validates Edit Mode safety guardrails without forcing dictation style/dictionary overrides.
     public func checked(_ reply: String, milliseconds: Int) -> DictationCleanupResult {
         if let selected = request.selectedText {
             let sanitized = DictationEditMode.sanitize(reply, selectedText: selected, instruction: request.text)
@@ -209,7 +209,7 @@ public struct DictationCleanup: Sendable {
             }
             return DictationCleanupResult(text: sanitized, outcome: .applied, milliseconds: milliseconds)
         }
-        let reply = Self.withoutWrappers(reply)
+        var reply = Self.withoutWrappers(reply)
         guard !reply.isEmpty else { return keepingText(.failed, "empty", milliseconds: milliseconds) }
         var result = DictationCleanupResult(text: reply, outcome: .applied, milliseconds: milliseconds)
         if appliesGuards {
@@ -225,7 +225,22 @@ public struct DictationCleanup: Sendable {
                 topicPhrases: topicPhrases,
                 isCommonWord: isCommonWord
             )
-            guard verdict.accepted else { return rejecting(reply, verdict, milliseconds: milliseconds) }
+            if !verdict.accepted {
+                guard let recovered = DictationCleanupGuard.recover(
+                    original: request.text,
+                    candidate: reply,
+                    refusedFor: verdict.reason,
+                    style: request.style,
+                    glossaryTerms: request.vocabulary.cleanedTerms,
+                    topicPhrases: topicPhrases,
+                    isCommonWord: isCommonWord
+                ) else { return rejecting(reply, verdict, milliseconds: milliseconds) }
+                result.reason = verdict.reason
+                #if !AFTERWORD_DISTRIBUTION
+                result.rejectedText = reply
+                #endif
+                reply = recovered
+            }
         }
         // A model may re-case or "correct" dictionary words, or put a full stop back on a casual text.
         let spelled = request.vocabulary.restoringSpellings(

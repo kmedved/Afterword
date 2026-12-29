@@ -82,10 +82,12 @@ final class TypingRegressionTests: XCTestCase {
         XCTAssertTrue(prose.engine.allowsSwipes)
     }
 
-    /// Dictation cleanup is blocked everywhere the old keyboard check blocked it, and in every
-    /// literal field the keys now type literally.
+    /// In distribution builds, dictation cleanup is blocked everywhere the old keyboard check blocked
+    /// it, and in every literal field the keys now type literally.
     func testCleanupPolicyCoversLiteralFields() {
-        func blocks(_ traits: KeyboardFieldTraits) -> Bool { KeyboardFieldPolicy.blocksTextCleanup(traits) }
+        func blocks(_ traits: KeyboardFieldTraits) -> Bool {
+            KeyboardFieldPolicy.blocksTextCleanup(traits, opensSearchAndTerminals: false)
+        }
         for type in [UIKeyboardType.URL, .emailAddress, .webSearch, .numberPad, .phonePad, .decimalPad, .asciiCapableNumberPad] {
             XCTAssertTrue(blocks(KeyboardFieldTraits(keyboardType: type)), "keyboard \(type.rawValue)")
         }

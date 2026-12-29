@@ -834,7 +834,15 @@ final class AutocorrectEngine {
         if let cache = decoderCache, cache.before == before, cache.taps == taps,
            cache.neural == neural { return cache.decision }
         let search = suggestionSearch(token: token, before: before, predictionModel: nil)
+        #if !AFTERWORD_DISTRIBUTION
+        // Afterword (CBT-177): what the typing log keeps of a finished word (the strip's own
+        // searches, a key at a time, come prepared and skip this).
+        var logged = search
+        if recordsNeuralDiagnostic { logged.decoder?.candidateDepth = TypingDecoder.loggedCandidates }
+        let decision = logged.decide(valid: search.valid)
+        #else
         let decision = search.decide(valid: search.valid)
+        #endif
         decoderCache = (before, taps, search.decoder?.neural?.contextKey, decision)
         return decision
     }

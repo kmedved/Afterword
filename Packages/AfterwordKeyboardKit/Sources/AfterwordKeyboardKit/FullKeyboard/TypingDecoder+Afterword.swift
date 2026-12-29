@@ -11,6 +11,8 @@ import Foundation
 ///    row-staggered diagonal slips like `bepow` → `below` without loosening global thresholds).
 /// 3. Missed space onto the bottom row with a slip beside it (`afterwordBottomRowSplit`, CBT-36),
 ///    and the short-prefix guard on splits (`afterwordBeginsLongerWord`, CBT-36).
+/// 4. The deeper candidate list the typing log and the replay bench read (`afterwordCandidates`,
+///    CBT-177); not in Distribution builds.
 extension TypingDecoder {
     /// Compound, developer, slang, and brand tokens that are not in `en.hextm` / `en.valid` /
     /// `UITextChecker` and must never be split into two words by exact 2-word recovery.
@@ -309,3 +311,42 @@ extension TypingDecoder {
         }
     }
 }
+
+#if !AFTERWORD_DISTRIBUTION
+extension TypingDecoder {
+    /// How many candidates the phone's typing log keeps for each word.
+    static let loggedCandidates = 20
+
+    /// CBT-177: the word's readings past the three `Decision.readings` and two `nearMisses` it
+    /// hands on, best first by the decoder's own cost and never cut off at what the typed word
+    /// costs: `scored`, every word its search `found` (by index, with its spatial cost), and with
+    /// `candidateBeam` every word a search that wide finds.
+    func afterwordCandidates(
+        found: [Int: Double], scored: [Reading], typed: String, costs: [[Double]], letters: [UInt8],
+        prev: Int?, literalIndex: Int?, frame: NeuralFrame?
+    ) -> [Reading] {
+        var pool = scored
+        var words = found.map { ($0.key, $0.value) }
+        if candidateBeam > 0 {
+            words += search(
+                model, costs, range: 0..<costs.count, limit: .max, maxEdits: parameters.maxEdits,
+                skipping: neverSuggest.words, beam: candidateBeam
+            )
+            if !userWords.isEmpty {
+                for (word, spatial) in search(
+                    userWords, costs, range: 0..<costs.count, limit: .max, maxEdits: parameters.maxEdits, beam: candidateBeam
+                ) where userWords.codes[word] != letters {
+                    pool.append(Reading(text: userWords.texts[word], cost: spatial + parameters.lmWeight * parameters.userWordCost))
+                }
+            }
+        }
+        for (word, spatial) in words where word != literalIndex && !neverSuggest.follows(word, after: prev) {
+            let text = model.word(word)
+            let lm = neuralLM(lmCost(word, after: prev), word: text, frame: frame)
+            pool.append(Reading(text: text, cost: spatial + parameters.lmWeight * lm + properNounCost(for: text)))
+        }
+        var seen: Set<String> = [typed]
+        return Array(pool.sorted { $0.cost < $1.cost }.filter { seen.insert($0.text.lowercased()).inserted }.prefix(candidateDepth))
+    }
+}
+#endif

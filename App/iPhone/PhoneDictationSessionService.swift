@@ -174,6 +174,9 @@ final class PhoneDictationSessionService {
                 jobID: jobID, style: recordingStyle, document: intent.document, blocksCleanup: intent.blocksCleanup,
                 textBefore: intent.textBefore, textAfter: intent.textAfter, selectedText: intent.selectedText
             )
+            #if AFTERWORD_OWNER_BUILD
+            self.noteTraining(intent.keepsForTraining, jobID: jobID)
+            #endif
         }
     }
 
@@ -649,8 +652,15 @@ final class PhoneDictationSessionService {
                 jobID: command.jobID, style: command.style, document: command.document, blocksCleanup: command.blocksCleanup,
                 textBefore: command.textBefore, textAfter: command.textAfter, selectedText: command.selectedText
             )
+            #if AFTERWORD_OWNER_BUILD
+            noteTraining(command.keepsForTraining, jobID: command.jobID)
+            #endif
         case .stop:
             guard activeJob?.id == command.jobID else { return }
+            #if AFTERWORD_OWNER_BUILD
+            // Its tray was tapped while it recorded.
+            if command.keepsForTraining == false { noteTraining(false, jobID: command.jobID) }
+            #endif
             finish(stopSentAt: command.sentAt)
         case .cancel:
             guard activeJob?.id == command.jobID, state == .recording || state == .transcribing else { return }
@@ -659,6 +669,16 @@ final class PhoneDictationSessionService {
             publishSnapshot(signal: true)
         }
     }
+
+    #if AFTERWORD_OWNER_BUILD
+    /// Whether the dictation under way may be kept for training, saved with its recording for a later
+    /// keyboard's retry.
+    private func noteTraining(_ keeps: Bool?, jobID: String) {
+        guard activeJob?.id == jobID, state == .recording, activeJob?.record.keepsForTraining != keeps else { return }
+        activeJob?.record.keepsForTraining = keeps
+        if let record = activeJob?.record { recovery.begin(record) }
+    }
+    #endif
 
     private func begin(
         jobID: String, style: DictationStyle, document: UUID?, blocksCleanup: Bool, textBefore: String?, textAfter: String?,
@@ -688,7 +708,8 @@ final class PhoneDictationSessionService {
         let onHeadset = input?.portType == .bluetoothHFP || input?.portType == .bluetoothLE
         #if AFTERWORD_OWNER_BUILD
         let hub = PhoneTrainingCapture.store?.hubEndpoint()
-        // Never for Verbatim: the hub's model always cleans up as it transcribes. Set before the first sample.
+        // Never for Verbatim: the hub's model always cleans up as it transcribes. The field rule is cleanup's, as in
+        // the keyboard. Set before the first sample.
         let mayStream = preferences.automaticEngine && style != .verbatim && !blocksCleanup && MicCalibrationSession.current() == nil
         hubStream = mayStream ? hub.map { HubStreamingSession(endpoint: $0) } : nil
         writer.hubStream = hubStream
@@ -855,14 +876,19 @@ final class PhoneDictationSessionService {
             #if AFTERWORD_OWNER_BUILD
             var training: TrainingDictationRecord?
             var diagnosticContext = RecentDictationDiagnostic.Context()
+            var hubTriedCloud = false
+            #else
+            let hubTriedCloud = false
             #endif
             var editRewriteFailed = false
             if case .success(let raw) = outcome {
                 #if AFTERWORD_OWNER_BUILD
-                let hubTriedCloud = !isEditMode && hub.cleanup?.triedCloud == true
-                let prepared = isEditMode ? nil : hub.cleanup?.prepared(for: preferences.effectiveHostCleanupTier)
+                let tier = preferences.effectiveHostCleanupTier
+                let deviceHasKey = hub.cleanup?.isPaused == true
+                    && ProviderKeyStore.hasKey(for: preferences.hostCloudModel, isAutomatic: tier == .automatic)
+                hubTriedCloud = !isEditMode && hub.cleanup?.triedCloud(deviceHasKey: deviceHasKey) == true
+                let prepared = isEditMode ? nil : hub.cleanup?.prepared(for: tier, deviceHasKey: deviceHasKey)
                 #else
-                let hubTriedCloud = false
                 let prepared: DictationPipeline.Prepared? = nil
                 #endif
                 #if AFTERWORD_OWNER_BUILD
@@ -894,7 +920,7 @@ final class PhoneDictationSessionService {
                 #endif
                 // Text-only cleanup in the host app. If all available stages fail, keep the
                 // formatter's text (or leave the selection unchanged in Edit Mode).
-                // Never in a field that keeps dictation as heard (logins, URLs, search, terminals).
+                // Never in a field that keeps dictation as heard (`KeyboardFieldPolicy.blocksTextCleanup`).
                 if let text = formatted, !text.isEmpty, (isEditMode || preferences.effectiveHostCleanupTier != .rulesOnly), !job.blocksCleanup {
                     var ran: PhoneDictationCleanup.Cleaned
                     if let prepared {
@@ -1020,12 +1046,10 @@ final class PhoneDictationSessionService {
                     let model = cleanedUp?.engine
                     let usedFastLocal = model == "fast-local"
                     let usedLocal = usedFastLocal || model == "apple-fm" // an edit's fallback
-                    let hubTriedCloud = !isEditMode && hub.cleanup?.triedCloud == true
                     let fellBack = usedLocal && (hubTriedCloud || cleanedUp?.usedLocalFallback == true)
                     let provider = usedFastLocal ? "local" : model == "apple-fm" ? "apple"
                         : model.flatMap(CloudTextModel.init(rawValue:))?.provider.rawValue ?? cleanedUp?.provider?.rawValue
-                    let hubContext = hub.cleanup?.reason == CloudTextError.label(for: CloudTextError.missingAPIKey)
-                        ? nil : hub.cleanup?.context
+                    let hubContext = hubTriedCloud || hub.cleanup?.finalText != nil ? hub.cleanup?.context : nil
                     result.recentDictationDiagnostic = .init(
                         timestamp: stopDate,
                         winner: winner,
@@ -1052,9 +1076,9 @@ final class PhoneDictationSessionService {
                 ending = recovery.deliver(text, of: record) {
                     let publish = { self.bridge?.publishResult(publishedResult) == true }
                     #if AFTERWORD_OWNER_BUILD
-                    // Training Capture: the clip waits (moved, not deleted) for the keyboard to say the
-                    // text went into a field capture allows; never from a search or URL field.
-                    if !job.blocksCleanup, var record = training {
+                    // Training Capture: the clip waits (moved, not deleted) for the keyboard to say where the
+                    // text went; only from a field capture allows, with its tray untapped.
+                    if record.keepsForTraining == true, var record = training {
                         record.totalMs = stopToFieldMs
                         record.calibration = calibration?.session.trainingTag(heard)
                         return PhoneTrainingCapture.stageWarm(record, audio: captured.url, jobID: job.id, once: publish)
