@@ -174,6 +174,29 @@ struct HandheldMicrophoneTests {
         #expect(report.kind == .incident && report.deviceFault == .connection)
     }
 
+    @Test func oneNoticeForThreeDifferentFailedPressesUntilFiveQuietMinutes() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var prior: [(UUID, Date, HandheldFailureNotice)] = []
+        func add(_ seconds: Double, id: UUID = UUID(), age: Double = 0) -> HandheldFailureNotice? {
+            let now = start.addingTimeInterval(seconds)
+            let at = now.addingTimeInterval(-age)
+            let result = HandheldFailureNotice.classify(recording: id, at: at, now: now, previous: prior)
+            if let result { prior.append((id, at, result)) }
+            return result
+        }
+        let first = UUID()
+        #expect(add(0, id: first) == .local)
+        #expect(add(20, id: first) == .local)
+        #expect(add(30) == .local)
+        #expect(add(50, age: 360) == nil)
+        #expect(add(60) == .alert)
+        #expect(add(200) == .grouped)
+        #expect(add(400) == .grouped)
+        #expect(add(700) == .local)
+        #expect(add(800) == .local)
+        #expect(add(999) == .alert)
+    }
+
     @Test func samplesAreTheMicrophonesOwn() {
         #expect(HandheldAudio.samples(Data([0x00, 0x80, 0x00, 0x00, 0x00, 0x40])) == [-1, 0, 0.5])
         #expect(HandheldAudio.level([0, 0, 0]) == 0)

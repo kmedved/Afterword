@@ -125,6 +125,8 @@ private final class HandheldPMDesk {
         let elapsedMs: Int
         let build: Int
         var delivered = false
+        var notice: HandheldFailureNotice?
+        var pending: Bool { notice == .alert && !delivered }
 
         var summary: String {
             "\(at.ISO8601Format()) · \(action) · \(code) · \(elapsedMs) ms · R1 build \(build) · \(recording.uuidString.prefix(8))"
@@ -169,13 +171,28 @@ private final class HandheldPMDesk {
         if incidents.contains(where: { $0.recording == recording.id && $0.action == action && $0.code == code }) {
             return true
         }
-        let event = Incident(
+        let now = Date()
+        let at = recording.kind == .incident
+            ? min(now, Date(timeIntervalSince1970: recording.startedAt / 1_000)) : now
+        var event = Incident(
             id: UUID(), recording: recording.id, action: action, code: code,
-            at: recording.kind == .incident ? Date(timeIntervalSince1970: recording.startedAt / 1_000) : Date(),
-            elapsedMs: elapsedMs, build: recording.appBuild ?? 0
+            at: at, elapsedMs: elapsedMs, build: recording.appBuild ?? 0
         )
         log.info("R1 failure: \(event.summary)")
         guard FileManager.default.fileExists(atPath: reportRoute.path) else { return false }
+        switch recording.kind {
+        case .checkT3, .pmList, .pmStatus, .pmBack, .pmTimeout, .pmHidden:
+            break // Reading availability or closing a review isn't a failed recording.
+        case .incident where recording.deviceFault == .editorCheck || recording.deviceFault == .pmConnection:
+            break // The handheld also reports failed lookups this way, with no indication of a press.
+        default:
+            event.notice = HandheldFailureNotice.classify(
+                recording: event.recording, at: at, now: now,
+                previous: incidents.compactMap { item in
+                    item.notice.map { (item.recording, item.at, $0) }
+                }
+            )
+        }
         incidents.append(event)
         guard persistReports() else { incidents.removeLast(); return false }
         deliverReports()
@@ -184,7 +201,9 @@ private final class HandheldPMDesk {
 
     private func persistReports() -> Bool {
         do {
-            try JSONEncoder().encode(incidents).write(to: incidentFile, options: .atomic)
+            let retained = incidents.dropLast(128).filter(\.pending) + Array(incidents.suffix(128))
+            try JSONEncoder().encode(retained).write(to: incidentFile, options: .atomic)
+            incidents = retained
             return true
         } catch {
             log.warning("R1 failure: could not save local report")
@@ -195,21 +214,21 @@ private final class HandheldPMDesk {
     /// Use the receiver's existing connection refresh to resume after either
     /// app restarts. The same command ID survives a lost acknowledgement.
     private func deliverReports() {
-        guard !reporting, let event = incidents.first(where: { !$0.delivered }),
+        guard !reporting, let event = incidents.first(where: \.pending),
               ContinuousClock.now >= retryReportsAfter, bridge.isConnected, unlocked,
               FileManager.default.fileExists(atPath: reportRoute.path) else { return }
         reporting = true
         Task {
             defer { reporting = false }
-            guard await bridge.request("report", draftId: event.id, text: event.summary)?.state == "accepted",
+            let message = "Three R1 attempts failed within five minutes ending at \(event.at.ISO8601Format()). "
+                + "Investigate in the background. Only interrupt the owner if action is needed."
+            guard await bridge.request("report", draftId: event.id, text: message)?.state == "accepted",
                   let index = incidents.firstIndex(where: { $0.id == event.id }) else {
                 retryReportsAfter = .now + .seconds(15)
                 log.info("R1 failure: report waiting for T3, \(event.recording.uuidString.prefix(8))")
                 return
             }
             incidents[index].delivered = true
-            // Keep the last 128 receipts and every outstanding failure.
-            if index >= 128 { incidents.removeFirst(index - 127) }
             _ = persistReports()
             log.info("R1 failure: queued in T3, \(event.recording.uuidString.prefix(8))")
         }
