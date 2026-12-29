@@ -30,6 +30,8 @@ public final class HandheldPMBridge {
         fileprivate let id: UUID
         public let state: String
         public let targets: [HandheldPMTarget]?
+        public let before: String?
+        public let after: String?
     }
 
     private var listener: PrivateUnixSocket?
@@ -112,12 +114,14 @@ public final class HandheldPMBridge {
 
     public func request(_ action: String, key: String? = nil, draftId: UUID? = nil, text: String? = nil) async -> Answer? {
         let id = UUID()
-        // A focus request is useful only at the start of a live hold. Do not let an old
-        // client that ignores it delay a dictation for the normal PM response timeout.
-        let focusing = action == "focusComposer"
+        // A foreground edit must never run late. A submit gets time to observe the
+        // editor clear, with no retry if the acknowledgement is lost.
+        let editing = action == "composer" && (key == "insert" || key == "submit")
+        let foreground = action == "focusComposer" || action == "composer"
+        let expires = Date().addingTimeInterval(editing ? 1.1 : 0.4)
         let message = Request(
             id: id, action: action, key: key, draftId: draftId, text: text,
-            deadline: focusing ? Date().addingTimeInterval(0.4).timeIntervalSince1970 * 1_000 : nil
+            deadline: foreground ? expires.timeIntervalSince1970 * 1_000 : nil
         )
         guard ready, let data = try? JSONEncoder().encode(message) else { return nil }
         guard PrivateUnixSocket.write(data + [10], to: peer, timeoutMs: 0) else {
@@ -125,7 +129,7 @@ public final class HandheldPMBridge {
             return nil
         }
         let deadline = Task {
-            try? await Task.sleep(for: focusing ? .milliseconds(450) : .seconds(13))
+            try? await Task.sleep(for: foreground ? .milliseconds(editing ? 1_250 : 450) : .seconds(13))
             if !Task.isCancelled { pending.removeValue(forKey: id)?.resume(returning: nil) }
         }
         defer { deadline.cancel() }

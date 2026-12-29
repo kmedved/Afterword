@@ -40,18 +40,19 @@ R1 Mic 1.10 remembers the last home address that passed the Studio's TLS checks.
 **Dictate** is the default. Tapping it checks the current editor and sends no audio or text. A hold of 300 ms or longer requests a single submission only
 on the initial live connection and only in T3 Tabs. You may paste first. Put the caret where you want to dictate and leave
 the selection collapsed. The same named composer, window, thread route, text and caret must remain in place through release.
-Afterword reads the editor text and caret together and uses that same snapshot to choose spaces and verify the insertion.
-When a paired live hold starts in the T3 conversation outside the editor, Afterword can ask the front T3 window
-to focus its only visible message editor. T3 restores its own cursor. Another text input, a dialog, a selection in
-the editor or multiple visible editors prevents automatic focus. The request expires after 400 ms and carries
-no prompt. Afterword verifies the window, editor and draft after focus and again before sending. Normal taps
-stay with the original cursor. When T3 cannot restore focus, Afterword can only reread the same field.
-It checks for input on the Mac and inserts the dictated words once. T3 can briefly show an intermediate value, so Afterword
-can reread the editor over 300 ms. An empty editor can show Stop or Resume in place of the submit button. Afterword never presses those controls. It activates Submit, Queue, Steer or the configured Compact and send action only when the whole draft matches the original with
-the exact insertion and the same chat still has focus. A failed verification leaves a draft and logs the reason without the text.
-The button is pressed at most once. If T3 does not clear the draft, the R1 says to check T3. It never presses Return.
+A paired live R1 uses the existing private connection to T3 Tabs 466 or later. The foreground desktop checks
+its chat editor at the press. Only a hold can restore the cursor in a single visible editor, and only when no
+dialog, conflicting input or selection is active. The editor keeps the original chat, document and caret.
+Afterword receives short snippets around that caret for spacing. It transcribes as usual, including the
+non-activating live preview even if the library is hidden. On delivery, T3 compares the reservation, inserts the
+plain text once and, for a hold, activates the ordinary submit control. It never activates Stop or Resume.
+A lost acknowledgement means check T3. A reserved edit never falls back to keyboard events or a paste.
 
-If macOS Secure Input is already on, a paired R1 advertising `earlyBlock` gets a `blocked` reply to the Dictate check or a live cursor recording on an unlocked Mac. The recording gets this reply before `ready`, so no audio leaves the R1 and the owner gets the warning immediately. This leaves the release and insertion checks in place. Older clients keep the original behavior. The receiver logs device timing separately from its conservative release estimate. Timing reported by the R1 never relaxes any delivery check.
+The desktop-wide Secure Input signal can be stale. The signed foreground chat takes an app message and
+doesn't use system typing. Password fields and all system insertion paths retain their protection.
+Without a confirmed chat, a paired R1 advertising `earlyBlock` gets a `blocked` reply when Secure Input is
+already active on an unlocked Mac, before any audio leaves the handheld. Earlier clients keep their cursor
+checks. Recording timing reported by the R1 never relaxes the delivery checks.
 
 With Training Capture enabled, eligible R1 insertions follow the [Mac push-to-talk capture policy](TRAINING_CAPTURE.md).
 The training record identifies the microphone with `micReason: "rabbit-r1"`. The record includes only the dictated addition
@@ -59,7 +60,13 @@ as inserted text. The original composer draft is used in memory to check the sen
 
 ### Changing a draft to a send
 
-On paired Wi-Fi with R1 Mic 1.9, click to start, then double-click at the end to submit the focused T3 draft. Start the extra click within 400 ms of releasing the stop click. The first stop click types immediately. Only a live draft whose original editor and caret were verified can offer an extra click. The separate `sendDraft` command names that recording and carries no text. The offer is consumed once, expires after four seconds and is omitted from replayed receipts. Before pressing the T3 button Afterword rechecks the unlocked session, chat, entire draft and caret. When T3 exposes the empty paragraph as one line break, the first paste can replace it. Afterword accepts this only if the entire result equals the dictated insertion and the cursor is at its end. Existing text and line breaks in a nonempty draft are verified exactly. It never retypes the words or retries a button press.
+R1 Mic 1.11 accepts either a double-click to finish a tap recording, or a fresh double-click within eight seconds
+of **Typed in T3**. Start the second click within 500 ms of releasing the first. The first stop click types
+immediately. A new press starts capture at once, but a subsequent double-click discards the tentative audio
+on the R1. Only an explicitly confirmed, unsent draft qualifies. The Mac allows one additional second for transit.
+The separate `sendDraft` command names that recording and carries no text. The offer is consumed once, never
+replayed, and requires the original unlocked session, device, chat, draft and caret. A hold that inserted text
+without clicking Send can also offer the button. An unconfirmed submission never does.
 
 For cable-free diagnosis, the Studio's `afterword.log` records `R1 Wi-Fi` and `R1 Tailscale` events with app build number, command, short recording identifier and PM state. A PM review can finish with a confirmation, Back, loss of focus or timeout. The log includes no PM transcript or pairing credential.
 
