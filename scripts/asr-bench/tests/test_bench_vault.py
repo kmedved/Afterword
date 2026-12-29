@@ -1764,6 +1764,104 @@ class CumulativeBudgetAndRecitationTests(VaultCase):
         self.assertEqual((rc5, google5.sent, len(fb5_runner.sent)), (0, [], 1))
         self.assertEqual(bench_vault.read_step1(self.labels, c3)["transcript"], "recovered once codex returned")
 
+    def test_queue_prioritizes_eval_then_dev_then_train_past_preexisting_train_clips(self):
+        # Find deterministic recording IDs landing in train, dev, and eval splits.
+        by_split = {}
+        for n in range(1, 200):
+            cand = uid(n)
+            split = HUB.eval_cluster_split(cand)
+            if split not in by_split:
+                by_split[split] = n
+            if len(by_split) == 3:
+                break
+        self.assertEqual(set(by_split), {"train", "dev", "eval"})
+        train_id = self.recording(by_split["train"], speech(4) + [ROOM] * 4 + speech(4))
+        # Pre-cut the train recording so 2 unlabeled train clips already sit in manifest.json (mirroring live Hub).
+        self.ingest()
+        self.assertEqual(len(self.clips(train_id)), 2)
+
+        dev_id = self.recording(by_split["dev"], speech(4) + [ROOM] * 4 + speech(4))
+        eval_id = self.recording(by_split["eval"], speech(4) + [ROOM] * 4 + speech(4))
+
+        # Dry run must advertise eval as the next recording to cut despite 2 waiting train clips,
+        # and upper-bound worst-case cost across multi-clip short recordings (>= $0.1263 for 2 clips).
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "k"}):
+            rc_dry = self.quietly(bench_vault.main, [
+                "queue", "--library", str(self.library), "--listener", "gemini",
+                "--max-clips", "2", "--max-total-usd", "45.00", "--dry-run",
+            ])
+        self.assertEqual(rc_dry, 0)
+        dry_out = self.out.getvalue()
+        self.assertIn(f"next cut: {eval_id} [eval]", dry_out)
+        self.assertIn("for at most $0.13", dry_out)
+
+        # Round 1 (max_clips=2): must cut eval (not stop because 2 train clips already exist!) and label both eval clips.
+        def run_round(answers, max_clips=2, max_total_usd=45.0, workers=1):
+            google = Google(*answers, served="gemini-4-hydrogen")
+            budget = bench_vault.Budget(max_usd=10.0, max_total_usd=max_total_usd,
+                                        prior_usd=bench_vault.load_gemini_spend(self.vault),
+                                        on_spend=lambda total: bench_vault.write_gemini_spend(self.vault, total))
+            listener = bench_vault.GeminiListener("gemini-4-hydrogen", "k", budget, post=google, sleep=lambda s: None)
+            with bench_vault.locked(self.vault):
+                return self.quietly(bench_vault.queue, self.library, self.vault, self.training, listener, None,
+                                    max_clips=max_clips, workers=workers, now=NOW), google
+
+        rc1, g1 = run_round(["eval one", "eval two"], max_clips=2)
+        self.assertEqual((rc1, len(g1.sent)), (0, 2), self.out.getvalue())
+        self.assertEqual([bench_vault.read_step1(self.labels, c)["transcript"] for c in self.clips(eval_id)],
+                         ["eval one", "eval two"])
+        self.assertNotIn(f"recording:{dev_id}", bench_vault.load_manifest(self.vault)["sources"], "dev waits until room opens")
+        self.assertTrue(all(bench_vault.read_step1(self.labels, c) is None for c in self.clips(train_id)))
+
+        # Round 2 (max_clips=2): eval is 100% done -> must cut and label dev next, still leaving preexisting train clips for last.
+        rc2, g2 = run_round(["dev one", "dev two"], max_clips=2)
+        self.assertEqual((rc2, len(g2.sent)), (0, 2), self.out.getvalue())
+        self.assertEqual([bench_vault.read_step1(self.labels, c)["transcript"] for c in self.clips(dev_id)],
+                         ["dev one", "dev two"])
+        self.assertTrue(all(bench_vault.read_step1(self.labels, c) is None for c in self.clips(train_id)))
+
+        # Round 3 (max_clips=2): eval + dev are 100% done -> labels the preexisting train clips.
+        rc3, g3 = run_round(["train one", "train two"], max_clips=2)
+        self.assertEqual((rc3, len(g3.sent)), (0, 2), self.out.getvalue())
+        self.assertEqual([bench_vault.read_step1(self.labels, c)["transcript"] for c in self.clips(train_id)],
+                         ["train one", "train two"])
+
+    def test_tight_budget_cuts_affordable_eval_and_never_races_train_with_workers(self):
+        by_split = {}
+        for n in range(1, 200):
+            cand = uid(n)
+            split = HUB.eval_cluster_split(cand)
+            if split in ("eval", "train") and split not in by_split:
+                by_split[split] = n
+            if len(by_split) == 2:
+                break
+        train_id = self.recording(by_split["train"], speech(4))
+        self.ingest()  # pre-existing 4s train clip
+        eval_id = self.recording(by_split["eval"], speech(4))
+        # Seed $44.9350 ($0.0650 left: < worst_case(90s)=$0.06726, >= worst_case(4s)=$0.06313).
+        # With 2 workers, eval must still be cut AND win the last budget slot ahead of the existing train clip!
+        bench_vault.write_gemini_spend(self.vault, 44.9350)
+        google = Google("eval wins", "train loses", served="gemini-4-hydrogen")
+        budget = bench_vault.Budget(max_usd=10.0, max_total_usd=45.0,
+                                    prior_usd=bench_vault.load_gemini_spend(self.vault),
+                                    on_spend=lambda total: bench_vault.write_gemini_spend(self.vault, total))
+        # Delay eval's afconvert slightly to prove tiered execution (not luck) keeps train from racing eval.
+        real_run = subprocess.run
+
+        def slow_eval_convert(cmd, **kwargs):
+            if "afconvert" in str(cmd[0]) and any(self.clips(eval_id)[0]["id"] in str(arg) for arg in cmd):
+                time.sleep(0.05)
+            return real_run(cmd, **kwargs)
+
+        listener = bench_vault.GeminiListener("gemini-4-hydrogen", "k", budget, run=slow_eval_convert, post=google, sleep=lambda s: None)
+        with bench_vault.locked(self.vault):
+            rc = self.quietly(bench_vault.queue, self.library, self.vault, self.training, listener, None,
+                              max_clips=4, workers=2, now=NOW)
+        self.assertEqual(rc, 0, self.out.getvalue())
+        self.assertEqual(len(google.sent), 1)
+        self.assertEqual(bench_vault.read_step1(self.labels, self.clips(eval_id)[0])["transcript"], "eval wins")
+        self.assertIsNone(bench_vault.read_step1(self.labels, self.clips(train_id)[0]))
+
 
 if __name__ == "__main__":
     unittest.main()
