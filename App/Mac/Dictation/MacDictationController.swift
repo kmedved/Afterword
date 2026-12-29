@@ -1328,7 +1328,8 @@ final class MacDictationController: ObservableObject {
                 readsSelection: selectionPolicy, readsSurroundings: readsSurroundings
             )
             #if AFTERWORD_OWNER_BUILD
-            if let handheld = dictation.handheld, handheld.sendToT3, self.capturing === dictation {
+            if let handheld = dictation.handheld, self.capturing === dictation,
+               handheld.sendToT3 || (handheld.offerSend && target.appBundleID == "local.t3tabs.desktop") {
                 handheld.composer = await T3HandheldComposer.capture(target, log: self.log)
                 if let composer = handheld.composer {
                     let context = composer.draft.context
@@ -1882,16 +1883,20 @@ final class MacDictationController: ObservableObject {
         case .some where !inserter.isSameTarget(keyDownTarget, releaseTarget): "Focus changed"
         default: nil
         }
-        if keptFor == nil, let handheld = dictation.handheld, handheld.sendToT3 {
+        if keptFor == nil, let handheld = dictation.handheld, handheld.sendToT3 || handheld.offerSend && handheld.composer != nil {
+            var refusal: String?
             if let composer = handheld.composer, let pressed = dictation.timings.keyDown, !output.isSelectionRewrite,
                await composer.stillUnchanged(), lastAppSwitch <= pressed {
                 let age = ProcessInfo.processInfo.systemUptime - pressed
                 if [CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown].contains(where: {
                     CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < age
-                }) { keptFor = "The Mac was in use" }
+                }) { refusal = "The Mac was in use" }
             } else {
-                keptFor = "Check the T3 draft and cursor"
+                refusal = "Check the T3 draft and cursor"
             }
+            // A normal tap still types when T3 confirmation is unavailable.
+            if handheld.sendToT3 { keptFor = refusal }
+            else if refusal != nil { handheld.composer = nil }
         }
         let reviewingPM = dictation.handheld?.reviewPM == true
         if reviewingPM, text.utf8.count > 16_000 { keptFor = "Too long to review on the R1" }
@@ -1939,6 +1944,16 @@ final class MacDictationController: ObservableObject {
                     case .submitted(confirmed: true): log.info("R1 send: T3 cleared the submitted draft")
                     case .submitted(confirmed: false): log.info("R1 send: T3 submission unconfirmed")
                     default: log.info("R1 send: left a draft")
+                    }
+                } else if let handheld = dictation.handheld, handheld.offerSend, handheld.isLive,
+                          let composer = handheld.composer, let pressed = dictation.timings.keyDown {
+                    handheld.sendDraft = { [weak self] in
+                        guard let self, self.preferences.isEnabled, self.lockDescriptor >= 0, self.capturing == nil,
+                              self.lastAppSwitch <= pressed, !Task.isCancelled,
+                              let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+                              session[kCGSessionOnConsoleKey as String] as? Bool == true,
+                              session["CGSSessionScreenIsLocked"] as? Bool != true else { return nil }
+                        return await composer.submit(text, requireCaret: true, log: self.log)
                     }
                 }
                 #endif

@@ -49,6 +49,12 @@ With Training Capture enabled, eligible R1 insertions follow the [Mac push-to-ta
 The training record identifies the microphone with `micReason: "rabbit-r1"`. The record includes only the dictated addition
 as inserted text. The original composer draft is used in memory to check the send. Notes go to the library.
 
+### Changing a draft to a send
+
+On paired Wi-Fi with R1 Mic 1.9, click to start, then double-click at the end to submit the focused T3 draft. Start the extra click within 400 ms of releasing the stop click. The first stop click types immediately. Only a live draft whose original editor and caret were verified can offer an extra click. The separate `sendDraft` command names that recording and carries no text. The offer is consumed once, expires after four seconds and is omitted from replayed receipts. Before pressing the T3 button Afterword rechecks the unlocked session, chat, entire draft and caret. It never retypes the words or retries a button press.
+
+For cable-free diagnosis, the Studio's `afterword.log` records `R1 Wi-Fi:` events with app build number, command, short recording identifier and PM state. A PM review can finish with a confirmation, Back, loss of focus or timeout. The log includes no PM transcript or pairing credential.
+
 ## T3 project managers
 
 The Studio must be unlocked. R1 Mic 1.8 sends PM audio as `pm`, which bypasses the cursor and clipboard. The paired Wi-Fi listener returns a transcript to the R1 and keeps a two-minute draft in memory. Late or recovered audio can reach history only. A separate `pmSend` must match the device, destination and recording ID. Afterword sends its own transcription. It never accepts message text from the handheld.

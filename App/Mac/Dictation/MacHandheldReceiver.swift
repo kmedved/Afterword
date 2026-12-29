@@ -42,6 +42,8 @@ final class MacHandheldDictation {
     /// The press got here as it happened, so what had the cursor then is where it was going.
     var isLive = true
     var sendToT3 = false
+    var offerSend = false
+    var sendDraft: (@MainActor () async -> HandheldOutcome?)?
     var copyOnly = false
     var reviewPM = false
     var usesCursor: Bool { !copyOnly && !reviewPM }
@@ -178,9 +180,16 @@ private final class HandheldPMDesk {
             keepIfAccepted = nil
             return answer(receipt.state)
         }
-        guard request.kind == .pmSend, let draft, draft.receipt.id == request.id,
-              draft.receipt.device == device, draft.receipt.key == key, .now < draft.expires
-        else { return answer("expired") }
+        guard let draft, draft.receipt.id == request.id, draft.receipt.device == device,
+              draft.receipt.key == key, .now < draft.expires else { return answer("expired") }
+        switch request.kind {
+        case .pmBack, .pmHidden, .pmTimeout:
+            self.draft = nil
+            expiry?.cancel()
+            return answer("closed")
+        case .pmSend: break
+        default: return answer("expired")
+        }
         guard bridge.isConnected else { return answer("unavailable") }
         var receipt = draft.receipt
         // Consume before the first suspension. An interrupted send is never silently retried.
@@ -212,6 +221,13 @@ final class MacHandheldReceiver {
 
     private weak var controller: MacDictationController?
     private let pmDesk: HandheldPMDesk
+    private struct TypedDraft {
+        let id: UUID
+        let device: String
+        let expires: ContinuousClock.Instant
+        let send: @MainActor () async -> HandheldOutcome?
+    }
+    private var typedDraft: TypedDraft?
     private let devicesURL: URL
     private let incomingURL: URL
     private let port: NWEndpoint.Port
@@ -278,6 +294,7 @@ final class MacHandheldReceiver {
     }
 
     func stop() {
+        typedDraft = nil
         pmDesk.stop()
         listeners.values.forEach { $0.cancel() }
         listeners.removeAll()
@@ -355,15 +372,34 @@ final class MacHandheldReceiver {
                 log.warning("Handheld microphone refused: unknown token")
                 return await connection.send(.unauthorized)
             }
+            let event = "\(recording.kind.rawValue) \(recording.id.uuidString.prefix(8))"
+            if route == .wifi {
+                log.info("R1 Wi-Fi: \(event), build \(recording.appBuild ?? 0)")
+            }
             switch recording.kind {
-            case .pmList, .pmSend, .pmStatus:
+            case .sendDraft:
+                guard route == .wifi, let draft = typedDraft, draft.id == recording.id,
+                      draft.device == device.tokenSHA256, .now < draft.expires else {
+                    log.info("R1 Wi-Fi: \(event) expired")
+                    return await connection.send(.result(.kept(why: "Draft only")))
+                }
+                typedDraft = nil // Consume before awaiting the editor. Never type again or retry a press.
+                let outcome = await draft.send() ?? .kept(why: "Draft only")
+                switch outcome {
+                case .submitted(let confirmed): log.info("R1 Wi-Fi: \(event) \(confirmed ? "sent" : "unconfirmed")")
+                default: log.info("R1 Wi-Fi: \(event) left in editor")
+                }
+                return await connection.send(.result(outcome))
+            case .pmList, .pmSend, .pmStatus, .pmBack, .pmHidden, .pmTimeout:
                 guard route == .wifi else { return await connection.send(.unauthorized) }
                 let answer = await pmDesk.respond(to: recording, device: device.tokenSHA256)
+                if case .pm(let state, _) = answer { log.info("R1 Wi-Fi: \(event) \(state)") }
                 return await connection.send(answer)
             case .pm:
                 guard route == .wifi, recording.pmKey != nil else { return await connection.send(.unauthorized) }
             default: break
             }
+            typedDraft = nil
             // The same recording again means its earlier connection is dead. If it got as far as its text, that is
             // about to be the answer.
             while let stale = active[recording.id] {
@@ -383,8 +419,8 @@ final class MacHandheldReceiver {
                 let ready = await controller?.handheldT3Ready() == true
                 log.info("R1 send: T3 editor ready at mode selection: \(ready)")
                 await connection.send(.t3Ready(ready))
-            case .pmList, .pmSend, .pmStatus: return
-            case .dictation, .copy, .pm: try await dictate(recording, from: device, over: connection)
+            case .sendDraft, .pmList, .pmSend, .pmStatus, .pmBack, .pmHidden, .pmTimeout: return
+            case .dictation, .copy, .pm: try await dictate(recording, from: device, over: connection, route: route)
             case .note: try await receiveNote(recording, from: device, over: connection)
             }
         } catch is HandheldStreamParser.Failure {
@@ -403,7 +439,7 @@ final class MacHandheldReceiver {
     // MARK: - Dictation
 
     private func dictate(
-        _ recording: HandheldRecording, from device: HandheldDevices.Device, over connection: HandheldConnection
+        _ recording: HandheldRecording, from device: HandheldDevices.Device, over connection: HandheldConnection, route: Route
     ) async throws {
         let dictation = MacHandheldDictation(deviceName: device.name)
         dictation.isLive = recording.live != false && recording.ageMs <= 1_500
@@ -411,6 +447,8 @@ final class MacHandheldReceiver {
         dictation.reviewPM = recording.kind == .pm
         if dictation.reviewPM { dictation.isLive = dictation.isLive && recording.live == true }
         dictation.sendToT3 = recording.kind == .dictation && dictation.isLive && recording.live == true && recording.sendToT3 == true
+        dictation.offerSend = route == .wifi && recording.kind == .dictation && dictation.isLive && recording.live == true
+            && recording.offerSend == true && !dictation.sendToT3
         guard let controller, controller.startHandheld(dictation, pressed: recording.ageMs / 1_000), let sink = dictation.sink else {
             return await connection.send(.busy)
         }
@@ -443,9 +481,22 @@ final class MacHandheldReceiver {
                 if dictation.wasInterrupted { return await connection.send(.busy) }
                 if case .pmDraft(let text) = outcome {
                     let review = pmDesk.prepare(recording, device: device.tokenSHA256, text: text, keep: dictation.keepPMTraining)
+                    log.info("R1 Wi-Fi: pm \(recording.id.uuidString.prefix(8)) \(review ? "review ready" : "kept")")
                     let kept = HandheldOutcome.kept(why: "PM draft in Afterword")
                     results = (results + [(recording.id, kept)]).suffix(100)
                     return await connection.send(.result(review ? outcome : kept))
+                }
+                if case .inserted(let app) = outcome, let send = dictation.sendDraft {
+                    let id = recording.id
+                    typedDraft = TypedDraft(id: id, device: device.tokenSHA256, expires: .now + .seconds(4), send: send)
+                    Task { [weak self] in
+                        try? await Task.sleep(for: .seconds(4))
+                        if self?.typedDraft?.id == id { self?.typedDraft = nil }
+                    }
+                    // A reconnect can recover the original receipt but cannot arm a second send.
+                    results = (results + [(id, outcome)]).suffix(100)
+                    log.info("R1 Wi-Fi: dictation \(id.uuidString.prefix(8)) typed, second click available")
+                    return await connection.send(.typedDraft(app: app))
                 }
                 return await finish(recording.id, outcome, over: connection)
             }

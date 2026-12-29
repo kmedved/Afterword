@@ -1352,7 +1352,7 @@ struct T3HandheldComposer: @unchecked Sendable {
 
     /// Electron can briefly expose part of a paste. Retry only the reads, and only while the same
     /// chat is focused. The first button press ends the loop, even if its receipt is inconclusive.
-    @MainActor func submit(_ text: String, log: AppLog) async -> HandheldOutcome? {
+    @MainActor func submit(_ text: String, requireCaret: Bool = false, log: AppLog) async -> HandheldOutcome? {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let original = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let expected = draft.inserting(text).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1373,7 +1373,13 @@ struct T3HandheldComposer: @unchecked Sendable {
                 let primary = Self.controls(group, ax).filter { Self.sendActions.contains($0.name) && $0.enabled }
                 guard primary.count == 1 else { return .wait("no unique enabled send button") }
                 guard matches(ax) else { return .changedTarget }
-                guard Self.value(field, ax) == expected else { return .wait("draft changed before send") }
+                if requireCaret {
+                    guard draft.matchesInsertion(text, current: Self.readDraft(field, ax)) else {
+                        return .wait("draft or cursor changed")
+                    }
+                } else {
+                    guard Self.value(field, ax) == expected else { return .wait("draft changed before send") }
+                }
                 return .pressed(AXUIElementPerformAction(primary[0].button, kAXPressAction as CFString))
             }
             switch step {
