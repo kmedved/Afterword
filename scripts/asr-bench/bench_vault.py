@@ -48,6 +48,7 @@ import fcntl
 import functools
 import http.client
 import importlib.util
+import itertools
 import json
 import math
 import os
@@ -524,7 +525,7 @@ def cut_recording(audio, rec, vault, controls=0):
         return cut_source(vault, pcm, rec, library_times(audio), controls=controls)
 
 
-def ingest_recordings(library, vault, limit=None, enough=None, dry_run=False, prioritize_splits=False):
+def ingest_recordings(library, vault, limit=None, enough=None, dry_run=False, prioritize_splits=False, can_cut=None):
     """Cuts every recording not cut yet, at most `limit`, or until `enough(manifest, next_rec)`. Returns how many failed."""
     manifest = open_manifest(vault)
     recordings, unreadable = scan_library(library)
@@ -539,6 +540,8 @@ def ingest_recordings(library, vault, limit=None, enough=None, dry_run=False, pr
     for audio, rec in todo:
         if enough and enough(manifest, rec):
             break
+        if can_cut and not can_cut(rec):
+            continue
         controls = min(SILENCE_PER_RECORDING, SILENCE_CONTROLS - sum(c["is_silence_control"] for c in manifest["clips"]))
         try:
             clips, source = cut_recording(audio, rec, vault, max(0, controls))
@@ -2148,6 +2151,16 @@ def run_engines(vault, training_vault, app, engines, ledger_root, extra, split="
 
 # ------------------------------------------------------------------------------------------------ the background queue
 
+def rec_clip_upper_bound(rec):
+    """Strict upper bound on speech clips `segments.plan` can cut from one recording."""
+    return int(max(0.0, float(rec["source_dur_s"])) // (segments.MAX_GAP_S + segments.FRAME_S)) + 1
+
+
+def clip_tier(clip):
+    """Priority tier for Step 1 queue execution: dictations first, then eval -> dev -> train."""
+    return (0, 0) if clip["source_kind"] == "dictation" else (1, split_rank(clip.get("split")))
+
+
 def queue(library, vault, training_vault, listener, reviewer=None, max_clips=60, workers=1, dry_run=False, now=None,
           fallback=None):
     """One round of everything that is due, for a scheduled job: deletions, then dictations, then the backlog of recordings,
@@ -2160,7 +2173,7 @@ def queue(library, vault, training_vault, listener, reviewer=None, max_clips=60,
         waiting = unlabeled(labels, manifest["clips"], prioritize_splits=True)
         todo = [rec for _, rec in sampling_order(scan_library(library)[0], manifest["split_seed"], prioritize_splits=True)
                 if f"recording:{rec['source_id']}" not in manifest["sources"]]
-        uncut_cap = sum(max(1, math.ceil(rec["source_dur_s"] / segments.TARGET_S)) for rec in todo)
+        uncut_cap = sum(rec_clip_upper_bound(rec) for rec in todo)
         step1_clips = min(max_clips, len(waiting) + uncut_cap)
         rem_slots, step1_cost = max_clips, 0.0
         for clip in (c for c in waiting if c["source_kind"] == "dictation"):
@@ -2176,11 +2189,12 @@ def queue(library, vault, training_vault, listener, reviewer=None, max_clips=60,
                     break
                 step1_cost += listener.worst_case(clip["dur_s"])
                 rem_slots -= 1
-            split_uncut = sum(max(1, math.ceil(rec["source_dur_s"] / segments.TARGET_S))
-                              for rec in todo if rec.get("split") == split)
-            take = min(rem_slots, split_uncut)
-            step1_cost += take * listener.worst_case(float(segments.MAX_S))
-            rem_slots -= take
+            for rec in (r for r in todo if r.get("split") == split):
+                if rem_slots <= 0:
+                    break
+                take = min(rem_slots, rec_clip_upper_bound(rec))
+                step1_cost += take * listener.worst_case(min(float(rec["source_dur_s"]), float(segments.MAX_S)))
+                rem_slots -= take
         split_parts = [
             f"{s}: {sum(rec.get('split') == s for rec in todo)} uncut/"
             f"{sum(c['source_kind'] != 'dictation' and c.get('split') == s for c in waiting)} waiting"
@@ -2251,18 +2265,23 @@ def queue(library, vault, training_vault, listener, reviewer=None, max_clips=60,
                     if tries["step1"].get(c["id"], 0) < CLIP_TRIES and not (skip_recitation and c["id"] in recitation)]
         budget = getattr(listener, "budget", None)
         total_left = budget.total_left() if budget is not None else None
-        can_cut_more = total_left is None or total_left >= listener.worst_case(float(segments.MAX_S))
-        if can_cut_more:
+        can_cut_any = total_left is None or total_left >= listener.worst_case(0.0)
+        if can_cut_any:
             def has_enough(manifest, next_rec):
                 next_rank = split_rank(next_rec.get("split"))
                 ready = [c for c in due(manifest)
                          if c["source_kind"] == "dictation" or split_rank(c.get("split")) <= next_rank]
                 return len(ready) >= left
+
+            def rec_affordable(rec):
+                if total_left is None:
+                    return True
+                return total_left >= listener.worst_case(min(float(rec["source_dur_s"]), float(segments.MAX_S)))
             # Only as many recordings are cut as this round can label, finishing eval -> dev -> train first.
-            if ingest_recordings(library, vault, enough=has_enough, prioritize_splits=True):
+            if ingest_recordings(library, vault, enough=has_enough, prioritize_splits=True, can_cut=rec_affordable):
                 problems.append("some recordings couldn't be cut")
         pending = due(open_manifest(vault))
-        if total_left is not None and not can_cut_more:
+        if total_left is not None and total_left < listener.worst_case(float(segments.MAX_S)):
             batch = [c for c in pending if (c["id"] in recitation and fallback is not None)
                      or listener.worst_case(c["dur_s"]) <= total_left][:left]
             if not batch:
@@ -2273,15 +2292,24 @@ def queue(library, vault, training_vault, listener, reviewer=None, max_clips=60,
         if batch and not rest:
             with listening(training_vault) as ours:
                 if ours:
-                    result = hear_clips(vault, labels, batch, listener, workers, still_here(library, vault),
-                                        tries["step1"], fallback=fallback, recitation_blocked=recitation)
-                    print(f"label: {result['labeled']} labeled, {result['failed']} failed")
-                    rest = result["stopped"]
-                    total_cap_reached = bool(result["total_cap_reached"]) or (
+                    total_labeled = total_failed = 0
+                    # Run each priority tier (dictations, eval, dev, train) to completion before the next so parallel
+                    # workers on a lower-priority split can never race a higher-priority clip for the last budget slot.
+                    for _, group in itertools.groupby(batch, key=clip_tier):
+                        result = hear_clips(vault, labels, list(group), listener, workers, still_here(library, vault),
+                                            tries["step1"], fallback=fallback, recitation_blocked=recitation)
+                        total_labeled += result["labeled"]
+                        total_failed += result["failed"]
+                        rest = result["stopped"]
+                        total_cap_reached = total_cap_reached or bool(result["total_cap_reached"])
+                        if rest:
+                            break
+                    print(f"label: {total_labeled} labeled, {total_failed} failed")
+                    total_cap_reached = total_cap_reached or (
                         budget is not None and budget.total_left() is not None
                         and budget.total_left() < listener.worst_case(0.0))
-                    if result["failed"]:
-                        problems.append(f"Step 1 failed on {result['failed']} clips")
+                    if total_failed:
+                        problems.append(f"Step 1 failed on {total_failed} clips")
                     if rest and not total_cap_reached:
                         problems.append(f"Step 1 stopped: {rest}")
                 else:
