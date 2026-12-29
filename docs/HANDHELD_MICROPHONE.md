@@ -51,6 +51,8 @@ can reread the editor over 300 ms. An empty editor can show Stop or Resume in pl
 the exact insertion and the same chat still has focus. A failed verification leaves a draft and logs the reason without the text.
 The button is pressed at most once. If T3 does not clear the draft, the R1 says to check T3. It never presses Return.
 
+If macOS Secure Input is already on, a paired R1 advertising `earlyBlock` gets a `blocked` reply to the Dictate check or a live cursor recording on an unlocked Mac. The recording gets this reply before `ready`, so no audio leaves the R1 and the owner gets the warning immediately. This leaves the release and insertion checks in place. Older clients keep the original behavior. The receiver logs device timing separately from its conservative release estimate. Timing reported by the R1 never relaxes any delivery check.
+
 With Training Capture enabled, eligible R1 insertions follow the [Mac push-to-talk capture policy](TRAINING_CAPTURE.md).
 The training record identifies the microphone with `micReason: "rabbit-r1"`. The record includes only the dictated addition
 as inserted text. The original composer draft is used in memory to check the send. Notes go to the library.

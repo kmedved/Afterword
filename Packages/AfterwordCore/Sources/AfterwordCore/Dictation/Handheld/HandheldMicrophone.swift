@@ -47,8 +47,14 @@ public struct HandheldRecording: Codable, Equatable, Sendable {
     public var sendToT3: Bool?
     /// A click can offer a short second-click window. This flag alone never submits anything.
     public var offerSend: Bool?
+    /// The device can stop capture on a refusal in place of the initial ready frame.
+    public var earlyBlock: Bool?
     public var appBuild: Int?
     public var pmKey: String?
+
+    public var canRefuseLiveInput: Bool {
+        earlyBlock == true && kind == .dictation && live == true && ageMs <= 1_500
+    }
 }
 
 /// What follows the audio.
@@ -59,6 +65,9 @@ public struct HandheldEnd: Codable, Equatable, Sendable {
     /// was before that. An age would leave out how long this line took to get here, which a bad connection can make
     /// seconds. Counted from `ready`, which this Mac sent, the release can only seem earlier than it was.
     public var afterReadyMs: Double
+    /// Local durations only. Neither is used to decide if a recording is live.
+    public var releaseToEndMs: Int?
+    public var readyWaitMs: Int?
 }
 
 /// What became of a recording. The device deletes its copy on every one but `failed`.
@@ -73,7 +82,7 @@ public enum HandheldOutcome: Equatable, Sendable {
     case kept(why: String)
     case saved
     case empty
-    /// A password field: nothing typed, nothing kept.
+    /// A protected field or Mac Secure Input. Nothing typed, nothing kept.
     case blocked
     case failed(why: String)
 }
