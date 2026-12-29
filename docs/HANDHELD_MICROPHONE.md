@@ -96,8 +96,10 @@ For an eligible recording, Training Capture receives the dictated words after T3
   Port 47611 accepts tailnet addresses and this Mac. Its tokens do not authorize PM access or TLS commands.
 - **Only the hotkey owner listens.** Each listener follows its pairing file within two seconds. Remove the Wi-Fi
   link or its token digest to stop Wi-Fi. Removing the link leaves the original pairing available to the old helper.
-- **Offline audio stays out of the current app.** Dictations explicitly sent from the outbox, opened more than 1.5 s
-  after the press, or released before the Mac was ready go to history. Live holds also require unchanged focus.
+- **Offline audio stays out of the current app.** Dictations explicitly sent from the outbox or opened more than
+  1.5 s after the press go to history. For a paired live T3 hold only, a physical release up to 250 ms before
+  the first ready reply can still count if it reaches the Mac within one second and the original editor, chat,
+  draft and caret still match. Forced stops, retries and other modes cannot use that allowance.
 - **Never typed into the wrong place because it was late.** The R1 counts the release from this Mac's own `ready`, so a
   bad connection makes it look earlier, never later. Up to one second counts as on time, like the hotkey. Up to ten seconds it is typed only if nobody has pressed a key, clicked or
   switched apps on this Mac since the release. After that, if the Mac is locked, or if Afterword has restarted since, never. What isn't typed waits under

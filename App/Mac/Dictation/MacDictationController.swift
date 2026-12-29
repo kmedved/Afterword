@@ -2046,6 +2046,8 @@ final class MacDictationController: ObservableObject {
                 if [CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown].contains(where: {
                     CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < age
                 }) { refusal = "The Mac was in use" }
+            } else if sendNow, let bundle = keyDownTarget.appBundleID, bundle != "local.t3tabs.desktop" {
+                refusal = "Hold sends in T3 only. Tap twice to dictate"
             } else {
                 refusal = "Check the T3 draft and cursor"
             }
@@ -2075,7 +2077,18 @@ final class MacDictationController: ObservableObject {
             case "unconfirmed":
                 keptFor = "Check T3 before sending again"
                 submission = .submitted(confirmed: false)
+            case "foreground", "declined-background":
+                keptFor = "T3 left the foreground"
+            case "declined-thread":
+                keptFor = "T3 chat changed"
+            case "declined-text", "declined-caret":
+                keptFor = "T3 draft or selection changed"
+            case "declined-otherInput", "declined-overlay", "declined-question":
+                keptFor = "Another control is open in T3"
+            case "declined-editor", "declined-missing", "declined-timeout":
+                keptFor = "T3 editor unavailable"
             default:
+                log.info("R1 send: native T3 delivery unavailable (\(state))")
                 keptFor = "Check the T3 draft and cursor"
             }
         }

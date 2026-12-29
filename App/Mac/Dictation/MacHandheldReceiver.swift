@@ -114,6 +114,7 @@ private final class HandheldPMDesk {
     }
 
     private let bridge = HandheldPMBridge()
+    private let log: AppLog
     private let socketFolder: URL
     private let receiptURL: URL
     private var choices = Set<String>()
@@ -122,7 +123,8 @@ private final class HandheldPMDesk {
     private var keepIfAccepted: (@MainActor () -> Void)?
     private var expiry: Task<Void, Never>?
 
-    init(dictationDirectory: URL) {
+    init(dictationDirectory: URL, log: AppLog) {
+        self.log = log
         socketFolder = SharedSpeechExport.macEngineSocketURL(appSupportRoot: dictationDirectory.deletingLastPathComponent())
             .deletingLastPathComponent()
         receiptURL = HandheldDevices.fileURL(dictationDirectory: dictationDirectory)
@@ -167,22 +169,33 @@ private final class HandheldPMDesk {
     }
 
     func reserveChat(_ id: UUID, hold: Bool) async -> MacHandheldDictation.Chat? {
-        guard let app = frontT3 else { return nil }
+        guard let app = frontT3 else {
+            if hold { log.info("R1 send: no native T3 target, connected \(bridge.isConnected), unlocked \(unlocked)") }
+            return nil
+        }
         let pid = app.processIdentifier
-        guard let reply = await bridge.request("composer", key: hold ? "hold" : "draft", draftId: id),
-              reply.state == "ready", let before = reply.before, let after = reply.after,
-              frontT3?.processIdentifier == pid else { return nil }
+        let response = await bridge.request("composer", key: hold ? "hold" : "draft", draftId: id)
+        guard let reply = response, reply.state == "ready", let before = reply.before, let after = reply.after,
+              frontT3?.processIdentifier == pid else {
+            log.info("R1 send: native T3 \(hold ? "hold" : "draft") unavailable, \(response?.reason ?? response?.state ?? "no reply")")
+            return nil
+        }
         let target = MacDictationTarget(
             appBundleID: app.bundleIdentifier, appName: app.localizedName, processID: pid,
             windowTitle: nil, element: nil, isSecure: false, textBefore: before, textAfter: after, selectedText: nil
         )
         return .init(target: target, insert: { [weak self] text in
-            guard let self, self.frontT3?.processIdentifier == pid else { return "changed" }
+            guard let self, self.frontT3?.processIdentifier == pid else { return "foreground" }
             let reply = await self.bridge.request("composer", key: "insert", draftId: id, text: text)
+            if let reason = reply?.reason, reply?.state == "refused" || reply?.state == "changed" {
+                self.log.info("R1 send: native T3 insert declined, \(reason)")
+                return "declined-" + reason
+            }
             return reply?.state ?? "unconfirmed"
         }, submit: { [weak self] in
             guard let self, self.frontT3?.processIdentifier == pid else { return nil }
             let reply = await self.bridge.request("composer", key: "submit", draftId: id)
+            if let reason = reply?.reason { self.log.info("R1 send: native T3 confirmation declined, \(reason)") }
             switch reply?.state {
             case "submitted": return .submitted(confirmed: true)
             case nil, "unconfirmed": return .submitted(confirmed: false)
@@ -311,7 +324,7 @@ final class MacHandheldReceiver {
 
     init(controller: MacDictationController, dictationDirectory: URL, log: AppLog, saveNote: @escaping SaveNote) {
         self.controller = controller
-        pmDesk = HandheldPMDesk(dictationDirectory: dictationDirectory)
+        pmDesk = HandheldPMDesk(dictationDirectory: dictationDirectory, log: log)
         self.log = log
         self.saveNote = saveNote
         devicesURL = HandheldDevices.fileURL(dictationDirectory: dictationDirectory)
@@ -584,13 +597,14 @@ final class MacHandheldReceiver {
             case .end(let end):
                 guard end.bytes == received, digest.finalize().map({ String(format: "%02x", $0) }).joined() == end.sha256
                 else { throw HandheldStreamParser.Failure.invalidLine }
-                dictation.isLive = dictation.isLive && end.afterReadyMs >= 0
+                let elapsed = Self.since(ready, end)
+                dictation.isLive = dictation.isLive && end.acceptsRelease(of: recording, paired: route.usesTLS, elapsed: elapsed)
                 hasEnded = true
                 if let tail = end.releaseToEndMs, let readyWait = end.readyWaitMs {
-                    log.info("R1 send: device release to final write \(tail) ms, initial ready wait \(readyWait) ms")
+                    log.info("R1 send: device release to final write \(tail) ms, initial ready wait \(readyWait) ms, release vs ready \(end.afterReadyMs) ms")
                 }
                 controller.finishHandheld(
-                    dictation, released: Self.since(ready, end), durationMs: received * 1_000 / HandheldProtocol.bytesPerSecond
+                    dictation, released: elapsed, durationMs: received * 1_000 / HandheldProtocol.bytesPerSecond
                 )
                 let outcome = await dictation.result()
                 if dictation.wasInterrupted { return await connection.send(.busy) }
