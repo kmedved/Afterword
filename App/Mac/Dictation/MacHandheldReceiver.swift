@@ -50,14 +50,11 @@ final class MacHandheldDictation {
     /// The press got here as it happened, so what had the cursor then is where it was going.
     var isLive = true
     var sendToT3 = false
-    var offerSend = false
-    var focusComposer: (@MainActor () async -> Bool)?
     var sendDraft: (@MainActor () async -> HandheldOutcome?)?
     var copyOnly = false
     var reviewPM = false
     var usesCursor: Bool { !copyOnly && !reviewPM }
     var keepPMTraining: (@MainActor () -> Void)?
-    var composer: T3HandheldComposer?
     /// A reservation in the signed T3 client. This target is never used for system input.
     struct Chat {
         let target: MacDictationTarget
@@ -148,12 +145,6 @@ private final class HandheldPMDesk {
         guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
         return session[kCGSessionOnConsoleKey as String] as? Bool == true &&
             session["CGSSessionScreenIsLocked"] as? Bool != true
-    }
-
-    func focusComposer() async -> Bool {
-        guard unlocked, bridge.isConnected else { return false }
-        let reply = await bridge.request("focusComposer")
-        return reply?.state == "ready" && unlocked
     }
 
     private var frontT3: NSRunningApplication? {
@@ -517,7 +508,7 @@ final class MacHandheldReceiver {
             }
             switch recording.kind {
             case .checkT3:
-                if route.usesTLS, await pmDesk.checkChat(recording.id) {
+                if route.usesTLS, controller?.handheldAvailable == true, await pmDesk.checkChat(recording.id) {
                     log.info("R1 send: T3 verified its own chat editor")
                     return await connection.send(.t3Ready(true))
                 }
@@ -525,9 +516,8 @@ final class MacHandheldReceiver {
                     log.info("R1 send: Secure Input active at mode selection")
                     return await connection.send(.result(.blocked))
                 }
-                let ready = await controller?.handheldT3Ready() == true
-                log.info("R1 send: T3 editor ready at mode selection: \(ready)")
-                await connection.send(.t3Ready(ready))
+                log.info("R1 send: no native T3 editor at mode selection")
+                await connection.send(.t3Ready(false))
             case .sendDraft, .pmList, .pmSend, .pmStatus, .pmBack, .pmHidden, .pmTimeout: return
             case .dictation, .copy, .pm: try await dictate(recording, from: device, over: connection, route: route)
             case .note: try await receiveNote(recording, from: device, over: connection)
@@ -557,12 +547,9 @@ final class MacHandheldReceiver {
         dictation.reviewPM = recording.kind == .pm
         if dictation.reviewPM { dictation.isLive = dictation.isLive && recording.live == true }
         dictation.sendToT3 = recording.kind == .dictation && dictation.isLive && recording.live == true && recording.sendToT3 == true
-        if route.usesTLS, dictation.sendToT3 {
-            dictation.focusComposer = { [weak pmDesk] in await pmDesk?.focusComposer() == true }
-        }
-        dictation.offerSend = route.usesTLS && recording.kind == .dictation && dictation.isLive && recording.live == true
+        let offerSend = recording.kind == .dictation && dictation.isLive && recording.live == true
             && recording.offerSend == true && !dictation.sendToT3
-        if route.usesTLS, dictation.sendToT3 || dictation.offerSend {
+        if route.usesTLS, dictation.sendToT3 || offerSend {
             dictation.chat = await pmDesk.reserveChat(recording.id, hold: dictation.sendToT3)
         }
         // Secure Input is desktop-wide. Only an editor verified by the foreground T3
