@@ -396,7 +396,9 @@ struct MacDictationHUDView: View {
                             .padding(.vertical, 2)
                             .background(Capsule().fill(Color.purple.opacity(0.18)))
                     }
-                    if controller.isLatched {
+                    if let hint = controller.djiListeningHint {
+                        secondary(hint)
+                    } else if controller.isLatched {
                         MacDictationHUDKeyHint(prefix: "Tap", key: hotkeySymbol, suffix: "to stop")
                     }
                 }

@@ -175,6 +175,9 @@ final class MacDictationController: ObservableObject {
     private var hubTranscribeServer: HubTranscribeSocketServer?
     private var handheldReceiver: MacHandheldReceiver?
     private var djiButton: MacDJIMicButton?
+    static let djiHoldToSendKey = "afterword.mac.dictation.djiHoldToSend"
+    var usesDJIMic: Bool { activeMicrophoneName == "DJI MIC MINI" && !activeMicrophoneIsBluetooth }
+    private var djiHoldEnabled: Bool { usesDJIMic && defaults.bool(forKey: Self.djiHoldToSendKey) }
     /// When another app last came to the front (`systemUptime`): a handheld's late dictation isn't typed after one.
     private var lastAppSwitch: TimeInterval = 0
     private let launchedAt = ProcessInfo.processInfo.systemUptime
@@ -1140,10 +1143,24 @@ final class MacDictationController: ObservableObject {
         case .spaceUp: input = .spaceUp(at: time)
         case .escapeDown: input = .escapeDown(at: time)
         }
+        #if AFTERWORD_OWNER_BUILD
+        let prior = capturing
+        #endif
         let effects = machine.handle(input)
         for effect in effects {
             perform(effect, at: time)
         }
+        #if AFTERWORD_OWNER_BUILD
+        if event == .hotkeyDown, effects.contains(.startCapture), case .holding = machine.phase,
+           djiHoldEnabled, NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "local.t3tabs.desktop" {
+            capturing?.dji = .hotkey
+        } else if event == .hotkeyUp(physical: true), effects.contains(.finishCapture),
+                  let prior, prior.dji == .hotkey, let press = prior.timings.keyDown,
+                  time >= press + machine.configuration.tapThreshold, djiHoldEnabled {
+            let commit = commitChain
+            Task { [weak self] in await self?.confirmDJIDraft(prior, after: commit) }
+        }
+        #endif
         if isLatched != (machine.phase == .latched) {
             isLatched = machine.phase == .latched
         }
@@ -1340,6 +1357,15 @@ final class MacDictationController: ObservableObject {
                 readsSelection: selectionPolicy, readsSurroundings: readsSurroundings
             )
             #if AFTERWORD_OWNER_BUILD
+            if dictation.dji == .hotkey, self.capturing === dictation {
+                dictation.djiComposer = await T3HandheldComposer.capture(target, log: self.log)
+            }
+            if let composer = dictation.djiComposer, !target.isSecure,
+               target.appBundleID == "local.t3tabs.desktop", await composer.stillUnchanged() {
+                let context = composer.draft.context
+                target.textBefore = context.before
+                target.textAfter = context.after
+            }
             if let handheld = dictation.handheld, self.capturing === dictation,
                handheld.sendToT3 || (handheld.offerSend && target.appBundleID == "local.t3tabs.desktop") {
                 handheld.composer = await T3HandheldComposer.capture(target, log: self.log)
@@ -1548,13 +1574,22 @@ final class MacDictationController: ObservableObject {
         )
     }
 
-    /// Freeze the editor at the first tap. A double tap sends only an already visible
-    /// T3 draft. Never queue a send behind a transcription or inject a Return.
+    /// Like the R1, the first stop click finishes immediately. The second confirms
+    /// only this recording's verified insertion, even if transcription took longer.
     private func beginDJIGesture() -> MacDJIMicButton.Action {
+        if let live = capturing, live.dji == .clip {
+            toggleDictationFromMenu()
+            let commit = commitChain
+            return { [weak self] taps in
+                guard taps == 2 else { return }
+                await self?.confirmDJIDraft(live, after: commit)
+            }
+        }
         let start = ProcessInfo.processInfo.systemUptime
         let epoch = ownershipEpoch
         let recording = generation
         let idle = capturing == nil && finishingCount == 0
+        let canSend = sharedSessionLock.currentOwner == nil
         let snapshot = Task { [inserter, log] () -> (MacDictationTarget, T3HandheldComposer?)? in
             guard idle else { return nil }
             let target = await inserter.currentTarget(contextLength: 0)
@@ -1566,16 +1601,25 @@ final class MacDictationController: ObservableObject {
                   self.capturing?.isHandheld != true, !MacDictationPermissions.isSecureInputActive else { return }
             if taps == 1 {
                 self.toggleDictationFromMenu()
+                if let live = self.capturing {
+                    live.dji = .clip
+                    if let (_, composer) = await snapshot.value, self.lastAppSwitch <= start {
+                        live.djiComposer = composer
+                    }
+                }
                 return
             }
             guard let (target, composer) = await snapshot.value, !Task.isCancelled,
-                  self.capturing == nil, self.finishingCount == 0, self.lastAppSwitch <= start,
-                  self.sharedSessionLock.currentOwner == nil else { return }
+                  self.capturing == nil, self.finishingCount == 0, self.lastAppSwitch <= start else { return }
             let age = ProcessInfo.processInfo.systemUptime - start
             guard ![CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown].contains(where: {
                 CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < age
             }) else { return }
             if taps == 2 {
+                guard canSend, self.sharedSessionLock.currentOwner == nil else {
+                    self.log.info("DJI double tap: another app is dictating")
+                    return
+                }
                 let sent = await composer?.submitCurrentDraft() == true
                 self.log.info("DJI double tap: \(sent ? "pressed T3 send" : "no matching T3 draft")")
             } else if taps == 3 {
@@ -1583,6 +1627,17 @@ final class MacDictationController: ObservableObject {
                 await self.inserter.undo(in: target)
             }
         }
+    }
+
+    private func confirmDJIDraft(_ dictation: Dictation, after commit: Task<Void, Never>?) async {
+        await commit?.value
+        guard !Task.isCancelled, isHotkeyActive, ownershipEpoch == dictation.epoch,
+              generation == dictation.generation, sharedSessionLock.currentOwner == nil,
+              let release = dictation.timings.keyUp, ProcessInfo.processInfo.systemUptime - release < 4,
+              dictation.dji != .hotkey || djiHoldEnabled, let send = dictation.sendDJIDraft else { return }
+        dictation.sendDJIDraft = nil
+        let result = await send()
+        log.info(result == nil ? "DJI: left the draft in T3" : "DJI: pressed T3 send")
     }
 
     /// On a T3 Send mode tap, indicate whether there is a suitable editor before the user starts speaking.
@@ -1798,6 +1853,8 @@ final class MacDictationController: ObservableObject {
         let hasSelection = destination.hasSelection
         #if AFTERWORD_OWNER_BUILD
         prefs = dictation.formattingPreferences(for: destination)
+        // Paste is one undoable edit. Direct accessibility writes can bypass the editor's undo stack.
+        if dictation.dji == .clip { prefs.insertion = .paste }
         #endif
         let startedAsEdit = Self.allowsEditMode(
             prefs, bundleID: keyDownTarget.appBundleID, isSecure: keyDownTarget.isSecure || keyDownTarget.isSearchOrURLField
@@ -1962,9 +2019,13 @@ final class MacDictationController: ObservableObject {
         case .some where !inserter.isSameTarget(keyDownTarget, releaseTarget): "Focus changed"
         default: nil
         }
-        if keptFor == nil, let handheld = dictation.handheld, handheld.sendToT3 || handheld.offerSend && handheld.composer != nil {
+        let sendNow = dictation.handheld?.sendToT3 == true
+        let offerSend = dictation.handheld?.offerSend == true || dictation.dji != nil
+        let djiComposer = sameTarget && summary.deviceName == "DJI MIC MINI" ? dictation.djiComposer : nil
+        var composer = dictation.handheld?.composer ?? djiComposer
+        if keptFor == nil, sendNow || (offerSend && composer != nil) {
             var refusal: String?
-            if let composer = handheld.composer, let pressed = dictation.timings.keyDown, !output.isSelectionRewrite,
+            if let composer, let pressed = dictation.timings.keyDown, !output.isSelectionRewrite,
                await composer.stillUnchanged(), lastAppSwitch <= pressed {
                 let age = ProcessInfo.processInfo.systemUptime - pressed
                 if [CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown].contains(where: {
@@ -1974,8 +2035,8 @@ final class MacDictationController: ObservableObject {
                 refusal = "Check the T3 draft and cursor"
             }
             // A normal tap still types when T3 confirmation is unavailable.
-            if handheld.sendToT3 { keptFor = refusal }
-            else if refusal != nil { handheld.composer = nil }
+            if sendNow { keptFor = refusal }
+            else if refusal != nil { composer = nil }
         }
         let reviewingPM = dictation.handheld?.reviewPM == true
         if reviewingPM, text.utf8.count > 16_000 { keptFor = "Too long to review on the R1" }
@@ -2028,16 +2089,16 @@ final class MacDictationController: ObservableObject {
                 dictation.timings.insertEnd = ProcessInfo.processInfo.systemUptime
                 insertion = outcome == .accessibility ? .accessibility : .paste
                 #if AFTERWORD_OWNER_BUILD
-                if let handheld = dictation.handheld, handheld.sendToT3, let composer = handheld.composer {
+                if sendNow, let composer {
                     submission = await composer.submit(text, log: log)
                     switch submission {
                     case .submitted(confirmed: true): log.info("R1 send: T3 cleared the submitted draft")
                     case .submitted(confirmed: false): log.info("R1 send: T3 submission unconfirmed")
                     default: log.info("R1 send: left a draft")
                     }
-                } else if let handheld = dictation.handheld, handheld.offerSend, handheld.isLive,
-                          let composer = handheld.composer, let pressed = dictation.timings.keyDown {
-                    handheld.sendDraft = { [weak self] in
+                } else if offerSend, dictation.handheld?.isLive != false,
+                          let composer, let pressed = dictation.timings.keyDown {
+                    let send: @MainActor () async -> HandheldOutcome? = { [weak self] in
                         guard let self, self.preferences.isEnabled, self.lockDescriptor >= 0, self.capturing == nil,
                               self.lastAppSwitch <= pressed, !Task.isCancelled,
                               let session = CGSessionCopyCurrentDictionary() as? [String: Any],
@@ -2045,6 +2106,8 @@ final class MacDictationController: ObservableObject {
                               session["CGSSessionScreenIsLocked"] as? Bool != true else { return nil }
                         return await composer.submit(text, requireCaret: true, log: self.log)
                     }
+                    if let handheld = dictation.handheld { handheld.sendDraft = send }
+                    else { dictation.sendDJIDraft = send }
                 }
                 #endif
                 resultPhase = output.isSelectionRewrite ? .edited(outcome) : .inserted(outcome)
@@ -2420,6 +2483,16 @@ final class MacDictationController: ObservableObject {
     }
 
     // MARK: - Menu bar, Paste Last, history
+
+    var djiListeningHint: String? {
+        #if AFTERWORD_OWNER_BUILD
+        if let live = capturing, let trigger = live.dji {
+            if trigger == .clip { return live.djiComposer == nil ? "Tap mic to stop" : "2 taps to send" }
+            if !isLatched, live.djiComposer != nil, djiHoldEnabled { return "Release to send" }
+        }
+        #endif
+        return nil
+    }
 
     /// Menu bar button: start a latched dictation, or finish the current one.
     func toggleDictationFromMenu() {
@@ -3061,6 +3134,10 @@ private final class Dictation {
     let microphone: MacDictationAudioCapture.Start?
     #if AFTERWORD_OWNER_BUILD
     var handheld: MacHandheldDictation?
+    enum DJITrigger { case clip, hotkey }
+    var dji: DJITrigger?
+    var djiComposer: T3HandheldComposer?
+    var sendDJIDraft: (@MainActor () async -> HandheldOutcome?)?
     var handheldDurationMs = 0
     var isHandheld: Bool { handheld != nil }
     #else
