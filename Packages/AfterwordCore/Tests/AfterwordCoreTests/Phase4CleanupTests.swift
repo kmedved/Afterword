@@ -595,6 +595,11 @@ struct Phase4CleanupTests {
         ("It's on the 3rd, actually Friday", "It's on Friday.", nil),
         ("Get 3 pizzas and 2 salads, scratch that, let's go out", "Let's go out.", nil),
         ("Run it with --dry-run, sorry, --force", "Run it with --force.", nil),
+        ("Run the database migration with --dry-run --quiet, actually --verbose", "Run the database migration with --verbose.", "flag_dropped"),
+        ("Run the database migration with --dry-run --quiet, actually --verbose", "Run the database migration with --dry-run --verbose.", nil),
+        ("Use Astra 6.3. Sorry, Friday won't work.", "Use Astra. Sorry, Friday won't work.", "number_dropped"),
+        ("Use Astra 6.3. Sorry, Friday won't work.", "Use Astra. Friday won't work.", "number_dropped"),
+        ("Meet on March 3, actually Friday", "Meet on Friday.", nil),
         ("Bring 3 chairs, meet at 3, actually 4", "Bring 3 chairs, meet at 4.", nil),
         ("I don't want the, sorry, I do want the big one", "I do want the big one.", nil),
     ])

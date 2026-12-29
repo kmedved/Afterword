@@ -879,6 +879,27 @@ struct PendingRecordingDurabilityTests {
         #expect(!FileManager.default.fileExists(atPath: apart(wav).path))
     }
 
+    @Test("A failed tray-exclusion write sets the WAV apart instead of trusting a stale keepsForTraining checkpoint")
+    func failedTrainingExclusionSetsAsideWAV() async throws {
+        let audio = directory.appendingPathComponent("audio", isDirectory: true)
+        try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
+        let wav = KeyboardCaptureFiles.makeURL(in: audio)
+        try Data(repeating: 1, count: 4096).write(to: wav)
+        var record = KeyboardPendingRecording(
+            fileName: wav.lastPathComponent, document: nil, style: .clean, seconds: 4,
+            recordedAt: Date().timeIntervalSince1970 - 120
+        )
+        record.keepsForTraining = true
+        KeyboardPendingRecordingStore.begin(record, bridge: bridge, directory: audio)
+        record.keepsForTraining = false
+        try refuseWrites(to: bridge)
+        let kept = KeyboardPendingRecordingStore.end(record, bridge: bridge, keep: true, directory: audio)
+        try refuseWrites(to: bridge, false)
+        #expect(kept)
+        #expect(!FileManager.default.fileExists(atPath: wav.path))
+        #expect(FileManager.default.fileExists(atPath: apart(wav).path))
+    }
+
     // MARK: The warm session's failed dictations
 
     enum WarmFault: Sendable { case appGroup, recordHere, move, save }

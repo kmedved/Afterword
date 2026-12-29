@@ -989,8 +989,9 @@ final class AfterwordStore {
         return started
     }
 
-    func stopRecording() async {
-        _ = await capture.stopRecording(reason: .userStopped)
+    @discardableResult
+    func stopRecording() async -> Bool {
+        await capture.stopRecording(reason: .userStopped) != nil
     }
 
     func startFollowUpAfterInterruption() async {
@@ -1804,9 +1805,23 @@ final class AfterwordStore {
 
     /// Moves one segment to another speaker (`Transcript.meSpeakerLabel` for the person recording, an existing
     /// speaker label, or a real name), or back to its diarized speaker with nil.
-    func reassignSegment(recordingID: UUID, engineID: String, segmentIndex: Int, to speaker: String?) async {
+    func reassignSegment(
+        recordingID: UUID,
+        engineID: String,
+        segmentIndex: Int,
+        to speaker: String?,
+        expectedStartMs: Int? = nil,
+        expectedText: String? = nil
+    ) async {
         var resolvedDisplayName: String?
         let saved = await editSpeakers(recordingID: recordingID, engineID: engineID, action: "change the speaker") { transcript in
+            if let expectedStartMs, let expectedText {
+                guard let seg = transcript.segments.first(where: { $0.index == segmentIndex }),
+                      seg.startMs == expectedStartMs, seg.text == expectedText else {
+                    bannerMessage = "The transcript updated — select the line again to change its speaker."
+                    return transcript
+                }
+            }
             let target: String? = speaker.flatMap { raw in
                 let speakers = transcript.orderedSpeakers
                 if speakers.contains(raw) {
@@ -1859,6 +1874,10 @@ final class AfterwordStore {
                   !recording.manifest.isTombstoned,
                   let transcript = recording.transcriptsByEngine[engineID] else {
                 bannerMessage = "Could not find that transcript to \(action)."
+                return false
+            }
+            if transcript.isLivePreview == true {
+                bannerMessage = "Wait for full transcription before changing speakers."
                 return false
             }
             let updated = change(transcript)

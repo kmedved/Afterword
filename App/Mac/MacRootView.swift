@@ -1732,7 +1732,7 @@ private struct MacTranscriptReader: View {
                                 search: matches?.search,
                                 isMatch: matches?.current.index == segment.index,
                                 speaker: speaker,
-                                speakerMenu: SegmentSpeakerMenu(
+                                speakerMenu: transcript.isLivePreview == true ? nil : SegmentSpeakerMenu(
                                     store: store,
                                     recordingID: recording.id,
                                     transcript: transcript,
@@ -1743,6 +1743,8 @@ private struct MacTranscriptReader: View {
                                         segmentToAssignSpeaker = MacSegmentSpeakerTarget(
                                             engineID: transcript.engine,
                                             segmentIndex: segment.index,
+                                            expectedStartMs: segment.startMs,
+                                            expectedText: segment.text,
                                             currentDisplayName: currentName,
                                             isReassigned: transcript.isReassigned(segment)
                                         )
@@ -1827,7 +1829,9 @@ private struct MacTranscriptReader: View {
                             recordingID: recording.id,
                             engineID: target.engineID,
                             segmentIndex: target.segmentIndex,
-                            to: newSpeaker
+                            to: newSpeaker,
+                            expectedStartMs: target.expectedStartMs,
+                            expectedText: target.expectedText
                         )
                     }
                 }
@@ -1899,7 +1903,7 @@ private struct MacSegmentRow: View {
     /// The match a search is on.
     let isMatch: Bool
     let speaker: MacSpeakerPill?
-    let speakerMenu: SegmentSpeakerMenu
+    let speakerMenu: SegmentSpeakerMenu?
     let onActivate: () -> Void
     let onCopy: () -> Void
 
@@ -1959,8 +1963,10 @@ private struct MacSegmentRow: View {
         .contextMenu {
             Button("Play from \(segment.formattedStartTimestamp)", systemImage: "play.fill", action: onActivate)
             Button("Copy Segment", systemImage: "doc.on.doc", action: onCopy)
-            Divider()
-            speakerMenu
+            if let speakerMenu {
+                Divider()
+                speakerMenu
+            }
         }
         .animation(.easeOut(duration: 0.15), value: isActive)
         .animation(.easeOut(duration: 0.1), value: isHovering)
@@ -2006,6 +2012,8 @@ private struct MacSpeakerRenameTarget: Identifiable {
 private struct MacSegmentSpeakerTarget: Identifiable {
     let engineID: String
     let segmentIndex: Int
+    let expectedStartMs: Int
+    let expectedText: String
     let currentDisplayName: String
     let isReassigned: Bool
 

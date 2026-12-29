@@ -533,7 +533,7 @@ public enum DictationCleanupGuard {
         // "sorry" somewhere in a dictation says nothing about the others.
         let terms = glossaryTerms + topicPhrases
         if let change = literalChange(original, trimmed, candWords: candWords, terms: terms),
-           !hasSelfCorrection || literalChange(withoutCorrectedValues(original), trimmed, candWords: candWords, terms: terms) != nil {
+           !hasSelfCorrection || literalChange(withoutCorrectedValues(original, candidate: trimmed), trimmed, candWords: candWords, terms: terms) != nil {
             return .reject(change)
         }
 
@@ -721,30 +721,67 @@ public enum DictationCleanupGuard {
         return correctedTimes.contains(word) ? .day : nil
     }
 
+    private static let dateMonths: Set<String> = [
+        "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december",
+        "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+    ]
+    private static let ordinalWords: Set<String> = [
+        "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth",
+        "eleventh", "twelfth", "thirteenth", "fourteenth", "fifteenth", "sixteenth", "seventeenth", "eighteenth", "nineteenth",
+        "twentieth", "thirtieth",
+    ]
+
+    private static func isDateToken(_ raw: Substring, previousWord: String?) -> Bool {
+        let token = raw.lowercased().trimmingCharacters(in: .alphanumerics.inverted)
+        if ordinalWords.contains(token) { return true }
+        if token.range(of: #"^(?:[1-9]|[12]\d|3[01])(?:st|nd|rd|th)$"#, options: .regularExpression) != nil {
+            return true
+        }
+        // Plain integer 1...31 (never decimals/versions like "6.3") when preceded by a month name or "the"/"on".
+        guard !raw.contains("."), let day = Int(token), (1...31).contains(day), let prev = previousWord else { return false }
+        return dateMonths.contains(prev) || prev == "the" || prev == "on"
+    }
+
     /// `text` without the values a self-correction replaced: "meet at 3, actually 4" loses the "3". A cue takes back the
     /// nearest value before it, and only when one of the same kind follows it at once, so both stay in "You should actually
     /// start an Astra 6.3 worker" and "Astra 6.3 is actually good". "Scratch that" and its like need no new value, and
     /// then take back every one in the sentence.
-    private static func withoutCorrectedValues(_ text: String) -> String {
+    private static func withoutCorrectedValues(_ text: String, candidate: String) -> String {
         let raw = text.split(whereSeparator: \.isWhitespace)
         let words = raw.map { $0.lowercased().trimmingCharacters(in: .alphanumerics.inverted) }
         let kinds = raw.map { literalKind(String($0)) }
+        let candWords = candidate.split(whereSeparator: \.isWhitespace)
+            .map { $0.lowercased().trimmingCharacters(in: .alphanumerics.inverted) }
+        func candidateContainsCue(_ cueWords: [Substring]) -> Bool {
+            guard !cueWords.isEmpty, candWords.count >= cueWords.count else { return false }
+            return (0...(candWords.count - cueWords.count)).contains { start in
+                candWords[start..<(start + cueWords.count)].elementsEqual(cueWords) { $0 == $1 }
+            }
+        }
         func endsSentence(_ index: Int) -> Bool {
             guard raw[index].range(of: #"[.!?…]["'”’)\]]*$"#, options: .regularExpression) != nil else { return false }
             return index + 1 == raw.count || raw[index + 1].first?.isLowercase != true
         }
-        // "Seven thirty" is one value; "3, 4" is two.
+        // "Seven thirty" is one number; "3, 4" or "--dry-run --quiet" are separate values.
         func continuesValue(_ index: Int) -> Bool {
-            index > 0 && kinds[index - 1] == kinds[index] && raw[index - 1].last?.isPunctuation == false
+            index > 0 && kinds[index] == .number && kinds[index - 1] == .number
+                && raw[index - 1].last?.isPunctuation == false
         }
         let cues = raw.indices.compactMap { start in
             (correctionCues + ["make it"]).lazy.map { $0.split(separator: " ") }.first {
                 words[start...].starts(with: $0) { $0 == $1 }
-            }.map { (words: start..<(start + $0.count), takesBackSentence: retractions.contains($0.joined(separator: " "))) }
+            }.map {
+                (words: start..<(start + $0.count),
+                 tokens: $0,
+                 takesBackSentence: retractions.contains($0.joined(separator: " ")))
+            }
         }
 
         var corrected = Set<Int>()
         for cue in cues {
+            // If the cue itself remained verbatim in the candidate (e.g. "Use Astra 6.3. Sorry, Friday won't work."),
+            // the model did not treat it as a retracted self-correction.
+            if candidateContainsCue(cue.tokens) { continue }
             // What it corrects: its sentence so far, or the one before when it opens its own ("Meet at 3. Oh, actually, 4.").
             var start = cue.words.lowerBound
             while start > 0, !endsSentence(start - 1) || words[start..<cue.words.lowerBound].allSatisfy(isFunctionWord) {
@@ -767,9 +804,21 @@ public enum DictationCleanupGuard {
                 corrected.formUnion(before)
             }
             for value in values {
-                // "On the 3rd, actually Friday": a day replaces a date.
-                let kind = value == .day && !before.contains { kinds[$0] == .day } ? .number : value
-                guard var last = before.last(where: { kinds[$0] == kind && !corrected.contains($0) }) else { continue }
+                let targetIndex: Int?
+                if value == .day {
+                    if let dayIdx = before.last(where: { kinds[$0] == .day && !corrected.contains($0) }) {
+                        targetIndex = dayIdx
+                    } else {
+                        // "On the 3rd, actually Friday": a weekday can only replace an actual date, never a version/number like "6.3".
+                        targetIndex = before.last(where: { idx in
+                            kinds[idx] == .number && !corrected.contains(idx)
+                                && isDateToken(raw[idx], previousWord: idx > 0 ? words[idx - 1] : nil)
+                        })
+                    }
+                } else {
+                    targetIndex = before.last(where: { kinds[$0] == value && !corrected.contains($0) })
+                }
+                guard var last = targetIndex else { continue }
                 corrected.insert(last)
                 while last > start, continuesValue(last) {
                     last -= 1

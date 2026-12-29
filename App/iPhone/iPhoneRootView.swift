@@ -714,9 +714,16 @@ private struct PhoneRecordingDetail: View {
                 switch target {
                 case .renameSpeaker(let engineID, let rawSpeaker, _):
                     renameSpeaker(engineID: engineID, rawSpeaker: rawSpeaker, to: chosen)
-                case .assignSegment(let engineID, let segmentIndex, _, _):
+                case .assignSegment(let engineID, let segmentIndex, let expectedStartMs, let expectedText, _, _):
                     Task {
-                        await store.reassignSegment(recordingID: id, engineID: engineID, segmentIndex: segmentIndex, to: chosen)
+                        await store.reassignSegment(
+                            recordingID: id,
+                            engineID: engineID,
+                            segmentIndex: segmentIndex,
+                            to: chosen,
+                            expectedStartMs: expectedStartMs,
+                            expectedText: expectedText
+                        )
                     }
                 }
             }
@@ -995,6 +1002,8 @@ private struct PhoneRecordingDetail: View {
                             speakerSheetTarget = .assignSegment(
                                 engineID: transcript.engine,
                                 segmentIndex: segment.index,
+                                expectedStartMs: segment.startMs,
+                                expectedText: segment.text,
                                 currentName: currentName,
                                 isReassigned: transcript.isReassigned(segment)
                             )
@@ -1247,13 +1256,15 @@ private struct PhoneTranscriptText: View {
                     segmentRow(segment, isActive: activeIndex == segment.index, speaker: speaker)
                         .id(segment.index)
                         .contextMenu {
-                            SegmentSpeakerMenu(
-                                store: store,
-                                recordingID: recording.id,
-                                transcript: transcript,
-                                segment: segment,
-                                onChooseOther: { assignSegmentSpeaker(segment) }
-                            )
+                            if transcript.isLivePreview != true {
+                                SegmentSpeakerMenu(
+                                    store: store,
+                                    recordingID: recording.id,
+                                    transcript: transcript,
+                                    segment: segment,
+                                    onChooseOther: { assignSegmentSpeaker(segment) }
+                                )
+                            }
                         }
                 }
             }
@@ -1351,12 +1362,19 @@ private struct PhoneTranscriptText: View {
 
 private enum PhoneSpeakerSheetTarget: Identifiable {
     case renameSpeaker(engineID: String, rawSpeaker: String, currentName: String)
-    case assignSegment(engineID: String, segmentIndex: Int, currentName: String, isReassigned: Bool)
+    case assignSegment(
+        engineID: String,
+        segmentIndex: Int,
+        expectedStartMs: Int,
+        expectedText: String,
+        currentName: String,
+        isReassigned: Bool
+    )
 
     var id: String {
         switch self {
         case .renameSpeaker(let engineID, let rawSpeaker, _): "rename|\(engineID)|\(rawSpeaker)"
-        case .assignSegment(let engineID, let index, _, _): "assign|\(engineID)|\(index)"
+        case .assignSegment(let engineID, let index, _, _, _, _): "assign|\(engineID)|\(index)"
         }
     }
 
@@ -1369,14 +1387,14 @@ private enum PhoneSpeakerSheetTarget: Identifiable {
 
     var initialName: String {
         switch self {
-        case .renameSpeaker(_, _, let name), .assignSegment(_, _, let name, _): name
+        case .renameSpeaker(_, _, let name), .assignSegment(_, _, _, _, let name, _): name
         }
     }
 
     var resetTitle: String? {
         switch self {
         case .renameSpeaker: "Reset to Default"
-        case .assignSegment(_, _, _, let isReassigned): isReassigned ? "Original Speaker" : nil
+        case .assignSegment(_, _, _, _, _, let isReassigned): isReassigned ? "Original Speaker" : nil
         }
     }
 }

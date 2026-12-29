@@ -247,11 +247,10 @@ final class TypingLogger {
             }
             #if !AFTERWORD_DISTRIBUTION
             // CBT-177: the decoder hands on three readings and two near misses, which can't show
-            // whether a word it missed was further down its list.
-            if !decision.candidates.isEmpty {
-                event["candidates"] = decision.candidates.map {
-                    ["text": $0.text, "cost": Self.round2($0.cost)] as [String: Any]
-                }
+            // whether a word it missed was further down its list. Emit even when empty so replay
+            // distinguishes zero candidates from older builds that never logged the field.
+            event["candidates"] = decision.candidates.map {
+                ["text": $0.text, "cost": Self.round2($0.cost)] as [String: Any]
             }
             #endif
             if let diag = decision.neuralDiagnostic {

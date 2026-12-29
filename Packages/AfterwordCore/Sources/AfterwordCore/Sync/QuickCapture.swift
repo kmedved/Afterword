@@ -120,7 +120,7 @@ public final class QuickCaptureDispatcher {
         justStarted: () -> Bool = { false },
         selectPage: (WatchQuickCapturePage) -> Void = { _ in },
         startRecording: () async -> Bool,
-        stopRecording: () async -> Void
+        stopRecording: () async -> Bool
     ) async -> QuickCaptureOutcome {
         if action == .openOutbox {
             selectPage(.outbox)
@@ -167,8 +167,8 @@ public final class QuickCaptureDispatcher {
             isHandlingAction = true
             defer { isHandlingAction = false }
             selectPage(.record)
-            await stopRecording()
-            return isRecording() ? .failed : .stopped
+            let saved = await stopRecording()
+            return (saved && !isRecording()) ? .stopped : .failed
         }
     }
 }

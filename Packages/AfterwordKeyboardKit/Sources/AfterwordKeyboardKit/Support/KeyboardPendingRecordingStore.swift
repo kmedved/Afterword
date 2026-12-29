@@ -85,6 +85,9 @@ public enum KeyboardPendingRecordingStore {
         if bridge.savePendingRecording(record) { return true }
         guard let saved = bridge.pendingRecordings.first(where: { $0.id == record.id }) else { return false }
         let field = saved.insertDocument()
+        #if !AFTERWORD_DISTRIBUTION
+        guard saved.keepsForTraining == record.keepsForTraining else { return false }
+        #endif
         return saved.disposition() == .retry && saved.blocksCleanup == record.blocksCleanup
             && saved.isEdit == record.isEdit
             && (field == nil || field == record.insertDocument())

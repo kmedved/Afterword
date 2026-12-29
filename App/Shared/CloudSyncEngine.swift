@@ -1077,10 +1077,15 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 }
             }
 
-            // Both Mac and iPhone transcribe (and rename speakers) locally, so either may hold an unsent transcript.
+            // Both Mac and iPhone transcribe (and rename speakers) locally, so either may hold an unsent transcript
+            // (including a full transcript that replaced a cached server preview before its dirty bit was persisted).
             for transcript in rec.transcriptsByEngine.values {
                 let txID = CloudKitSchema.RecordKind.transcript(recordingID: rec.id, engineKey: transcript.engine).recordID
-                if !hasCachedServerRecord(txID) {
+                let serverGrade = state.serverTranscriptModels[txID.recordName]
+                let upgradesServer = serverGrade.map {
+                    TranscriptModelQuality.isLower($0, than: transcript.grade, engine: transcript.engine)
+                } ?? false
+                if !hasCachedServerRecord(txID) || upgradesServer {
                     markTranscriptDirty(rec.id, transcript.engine)
                     didMutate = true
                 }

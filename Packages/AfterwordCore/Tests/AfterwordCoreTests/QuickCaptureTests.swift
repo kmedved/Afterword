@@ -74,6 +74,7 @@ struct QuickCaptureTests {
             stopRecording: {
                 stopCount += 1
                 isRecording = false
+                return true
             }
         )
         #expect(first == .started)
@@ -94,6 +95,7 @@ struct QuickCaptureTests {
             stopRecording: {
                 stopCount += 1
                 isRecording = false
+                return true
             }
         )
         #expect(second == .alreadyRecording)
@@ -114,6 +116,7 @@ struct QuickCaptureTests {
             stopRecording: {
                 stopCount += 1
                 isRecording = false
+                return true
             }
         )
         #expect(toggled == .stopped)
@@ -127,7 +130,10 @@ struct QuickCaptureTests {
             isTransitioning: { false },
             selectPage: { selectedPage = $0 },
             startRecording: { true },
-            stopRecording: { stopCount += 1 }
+            stopRecording: {
+                stopCount += 1
+                return true
+            }
         )
         #expect(stoppedAgain == .alreadyStopped)
         #expect(stopCount == 1)
@@ -153,7 +159,7 @@ struct QuickCaptureTests {
                     isRecording = true
                     return true
                 },
-                stopRecording: {}
+                stopRecording: { true }
             )
         }
 
@@ -171,7 +177,7 @@ struct QuickCaptureTests {
                 startCount += 1
                 return true
             },
-            stopRecording: {}
+            stopRecording: { true }
         )
         #expect(overlapping == .busy)
         #expect(startCount == 1)
@@ -182,7 +188,7 @@ struct QuickCaptureTests {
         #expect(startCount == 1)
     }
 
-    @Test @MainActor func dispatcherReportsFailedStartAndAllowsOutboxNavigation() async {
+    @Test @MainActor func dispatcherReportsFailedStartStopAndAllowsOutboxNavigation() async {
         let dispatcher = QuickCaptureDispatcher()
         var page: WatchQuickCapturePage = .record
 
@@ -192,10 +198,26 @@ struct QuickCaptureTests {
             isTransitioning: { false },
             selectPage: { page = $0 },
             startRecording: { false },
-            stopRecording: {}
+            stopRecording: { true }
         )
         #expect(failed == .failed)
         #expect(page == .record)
+
+        // Stopping capture without a saved recording (e.g. zero frames or failed write) reports .failed.
+        var isRecording = true
+        let failedStop = await dispatcher.handle(
+            .stopRecording,
+            isRecording: { isRecording },
+            isTransitioning: { false },
+            selectPage: { page = $0 },
+            startRecording: { true },
+            stopRecording: {
+                isRecording = false
+                return false
+            }
+        )
+        #expect(failedStop == .failed)
+        #expect(!isRecording)
 
         let outbox = await dispatcher.handle(
             .openOutbox,
@@ -203,7 +225,7 @@ struct QuickCaptureTests {
             isTransitioning: { true },
             selectPage: { page = $0 },
             startRecording: { true },
-            stopRecording: {}
+            stopRecording: { true }
         )
         #expect(outbox == .openedOutbox)
         #expect(page == .outbox)

@@ -248,14 +248,15 @@ def backspaces(events):
 
 def reach_in_log(event, meant):
     """Where the word meant stood in what the phone logged for a word: whether its strip, three readings or two
-    near misses had it, and its place in the deeper list newer builds log (None: not there; "unlogged": an older
-    build)."""
+    near misses had it, and its place in the deeper list newer builds log (None: not there, including an empty
+    candidates list; "unlogged": an older build with no candidates key)."""
     def texts(key):
         return [norm(c["text"] if isinstance(c, dict) else c) for c in event.get(key) or []]
-    ranked = texts("candidates")
+    has_list = isinstance(event.get("candidates"), list)
+    ranked = texts("candidates") if has_list else []
     return {
         "logged": meant in texts("strip") + texts("readings") + texts("nearMisses"),
-        "rank": ranked.index(meant) + 1 if meant in ranked else None if ranked else "unlogged",
+        "rank": (ranked.index(meant) + 1 if meant in ranked else None) if has_list else "unlogged",
     }
 
 
@@ -687,12 +688,14 @@ class TypingReplayTests(unittest.TestCase):
         old = {"strip": ["thr"], "readings": [{"text": "three"}], "nearMisses": [{"text": "The"}]}
         self.assertEqual(reach_in_log(old, "the"), {"logged": True, "rank": "unlogged"})
         deeper = {"readings": [{"text": "three"}], "candidates": [{"text": "three"}, {"text": "thru"}, {"text": "the"}]}
+        empty_list = {"readings": [], "candidates": []}
         self.assertEqual(reach_in_log(deeper, "the"), {"logged": False, "rank": 3})
         self.assertEqual(reach_in_log(deeper, "tea"), {"logged": False, "rank": None})
-        misses = [{"labelKind": "missed", "reach": reach_in_log(e, w)} for e, w in ((old, "the"), (deeper, "the"), (deeper, "tea"))]
+        self.assertEqual(reach_in_log(empty_list, "tea"), {"logged": False, "rank": None})
+        misses = [{"labelKind": "missed", "reach": reach_in_log(e, w)} for e, w in ((old, "the"), (deeper, "the"), (deeper, "tea"), (empty_list, "tea"))]
         lines = logged_reach_lines(misses)
-        self.assertIn("2 of 3 (66.7%)", lines[0])
-        self.assertIn("of the 2 logged with the deeper list: 1 not on it (50.0%)", lines[1])
+        self.assertIn("3 of 4 (75.0%)", lines[0])
+        self.assertIn("of the 3 logged with the deeper list: 2 not on it (66.7%)", lines[1])
 
 
 def main():

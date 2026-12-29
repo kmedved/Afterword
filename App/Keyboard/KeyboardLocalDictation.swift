@@ -2414,9 +2414,11 @@ enum KeyboardPendingRecordings {
 
     #if AFTERWORD_OWNER_BUILD
     /// Keeps a retried recording for training once its text is held, if its record allows it. Returns
-    /// whether its WAV was moved.
+    /// whether its WAV was moved. Set-apart WAVs are never archived because saving their latest
+    /// metadata (including a tray exclusion) failed.
     private static func keepForTraining(_ url: URL, box: Box, bridge: KeyboardBridge?, typingState: String) -> Bool {
-        guard let finished = box.finished, let record = box.record, record.keepsForTraining == true,
+        guard !url.lastPathComponent.hasSuffix(".set-apart.wav"),
+              let finished = box.finished, let record = box.record, record.keepsForTraining == true,
               case .text(let text, _) = finished.outcome, bridge?.heldDictation?.text == text else { return false }
         let kept = KeyboardLocalDictation.trainingRecord(
             record: record, finished: finished,

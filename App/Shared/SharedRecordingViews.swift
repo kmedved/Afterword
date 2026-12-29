@@ -915,7 +915,14 @@ struct SegmentSpeakerMenu: View {
 
     private func assign(_ speaker: String?) {
         Task {
-            await store.reassignSegment(recordingID: recordingID, engineID: transcript.engine, segmentIndex: segment.index, to: speaker)
+            await store.reassignSegment(
+                recordingID: recordingID,
+                engineID: transcript.engine,
+                segmentIndex: segment.index,
+                to: speaker,
+                expectedStartMs: segment.startMs,
+                expectedText: segment.text
+            )
         }
     }
 }
