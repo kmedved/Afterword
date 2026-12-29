@@ -74,12 +74,15 @@ public enum RecordingRepositoryError: Error, Sendable, Equatable {
 /// a second copy of the app is another process with a repository of its own (`withRecordingLock`).
 public actor FileRecordingRepository {
     public nonisolated let layout: RecordingStoreLayout
+    private nonisolated let files: StoreFiles
     /// Each recording as last read, reused until something in its folders changes. Every write here (and in a second
     /// copy of the app) renames a finished file into place, which moves the folder's date.
     private var cache: [UUID: (stamp: FolderStamp, recording: StoredRecording)] = [:]
 
-    public init(rootURL: URL) {
+    /// With `keys`, every file here is sealed: the Private section's store.
+    public init(rootURL: URL, keys: PrivateKeyRing? = nil) {
         self.layout = RecordingStoreLayout(rootURL: rootURL)
+        files = StoreFiles(root: rootURL, keys: keys)
     }
 
     // MARK: - Reading
@@ -87,7 +90,7 @@ public actor FileRecordingRepository {
     public func loadRecording(id: UUID) throws -> StoredRecording? {
         let stamp = FolderStamp(id, layout)
         if let hit = cache[id], hit.stamp == stamp { return hit.recording }
-        let recording = try Self.read(id, layout)
+        let recording = try Self.read(id, layout, files)
         cache[id] = recording.map { (stamp, $0) }
         return recording
     }
@@ -107,7 +110,7 @@ public actor FileRecordingRepository {
             return cache[id]?.stamp == stamp ? nil : (id, stamp)
         }
         // A first load decodes the whole library: use every core.
-        let read = stale.concurrentMap { [layout] in try? Self.read($0.0, layout) }
+        let read = stale.concurrentMap { [layout, files] in try? Self.read($0.0, layout, files) }
         for ((id, stamp), recording) in zip(stale, read) {
             cache[id] = recording.flatMap { $0 }.map { (stamp, $0) }
         }
@@ -160,7 +163,7 @@ public actor FileRecordingRepository {
     public func verifyOrRepairLocalAudio(id: UUID, candidateSourceURL: URL) throws -> (stored: StoredRecording, repaired: Bool) {
         let manifest = try undeletedManifest(id)
         if manifest.hasSafeAudioFilename,
-           (try? Self.verify(layout.audioURL(for: id, filename: manifest.audioFilename), against: manifest)) != nil {
+           (try? verifyStored(layout.audioURL(for: id, filename: manifest.audioFilename), against: manifest)) != nil {
             return (try loadRecording(id: id)!, false)
         }
         return (try attachLocalAudio(id: id, audioSourceURL: candidateSourceURL), true)
@@ -179,6 +182,19 @@ public actor FileRecordingRepository {
         }
     }
 
+    /// A recording's audio as a file any player or engine can read: the file itself, or, from a store that seals its files,
+    /// an opened copy in `folder`, which is the caller's to delete.
+    public nonisolated func openAudio(of recording: StoredRecording, in folder: URL) throws -> URL {
+        guard let audio = recording.audioURL else { throw RecordingRepositoryError.sourceAudioMissing(folder) }
+        return try files.open(audio, in: folder)
+    }
+
+    /// A recording's audio, for a player that takes it from memory.
+    public nonisolated func audioData(of recording: StoredRecording) throws -> Data {
+        guard let audio = recording.audioURL else { throw RecordingRepositoryError.recordingNotFound(recording.id) }
+        return try files.data(at: audio)
+    }
+
     /// Copies `source` in under its manifest's name, unless the same bytes are already there. Checks the source
     /// before, and the bytes actually on disk after (a Watch receipt may follow).
     private func storeAudio(for manifest: RecordingManifest, from source: URL) throws {
@@ -193,14 +209,14 @@ public actor FileRecordingRepository {
         try Self.verify(source, against: manifest)
 
         let destination = layout.audioURL(for: manifest.id, filename: manifest.audioFilename)
-        if (try? Self.verify(destination, against: manifest)) != nil { return }
+        if (try? verifyStored(destination, against: manifest)) != nil { return }
         try fm.createDirectory(at: layout.recordingDirectoryURL(for: manifest.id), withIntermediateDirectories: true)
         // Copied next to the destination and renamed into place, so readers never see a partial file.
         let temporary = destination.deletingLastPathComponent()
             .appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
         do {
-            try fm.copyItem(at: source, to: temporary)
-            try Self.verify(temporary, against: manifest)
+            try files.copy(source, to: temporary, for: destination)
+            try verifyStored(temporary, for: destination, against: manifest)
             guard rename(temporary.path, destination.path) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
@@ -210,13 +226,21 @@ public actor FileRecordingRepository {
         }
     }
 
+    /// Audio from outside the store.
     private static func verify(_ audio: URL, against manifest: RecordingManifest) throws {
-        let size = try fileByteCount(at: audio)
+        try verify(size: StoreFiles.plainByteCount(at: audio), digest: AudioDigest.sha256Hex(fileURL: audio), against: manifest)
+    }
+
+    private func verifyStored(_ audio: URL, for destination: URL? = nil, against manifest: RecordingManifest) throws {
+        try Self.verify(size: files.byteCount(at: audio), digest: files.sha256(of: audio, for: destination), against: manifest)
+    }
+
+    private static func verify(size: Int64, digest: @autoclosure () throws -> String, against manifest: RecordingManifest) throws {
         guard size > 0 else { throw RecordingRepositoryError.emptyAudioFile }
         guard size == manifest.audioByteCount else {
             throw RecordingRepositoryError.audioSizeMismatch(expected: manifest.audioByteCount, actual: size)
         }
-        let digest = try AudioDigest.sha256Hex(fileURL: audio)
+        let digest = try digest()
         guard digest == manifest.audioSHA256 else {
             throw RecordingRepositoryError.audioDigestMismatch(expected: manifest.audioSHA256, actual: digest)
         }
@@ -290,7 +314,7 @@ public actor FileRecordingRepository {
             guard try undeletedManifest(summary.recordingId).isLive else {
                 throw RecordingRepositoryError.recordingNotLive(summary.recordingId)
             }
-            try write(summary, to: layout.summaryURL(for: summary.recordingId, preset: summary.preset))
+            try files.write(summary, to: layout.summaryURL(for: summary.recordingId, preset: summary.preset))
         }
     }
 
@@ -305,13 +329,13 @@ public actor FileRecordingRepository {
                 let order = { (summary: RecordingSummary) in (summary.generatedAt, summary.sourceHash, summary.text) }
                 if order(existing) > order(incoming) { return (existing, true) }
             }
-            try write(incoming, to: layout.summaryURL(for: incoming.recordingId, preset: incoming.preset))
+            try files.write(incoming, to: layout.summaryURL(for: incoming.recordingId, preset: incoming.preset))
             return (incoming, false)
         }
     }
 
     private func writeTranscript(_ transcript: Transcript) throws {
-        try write(transcript, to: layout.transcriptURL(for: transcript.recordingId, engineKey: transcript.engine))
+        try files.write(transcript, to: layout.transcriptURL(for: transcript.recordingId, engineKey: transcript.engine))
     }
 
     // MARK: - Manifest edits
@@ -435,6 +459,17 @@ public actor FileRecordingRepository {
         }
     }
 
+    /// The same, but only while the recording still is what was copied elsewhere. False when something has been added to
+    /// it or changed since, which that copy is missing.
+    func purgeToTombstone(copied recording: StoredRecording) throws -> Bool {
+        try withRecordingLock(recording.id) {
+            guard let current = try loadRecording(id: recording.id), !current.manifest.isTombstoned else { return true }
+            guard current == recording else { return false }
+            _ = try purge(current.manifest, at: Date())
+            return true
+        }
+    }
+
     private func purge(_ manifest: RecordingManifest, at date: Date) throws -> RecordingManifest {
         let tombstone = manifest.strippedTombstone(deletedAt: manifest.deletedAt ?? date)
         try writeManifest(tombstone)
@@ -477,46 +512,37 @@ public actor FileRecordingRepository {
     // MARK: - Files
 
     private func writeManifest(_ manifest: RecordingManifest) throws {
-        try write(manifest, to: layout.manifestURL(for: manifest.id))
-    }
-
-    private func write(_ value: some Encodable, to url: URL) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try AfterwordJSONCoding.makeEncoder().encode(value).write(to: url, options: .atomic)
+        try files.write(manifest, to: layout.manifestURL(for: manifest.id), inTheClear: manifest.isTombstoned)
     }
 
     /// The manifest as it is on disk now, whatever `cache` holds: what a write under the lock starts from.
     private func manifestOnDisk(_ id: UUID) throws -> RecordingManifest? {
-        try Self.readManifest(id, layout)
+        try Self.readManifest(id, layout, files)
     }
 
-    private static func readManifest(_ id: UUID, _ layout: RecordingStoreLayout) throws -> RecordingManifest? {
+    private static func readManifest(_ id: UUID, _ layout: RecordingStoreLayout, _ files: StoreFiles) throws -> RecordingManifest? {
         let url = layout.manifestURL(for: id)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        let manifest = try AfterwordJSONCoding.makeDecoder().decode(RecordingManifest.self, from: Data(contentsOf: url))
+        let manifest = try files.decode(RecordingManifest.self, at: url, isTombstone: \.isTombstoned)
         guard manifest.id == id else {
             throw RecordingRepositoryError.recordingIDMismatch(expected: id, actual: manifest.id)
         }
         return manifest
     }
 
-    private static func read(_ id: UUID, _ layout: RecordingStoreLayout) throws -> StoredRecording? {
-        guard let manifest = try readManifest(id, layout) else { return nil }
-        let fm = FileManager.default
-        let decoder = AfterwordJSONCoding.makeDecoder()
+    private static func read(_ id: UUID, _ layout: RecordingStoreLayout, _ files: StoreFiles) throws -> StoredRecording? {
+        guard let manifest = try readManifest(id, layout, files) else { return nil }
         var recording = StoredRecording(manifest: manifest)
         // A crash between writing the tombstone and removing its children can leave files behind.
         guard !manifest.isTombstoned else { return recording }
         // An unreadable or foreign transcript file never hides the recording.
-        for file in (try? fm.contentsOfDirectory(at: layout.transcriptsDirectoryURL(for: id), includingPropertiesForKeys: nil)) ?? []
-        where file.pathExtension.lowercased() == "json" && !file.lastPathComponent.hasPrefix(".") {
-            if let transcript = try? decoder.decode(Transcript.self, from: Data(contentsOf: file)), transcript.recordingId == id {
+        for file in jsonFiles(in: layout.transcriptsDirectoryURL(for: id)) {
+            if let transcript = try? files.decode(Transcript.self, at: file), transcript.recordingId == id {
                 recording.transcriptsByEngine[transcript.engine] = transcript
             }
         }
-        for file in (try? fm.contentsOfDirectory(at: layout.summariesDirectoryURL(for: id), includingPropertiesForKeys: nil)) ?? []
-        where file.pathExtension.lowercased() == "json" && !file.lastPathComponent.hasPrefix(".") {
-            if let summary = try? decoder.decode(RecordingSummary.self, from: Data(contentsOf: file)), summary.recordingId == id {
+        for file in jsonFiles(in: layout.summariesDirectoryURL(for: id)) {
+            if let summary = try? files.decode(RecordingSummary.self, at: file), summary.recordingId == id {
                 recording.summaries[summary.preset] = summary
             }
         }
@@ -527,14 +553,17 @@ public actor FileRecordingRepository {
         )
         let audio = layout.audioURL(for: id, filename: manifest.audioFilename)
         if manifest.hasSafeAudioFilename, manifest.audioByteCount > 0,
-           (try? fileByteCount(at: audio)) == manifest.audioByteCount {
+           (try? files.byteCount(at: audio)) == manifest.audioByteCount {
             recording.audioURL = audio
         }
         return recording
     }
 
-    private static func fileByteCount(at url: URL) throws -> Int64 {
-        Int64(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+    /// By name: the system may give the files of a folder it lists by URL another path than the folder's.
+    private static func jsonFiles(in folder: URL) -> [URL] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [])
+            .map { folder.appendingPathComponent($0) }
+            .filter { $0.pathExtension.lowercased() == "json" && !$0.lastPathComponent.hasPrefix(".") }
     }
 }
 

@@ -540,8 +540,8 @@ struct ImportQueueAndUploadTests {
 
     @Test("The iPhone fetch scope is the Library zone only, so organizing imports never downloads audio")
     func iPhoneFetchScope() {
-        #expect(CloudSyncFetchPolicy.zoneNames(forPhone: true) == ["Library"])
-        #expect(CloudSyncFetchPolicy.zoneNames(forPhone: false) == ["Library", "Audio"])
+        #expect(CloudZone.fetched(byPhone: true).map(\.rawValue) == ["Library", "Private"])
+        #expect(CloudZone.fetched(byPhone: false).map(\.rawValue) == ["Library", "Audio", "Private", "PrivateAssets"])
     }
 
     @Test("A library change posted by another copy of the app reaches the running one, once")

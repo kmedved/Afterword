@@ -115,18 +115,6 @@ public enum ImportUploadGate {
     }
 }
 
-/// Which CloudKit zones a device fetches automatically. The iPhone fetches `Library` only (metadata and
-/// transcripts) and downloads audio on demand for playback — Invariant 3. Imports and library organization
-/// (sources, tags, testing marks) live entirely in `Library`, so they never pull audio onto the iPhone.
-public enum CloudSyncFetchPolicy {
-    public static let libraryZoneName = "Library"
-    public static let audioZoneName = "Audio"
-
-    public static func zoneNames(forPhone isPhone: Bool) -> [String] {
-        isPhone ? [libraryZoneName] : [libraryZoneName, audioZoneName]
-    }
-}
-
 extension ImportUploadPacer {
     /// The earliest time `canUpload(bytes:now:)` is true for a file of `bytes` (`now` when it already is). The pacer
     /// only gets more permissive as time passes: the last upload ages past `minimumInterval` and the oldest uploads

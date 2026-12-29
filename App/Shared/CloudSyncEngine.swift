@@ -161,13 +161,15 @@ enum CloudSyncStatus: Equatable, Sendable {
     }
 }
 
-/// Production two-zone Private CloudKit sync engine built on `CKSyncEngine`.
+/// Sync with the user's private CloudKit database, built on `CKSyncEngine`, over the four zones of `CloudZone`.
 /// - `Library` zone: `Recording` (`rec-<uuid>`) + per-engine `Transcript` (`tx-<uuid>-<engineKey>`) + per-preset
 ///   AI `Summary` (`sum-<uuid>-<preset>`) + notes and their topics (`NotesCloudSync.swift`)
 /// - `Audio` zone: immutable `AudioFile` (`audio-<uuid>`) + files attached to notes
+/// - `Private` and `PrivateAssets` zones: the same for the Private section, sealed (`PrivateCloudSync.swift`). Losing one
+///   half's zones never touches the other half: not its cached change tags, its confirmations or what waits to be sent.
 ///
 /// Key invariants enforced:
-/// - iPhone scopes `CKSyncEngine` fetches strictly to `Library` (metadata sync never downloads audio).
+/// - iPhone scopes `CKSyncEngine` fetches strictly to the zones without large files (metadata sync never downloads audio).
 /// - Mutable fields (`title`, `trashedAt`, `deletedAt`) apply over cached server system fields and
 ///   merge deterministically on `serverRecordChanged` (`deletedAt` sticky; `title`/`trashedAt` LWW).
 /// - Trashed recordings still accept/keep audio, transcripts and summaries; only tombstones are purged/self-cleaned.
@@ -198,10 +200,16 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         /// Child record names in the Library zone per recording (transcripts and summaries), deleted with it.
         @OrEmpty var knownTranscriptNames: [UUID: Set<String>]
         @OrEmpty var pendingStrayDeletes: Set<String> // "<zoneName>|<recordName>"
+        /// Records given up on until the next launch: "<zoneName>|<recordName>".
         @OrEmpty var quarantinedRecords: Set<String>
         /// Set when the user deleted Afterword's iCloud data or reset their encrypted data. Persisted so a relaunch never
         /// silently recreates zones and re-uploads everything; cleared only by `resumeAfterUserPurge()`.
         @OrEmpty var isPausedForUserPurge: Bool
+        /// The same for the Private section alone: only its zones were deleted or reset.
+        @OrEmpty var isPrivatePausedForUserPurge: Bool
+        /// Bumped whenever a zone, by name, was deleted or is started afresh. An answer about a save sent before that says
+        /// nothing about the zone there is now.
+        @OrEmpty var zoneGenerations: [String: Int]
         /// Fetched records whose local apply failed transiently (disk/I-O), keyed "<zoneName>|<recordName>"
         /// with an attempt count. Re-fetched directly after each sync pass instead of being lost forever
         /// once the change token advances.
@@ -251,6 +259,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         /// Builds without notes read past every note record and kept a change token that says so. A build that finds
         /// this false goes back for them once (`findSkippedNotes`).
         @OrEmpty var hasFoundSkippedNotes: Bool
+        /// The same for the Private section.
+        @OrEmpty var hasFoundSkippedPrivateItems: Bool
+        /// Private items changed both here and in iCloud, which only the key can bring together: "<zoneName>|<recordName>".
+        /// They are fetched again once the section is unlocked, and nothing is saved over them before.
+        @OrEmpty var awaitingUnlock: Set<String>
     }
 
     let role: Role
@@ -275,6 +288,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private let onCloudSettingsChanged: (@Sendable () -> Void)?
     /// Fired once per fetch or send event that changed notes, topics or attachments here.
     let onNotesChanged: (@Sendable () -> Void)?
+    /// Fired once per fetch or send event that changed something in the Private section.
+    private let onPrivateChanged: (@Sendable () -> Void)?
     /// This install's `DictationProjectSymbols` host ID.
     private let projectSymbolsHostID: String
 
@@ -286,6 +301,16 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private var hasUnpublishedDictationMerges = false
     var noteUploads = NoteUploads()
     var hasUnpublishedNoteChanges = false
+    /// The Private section's files, as they can be handled without its key.
+    let replica: PrivateReplica
+    let moves: PrivateMoveJournal
+    /// Set while the Private section is unlocked on this device.
+    var privateStores: PrivateStores?
+    /// What this launch has found to differ from iCloud in the Private section.
+    var privateUploads: Set<PrivateItem> = []
+    /// Files taken off private notes whose deletion this launch has queued.
+    var sentPrivateDeletes: Set<PrivateItem> = []
+    var hasUnpublishedPrivateChanges = false
     /// True while any pause applies: iCloud data purged, a different Apple Account, or signed out.
     private var paused = false
     private var isSignedOut = false
@@ -316,6 +341,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// after the acknowledged batch was built (otherwise the newer edit would never be uploaded).
     private var recordingEditGeneration: [UUID: Int] = [:]
     private var sentRecordingGeneration: [UUID: Int] = [:]
+    /// The generation of its zone when a save was built.
+    private var sentZoneGenerations: [CKRecord.ID: Int] = [:]
     /// Audio confirmation generation at the moment an `AudioFile` save was built; a late ACK or conflict from before an
     /// `Audio` zone loss/invalidation must never re-confirm the missing audio as evictable.
     private var sentAudioConfirmationGeneration: [UUID: Int] = [:]
@@ -341,7 +368,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         onDictationLedgerChanged: (@Sendable () -> Void)? = nil,
         onProjectSymbolsChanged: (@Sendable (DictationProjectSymbolsChange) -> Void)? = nil,
         onCloudSettingsChanged: (@Sendable () -> Void)? = nil,
-        onNotesChanged: (@Sendable () -> Void)? = nil
+        onNotesChanged: (@Sendable () -> Void)? = nil,
+        onPrivateChanged: (@Sendable () -> Void)? = nil
     ) throws {
         self.role = role
         guard let identifier = Bundle.main.object(forInfoDictionaryKey: "AfterwordCloudKitContainer") as? String,
@@ -362,6 +390,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         self.onProjectSymbolsChanged = onProjectSymbolsChanged
         self.onCloudSettingsChanged = onCloudSettingsChanged
         self.onNotesChanged = onNotesChanged
+        self.onPrivateChanged = onPrivateChanged
+        replica = PrivateReplica(libraryRoot: repository.layout.rootURL)
+        moves = PrivateMoveJournal(libraryRoot: repository.layout.rootURL)
         self.projectSymbolsHostID = DictationProjectSymbols.localHostID()
         self.dictationLedgerURL = rootURL.appendingPathComponent("DictationSyncLedger.json")
         self.dictationLedger = DictationSyncLedger.load(from: dictationLedgerURL)
@@ -398,13 +429,19 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             // Without its mark a Trash expiry would pass for a Delete Now; the hub asks for it again.
             state.pendingPurges = old.pendingPurges.subtracting(old.autoExpiryPurges)
             state.isPausedForUserPurge = old.isPausedForUserPurge
+            state.isPrivatePausedForUserPurge = old.isPrivatePausedForUserPurge
             state.localProjectSymbols = old.localProjectSymbols
             try fm.removeItem(at: serverRecordsDir)
             try fm.createDirectory(at: serverRecordsDir, withIntermediateDirectories: true)
         }
         state.environment = environment
         // Nothing fetched yet, so nothing skipped.
-        if state.engineState == nil { state.hasFoundSkippedNotes = true }
+        if state.engineState == nil { (state.hasFoundSkippedNotes, state.hasFoundSkippedPrivateItems) = (true, true) }
+        // Older builds saved most of these without their zone, and then never found them again.
+        state.quarantinedRecords = Set(state.quarantinedRecords.map { name in
+            guard !name.contains("|") else { return name }
+            return "\(name.hasPrefix("audio-") || name.hasPrefix("natt-") ? CloudZone.audio.rawValue : CloudZone.library.rawValue)|\(name)"
+        })
         let loadedState = self.state
         self.paused = loadedState.isPausedForUserPurge || loadedState.isPausedForAccountMismatch
     }
@@ -452,9 +489,34 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         state.confirmationGeneration &+= 1
     }
 
+    private func generation(of zoneID: CKRecordZone.ID) -> Int { state.zoneGenerations[zoneID.zoneName, default: 0] }
+
+    /// What this device knew about a zone's records no longer holds.
+    private func forgetZone(_ zone: CloudZone) {
+        state.zoneGenerations[zone.rawValue, default: 0] &+= 1
+        removeCachedServerRecords(in: zone.id)
+        if zone.isPrivate { hasReconciledLocalData = false }
+    }
+
+    /// Whether nothing is exchanged with a zone, while others may go on.
+    private func isPaused(_ zoneID: CKRecordZone.ID) -> Bool {
+        paused || (state.isPrivatePausedForUserPurge && CloudZone(zoneID)?.isPrivate == true)
+    }
+
+    /// Whether the user deleted the Private section's iCloud data, and hasn't asked for it to be sent again.
+    func isPrivateSyncPaused() -> Bool { state.isPrivatePausedForUserPurge }
+
     /// The user deleted Afterword's iCloud data, or reset their encrypted data. Either way CloudKit's rule is not to send
-    /// it all again unasked: sync stops, and every recording here stays, until `resumeAfterUserPurge()`.
+    /// it all again unasked: sync stops, and every recording here stays, until `resumeAfterUserPurge()`. When only the
+    /// Private section's data is gone, only that stops.
     private func pauseAfterUserDeletion(of zoneID: CKRecordZone.ID, reason: String) {
+        if CloudZone(zoneID)?.isPrivate == true {
+            state.isPrivatePausedForUserPurge = true
+            for zone in CloudZone.allCases where zone.isPrivate { forgetZone(zone) }
+            hasUnpublishedPrivateChanges = true
+            log.warning("CloudKit zone \(zoneID.zoneName) was deleted by the user (\(reason)); pausing sync of the Private section")
+            return
+        }
         state.isPausedForUserPurge = true
         recomputePaused()
         // The cloud copies are gone: nothing local may be evicted on the assumption it's in iCloud.
@@ -470,11 +532,14 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
     /// CloudKit answered that a whole zone isn't there. The iPhone may learn it no other way, as it never fetches `Audio`.
     private func noteZoneLoss(_ zoneID: CKRecordZone.ID, _ error: CKError) {
-        guard !paused else { return }
-        if zoneID == CloudKitSchema.audioZoneID {
+        guard !isPaused(zoneID) else { return }
+        if let zone = CloudZone(zoneID), zone.isPrivate {
+            forgetZone(zone)
+        } else if zoneID == CloudKitSchema.audioZoneID {
             // Every copy in it may be gone, not just this one: no local audio is evictable until the next pass has
             // compared it with the server again.
             invalidateAudioConfirmations()
+            state.zoneGenerations[zoneID.zoneName, default: 0] &+= 1
             removeCachedServerRecords(named: "natt-", in: zoneID)
             hasReconciledLocalData = false
         }
@@ -526,7 +591,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
     private var stateURL: URL { rootURL.appendingPathComponent("SyncState.json") }
     private var fetchZones: [CKRecordZone.ID] {
-        CloudSyncFetchPolicy.zoneNames(forPhone: role == .phone).map { CKRecordZone.ID(zoneName: $0) }
+        CloudZone.fetched(byPhone: role == .phone).filter {
+            !$0.isPrivate || (!state.isPrivatePausedForUserPurge && state.createdZones.contains($0.rawValue))
+        }.map(\.id)
     }
 
     // MARK: - Public Coordination API
@@ -558,6 +625,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// Explicit user choice after deleting Afterword's iCloud data elsewhere: recreate the zones and
     /// re-upload this device's local library (including tombstones, so deletions stay fenced).
     func resumeAfterUserPurge() async {
+        if state.isPrivatePausedForUserPurge, !state.isPausedForUserPurge { return await resumePrivateAfterUserPurge() }
         // Never lift an account-mismatch pause from here: that would upload this library to another account.
         guard state.isPausedForUserPurge, !state.isPausedForAccountMismatch else {
             if state.isPausedForAccountMismatch { onStatusChanged(.accountChanged) }
@@ -575,6 +643,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         }
         log.warning("User resumed CloudKit sync after iCloud data purge; re-seeding zones from local library")
         state.isPausedForUserPurge = false
+        state.isPrivatePausedForUserPurge = false
+        state.awaitingUnlock.removeAll()
+        for zone in CloudZone.allCases { state.zoneGenerations[zone.rawValue, default: 0] &+= 1 }
         recomputePaused()
         state.createdZones.removeAll()
         state.lostZones.removeAll()
@@ -595,6 +666,25 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         // The zones first: a record sent to one that isn't back yet is refused.
         if let engine { try? await ensureZonesQueued(on: engine) }
         await sendPending()
+    }
+
+    /// The same when only the Private section's data was deleted: its zones are made again and everything in it goes up.
+    private func resumePrivateAfterUserPurge() async {
+        guard !paused else { return onStatusChanged(pausedStatus()) }
+        log.warning("User resumed sync of the Private section after its iCloud data was deleted")
+        state.isPrivatePausedForUserPurge = false
+        for zone in CloudZone.allCases where zone.isPrivate {
+            forgetZone(zone)
+            state.createdZones.remove(zone.rawValue)
+            state.lostZones.remove(zone.rawValue)
+        }
+        state.awaitingUnlock.removeAll()
+        // Another device may have sent its half already.
+        state.hasFoundSkippedPrivateItems = false
+        persistState()
+        if let engine { try? await ensureZonesQueued(on: engine) }
+        await sendPending()
+        onPrivateChanged?()
     }
 
     /// Starts `CKSyncEngine` eagerly (including during silent push/background launches) and
@@ -980,7 +1070,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 if !paused {
                     try await engine.fetchChanges(.init(scope: .zoneIDs(fetchZones)))
                     requeueQuarantinedOnce()
-                    try await findSkippedNotes()
+                    try await findSkippedRecords()
                     await retryPendingRefetches(on: engine)
                     await drainIncomingStaging()
                     await retryConfirmedPurges()
@@ -1039,6 +1129,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             persistState()
         }
         reconcileNotes()
+        reconcilePrivateItems()
         await retryConfirmedPurges()
         guard let recordings = try? await repository.listRecordings(includeTrashed: true, includeTombstones: true) else {
             return
@@ -1144,7 +1235,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         )
         let engine = CKSyncEngine(config)
         self.engine = engine
-        log.info("Started CKSyncEngine (\(role == .phone ? "iPhone Library-only" : "Mac Library+Audio"))")
+        log.info("Started CKSyncEngine (\(CloudZone.fetched(byPhone: role == .phone).map(\.rawValue).joined(separator: ", ")))")
         return engine
     }
 
@@ -1187,7 +1278,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     // MARK: - Direct fetches
 
     /// Fetches these records now. Pass `keys` without `file` for metadata only (never downloads audio). With
-    /// `copyingAssets`, each `file` is copied into staging before CloudKit deletes its own copy (when the operation
+    /// `copyingAssets`, each file is copied into staging before CloudKit deletes its own copy (when the operation
     /// finishes) and the record points at the copy, which the caller removes.
     func fetchRecords(
         _ recordIDs: [CKRecord.ID], keys: [String]? = nil, quality: QualityOfService = .utility, copyingAssets: Bool = false
@@ -1206,10 +1297,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             operation.perRecordResultBlock = { recordID, result in
                 do {
                     let record = try result.get()
-                    if copyingAssets, let asset = (record["file"] as? CKAsset)?.fileURL {
+                    for key in copyingAssets ? CloudKitSchema.assetKeys : [] {
+                        guard let asset = (record[key] as? CKAsset)?.fileURL else { continue }
                         let copy = staging.appendingPathComponent("fetched-\(UUID().uuidString)")
                         try FileManager.default.copyItem(at: asset, to: copy)
-                        record["file"] = CKAsset(fileURL: copy)
+                        record[key] = CKAsset(fileURL: copy)
                     }
                     outcome.withLockUnchecked { $0.found[recordID] = record }
                 } catch let error as CKError where error.code == .unknownItem {
@@ -1233,25 +1325,33 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         }
     }
 
-    /// Queues every note record in iCloud for a direct fetch, once: an older build on this device may have read past
-    /// them, and its change token never brings them again (CBT-118 was the same trap). Names only, no files. One read
-    /// before that is fetched again, since it may have changed or be deleted; an attached file never changes.
-    private func findSkippedNotes() async throws {
-        guard !state.hasFoundSkippedNotes else { return }
-        for zoneID in fetchZones {
+    /// Queues every note and private record in iCloud for a direct fetch, once: an older build on this device may have read
+    /// past them, and its change token never brings them again (CBT-118 was the same trap). Names only, no files. One read
+    /// before that is fetched again, since it may have changed or be deleted; a large file never changes.
+    private func findSkippedRecords() async throws {
+        let zones = fetchZones.filter {
+            CloudZone($0)?.isPrivate == true ? !state.hasFoundSkippedPrivateItems : !state.hasFoundSkippedNotes
+        }
+        guard !zones.isEmpty else { return }
+        for zoneID in zones {
             var token: CKServerChangeToken?
             var isMoreComing = true
             while isMoreComing {
                 let page = try await container.privateCloudDatabase.recordZoneChanges(inZoneWith: zoneID, since: token, desiredKeys: [])
                 for recordID in page.modificationResultsByID.keys {
-                    guard case .notes(let kind)? = CloudKitSchema.RecordKind(recordID: recordID) else { continue }
-                    if case .attachment = kind, hasCachedServerRecord(.notes(kind)) { continue }
+                    switch CloudKitSchema.RecordKind(recordID: recordID) {
+                    case .notes(.attachment)? where hasCachedServerRecord(recordID): continue
+                    case .privateItem(let item)? where item.isAsset && hasCachedServerRecord(recordID): continue
+                    case .notes?, .privateItem?: break
+                    default: continue
+                    }
                     state.pendingRefetches[Self.token(recordID)] = state.pendingRefetches[Self.token(recordID)] ?? 0
                 }
                 (token, isMoreComing) = (page.changeToken, page.moreComing)
             }
         }
         state.hasFoundSkippedNotes = true
+        if zones.contains(where: { CloudZone($0)?.isPrivate == true }) { state.hasFoundSkippedPrivateItems = true }
         persistState()
     }
 
@@ -1314,8 +1414,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     }
 
     private func ensureZonesQueued(on engine: CKSyncEngine) async throws {
-        let missing = [CloudKitSchema.libraryZoneID, CloudKitSchema.audioZoneID].filter {
-            !state.createdZones.contains($0.zoneName) && !state.lostZones.contains($0.zoneName)
+        let missing = CloudZone.allCases.map(\.id).filter {
+            !isPaused($0) && !state.createdZones.contains($0.zoneName) && !state.lostZones.contains($0.zoneName)
         }
         guard !missing.isEmpty else { return }
         engine.state.add(pendingDatabaseChanges: missing.map { .saveZone(CKRecordZone(zoneID: $0)) })
@@ -1323,6 +1423,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
     private func enqueuePendingChanges(on engine: CKSyncEngine) {
         guard !paused else { return }
+        releaseFinishedMoves()
         var desired: [CKSyncEngine.PendingRecordZoneChange] = []
         /// The server has the Recording's latest version, so its children may follow.
         func isSettledOnServer(_ id: UUID) -> Bool {
@@ -1361,6 +1462,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             }
             // 3e. Notes, their topics, and files attached to them.
             desired += noteChangesToSend().map { .saveRecord($0) }
+            // 3f. The Private section.
+            if !state.isPrivatePausedForUserPurge { desired += privateUploads.map { .saveRecord(CloudKitSchema.RecordKind.privateItem($0).recordID) } }
         }
 
         // 4. Stray deletes (self-cleaning tombstoned audio/transcripts + purge step 2 deletes)
@@ -1371,6 +1474,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 // Waits (kept in `pendingStrayDeletes`) until the parent's tombstone is confirmed on the server.
                 continue
             }
+            if isPaused(recordID.zoneID) { continue }
             desired.append(.deleteRecord(recordID))
         }
 
@@ -1386,7 +1490,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     func nextFetchChangesOptions(_ context: CKSyncEngine.FetchChangesContext, syncEngine: CKSyncEngine) async -> CKSyncEngine.FetchChangesOptions {
         var options = context.options
         options.scope = .zoneIDs(paused ? [] : fetchZones.filter { context.options.scope.contains($0) })
-        options.prioritizedZoneIDs = [CloudKitSchema.libraryZoneID]
+        options.prioritizedZoneIDs = [CloudZone.library.id, CloudZone.privateItems.id]
         return options
     }
 
@@ -1430,10 +1534,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                             syncEngine.state.remove(pendingRecordZoneChanges: [change])
                             continue
                         }
-                    case .recording, .dictation, .notes:
+                    case .recording, .dictation, .notes, .privateItem:
                         break
                     }
                 }
+                if isPaused(recordID.zoneID) { continue }
                 recordIDsToDelete.append(recordID)
 
             case .saveRecord(let recordID):
@@ -1442,6 +1547,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 do {
                     switch try await outgoingRecord(for: recordID, approvals: importApprovals, resume: &pacedResume) {
                     case .send(let record):
+                        sentZoneGenerations[recordID] = generation(of: recordID.zoneID)
                         recordsToSave.append(record)
                         if isAudio { audioCountInBatch += 1 }
                     case .hold:
@@ -1481,7 +1587,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private func outgoingRecord(
         for recordID: CKRecord.ID, approvals: ImportUploadApprovals, resume: inout ImportPacedResume
     ) async throws -> OutgoingRecord {
-        if state.lostZones.contains(recordID.zoneID.zoneName) { return .hold }
+        if state.lostZones.contains(recordID.zoneID.zoneName) || isPaused(recordID.zoneID) { return .hold }
         if let hostID = DictationProjectSymbols.hostID(of: recordID) {
             if isQuotaBlocked { return .hold }
             // Only this Mac's own record is ever written from here.
@@ -1508,11 +1614,18 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             }
             return .send(CloudKitSchema.apply(dictation: entry, to: loadCachedServerRecord(recordID)))
         }
-        if case .notes(let kind) = kind {
+        // An original that was moved into or out of the Private section stays in iCloud until its copy is there.
+        if isOriginOfMove(kind) { return .hold }
+        switch kind {
+        case .notes(let note):
             // Not over a copy that isn't merged here yet, nor over one from a newer build that can't be read.
-            guard state.pendingRefetches[Self.token(recordID), default: 0] == 0,
-                  !state.quarantinedRecords.contains(recordID.recordName) else { return .hold }
-            return try outgoingNoteRecord(kind).map { .send($0) } ?? .drop
+            if isAwaitingServerCopy(recordID, kind: kind) { return .hold }
+            return try outgoingNoteRecord(note).map { .send($0) } ?? .drop
+        case .privateItem(let item):
+            if isAwaitingServerCopy(recordID, kind: kind) { return .hold }
+            return try outgoingPrivateRecord(item).map { .send($0) } ?? .drop
+        case .recording, .audio, .transcript, .summary, .dictation:
+            break
         }
         guard let id = kind.recordingID else { return .drop }
         let parentID = CloudKitSchema.RecordKind.recording(id).recordID
@@ -1649,7 +1762,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             sentSummaryGeneration[key] = summaryGenerations[key, default: 0]
             return .send(try CloudKitSchema.makeSummaryRecord(summary: summary, existing: loadCachedServerRecord(recordID)))
 
-        case .dictation, .notes:
+        case .dictation, .notes, .privateItem:
             return .drop // Handled above.
         }
     }
@@ -1658,13 +1771,15 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// an unreadable/newer schema, or it is still to be fetched. Until it is merged, a save would replace it unseen.
     private func isAwaitingServerCopy(_ recordID: CKRecord.ID, kind: CloudKitSchema.RecordKind) -> Bool {
         let token = Self.token(recordID)
-        if state.pendingRefetches[token, default: 0] > 0 || state.quarantinedRecords.contains(token) { return true }
+        if state.pendingRefetches[token, default: 0] > 0 || state.quarantinedRecords.contains(token) || state.awaitingUnlock.contains(token) {
+            return true
+        }
         switch kind {
         case .transcript(let id, let engineKey):
             return FileManager.default.fileExists(atPath: incomingTranscriptStagingURL(for: id, engineKey: engineKey).path)
         case .summary(let id, let preset):
             return FileManager.default.fileExists(atPath: incomingSummaryStagingURL(for: id, preset: preset).path)
-        case .recording, .audio, .dictation, .notes:
+        case .recording, .audio, .dictation, .notes, .privateItem:
             return false
         }
     }
@@ -1672,7 +1787,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// The server's copy is merged (or gone). An upload that waited for it (`isAwaitingServerCopy`) is already in the
     /// engine's queue, where nothing would send it, so another pass does.
     private func didApplyServerCopy(of recordID: CKRecord.ID) {
-        state.quarantinedRecords.remove(recordID.recordName)
+        state.quarantinedRecords.remove(Self.token(recordID))
         guard state.pendingRefetches.removeValue(forKey: Self.token(recordID)) ?? 0 > 0 else { return }
         if activeSyncTask != nil { needsAnotherSyncPass = true } else { scheduleUploadResume(at: Date()) }
     }
@@ -1696,29 +1811,37 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
         switch event {
         case .fetchedDatabaseChanges(let result):
-            var didResetZone = false
+            var reset: Set<CloudZone> = []
             for deletion in result.deletions {
+                guard let zone = CloudZone(deletion.zoneID) else { continue }
                 if deletion.reason == .purged || deletion.reason == .encryptedDataReset {
                     pauseAfterUserDeletion(of: deletion.zoneID, reason: "\(deletion.reason)")
                 } else {
-                    state.createdZones.remove(deletion.zoneID.zoneName)
-                    state.lostZones.remove(deletion.zoneID.zoneName)
-                    state.engineState = nil
-                    didResetZone = true
-                    log.warning("CloudKit zone \(deletion.zoneID.zoneName) reset (\(deletion.reason)); clearing caches and re-seeding")
+                    state.createdZones.remove(zone.rawValue)
+                    state.lostZones.remove(zone.rawValue)
+                    reset.insert(zone)
+                    log.warning("CloudKit zone \(zone.rawValue) reset (\(deletion.reason)); clearing caches and re-seeding")
                 }
             }
-            if didResetZone && !paused {
-                clearServerRecordCache()
-                invalidateAudioConfirmations()
-                state.pendingAudioVerifications.removeAll()
-                state.confirmedServerTombstones.removeAll()
-                state.serverTranscriptModels.removeAll()
-                await reconcileUnsyncedLocalData(includeTombstones: true)
+            if !reset.isEmpty && !paused {
+                // Each half answers for its own zones only: nothing about the open library is in doubt because the
+                // Private section's zones are gone.
+                for zone in reset where zone.isPrivate { forgetZone(zone) }
+                let didResetLibrary = reset.contains { !$0.isPrivate }
+                if didResetLibrary {
+                    state.engineState = nil
+                    for zone in CloudZone.allCases where !zone.isPrivate { forgetZone(zone) }
+                    invalidateAudioConfirmations()
+                    state.pendingAudioVerifications.removeAll()
+                    state.confirmedServerTombstones.removeAll()
+                    state.serverTranscriptModels.removeAll()
+                }
+                await reconcileUnsyncedLocalData(includeTombstones: didResetLibrary)
                 try? await ensureZonesQueued(on: syncEngine)
                 enqueuePendingChanges(on: syncEngine)
             }
             persistState()
+            publishPrivateChanges()
 
         case .sentDatabaseChanges(let result):
             for zone in result.savedZones {
@@ -1740,7 +1863,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                         removedIDs.insert(removedID)
                     }
                     didApplyServerCopy(of: recordID)
-                    changed = changed || !isNoteRecord(recordID)
+                    changed = changed || isLibraryRecord(recordID)
                 } catch {
                     handleAcceptFailure(error, recordID: recordID)
                 }
@@ -1776,6 +1899,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                     break
                 case .notes(let kind):
                     didFindNoteRecordDeleted(kind)
+                case .privateItem(let item):
+                    didFindPrivateRecordDeleted(item)
                 case nil:
                     if let hostID = DictationProjectSymbols.hostID(of: deletion.recordID) {
                         if hostID == projectSymbolsHostID {
@@ -1856,6 +1981,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         var libraryUpdated = false
 
         for saved in result.savedRecords {
+            // Saved to a zone that has been deleted since: it is still to be sent to the one there is now.
+            guard sentZoneGenerations.removeValue(forKey: saved.recordID) == generation(of: saved.recordID.zoneID) else {
+                log.warning("Ignored CloudKit's answer about \(saved.recordID.recordName): its zone was started afresh since")
+                continue
+            }
             queueServerRecordCache(saved)
             if DictationProjectSymbols.hostID(of: saved.recordID) != nil {
                 // Only clear when no newer local list replaced the one this save carried.
@@ -1891,8 +2021,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                         // tombstone itself still has to reach the server before anything is deleted.
                         markRecordingDirty(id)
                     }
-                } else if sentRecordingGeneration[id] == nil
-                            || sentRecordingGeneration[id] == recordingEditGeneration[id, default: 0] {
+                } else if sentRecordingGeneration[id] == recordingEditGeneration[id, default: 0] {
                     state.dirtyRecordings.remove(id)
                     if savedTombstone {
                         // A re-uploaded tombstone (e.g. after a zone reset) is now on the server: its children
@@ -1920,8 +2049,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
             case .transcript(let id, let engineKey):
                 let compound = Self.transcriptKey(id, engineKey)
-                if sentTranscriptGeneration[compound] == nil
-                    || sentTranscriptGeneration[compound] == transcriptEditGeneration[compound, default: 0] {
+                if sentTranscriptGeneration[compound] == transcriptEditGeneration[compound, default: 0] {
                     settleTranscript(id, engineKey)
                 }
                 if let grade = CloudKitSchema.transcriptGrade(of: saved) {
@@ -1932,7 +2060,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
             case .summary(let id, let preset):
                 let key = Self.summaryKey(id, preset)
-                if sentSummaryGeneration[key] == nil || sentSummaryGeneration[key] == summaryEditGeneration[key, default: 0] {
+                if sentSummaryGeneration[key] == summaryEditGeneration[key, default: 0] {
                     state.dirtySummaryKeys.remove(key)
                 }
                 state.knownTranscriptNames[id, default: []].insert(saved.recordID.recordName)
@@ -1947,6 +2075,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 // iCloud has what is here. A copy still on its way from before must not come over it.
                 state.pendingRefetches.removeValue(forKey: Self.token(saved.recordID))
                 didSaveNoteRecord(saved, kind)
+
+            case .privateItem(let item):
+                state.pendingRefetches.removeValue(forKey: Self.token(saved.recordID))
+                didSavePrivateRecord(saved, item)
             }
         }
 
@@ -1968,7 +2100,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             if let removedID = await handleFailedSave(failure) {
                 removedIDs.insert(removedID)
             }
-            libraryUpdated = libraryUpdated || !isNoteRecord(failure.record.recordID)
+            libraryUpdated = libraryUpdated || isLibraryRecord(failure.record.recordID)
         }
 
         for (recordID, error) in result.failedRecordDeletes {
@@ -2118,7 +2250,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 queueServerRecordCache(serverRecord)
                 didSaveNoteRecord(serverRecord, .attachment(id))
 
-            case .transcript, .notes:
+            case .privateItem(let item) where item.isAsset:
+                queueServerRecordCache(serverRecord)
+                didSavePrivateRecord(serverRecord, item)
+
+            case .transcript, .notes, .privateItem:
                 // Another device's speaker names and fix-ups, or its note, are in the file, which the error doesn't carry. Ours is held
                 // (`isAwaitingServerCopy`) until the next pass has fetched that file and merged it (`applyFetchedRecord`).
                 state.pendingRefetches[Self.token(recordID)] = max(1, state.pendingRefetches[Self.token(recordID), default: 0])
@@ -2164,7 +2300,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                     }
                 case .dictation(let name):
                     state.dirtyDictation.insert(name)
-                case .notes:
+                case .notes, .privateItem:
                     break // Still queued; it goes up as a new record.
                 }
             }
@@ -2316,6 +2452,10 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
         case .notes(let kind):
             try applyFetchedNoteRecord(record, kind)
+            return nil
+
+        case .privateItem(let item):
+            try await applyFetchedPrivateRecord(record, item)
             return nil
         }
     }
@@ -2620,7 +2760,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             return .audio(bytes: local.manifest.audioByteCount)
         case .transcript(_, let engineKey):
             return .transcript(transcript(engineKey, in: local)?.provenance)
-        case .summary, .dictation, .notes:
+        case .summary, .dictation, .notes, .privateItem:
             return nil
         }
     }
@@ -2652,6 +2792,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         case .recording: return try encoder.encode(CloudKitSchema.decodeManifest(from: record))
         case .notes(.note): return try encoder.encode(CloudKitSchema.decodeNoteManifest(from: record))
         case .notes(.topic): return try encoder.encode(CloudKitSchema.decodeTopic(from: record))
+        case .privateItem(let item) where !item.isAsset: return try encoder.encode(CloudKitSchema.exchangedPrivateItem(from: record, item))
         default: return nil
         }
     }
@@ -2697,7 +2838,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         try? FileManager.default.removeItem(at: serverRecordURL(for: recordID))
     }
 
-    private func removeCachedServerRecords(named prefix: String, in zoneID: CKRecordZone.ID) {
+    private func removeCachedServerRecords(named prefix: String = "", in zoneID: CKRecordZone.ID) {
         for file in (try? FileManager.default.contentsOfDirectory(atPath: serverRecordsDir.path)) ?? []
         where file.hasPrefix("\(zoneID.zoneName)__\(prefix)") {
             try? FileManager.default.removeItem(at: serverRecordsDir.appendingPathComponent(file))
@@ -2761,37 +2902,53 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         try? FileManager.default.removeItem(at: outgoingTranscriptURL(for: recordingID, engineKey: engineKey))
     }
 
-    /// A recording's audio, or a file attached to a note: large, and in the `Audio` zone.
+    /// A recording's audio, or a file attached to a note: large, and in a zone for such files.
     private func isAudioChange(_ change: CKSyncEngine.PendingRecordZoneChange) -> Bool {
-        if case .saveRecord(let id) = change { return id.zoneID == CloudKitSchema.audioZoneID }
+        if case .saveRecord(let id) = change { return CloudZone(id.zoneID)?.holdsLargeFiles == true }
         return false
     }
 
-    private func isNoteRecord(_ recordID: CKRecord.ID) -> Bool {
-        if case .notes = CloudKitSchema.RecordKind(recordID: recordID) { return true }
-        return false
+    /// Whether the app shows it among the open library's recordings.
+    private func isLibraryRecord(_ recordID: CKRecord.ID) -> Bool {
+        switch CloudKitSchema.RecordKind(recordID: recordID) {
+        case .notes, .privateItem: false
+        default: true
+        }
+    }
+
+    /// The names of the server records this device knows in a zone.
+    func cachedServerRecordNames(in zone: CloudZone) -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: serverRecordsDir.path)) ?? []).compactMap {
+            $0.hasPrefix("\(zone.rawValue)__") && $0.hasSuffix(".cksys") ? String($0.dropFirst(zone.rawValue.count + 2).dropLast(6)) : nil
+        }
     }
 
     // MARK: - Fetched-record apply failures & direct re-fetch
 
     private static func isPermanentApplyError(_ error: Error) -> Bool {
-        error is CloudKitSchema.SchemaError || error is DecodingError || error is RecordingRepositoryError
+        error is CloudKitSchema.SchemaError || error is DecodingError || error is RecordingRepositoryError || error is SealedFileError
     }
 
     /// Quarantines only malformed records; transient local failures (disk full, I/O) are queued for a
     /// bounded number of direct re-fetches because the engine's change token has already moved past them.
     private func handleAcceptFailure(_ error: Error, recordID: CKRecord.ID) {
         let token = Self.token(recordID)
+        if Self.needsUnlock(error) {
+            state.pendingRefetches.removeValue(forKey: token)
+            state.awaitingUnlock.insert(token)
+            log.info("Private item changed here and in iCloud; merging once the section is unlocked")
+            return
+        }
         if Self.isPermanentApplyError(error) {
             state.pendingRefetches.removeValue(forKey: token)
-            state.quarantinedRecords.insert(recordID.recordName)
+            state.quarantinedRecords.insert(token)
             log.error("Quarantined malformed CloudKit record \(recordID.recordName): \(error)")
             return
         }
         let attempts = (state.pendingRefetches[token] ?? 0) + 1
         if attempts > Self.maxRefetchAttempts {
             state.pendingRefetches.removeValue(forKey: token)
-            state.quarantinedRecords.insert(recordID.recordName)
+            state.quarantinedRecords.insert(token)
             log.error("Giving up on CloudKit record \(recordID.recordName) after \(attempts - 1) local apply failures: \(error)")
         } else {
             state.pendingRefetches[token] = attempts
@@ -2803,19 +2960,107 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private func requeueQuarantinedOnce() {
         guard !hasRetriedQuarantined else { return }
         hasRetriedQuarantined = true
-        for name in state.quarantinedRecords {
-            let isInAudio = name.hasPrefix("audio-") || name.hasPrefix("natt-")
-            let zoneID = isInAudio ? CloudKitSchema.audioZoneID : CloudKitSchema.libraryZoneID
-            state.pendingRefetches[Self.token(CKRecord.ID(recordName: name, zoneID: zoneID))] = 0
-        }
+        for token in state.quarantinedRecords { state.pendingRefetches[token] = 0 }
         state.quarantinedRecords.removeAll()
+    }
+
+    // MARK: - Moves into and out of the Private section
+
+    /// A move has copied everything and deleted the originals here: both halves go up, the copies first.
+    func didMove(_ move: PrivateMove) async {
+        switch move.direction {
+        case .intoPrivate:
+            reconcilePrivateItems()
+            for id in move.recordings.keys {
+                state.pendingAudioUploads.remove(id)
+                state.confirmedAudioUploads.remove(id)
+                // Also the copies of its transcripts and audio that were on their way.
+                dropDirtyChildren(for: id)
+                cleanupIncomingStaging(for: id)
+            }
+        case .outOfPrivate:
+            await reconcileUnsyncedLocalData()
+        }
+        persistState()
+        await sendPending()
+    }
+
+    /// Whether this is an original that was moved and deleted, while iCloud doesn't have all of its copy.
+    private func isOriginOfMove(_ kind: CloudKitSchema.RecordKind) -> Bool {
+        moves.moves().contains { move in
+            guard move.step != .copying else { return false }
+            switch (kind, move.direction) {
+            case (.recording(let id), .intoPrivate), (.privateItem(.recording(let id)), .outOfPrivate): return move.recordings[id] != nil
+            case (.notes(.note(let id)), .intoPrivate), (.privateItem(.note(let id)), .outOfPrivate): return move.notes[id] != nil
+            default: return false
+            }
+        }
+    }
+
+    /// Lets the originals' deletion go once iCloud has everything of their copies.
+    private func releaseFinishedMoves() {
+        for move in moves.moves() where move.step == .waitingForCloud && isInCloud(move) {
+            do { try moves.finish(move) } catch {
+                log.error("Couldn't close a finished move; trying again later: \(error)")
+                continue
+            }
+            switch move.direction {
+            case .intoPrivate:
+                move.recordings.keys.forEach(markRecordingDirty)
+                noteUploads.notes.formUnion(move.notes.keys)
+            case .outOfPrivate:
+                privateUploads.formUnion(move.recordings.keys.map { .recording($0) } + move.notes.keys.map { .note($0) })
+            }
+            persistState()
+            log.info("iCloud has the copies of \(move.recordings.count) recording(s) and \(move.notes.count) note(s) that were moved")
+        }
+    }
+
+    private func isInCloud(_ move: PrivateMove) -> Bool {
+        switch move.direction {
+        case .intoPrivate:
+            let items = move.recordings.values.flatMap(replica.items(ofRecording:)) + move.notes.values.flatMap(replica.items(ofNote:))
+            return items.allSatisfy { !privateUploads.contains($0) && hasCachedServerRecord(.privateItem($0)) }
+        case .outOfPrivate:
+            return move.recordings.values.allSatisfy(isWholeRecordingInCloud) && move.notes.values.allSatisfy { id in
+                guard let note = try? notes.loadNote(id), !note.manifest.isTombstoned else { return true }
+                return !noteUploads.notes.contains(id) && hasCachedServerRecord(.notes(.note(id)))
+                    && note.localAttachmentIDs.allSatisfy { hasCachedServerRecord(.notes(.attachment($0))) }
+            }
+        }
+    }
+
+    private func isWholeRecordingInCloud(_ id: UUID) -> Bool {
+        func names(_ folder: URL) -> [String] {
+            ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasSuffix(".json") }.map { String($0.dropLast(5)) }
+        }
+        let prefix = "\(id.uuidString.lowercased())|"
+        return !state.dirtyRecordings.contains(id) && hasCachedServerRecord(.recording(id))
+            && !state.pendingAudioUploads.contains(id) && hasCachedServerRecord(.audio(id))
+            && !state.dirtyTranscriptKeys.contains { $0.hasPrefix(prefix) } && !state.dirtySummaryKeys.contains { $0.hasPrefix(prefix) }
+            && names(repository.layout.transcriptsDirectoryURL(for: id)).allSatisfy { hasCachedServerRecord(.transcript(recordingID: id, engineKey: $0)) }
+            && names(repository.layout.summariesDirectoryURL(for: id)).compactMap(SummaryPreset.init(rawValue:))
+            .allSatisfy { hasCachedServerRecord(.summary(recordingID: id, preset: $0)) }
+    }
+
+    /// The Private section's keys, while it is unlocked here. What waited for them is brought together now.
+    func setPrivateStores(_ stores: PrivateStores?) async {
+        privateStores = stores
+        guard stores != nil else { return }
+        for token in state.awaitingUnlock { state.pendingRefetches[token] = 1 }
+        state.awaitingUnlock.removeAll()
+        persistState()
+        deleteRemovedPrivateAttachments()
+        await sendPending()
     }
 
     private func retryPendingRefetches(on engine: CKSyncEngine) async {
         guard !paused, !state.pendingRefetches.isEmpty else { return }
         let recordIDs = state.pendingRefetches.keys.compactMap(Self.recordID(fromToken:)).filter { fetchZones.contains($0.zoneID) }
-        let tokens = Set(recordIDs.map(Self.token))
-        state.pendingRefetches = state.pendingRefetches.filter { tokens.contains($0.key) }
+        let zones = CloudZone.fetched(byPhone: role == .phone)
+        state.pendingRefetches = state.pendingRefetches.filter { token, _ in
+            Self.recordID(fromToken: token).flatMap { CloudZone($0.zoneID) }.map(zones.contains) == true
+        }
         guard !recordIDs.isEmpty else {
             persistState()
             return
@@ -2840,9 +3085,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 didApplyServerCopy(of: missingID)
             }
             for record in fetched.values {
-                defer {
-                    if let copy = (record["file"] as? CKAsset)?.fileURL { try? FileManager.default.removeItem(at: copy) }
-                }
+                defer { CloudKitSchema.removeFiles(of: record) }
                 // A sync event brought it while this was on its way. This copy may be the older one.
                 guard state.pendingRefetches[Self.token(record.recordID)] != nil else { continue }
                 do {
@@ -2850,7 +3093,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                         removedIDs.insert(removedID)
                     }
                     didApplyServerCopy(of: record.recordID)
-                    changed = changed || !isNoteRecord(record.recordID)
+                    changed = changed || isLibraryRecord(record.recordID)
                 } catch {
                     handleAcceptFailure(error, recordID: record.recordID)
                 }
@@ -2872,6 +3115,13 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             onNotesChanged?()
         }
         if !removedIDs.isEmpty { onRecordingsRemoved?(removedIDs) }
+        publishPrivateChanges()
+    }
+
+    private func publishPrivateChanges() {
+        guard hasUnpublishedPrivateChanges else { return }
+        hasUnpublishedPrivateChanges = false
+        onPrivateChanged?()
     }
 
     /// Saves the ledger and tells the app once, after every dictionary record of an event is merged.

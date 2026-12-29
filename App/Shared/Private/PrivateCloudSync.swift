@@ -1,0 +1,262 @@
+#if os(iOS) || os(macOS)
+import AfterwordCore
+import CloudKit
+import Foundation
+
+// The Private section's half of `AfterwordCloudSync`. Everything it sends and receives is sealed, so it goes on while the
+// section is locked. As with notes, what still has to be sent is never saved: it is what differs between a file and the
+// copy of it iCloud last held.
+
+/// What the change-tag cache keeps of an item: which state of it iCloud has, and a note's or topic's sealed file, which
+/// two devices' changes are merged from.
+struct ExchangedPrivateItem: Codable {
+    let digest: String
+    let main: Data?
+}
+
+enum PrivateSyncError: Error {
+    /// Only the key can bring the two changes together.
+    case locked
+}
+
+// MARK: - Records
+
+extension CloudKitSchema {
+    /// The fields that hold files.
+    static let assetKeys = ["file", "mainFile", "textFile"]
+
+    /// Deletes the copies `fetchRecords(copyingAssets:)` made.
+    static func removeFiles(of record: CKRecord) {
+        for key in assetKeys {
+            if let copy = (record[key] as? CKAsset)?.fileURL { try? FileManager.default.removeItem(at: copy) }
+        }
+    }
+
+    /// A record holds 1 MB in its fields. Longer parts travel as files.
+    private static let inlineLimit = 400_000
+
+    static func makePrivateRecord(
+        _ content: PrivateContent, isDeleted: Bool, of item: PrivateItem, existing: CKRecord?, staging: (String) -> URL
+    ) throws -> CKRecord {
+        let kind = RecordKind.privateItem(item)
+        let record = existing ?? CKRecord(recordType: kind.recordType, recordID: kind.recordID)
+        record["digest"] = content.digest
+        record["isDeleted"] = isDeleted ? 1 : 0
+        // Both forms of a part are always written, so none is left over from before.
+        for (key, part) in [("main", content.main), ("text", content.text ?? Data())] {
+            let isInline = part.count <= inlineLimit
+            record[key] = isInline ? part : Data()
+            if isInline {
+                record["\(key)File"] = nil
+            } else {
+                try part.write(to: staging(key), options: .atomic)
+                record["\(key)File"] = CKAsset(fileURL: staging(key))
+            }
+        }
+        return record
+    }
+
+    static func decodePrivateContent(from record: CKRecord) throws -> PrivateContent {
+        func part(_ key: String) throws -> Data? {
+            if let inline = record[key] as? Data, !inline.isEmpty { return inline }
+            guard let file = (record["\(key)File"] as? CKAsset)?.fileURL else { return nil }
+            return try Data(contentsOf: file)
+        }
+        guard let main = try part("main") else { throw SchemaError.invalidRecord(record.recordID.recordName) }
+        let content = PrivateContent(main: main, text: try part("text"))
+        guard content.digest == record["digest"] as? String else { throw SchemaError.invalidRecord(record.recordID.recordName) }
+        return content
+    }
+
+    static func exchangedPrivateItem(from record: CKRecord, _ item: PrivateItem) throws -> ExchangedPrivateItem {
+        guard let digest = record["digest"] as? String else { throw SchemaError.invalidRecord(record.recordID.recordName) }
+        let isMergedFromBase = switch item {
+        case .note, .topic: true
+        default: false
+        }
+        return ExchangedPrivateItem(digest: digest, main: isMergedFromBase ? record["main"] as? Data : nil)
+    }
+}
+
+// MARK: - From the app
+
+extension AfterwordCloudSync {
+    /// This device changed these items. `CKSyncEngine` sends them by itself in a moment.
+    func markPrivateChanged(_ items: some Sequence<PrivateItem>) {
+        privateUploads.formUnion(items)
+        queueForAutomaticSync()
+    }
+
+    /// Downloads one private recording's audio or attached file, still sealed. Syncing an iPhone never does (Invariant 3).
+    func downloadPrivateAsset(_ item: PrivateItem) async throws {
+        guard replica.fileURL(of: item) == nil else { return }
+        try requireNotPaused()
+        let recordID = CloudKitSchema.RecordKind.privateItem(item).recordID
+        guard let record = try await fetchRecords([recordID], quality: .userInitiated, copyingAssets: true).found[recordID] else {
+            throw CloudKitSchema.SchemaError.missingAsset
+        }
+        defer { CloudKitSchema.removeFiles(of: record) }
+        try storeAsset(of: record, item)
+        // It is in iCloud, so it never goes back up from here.
+        queueServerRecordCache(record)
+        persistStateAndFlushServerRecords()
+    }
+
+    /// Whether iCloud has this file right now, so that the copy here can go.
+    func isPrivateAssetInCloud(_ item: PrivateItem) async -> Bool {
+        let recordID = CloudKitSchema.RecordKind.privateItem(item).recordID
+        guard !privateUploads.contains(item), !isPrivateSyncPaused(), (try? requireNotPaused()) != nil else { return false }
+        return (try? await fetchRecords([recordID], keys: ["ext"]).found[recordID]) != nil
+    }
+}
+
+// MARK: - From the sync engine
+
+extension AfterwordCloudSync {
+    /// Queues everything that differs from what iCloud last held.
+    func reconcilePrivateItems() {
+        for item in replica.items() {
+            let kind = CloudKitSchema.RecordKind.privateItem(item)
+            let isInCloud = item.isAsset
+                ? hasCachedServerRecord(kind)
+                : (try? replica.content(of: item))?.digest == cachedServerContent(ExchangedPrivateItem.self, of: kind)?.digest
+            if !isInCloud { privateUploads.insert(item) }
+        }
+    }
+
+    /// The record to save for a queued item. Nil: nothing to save anymore.
+    func outgoingPrivateRecord(_ item: PrivateItem) throws -> CKRecord? {
+        guard privateUploads.contains(item) else { return nil }
+        let kind = CloudKitSchema.RecordKind.privateItem(item)
+        if item.isAsset {
+            guard !replica.isDeleted(item), let file = replica.fileURL(of: item) else {
+                privateUploads.remove(item)
+                return nil
+            }
+            let record = CKRecord(recordType: kind.recordType, recordID: kind.recordID)
+            record["ext"] = file.pathExtension
+            record["file"] = CKAsset(fileURL: file)
+            return record
+        }
+        guard let content = try replica.content(of: item) else {
+            privateUploads.remove(item)
+            return nil
+        }
+        return try CloudKitSchema.makePrivateRecord(
+            content, isDeleted: replica.isDeleted(item), of: item, existing: loadCachedServerRecord(kind.recordID),
+            staging: { outgoingFile($0, of: item) }
+        )
+    }
+
+    /// iCloud has this record now. Something changed again since it was sent stays queued.
+    func didSavePrivateRecord(_ record: CKRecord, _ item: PrivateItem) {
+        log.info("CloudKit saved a private \(item.isAsset ? "file" : "item")")
+        if item.isAsset {
+            privateUploads.remove(item)
+            deleteIfOrphaned(item)
+            return
+        }
+        for key in ["main", "text"] { try? FileManager.default.removeItem(at: outgoingFile(key, of: item)) }
+        let digest = record["digest"] as? String
+        if (try? replica.content(of: item))?.digest == digest { privateUploads.remove(item) }
+        if record["isDeleted"] as? Int == 1 {
+            deletePrivateChildren(of: item)
+        } else if case .note(let id) = item, privateStores != nil {
+            deleteRemovedPrivateAttachments(ofNote: id)
+        }
+    }
+
+    func applyFetchedPrivateRecord(_ record: CKRecord, _ item: PrivateItem) async throws {
+        hasUnpublishedPrivateChanges = true
+        let kind = CloudKitSchema.RecordKind.privateItem(item)
+        if item.isAsset {
+            privateUploads.remove(item)
+            if replica.isDeleted(item) {
+                deleteIfOrphaned(item)
+            } else if replica.fileURL(of: item) == nil {
+                try storeAsset(of: record, item)
+            }
+            return
+        }
+        let remote = try CloudKitSchema.decodePrivateContent(from: record)
+        let last = cachedServerContent(ExchangedPrivateItem.self, of: kind)
+        switch try replica.store(remote, as: item, lastExchanged: last?.digest) {
+        case .stored, .unchanged:
+            break
+        case .deletedHere:
+            deleteIfOrphaned(item)
+        case .conflict:
+            guard let privateStores else { throw PrivateSyncError.locked }
+            try await privateStores.merge(remote, as: item, base: last?.main)
+            log.info("Merged a private item that was changed on two devices")
+        }
+        if let here = try replica.content(of: item), here.digest != remote.digest {
+            privateUploads.insert(item)
+        } else {
+            privateUploads.remove(item)
+        }
+        // The device that deleted it may have stopped before it got to its files.
+        if replica.isDeleted(item), role == .mac, record["isDeleted"] as? Int == 1 { deletePrivateChildren(of: item) }
+    }
+
+    /// The record is gone from iCloud, which Afterword only ever does to what belonged to something deleted.
+    func didFindPrivateRecordDeleted(_ item: PrivateItem) {
+        hasUnpublishedPrivateChanges = true
+        switch item {
+        case .recording, .note, .topic:
+            // Deleted by hand in CloudKit. Kept as a deletion, and sent back as one, so no device brings it back.
+            do { try replica.deleteForGood(item) } catch { log.error("Couldn't delete a private item: \(error)") }
+            privateUploads.insert(item)
+        case .transcript, .summary, .audio, .attachment:
+            if !replica.isDeleted(item), replica.fileURL(of: item) != nil { privateUploads.insert(item) }
+        }
+    }
+
+    /// Takes the files of attachments that were taken off their notes out of iCloud, once it has the notes without them.
+    /// Which those are only the key tells.
+    func deleteRemovedPrivateAttachments(ofNote only: UUID? = nil) {
+        guard let removed = try? privateStores?.removedAttachments() else { return }
+        for item in removed {
+            guard case .attachment(_, let note) = item, only == nil || only == note, !privateUploads.contains(.note(note)),
+                  // An iPhone knows nothing of the files it never had, and asks for the ones it just took off.
+                  only != nil || hasCachedServerRecord(.privateItem(item)) else { continue }
+            guard sentPrivateDeletes.insert(item).inserted else { continue }
+            enqueueStrayDelete(CloudKitSchema.RecordKind.privateItem(item).recordID)
+        }
+    }
+
+    static func needsUnlock(_ error: Error) -> Bool {
+        if case SealedFileError.missingKey = error { return true }
+        return error is PrivateSyncError
+    }
+
+    private func storeAsset(of record: CKRecord, _ item: PrivateItem) throws {
+        guard let file = (record["file"] as? CKAsset)?.fileURL else { throw CloudKitSchema.SchemaError.missingAsset }
+        try replica.storeAsset(from: file, as: item, fileExtension: record["ext"] as? String ?? "")
+    }
+
+    /// Takes everything that belonged to a deleted recording or note out of iCloud, where its deletion now is.
+    private func deletePrivateChildren(of item: PrivateItem) {
+        var children = (cachedServerRecordNames(in: .privateItems) + cachedServerRecordNames(in: .privateAssets))
+            .compactMap(PrivateItem.init(name:)).filter { $0 != item && $0.owner == item }
+        switch item {
+        case .recording(let id): children += [.audio(id)] + SummaryPreset.allCases.map { .summary(id, $0) }
+        case .note(let id): children += replica.deletedAttachments(ofNote: id).map { .attachment($0, of: id) }
+        case .topic, .transcript, .summary, .audio, .attachment: break
+        }
+        for child in Set(children) { enqueueStrayDelete(CloudKitSchema.RecordKind.privateItem(child).recordID) }
+    }
+
+    /// Something that belongs to a deleted recording or note goes from iCloud too, but only once the deletion is there.
+    private func deleteIfOrphaned(_ item: PrivateItem) {
+        let owner = item.owner
+        guard owner != item, replica.isDeleted(owner), let deletion = try? replica.content(of: owner),
+              deletion.digest == cachedServerContent(ExchangedPrivateItem.self, of: .privateItem(owner))?.digest else { return }
+        enqueueStrayDelete(CloudKitSchema.RecordKind.privateItem(item).recordID)
+    }
+
+    private func outgoingFile(_ part: String, of item: PrivateItem) -> URL {
+        stagingDir.appendingPathComponent("upload-private-\(item.name)-\(part)")
+    }
+}
+#endif
