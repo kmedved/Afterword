@@ -125,7 +125,10 @@ struct MacRootView: View {
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                MacSidebarFooter(store: library, onImportAudio: { showsAudioImporter = true })
+                // It records into the library, so in Private it shows only to stop that.
+                if !isPrivate || library.capture.isRecording {
+                    MacSidebarFooter(store: library, onImportAudio: { showsAudioImporter = true })
+                }
             }
             .navigationSplitViewColumnWidth(min: 300, ideal: 350, max: 520)
         } detail: {

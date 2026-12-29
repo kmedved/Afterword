@@ -126,8 +126,10 @@ private extension PrivateSection.MoveRequest {
                 ? "It leaves your library on all your devices, and opens only in Private."
                 : "It shows in your library on all your devices again."
         ]
-        if !recordings.isEmpty { parts.append("Other captures of the same event go along.") }
-        if !notes.isEmpty { parts.append("Sub-notes go along.") }
+        if otherCaptures > 0 {
+            parts.append(otherCaptures == 1 ? "The other capture of the same event goes along." : "\(otherCaptures) other captures of the same event go along.")
+        }
+        if hasSubNotes { parts.append("Sub-notes go along.") }
         return parts.joined(separator: " ")
     }
 }

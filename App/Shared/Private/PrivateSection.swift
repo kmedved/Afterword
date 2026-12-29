@@ -28,6 +28,9 @@ final class PrivateSection {
         var direction: PrivateMove.Direction
         var recordings: Set<UUID> = []
         var notes: Set<UUID> = []
+        /// How many other captures of the same events go along.
+        var otherCaptures = 0
+        var hasSubNotes = false
         /// Notes made from those recordings, which can come along.
         var notesOfRecordings: Set<UUID> = []
     }
@@ -327,9 +330,13 @@ final class PrivateSection {
 
     /// Asks before anything is moved.
     func ask(_ direction: PrivateMove.Direction, recordings: Set<UUID> = [], notes: Set<UUID> = []) {
-        let source = direction == .intoPrivate ? library : store
-        let made = source?.notes.binder.notes.values.filter { $0.manifest.recordingID.map(recordings.contains) == true }.map(\.id) ?? []
-        request = MoveRequest(direction: direction, recordings: recordings, notes: notes, notesOfRecordings: Set(made))
+        guard let source = direction == .intoPrivate ? library : store else { return }
+        let captures = PrivateMover.wholeGroups(of: recordings, in: (source.liveRecordings + source.trashedRecordings).map(\.manifest))
+        let made = source.notes.binder.notes.values.filter { $0.manifest.recordingID.map(recordings.contains) == true }.map(\.id)
+        request = MoveRequest(
+            direction: direction, recordings: recordings, notes: notes, otherCaptures: max(0, captures.count - recordings.count),
+            hasSubNotes: source.notes.binder.notes.values.contains { $0.parentID.map(notes.contains) == true }, notesOfRecordings: Set(made)
+        )
     }
 
     /// Moves recordings and notes into the section or out of it. A recording takes along every other capture of the same
