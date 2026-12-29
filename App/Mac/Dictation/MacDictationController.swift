@@ -2236,10 +2236,10 @@ final class MacDictationController: ObservableObject {
         // started in, outside the privacy deny list.
         if MacTrainingCapture.shared.isCapturing, !isPrivacyBlocked, sameTarget, !keyDownTarget.isSecure,
            insertion != .notInserted || (reviewingPM && keptFor == nil) {
-            var record = finished.trainingRecord(delivery: reviewingPM ? "t3-pm" : insertion.rawValue)
+            var record = finished.trainingRecord(delivery: dictation.handheld?.reviewDelivery ?? insertion.rawValue)
             if dictation.handheld?.deviceName == "Rabbit R1" { record.micReason = "rabbit-r1" }
             if reviewingPM {
-                // The role context is added inside T3. Only the confirmed speech belongs in training.
+                // Keep the confirmed speech without the T3 role context or Grok reference.
                 dictation.handheld?.keepPMTraining = { [record] in
                     guard MacTrainingCapture.shared.isCapturing else { return }
                     MacTrainingCapture.shared.keep(record, samples: samples)

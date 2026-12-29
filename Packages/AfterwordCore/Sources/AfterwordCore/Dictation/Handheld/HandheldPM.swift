@@ -55,6 +55,60 @@ extension HandheldPMCard {
     }
 }
 
+/// Grok's desktop chat has no reply IDs. Put a short visible reference on the reviewed
+/// question and read only the answer directly following that question in the Main Bot.
+public enum HandheldGrok {
+    public static let key = "grok:main"
+    public static let hello = "Reply with just “Hello, Rabbit!” No tools or other actions."
+
+    public static func tag(_ id: UUID) -> String { "[R1-\(id.uuidString.prefix(8))]" }
+
+    public static func card(_ state: String, _ label: String, _ text: String, greeting: Bool = false) -> HandheldPMCard {
+        HandheldPMCard(key: key, title: "Grok Bot", mac: "Mac Studio", state: state, label: label,
+                       text: text, details: nil, options: greeting ? [hello] : nil, pick: nil)
+    }
+
+    /// The transcript contains author, text runs, then a time for each message.
+    /// A new user turn closes the previous one, even if the Bot hasn't replied.
+    public static func reply(_ id: UUID, in lines: [String]) -> HandheldPMCard {
+        let marker = tag(id)
+        guard let start = lines.indices.last(where: {
+            $0 > 0 && lines[$0 - 1] == "You" && (lines[$0] == marker || lines[$0].hasPrefix(marker + " "))
+        }) else {
+            return card("checking", "Checking delivery", "I can’t see this question in the main chat yet.")
+        }
+        let after = lines.dropFirst(start + 1)
+        let forQuestion = after.prefix { $0 != "You" }
+        guard let author = forQuestion.firstIndex(of: "Grok Bot") else {
+            if forQuestion.count != after.count {
+                return card("ready", "Chat moved on", "Check the main chat on the Studio for the answer.")
+            }
+            return card("waiting", "Question delivered", "Waiting for Grok to reply…")
+        }
+        // Grok can break one answer into adjacent bubbles. Include a continuation
+        // only in the same displayed minute, before the next user or date divider.
+        var cursor = author, minute: String?
+        var paragraphs: [String] = []
+        while cursor < forQuestion.endIndex, forQuestion[cursor] == "Grok Bot" {
+            let part = forQuestion[(cursor + 1)...].prefix { line in
+                line != "Grok Bot" && line.range(of: #"^\d{1,2}:\d\d(?:\s*[AP]M)?$"#, options: .regularExpression) == nil
+            }
+            if part.endIndex == forQuestion.endIndex {
+                if paragraphs.isEmpty { paragraphs.append(part.joined(separator: " ")) }
+                break
+            }
+            let time = forQuestion[part.endIndex]
+            if time == "Grok Bot" || (minute != nil && time != minute) { break }
+            minute = time
+            paragraphs.append(part.joined(separator: " "))
+            cursor = part.endIndex + 1
+        }
+        let body = paragraphs.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else { return card("waiting", "Question delivered", "Waiting for Grok to reply…") }
+        return card("ready", "Grok replied", body.count > 4000 ? String(body.prefix(4000)) + "… Full reply in Grok Bot." : body)
+    }
+}
+
 #if os(macOS)
 import Darwin
 import Dispatch

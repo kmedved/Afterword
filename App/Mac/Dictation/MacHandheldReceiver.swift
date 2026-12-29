@@ -52,7 +52,8 @@ final class MacHandheldDictation {
     var sendToT3 = false
     var sendDraft: (@MainActor () async -> HandheldOutcome?)?
     var copyOnly = false
-    var reviewPM = false
+    var reviewDelivery: String?
+    var reviewPM: Bool { reviewDelivery != nil }
     var usesCursor: Bool { !copyOnly && !reviewPM }
     var keepPMTraining: (@MainActor () -> Void)?
     /// A reservation in the signed T3 client. This target is never used for system input.
@@ -128,6 +129,7 @@ private final class HandheldPMDesk {
 
     private var reading: Reading?
     private let bridge = HandheldPMBridge()
+    private let grok: MacHandheldGrok
     private let log: AppLog
     private let socketFolder: URL
     private let receiptURL: URL
@@ -160,6 +162,7 @@ private final class HandheldPMDesk {
 
     init(dictationDirectory: URL, log: AppLog) {
         self.log = log
+        grok = MacHandheldGrok(log: log)
         socketFolder = SharedSpeechExport.macEngineSocketURL(appSupportRoot: dictationDirectory.deletingLastPathComponent())
             .deletingLastPathComponent()
         receiptURL = HandheldDevices.fileURL(dictationDirectory: dictationDirectory)
@@ -317,9 +320,13 @@ private final class HandheldPMDesk {
     }
 
     func prepare(_ recording: HandheldRecording, device: String, text: String, keep: (@MainActor () -> Void)?) -> Bool {
-        guard unlocked, bridge.isConnected, let key = recording.pmKey, last?.id != recording.id else { return false }
+        guard unlocked, let key = recording.pmKey, last?.id != recording.id else { return false }
         let decision = reading?.hub == true && reading?.card(key, for: device) != nil
-        guard decision || choices.contains(key) else { return false }
+        if key == HandheldGrok.key {
+            guard reading?.card(key, for: device)?.state == "ready" else { return false }
+        } else {
+            guard bridge.isConnected, decision || choices.contains(key) else { return false }
+        }
         let receipt = Receipt(id: recording.id, device: device, key: key, state: "unconfirmed")
         draft = Draft(receipt: receipt, text: text, expires: .now + .seconds(120), keep: keep, decision: decision)
         expiry?.cancel()
@@ -387,6 +394,13 @@ private final class HandheldPMDesk {
     func respond(to request: HandheldRecording, device: String) async -> HandheldReply {
         func answer(_ state: String) -> HandheldReply { .pm(state: state, targets: []) }
         guard unlocked else { return answer("locked") }
+        if request.kind == .pmReply, request.pmKey == HandheldGrok.key {
+            let card = await grok.read(replyTo: request.replyTo)
+            guard unlocked else { return answer("locked") }
+            reading = Reading(id: request.id, device: device, cards: [card], hub: false, expires: .now + .seconds(900))
+            log.info("R1 Grok: \(card.state)")
+            return .pocket(state: "ready", cards: [card], next: nil, partial: false)
+        }
         if request.kind == .pmHub || request.kind == .pmReply {
             return await readPage(request, device: device)
         }
@@ -399,6 +413,12 @@ private final class HandheldPMDesk {
         }
         guard let key = request.pmKey else { return answer("refused") }
         if request.kind == .pmSend, let option = request.option {
+            if key == HandheldGrok.key {
+                guard let page = reading, page.id == request.pageID, option == 0,
+                      page.card(key, for: device)?.options == [HandheldGrok.hello] else { return answer("expired") }
+                reading = nil
+                return answer(await grok.send(id: request.id, text: HandheldGrok.hello))
+            }
             guard let page = reading, page.hub, page.id == request.pageID,
                   let options = page.card(key, for: device)?.options, options.indices.contains(option)
             else { return answer("expired") }
@@ -431,6 +451,14 @@ private final class HandheldPMDesk {
             return answer("closed")
         case .pmSend: break
         default: return answer("expired")
+        }
+        if key == HandheldGrok.key {
+            self.draft = nil
+            expiry?.cancel()
+            reading = nil
+            let state = await grok.send(id: request.id, text: draft.text)
+            if state == "checking" { draft.keep?() }
+            return answer(state)
         }
         guard bridge.isConnected else { return answer("unavailable") }
         if draft.decision {
@@ -671,6 +699,7 @@ final class MacHandheldReceiver {
                 return await connection.send(.result(saved ? .saved : .failed(why: "Reporting unavailable")))
             }
             if route.usesTLS && device.name == "Rabbit R1" { pairedR1 = recording }
+            if recording.pmKey == HandheldGrok.key, pairedR1 == nil { return await connection.send(.unauthorized) }
             if route.usesTLS {
                 log.info("\(route.logName): \(event), build \(recording.appBuild ?? 0)")
             }
@@ -760,8 +789,10 @@ final class MacHandheldReceiver {
         let dictation = MacHandheldDictation(deviceName: device.name)
         dictation.isLive = recording.live != false && recording.ageMs <= 1_500
         dictation.copyOnly = recording.kind == .copy
-        dictation.reviewPM = recording.kind == .pm
-        if dictation.reviewPM { dictation.isLive = dictation.isLive && recording.live == true }
+        if recording.kind == .pm {
+            dictation.reviewDelivery = recording.pmKey == HandheldGrok.key ? "grok-bot" : "t3-pm"
+            dictation.isLive = dictation.isLive && recording.live == true
+        }
         dictation.sendToT3 = recording.kind == .dictation && dictation.isLive && recording.live == true && recording.sendToT3 == true
         let offerSend = recording.kind == .dictation && dictation.isLive && recording.live == true
             && recording.offerSend == true && !dictation.sendToT3
@@ -814,7 +845,7 @@ final class MacHandheldReceiver {
                 if case .pmDraft(let text) = outcome {
                     let review = pmDesk.prepare(recording, device: device.tokenSHA256, text: text, keep: dictation.keepPMTraining)
                     log.info("\(route.logName): pm \(recording.id.uuidString.prefix(8)) \(review ? "review ready" : "kept")")
-                    let kept = HandheldOutcome.kept(why: "PM draft in Afterword")
+                    let kept = HandheldOutcome.kept(why: recording.pmKey == HandheldGrok.key ? "Grok draft in Afterword" : "PM draft in Afterword")
                     results = (results + [(recording.id, kept)]).suffix(100)
                     return await connection.send(.result(review ? outcome : kept))
                 }
