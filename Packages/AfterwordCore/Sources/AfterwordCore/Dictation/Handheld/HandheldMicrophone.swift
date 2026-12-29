@@ -24,9 +24,11 @@ public struct HandheldRecording: Codable, Equatable, Sendable {
         case copy
         /// A mode tap checks the current composer without opening the microphone or sending audio.
         case checkT3
+        /// Confirm one just-typed draft by recording ID. No audio and never replayed.
+        case sendDraft
         /// Paired Wi-Fi only. Recording audio only prepares a review. A new connection
         /// naming that recording is required to confirm or look up its delivery.
-        case pm, pmList, pmSend, pmStatus
+        case pm, pmList, pmSend, pmStatus, pmBack, pmHidden, pmTimeout
         /// Clicked on and off: saved in the library with its audio.
         case note
     }
@@ -43,6 +45,9 @@ public struct HandheldRecording: Codable, Equatable, Sendable {
     public var live: Bool?
     /// Requested on the first live connection only. Omitted by older R1s.
     public var sendToT3: Bool?
+    /// A click can offer a short second-click window. This flag alone never submits anything.
+    public var offerSend: Bool?
+    public var appBuild: Int?
     public var pmKey: String?
 }
 
@@ -77,6 +82,7 @@ public enum HandheldReply: Equatable, Sendable {
     /// Send from this byte on.
     case ready(received: Int)
     case t3Ready(Bool)
+    case typedDraft(app: String?)
     case pm(state: String, targets: [HandheldPMTarget])
     case result(HandheldOutcome)
     case busy
@@ -87,6 +93,7 @@ public enum HandheldReply: Equatable, Sendable {
         let fields: [String: Any] = switch self {
         case .ready(let received): ["ready": received]
         case .t3Ready(let ready): ["t3Ready": ready]
+        case .typedDraft(let app): ["result": "inserted", "detail": app ?? "", "canSend": true]
         case .pm(let state, let targets):
             ["result": "pmReceipt", "state": state, "targets": targets.map {
                 ["key": $0.key, "title": $0.title, "mac": $0.mac, "state": $0.state]
@@ -237,6 +244,12 @@ public struct HandheldDraft: Equatable, Sendable {
     /// Use the exact insertion, including the spacing Afterword chose at the cursor.
     public func inserting(_ words: String) -> String {
         String(text[..<caret]) + words + text[caret...]
+    }
+
+    /// Both text and caret must still match the result of this particular insertion.
+    public func matchesInsertion(_ words: String, current: HandheldDraft?) -> Bool {
+        guard let current, current.text == inserting(words) else { return false }
+        return current.caret.utf16Offset(in: current.text) == caret.utf16Offset(in: text) + words.utf16.count
     }
 }
 

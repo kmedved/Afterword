@@ -75,6 +75,26 @@ struct HandheldMicrophoneTests {
         #expect(String(decoding: receipt, as: UTF8.self).contains("pmReceipt"))
     }
 
+    @Test func aDraftOfferAndItsButtonConfirmationAreSeparate() throws {
+        var parser = HandheldStreamParser()
+        let start = Data(#"{"v":1,"token":"paired","id":"\#(Self.id.uuidString)","kind":"dictation","startedAt":1,"ageMs":160,"live":true,"offerSend":true}"#.utf8)
+        guard case .begin(let request)? = try parser.feed(start + [0x0A]).first else {
+            Issue.record("no request")
+            return
+        }
+        #expect(request.offerSend == true)
+        #expect(request.sendToT3 != true)
+        #expect(String(decoding: HandheldReply.typedDraft(app: "T3 Tabs").encodeLine(), as: UTF8.self).contains(#""canSend":true"#))
+        for kind in ["sendDraft", "pmBack", "pmHidden", "pmTimeout"] {
+            var command = HandheldStreamParser()
+            guard case .begin(let receipt)? = try command.feed(Self.opening(kind: kind)).first else {
+                Issue.record("no control request")
+                return
+            }
+            #expect(receipt.kind.rawValue == kind && receipt.id == request.id)
+        }
+    }
+
     @Test func t3SubmissionIsExplicitAndHasADistinctReceipt() throws {
         var parser = HandheldStreamParser()
         let opening = Data(#"{"v":1,"token":"paired","id":"\#(Self.id.uuidString)","kind":"dictation","startedAt":1,"ageMs":350,"live":true,"sendToT3":true}"#.utf8)
@@ -151,6 +171,13 @@ struct HandheldMicrophoneTests {
         let caret = NSRange(location: pasted.utf16.count, length: 0)
         let draft = try #require(HandheldDraft(text: original, selection: caret))
         #expect(draft.inserting("Check this. ") == pasted + "Check this. Keep this ending")
+        let words = "Check this. "
+        let after = NSRange(location: caret.location + words.utf16.count, length: 0)
+        let typed = draft.inserting(words)
+        #expect(draft.matchesInsertion(words, current: HandheldDraft(text: typed, selection: after)))
+        #expect(!draft.matchesInsertion(words, current: HandheldDraft(text: typed, selection: caret)))
+        #expect(!draft.matchesInsertion(words, current: HandheldDraft(text: typed + "!", selection: after)))
+        #expect(!draft.matchesInsertion(words, current: nil))
         #expect(draft != HandheldDraft(text: original + "!", selection: caret))
         #expect(draft != HandheldDraft(text: original, selection: NSRange(location: 0, length: 0)))
         #expect(HandheldDraft(text: original, selection: NSRange(location: 0, length: 5)) == nil)
