@@ -183,6 +183,7 @@ final class MacDictationController: ObservableObject {
     #if AFTERWORD_OWNER_BUILD
     private var hubTranscribeServer: HubTranscribeSocketServer?
     private var handheldReceiver: MacHandheldReceiver?
+    private var djiButton: MacDJIMicButton?
     /// When another app last came to the front (`systemUptime`): a handheld's late dictation isn't typed after one.
     private var lastAppSwitch: TimeInterval = 0
     private let launchedAt = ProcessInfo.processInfo.systemUptime
@@ -926,6 +927,13 @@ final class MacDictationController: ObservableObject {
         monitor.hotkey = preferences.hotkey
         if monitor.start() {
             isHotkeyActive = true
+            #if AFTERWORD_OWNER_BUILD
+            if djiButton == nil {
+                djiButton = MacDJIMicButton(log: log) { [weak self] in
+                    self?.beginDJIGesture() ?? { _ in }
+                }
+            }
+            #endif
             // A new tap knows nothing of a key already down.
             if capturing == nil { machine = PushToTalkMachine(configuration: preferences.machineConfiguration) }
             log.info("Dictation hotkey active (\(preferences.hotkey.rawValue), \(preferences.activation.rawValue))")
@@ -942,6 +950,9 @@ final class MacDictationController: ObservableObject {
 
     private func stopHotkey() {
         monitor.stop()
+        #if AFTERWORD_OWNER_BUILD
+        djiButton = nil
+        #endif
         isHotkeyActive = false
         machine = PushToTalkMachine(configuration: preferences.machineConfiguration)
         tickTask?.cancel()
@@ -1563,6 +1574,43 @@ final class MacDictationController: ObservableObject {
         handheldReceiver = MacHandheldReceiver(
             controller: self, dictationDirectory: directoryURL, log: log, saveNote: saveNote
         )
+    }
+
+    /// Freeze the editor at the first tap. A double tap sends only an already visible
+    /// T3 draft. Never queue a send behind a transcription or inject a Return.
+    private func beginDJIGesture() -> MacDJIMicButton.Action {
+        let start = ProcessInfo.processInfo.systemUptime
+        let epoch = ownershipEpoch
+        let recording = generation
+        let idle = capturing == nil && finishingCount == 0
+        let snapshot = Task { [inserter, log] () -> (MacDictationTarget, T3HandheldComposer?)? in
+            guard idle else { return nil }
+            let target = await inserter.currentTarget(contextLength: 0)
+            guard !target.isSecure, target.element != nil else { return nil }
+            return (target, await T3HandheldComposer.capture(target, log: log))
+        }
+        return { [weak self] taps in
+            guard let self, self.isHotkeyActive, self.ownershipEpoch == epoch, self.generation == recording,
+                  self.capturing?.isHandheld != true, !MacDictationPermissions.isSecureInputActive else { return }
+            if taps == 1 {
+                self.toggleDictationFromMenu()
+                return
+            }
+            guard let (target, composer) = await snapshot.value, !Task.isCancelled,
+                  self.capturing == nil, self.finishingCount == 0, self.lastAppSwitch <= start,
+                  self.sharedSessionLock.currentOwner == nil else { return }
+            let age = ProcessInfo.processInfo.systemUptime - start
+            guard ![CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown].contains(where: {
+                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < age
+            }) else { return }
+            if taps == 2 {
+                let sent = await composer?.submitCurrentDraft() == true
+                self.log.info("DJI double tap: \(sent ? "pressed T3 send" : "no matching T3 draft")")
+            } else if taps == 3 {
+                if let composer, !(await composer.stillUnchanged()) { return }
+                await self.inserter.undo(in: target)
+            }
+        }
     }
 
     /// On a T3 Send mode tap, indicate whether there is a suitable editor before the user starts speaking.

@@ -4,6 +4,9 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+#if AFTERWORD_OWNER_BUILD
+import IOKit.hid
+#endif
 
 /// Global push-to-talk key monitor: a session-level `CGEventTap` (active, so it can swallow Space
 /// and Escape while dictating) on the main run loop.
@@ -521,4 +524,92 @@ private func hotkeyEventTapCallback(
     let swallow = MainActor.assumeIsolated { monitor.handleTap(input) }
     return swallow ? nil : Unmanaged.passUnretained(event)
 }
+
+#if AFTERWORD_OWNER_BUILD
+/// The Mic Mini sends a brief volume-key pulse for each press of the transmitter's
+/// link button. Take only the receiver's consumer controls, never its audio or a keyboard.
+@MainActor
+final class MacDJIMicButton {
+    typealias Action = @MainActor (Int) async -> Void
+    private let manager = IOHIDManagerCreate(nil, 0)
+    private let begin: () -> Action
+    private let log: AppLog
+    private var down = Set<UInt32>()
+    private var count = 0
+    private var action: Action?
+    private var pending: Task<Void, Never>?
+
+    init(log: AppLog, begin: @escaping () -> Action) {
+        self.log = log
+        self.begin = begin
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        IOHIDManagerSetDeviceMatching(manager, [
+            kIOHIDVendorIDKey: 0x2ca3, kIOHIDProductIDKey: 0x4011,
+            kIOHIDPrimaryUsagePageKey: 0x0c, kIOHIDPrimaryUsageKey: 1
+        ] as CFDictionary)
+        IOHIDManagerRegisterDeviceMatchingCallback(manager, { context, result, _, _ in
+            guard let context else { return }
+            let button = Unmanaged<MacDJIMicButton>.fromOpaque(context).takeUnretainedValue()
+            MainActor.assumeIsolated {
+                if result == kIOReturnSuccess { button.log.info("DJI Mic Mini button connected") }
+                else { button.log.warning("DJI Mic Mini button unavailable (\(result))") }
+            }
+        }, context)
+        IOHIDManagerRegisterDeviceRemovalCallback(manager, { context, _, _, _ in
+            guard let context else { return }
+            let button = Unmanaged<MacDJIMicButton>.fromOpaque(context).takeUnretainedValue()
+            MainActor.assumeIsolated { button.cancel() }
+        }, context)
+        IOHIDManagerRegisterInputValueCallback(manager, { context, result, _, value in
+            guard let context else { return }
+            let element = IOHIDValueGetElement(value)
+            let usage = IOHIDElementGetUsage(element)
+            guard IOHIDElementGetUsagePage(element) == 0x0c, usage == 0xe9 || usage == 0xea else { return }
+            let pressed = IOHIDValueGetIntegerValue(value) != 0
+            let button = Unmanaged<MacDJIMicButton>.fromOpaque(context).takeUnretainedValue()
+            MainActor.assumeIsolated {
+                guard result == kIOReturnSuccess else { button.cancel(); return }
+                button.edge(usage, pressed: pressed)
+            }
+        }, context)
+        IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        let result = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeSeizeDevice))
+        if result != kIOReturnSuccess { log.warning("DJI Mic Mini button open failed (\(result))") }
+    }
+
+    isolated deinit {
+        cancel()
+        IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        IOHIDManagerClose(manager, 0)
+    }
+
+    private func cancel() {
+        pending?.cancel()
+        action = nil
+        down.removeAll()
+        count = 0
+    }
+
+    private func edge(_ usage: UInt32, pressed: Bool) {
+        if pressed {
+            guard down.insert(usage).inserted, down.count == 1 else { return }
+            pending?.cancel()
+            if count == 0 { action = begin() }
+            count += 1
+            return
+        }
+        guard down.remove(usage) != nil, down.isEmpty else { return }
+        // Give a third tap extra time to turn Send into Undo. Four or more do nothing.
+        let taps = count
+        pending = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(taps == 2 ? 480 : 360))
+            guard !Task.isCancelled, let self else { return }
+            let perform = action
+            action = nil
+            count = 0
+            if taps <= 3 { await perform?(taps) }
+        }
+    }
+}
+#endif
 #endif

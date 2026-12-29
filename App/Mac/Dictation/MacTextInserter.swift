@@ -625,6 +625,21 @@ final class MacTextInserter {
 
     private static let commandFlags = CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | 0x0000_0008)
 
+    #if AFTERWORD_OWNER_BUILD
+    func undo(in target: MacDictationTarget) async {
+        guard !target.isSecure, await AXWorker.run({
+            guard let field = target.element else { return false }
+            let role = AXSession().string(field, kAXRoleAttribute)
+            return role == kAXTextAreaRole || role == kAXTextFieldRole || role == kAXComboBoxRole
+        }),
+              (try? await readValidatedFocus(target, note: " before undo")) != nil,
+              !Task.isCancelled, NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processID
+        else { return }
+        postKeystroke(keyCode: CGKeyCode(kVK_ANSI_Z), flags: Self.commandFlags)
+        log.info("DJI triple tap: posted Undo")
+    }
+    #endif
+
     private func postKeystroke(keyCode: CGKeyCode, flags: CGEventFlags) {
         let source = eventSource
         for isDown in [true, false] {
@@ -1357,6 +1372,19 @@ struct T3HandheldComposer: @unchecked Sendable {
         return await AXWorker.run {
             let ax = AXSession()
             return matches(ax) && Self.readDraft(field, ax) == draft
+        }
+    }
+
+    /// The clip-on's double tap confirms the text that was visible on the first tap.
+    /// A missed receipt must never cause a second press.
+    @MainActor func submitCurrentDraft() async -> Bool {
+        guard !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+        return await AXWorker.run {
+            let ax = AXSession()
+            let primary = Self.controls(group, ax).filter { Self.sendActions.contains($0.name) && $0.enabled }
+            guard primary.count == 1, matches(ax), Self.readDraft(field, ax) == draft else { return false }
+            return AXUIElementPerformAction(primary[0].button, kAXPressAction as CFString) == .success
         }
     }
 
