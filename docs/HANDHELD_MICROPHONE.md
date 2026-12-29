@@ -95,6 +95,12 @@ Further failures stay in the same group until five quiet minutes have elapsed.
 `notice` never generate new posts. Afterword uses the same command ID across reconnects. The
 alert gives the time of the cluster, and the lead can inspect the local log without replaying speech.
 
+### Two microphones in T3 Tabs
+
+A live hold can start while another T3 chat is using Mac voice input. The signed T3 client must first reserve the foreground editor and return `separateSpeech: true`. Each recording has its own audio sink and recognition session. The shared model still decodes one request at a time. The Mac voice session keeps its lock. Older T3 clients and other cursor destinations keep their existing busy behavior.
+
+If the same chat is recording on the Mac, T3 leaves the handheld text in the draft and withholds Send. A hold with an existing text selection appends at the end of the draft without replacing the selection. A change to the draft, selection or chat during a hold still prevents delivery. A recovered recording can never trigger Send.
+
 ## T3 project managers
 
 The Studio must be unlocked. R1 Mic sends PM audio as `pm`, which bypasses the cursor and clipboard. Both paired TLS listeners share a two-minute draft in memory and return a transcript to the R1. Late or recovered audio can reach history only. A separate `pmSend` must match the device, destination and recording ID. Afterword sends its own transcription. It never accepts message text from the handheld.

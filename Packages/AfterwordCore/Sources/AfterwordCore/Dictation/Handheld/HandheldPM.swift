@@ -160,12 +160,14 @@ public final class HandheldPMBridge {
     public struct Answer: Decodable, Sendable {
         fileprivate let id: UUID
         public let state: String
-        /// Only the classification of a refused chat operation. Never contains draft content.
+        /// Only the classification of a refused send or draft-only result. No draft content.
         public let reason: String?
         public let targets: [HandheldPMTarget]?
         public let cards: [HandheldPMCard]?
         public let next: String?
         public let partial: Bool?
+        /// Only newer composers keep their own active recording out of a handheld send.
+        public let separateSpeech: Bool?
         public let before: String?
         public let after: String?
     }

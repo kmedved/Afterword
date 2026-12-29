@@ -59,6 +59,7 @@ final class MacHandheldDictation {
     /// A reservation in the signed T3 client. This target is never used for system input.
     struct Chat {
         let target: MacDictationTarget
+        let separateSpeech: Bool
         let insert: @MainActor (String) async -> String
         let submit: @MainActor () async -> HandheldOutcome?
     }
@@ -298,9 +299,10 @@ private final class HandheldPMDesk {
             appBundleID: app.bundleIdentifier, appName: app.localizedName, processID: pid,
             windowTitle: nil, element: nil, isSecure: false, textBefore: before, textAfter: after, selectedText: nil
         )
-        return .init(target: target, insert: { [weak self, weak connection] text in
+        return .init(target: target, separateSpeech: reply.separateSpeech == true, insert: { [weak self, weak connection] text in
             guard let self, self.frontT3?.processIdentifier == pid else { return "foreground" }
             let reply = await self.bridge.request("composer", key: "insert", draftId: id, text: text)
+            if reply?.state == "inserted", reply?.reason == "recording" { return "recordingDraft" }
             if let reason = reply?.reason, reply?.state == "refused" || reply?.state == "changed" {
                 connection?.declined("release", reason: reason)
                 self.log.info("R1 send: native T3 insert declined, \(reason)")

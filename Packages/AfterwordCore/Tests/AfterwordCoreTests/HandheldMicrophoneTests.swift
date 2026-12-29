@@ -95,6 +95,21 @@ struct HandheldMicrophoneTests {
         }
     }
 
+    #if os(macOS)
+    @Test func nativeChatOptsIntoSeparateRecordingAndRecognizesDraftOnly() throws {
+        func answer(_ fields: String) throws -> HandheldPMBridge.Answer {
+            let json = #"{"id":"\#(Self.id.uuidString)",\#(fields)}"#
+            return try JSONDecoder().decode(HandheldPMBridge.Answer.self, from: Data(json.utf8))
+        }
+        let old = try answer(#""state":"ready","before":"","after":"""#)
+        let current = try answer(#""state":"ready","before":"","after":"","separateSpeech":true"#)
+        let receipt = try answer(#""state":"inserted","reason":"recording""#)
+        #expect(old.separateSpeech == nil)
+        #expect(current.separateSpeech == true)
+        #expect(receipt.state == "inserted" && receipt.reason == "recording")
+    }
+    #endif
+
     @Test func earlyRefusalOnlyAppliesToCapableLiveCursorDictation() throws {
         var parser = HandheldStreamParser()
         let line = Data(#"{"v":1,"token":"paired","id":"\#(Self.id.uuidString)","kind":"dictation","startedAt":1,"ageMs":350,"live":true,"earlyBlock":true}"#.utf8)

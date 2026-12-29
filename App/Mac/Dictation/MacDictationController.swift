@@ -1249,11 +1249,23 @@ final class MacDictationController: ObservableObject {
     /// `handheld`: the audio comes from that device instead of this Mac's microphone.
     private func startCapture(keyDownAt: TimeInterval, handheld: MacHandheldDictation? = nil) {
         guard preferences.isEnabled, lockDescriptor >= 0 else { return }
-        guard let sessionToken = sharedSessionLock.acquireOrReplaceHotkey() else {
-            _ = machine.handle(.reset)
-            log.info("Dictation hotkey skipped: shared-speech IPC session is active")
-            fail("Dictation busy in another app")
+        let sessionToken = sharedSessionLock.acquireOrReplaceHotkey()
+        if sessionToken == nil {
+            guard let handheld else {
+                _ = machine.handle(.reset)
+                log.info("Dictation hotkey skipped: shared-speech IPC session is active")
+                fail("Dictation busy in another app")
+                return
+            }
+            #if AFTERWORD_OWNER_BUILD
+            // Only a reserved T3 editor that keeps the two recordings separate
+            // can overlap the Mac mic. Each gets its own sink and recognition
+            // session. MacDictationDecodeGate serializes access to the model.
+            guard handheld.chat?.separateSpeech == true else { return }
+            log.info("R1 send: independent capture during T3 voice input")
+            #else
             return
+            #endif
         }
         if let previous = capturing {
             // Shouldn't happen (the machine starts one capture at a time); never leak a microphone. Except a handheld's:
@@ -1261,7 +1273,7 @@ final class MacDictationController: ObservableObject {
             discard(previous)
         }
         guard handheld != nil || mayUseMicrophone() else {
-            sharedSessionLock.release(sessionToken)
+            if let sessionToken { sharedSessionLock.release(sessionToken) }
             _ = machine.handle(.reset)
             return
         }
@@ -1608,11 +1620,10 @@ final class MacDictationController: ObservableObject {
 
     var handheldAvailable: Bool { preferences.isEnabled && lockDescriptor >= 0 && capturing == nil }
 
-    /// A handheld's button went down `pressed` seconds ago. False when this Mac is busy with another dictation, or
-    /// dictation is off: the device tries again.
+    /// A handheld's button went down `pressed` seconds ago. A native T3 reservation
+    /// can coexist with a T3 speech client, never with a second local capture.
     func startHandheld(_ handheld: MacHandheldDictation, pressed: TimeInterval) -> Bool {
         guard preferences.isEnabled, lockDescriptor >= 0, capturing == nil, machine.phase == .idle else { return false }
-        if case .ipc = sharedSessionLock.currentOwner { return false }
         startCapture(keyDownAt: ProcessInfo.processInfo.systemUptime - pressed, handheld: handheld)
         return capturing?.handheld === handheld
     }
@@ -2015,6 +2026,11 @@ final class MacDictationController: ObservableObject {
             let state = await chat.insert(text)
             dictation.timings.insertEnd = ProcessInfo.processInfo.systemUptime
             switch state {
+            case "recordingDraft":
+                // The same editor owns another recording. Never arm a second click
+                // that would submit that recording along with the R1 words.
+                insertion = .accessibility
+                log.info("R1 send: left a draft alongside the Mac mic in this chat")
             case "submitted", "inserted":
                 insertion = .accessibility
                 if state == "submitted" {
@@ -3179,7 +3195,7 @@ private final class Dictation {
         generation: UInt64,
         epoch: UInt64,
         preferences: MacDictationPreferences,
-        sessionLockToken: SharedSpeechSessionLock.Token,
+        sessionLockToken: SharedSpeechSessionLock.Token?,
         sink: DictationForwardingSink,
         microphone: MacDictationAudioCapture.Start?
     ) {
