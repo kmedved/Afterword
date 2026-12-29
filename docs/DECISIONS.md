@@ -854,6 +854,22 @@ How they work: [NOTES.md](NOTES.md). The first design (CBT-161, PR #72) was a se
 
 ---
 
+## 47. Private Is a Sealed Copy of the Same Stores (CBT-183 / DEC-145 Option 1A, Phase 2, 2026-12-29)
+
+How it works: [PRIVATE.md](PRIVATE.md).
+
+- **The same repositories, screens and transcription queue as the open library, over sealed files.** A second `AfterwordStore` exists while the section is unlocked and no longer. A separate app-within-the-app would have meant a second player, editor and queue to keep right.
+- **A key in iCloud Keychain, and no recovery code.** The owner's devices already share a Keychain, so there is nothing to write down or type. The price is that losing it, and every device with a copy, loses the section. A 24-word code (the closed CBT-161) was turned down in DEC-145.
+- **Face ID guards the opening, not the Keychain item.** An item that needs Face ID (`.biometryCurrentSet`) can't be in iCloud Keychain, and would be lost with a new face or finger.
+- **Sync never needs the key.** Records are the sealed files, so a locked iPhone and the hub keep up. Only what changed on two devices waits for an unlock.
+- **Two more zones instead of more records in the old ones.** The iPhone chooses what it fetches by zone, and deleting or resetting Private in iCloud mustn't touch a recording. What each zone's loss, reset and acknowledgement means is now decided zone by zone (`CloudZone`).
+- **Moving is copying and deleting, with a new ID.** Turning a record private in place would leave it readable in iCloud's `Library` zone and in every device's files. A tombstone reaches them all, and invariant 4 stays whole, because an ID that was deleted isn't used again when something is moved back.
+- **The two transcription queues take turns, one job each,** so an iPhone still has one model in memory. A private one is only started for what has no transcript.
+- **Dictating in Private never leaves the device, also in personal builds.** DEC-101 lets everything else go out, and the section is the one place that is about it not doing so.
+- **Dropped:** `VaultCore`, libsodium and BIP39 (CryptoKit does all of it); one encrypted database (it can't sync piece by piece); locking when the app is only covered by Control Center or the app switcher (the picture there is a lock, and a minute's grace is for exactly that).
+
+---
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |

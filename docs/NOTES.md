@@ -17,6 +17,7 @@ built this way: [DECISIONS.md §46](DECISIONS.md).
 - **Save to Note**, on a recording and on each summary: a new note, or the end of one already there. A new note keeps a
   link to its recording. Saving a recording copies its audio onto the note, so the note is whole without it.
 - **Recently Deleted** keeps a note for 30 days.
+- **Move to Private** puts a note behind Face ID ([PRIVATE.md](PRIVATE.md)).
 
 ## Files
 
@@ -34,7 +35,7 @@ else.
 
 ## Sync
 
-`NotesCloudSync.swift`, in the existing `CKSyncEngine` and its two zones:
+`NotesCloudSync.swift`, in the existing `CKSyncEngine` and the open library's two zones:
 
 | Record | Zone | Holds |
 | --- | --- | --- |

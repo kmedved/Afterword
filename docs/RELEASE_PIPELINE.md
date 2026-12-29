@@ -100,7 +100,7 @@ clips still on the phone.
 
 ## 4. CloudKit Schema Pipeline (`App/Config/CloudKitSchema.ckdb`)
 
-CloudKit Development creates fields lazily (JIT) only when a non-nil value is written, whereas **Production rejects any unknown record type or field**. To avoid missing nullable fields (`deletedAt`, `trashedAt`, `continuationOf`, `profileJSON`, `DictationProjectSymbols`, `DictationCloudSettings`), the full 12-record schema is version-controlled in `App/Config/CloudKitSchema.ckdb` and checked against Swift on every `./scripts/verify-all.sh` run.
+CloudKit Development creates fields lazily (JIT) only when a non-nil value is written, whereas **Production rejects any unknown record type or field**. To avoid missing nullable fields (`deletedAt`, `trashedAt`, `continuationOf`, `profileJSON`, `DictationProjectSymbols`, `DictationCloudSettings`), the full 14-record schema is version-controlled in `App/Config/CloudKitSchema.ckdb` and checked against Swift on every `./scripts/verify-all.sh` run.
 
 When ready to promote the schema to Production (one-time before first TestFlight/Production build, and whenever a record type/field is added):
 
@@ -108,7 +108,7 @@ When ready to promote the schema to Production (one-time before first TestFlight
 # 1. Save a CloudKit Management Token from CloudKit Console -> Settings -> Tokens (one-time).
 xcrun cktool save-token --type management
 
-# 2. Validate and import all 12 record types + nullable fields into Development.
+# 2. Validate and import all 14 record types + nullable fields into Development.
 ./scripts/cloudkit-schema.sh import
 
 # 3. Promote Development -> Production in CloudKit Console (Apple blocks CLI writes to Production):
