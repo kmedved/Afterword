@@ -4,7 +4,7 @@ set -euo pipefail
 # Build and verify distribution archives for Afterword without disturbing daily Development installs.
 #
 # Channels:
-#   ios   Archives Afterword-iPhone (with embedded Watch, Share, Keyboard) using Distribution.xcconfig
+#   ios   Archives Afterword-iPhone (with embedded Watch, Share, Keyboard, widgets) using Distribution.xcconfig
 #         (CloudKit/APNs = Production) for App Store Connect / TestFlight.
 #   mac   Archives Afterword-Mac using Distribution.xcconfig (CloudKit/APNs = Production, Hardened
 #         Runtime) for Developer ID notarized direct distribution.
@@ -164,10 +164,11 @@ if [[ "$CHANNEL" == "ios" ]]; then
   [[ -f "$APP_PATH/PrivacyInfo.xcprivacy" ]] || { echo "[FAIL] Missing iPhone PrivacyInfo.xcprivacy" >&2; exit 1; }
   [[ -f "$APP_PATH/PlugIns/Afterword-Share.appex/PrivacyInfo.xcprivacy" ]] || { echo "[FAIL] Missing Share PrivacyInfo.xcprivacy" >&2; exit 1; }
   [[ -f "$APP_PATH/PlugIns/Afterword-Keyboard.appex/PrivacyInfo.xcprivacy" ]] || { echo "[FAIL] Missing Keyboard PrivacyInfo.xcprivacy" >&2; exit 1; }
+  [[ -f "$APP_PATH/PlugIns/Afterword-iPhoneWidgets.appex/PrivacyInfo.xcprivacy" ]] || { echo "[FAIL] Missing iPhoneWidgets PrivacyInfo.xcprivacy" >&2; exit 1; }
   WATCH_APP="$(find "$APP_PATH" -maxdepth 2 -name 'Afterword-Watch.app' -type d | head -1)"
   [[ -n "$WATCH_APP" && -f "$WATCH_APP/PrivacyInfo.xcprivacy" ]] || { echo "[FAIL] Missing Watch PrivacyInfo.xcprivacy" >&2; exit 1; }
   [[ -f "$WATCH_APP/PlugIns/Afterword-WatchWidgets.appex/PrivacyInfo.xcprivacy" ]] || { echo "[FAIL] Missing WatchWidgets PrivacyInfo.xcprivacy" >&2; exit 1; }
-  echo "[OK] All 5 archived iOS/Watch/Extension bundles carry PrivacyInfo.xcprivacy"
+  echo "[OK] All 6 archived iOS/Watch/Extension bundles carry PrivacyInfo.xcprivacy"
   verify_no_luxtts "$APP_PATH"
   verify_no_training_capture "$APP_PATH"
   verify_production_entitlements "Afterword-iPhone" "$APP_PATH"

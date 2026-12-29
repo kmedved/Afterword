@@ -57,7 +57,8 @@ struct iPhoneRootView: View {
                 isQueued: store.transcription?.pendingManualRetries
                     .contains { $0.key.recordingId == recording.id } ?? false,
                 preferredEngineID: store.resolvedDefaultEngineID,
-                paired: paired
+                paired: paired,
+                search: TranscriptSearch(query: store.searchQuery)
             )
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: !showsTrash) {
@@ -244,6 +245,13 @@ struct iPhoneRootView: View {
                     showsKeyboardSetup = true
                 }
             }
+            .onChange(of: store.quickCaptureStarts) {
+                // A recording started from outside the app: show its clock and Stop button, whatever was open.
+                path = []
+                showsSettings = false
+                showsKeyboardSetup = false
+                showsFilters = false
+            }
             .resumeSyncDialog(isPresented: $confirmsResumeSync, store: store)
             .permanentDeletionAlert(recording: $pendingDeletion, store: store)
         }
@@ -375,6 +383,7 @@ private struct PhoneRecordingRow: View {
     let isQueued: Bool
     let preferredEngineID: String
     var paired: [StoredRecording] = []
+    let search: TranscriptSearch?
 
     private var manifest: RecordingManifest { recording.manifest }
 
@@ -456,6 +465,11 @@ private struct PhoneRecordingRow: View {
                     .foregroundStyle(libraryTint)
                 } else if isQueued && !manifest.isTrashed {
                     Pill("Queued", symbol: "clock.arrow.circlepath", tint: libraryTint)
+                } else if let search, let match = search.firstMatch(in: recording, preferredEngineID: preferredEngineID) {
+                    SearchMatchText(search: search, match: match)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 } else if !preview.isEmpty {
                     Text(preview)
                         .font(.subheadline)
@@ -648,6 +662,8 @@ private struct PhoneRecordingDetail: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var selectedEngine: String?
+    /// Where the library's search found its words in this transcript.
+    @State private var matches: TranscriptMatches?
     @State private var showsRename = false
     @State private var titleDraft = ""
     @State private var pendingDeletion: StoredRecording?
@@ -720,23 +736,41 @@ private struct PhoneRecordingDetail: View {
     }
 
     private func recordingContent(_ recording: StoredRecording) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                if let message = store.bannerMessage {
-                    PhoneNotice(message, symbol: "info.circle", tint: libraryTint) { store.dismissBanner() }
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    if let message = store.bannerMessage {
+                        PhoneNotice(message, symbol: "info.circle", tint: libraryTint) { store.dismissBanner() }
+                    }
+                    header(recording)
+                    pairedCaptures(recording)
+                    PhoneAudioPlayer(store: store, recording: recording)
+                    summarySection(recording)
+                    transcriptSection(recording)
                 }
-                header(recording)
-                pairedCaptures(recording)
-                PhoneAudioPlayer(store: store, recording: recording)
-                summarySection(recording)
-                transcriptSection(recording)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 18)
+                .frame(maxWidth: 680)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 18)
-            .frame(maxWidth: 680)
-            .frame(maxWidth: .infinity)
+            .scrollsToMatch(matches, proxy)
         }
         .background(Color(uiColor: .systemGroupedBackground))
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if matches != nil {
+                TranscriptMatchBar(store: store, recording: recording, matches: $matches)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay { Capsule().strokeBorder(.primary.opacity(0.08)) }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+            }
+        }
+        .findsLibrarySearch(
+            store: store, recording: recording, transcript: activeTranscript(for: recording),
+            selectedEngineID: $selectedEngine, matches: $matches
+        )
     }
 
     /// The other device's capture of the same event (folded into one row in the list) stays one tap away.
@@ -947,6 +981,7 @@ private struct PhoneRecordingDetail: View {
                         store: store,
                         recording: recording,
                         transcript: transcript,
+                        matches: matches,
                         renameSpeaker: { speaker, name in
                             speakerSheetTarget = .renameSpeaker(
                                 engineID: transcript.engine,
@@ -1186,6 +1221,7 @@ private struct PhoneTranscriptText: View {
     let store: AfterwordStore
     let recording: StoredRecording
     let transcript: Transcript
+    let matches: TranscriptMatches?
     let renameSpeaker: (_ speaker: String, _ name: String) -> Void
     let assignSegmentSpeaker: (_ segment: TranscriptSegment) -> Void
 
@@ -1209,6 +1245,7 @@ private struct PhoneTranscriptText: View {
                 ForEach(transcript.segments) { segment in
                     let speaker = transcript.speaker(of: segment).flatMap { label in ordinals[label].map { speakerPill(label, ordinal: $0) } }
                     segmentRow(segment, isActive: activeIndex == segment.index, speaker: speaker)
+                        .id(segment.index)
                         .contextMenu {
                             SegmentSpeakerMenu(
                                 store: store,
@@ -1266,7 +1303,7 @@ private struct PhoneTranscriptText: View {
                     if speaker == nil {
                         segmentTimestamp(segment, isActive: isActive)
                     }
-                    Text(segment.text)
+                    Text(segment.text, marking: matches?.search)
                         .font(.body)
                         .foregroundStyle(.primary)
                         .multilineTextAlignment(.leading)
@@ -1284,6 +1321,11 @@ private struct PhoneTranscriptText: View {
         .background {
             RoundedRectangle(cornerRadius: 14)
                 .fill(isActive ? libraryTint.opacity(0.12) : Color(uiColor: .secondarySystemGroupedBackground))
+        }
+        .overlay {
+            if matches?.current.index == segment.index {
+                RoundedRectangle(cornerRadius: 14).strokeBorder(.yellow, lineWidth: 2)
+            }
         }
     }
 
@@ -1456,7 +1498,7 @@ private struct PhoneAudioPlayer: View {
     private var playback: AudioPlaybackService { store.playback }
     private var isLoaded: Bool { playback.loadedRecordingID == recording.id }
     private var isPlaying: Bool { isLoaded && playback.isPlaying }
-    private var currentTime: TimeInterval { isLoaded ? playback.currentTimeSeconds : 0 }
+    private var currentTime: TimeInterval { store.playheadSeconds(of: recording.id) }
     private var duration: TimeInterval { isLoaded ? playback.durationSeconds : recording.manifest.durationSeconds }
 
     private let rates: [Float] = [0.75, 1, 1.25, 1.5, 2]
@@ -1498,7 +1540,7 @@ private struct PhoneAudioPlayer: View {
 
     private var controls: some View {
         VStack(spacing: 12) {
-            PhoneScrubber(playback: playback, isLoaded: isLoaded, duration: duration, seek: seek)
+            PhoneScrubber(store: store, recordingID: recording.id, duration: duration, seek: seek)
 
             ViewThatFits(in: .horizontal) {
                 HStack {
@@ -1613,14 +1655,14 @@ private struct PhoneAudioPlayer: View {
 
 /// The position moves ten times a second while playing, so what shows it is a view of its own.
 private struct PhoneScrubber: View {
-    let playback: AudioPlaybackService
-    let isLoaded: Bool
+    let store: AfterwordStore
+    let recordingID: UUID
     let duration: TimeInterval
     let seek: (TimeInterval) -> Void
 
     @State private var scrubTime: TimeInterval?
 
-    private var currentTime: TimeInterval { isLoaded ? playback.currentTimeSeconds : 0 }
+    private var currentTime: TimeInterval { store.playheadSeconds(of: recordingID) }
 
     var body: some View {
         VStack(spacing: 3) {

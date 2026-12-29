@@ -793,6 +793,18 @@ Revises DEC-06, under which the live transcript of anything but a call was final
 
 ---
 
+## 42. Recording from Outside the App, Mac Shortcuts, and Search That Opens at the Words (CBT-175 / DEC-132, 2026-12-29)
+
+- **The iPhone starts and stops a recording from Siri, Shortcuts, the Action Button, Control Center and the Lock Screen.** Start and Toggle are `AudioRecordingIntent`s that open the app and go through the same dispatcher as the Watch's (`QuickCapture`), so capture, limits and crash recovery are the app's own. Stop runs without opening it.
+- **A Live Activity runs for as long as the recording does,** with the clock and Stop. It isn't optional: AppIntents crashes the app when an `AudioRecordingIntent` returns while recording without one. So Start and Toggle are `LiveActivityIntent`s too, which lets them start it before the app is in front, and with Live Activities off for Afterword they record and end in an error instead of returning. One left behind by a killed app is taken down at the next launch.
+- **`Afterword-iPhoneWidgets` has no entitlements at all, so no App Group** (DEC-111: the App Store Connect key can't bind the group to a new App ID). It never needs the app's data: the control and Stop run in the app, the Lock Screen widget opens `afterword://record`, and the Live Activity is handed its start time. The cost: the control can't show whether a recording is running, so it is a button and not a switch.
+- **The Mac has Start, Stop, Toggle, Search Recordings and Get Latest Transcript** in Shortcuts, in personal and distribution builds. They run in the app without bringing it forward, as plain `AppIntent`s.
+- **A search result opens at the line that has the words.** The list shows the line and its time; the recording scrolls to it, steps through the others and has Play cued to it. Cueing loads nothing: no audio session, no iCloud download, until Play. When only another engine's transcript has the words, that one is shown.
+- **Left out:** Markdown auto-export and free-text transcript editing.
+- **Still to check on an iPhone:** the control, the Action Button and the Live Activity while locked.
+
+---
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |

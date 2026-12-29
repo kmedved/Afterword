@@ -126,7 +126,7 @@ struct WatchRootView: View {
         return Button {
             if isRecording {
                 // Pressed to record, but the Action Button or complication got there first.
-                guard !store.watchRecordingJustStarted else { return }
+                guard !store.recordingJustStarted else { return }
                 performCaptureAction { await store.stopRecording() }
             } else {
                 performCaptureAction { await store.startRecording() }

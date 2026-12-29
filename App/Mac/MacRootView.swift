@@ -396,6 +396,7 @@ private struct MacRecordingList: View {
     let actions: MacRecordingActions
 
     var body: some View {
+        let search = TranscriptSearch(query: store.searchQuery)
         List(selection: $selection) {
             ForEach(sections) { section in
                 Section {
@@ -404,7 +405,8 @@ private struct MacRecordingList: View {
                             store: store,
                             recording: row.primary,
                             paired: row.paired,
-                            isTrash: scope.isTrash
+                            isTrash: scope.isTrash,
+                            search: search
                         )
                         .tag(row.primary.id)
                         .contextMenu { contextMenu(for: row.primary, paired: row.paired) }
@@ -627,6 +629,7 @@ private struct MacRecordingRow: View {
     let recording: StoredRecording
     var paired: [StoredRecording] = []
     let isTrash: Bool
+    let search: TranscriptSearch?
 
     private var manifest: RecordingManifest { recording.manifest }
 
@@ -742,7 +745,12 @@ private struct MacRecordingRow: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             case .transcriptReady:
-                if let snippet = previewSnippet {
+                if let search, let match = search.firstMatch(in: recording, preferredEngineID: store.resolvedDefaultEngineID) {
+                    SearchMatchText(search: search, match: match)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                } else if let snippet = previewSnippet {
                     Text(snippet)
                         .font(.callout)
                         .foregroundStyle(.secondary)
@@ -940,6 +948,8 @@ private struct MacRecordingDetailView: View {
     @State private var selectedEngineID: String?
     @State private var isComparingEngines = false
     @State private var compareEngineID: String?
+    /// Where the library's search found its words in this transcript.
+    @State private var matches: TranscriptMatches?
     @State private var copied: TranscriptExportFormat?
     @State private var exportError: String?
     @State private var copyResetTask: Task<Void, Never>?
@@ -1008,14 +1018,26 @@ private struct MacRecordingDetailView: View {
                     compareTranscript: resolvedOther
                 )
             } else {
+                if matches != nil {
+                    TranscriptMatchBar(store: store, recording: recording, matches: $matches)
+                        .controlSize(.small)
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 8)
+                    Divider()
+                }
                 MacTranscriptReader(
                     store: store,
                     recording: recording,
                     transcript: selectedTranscript,
+                    matches: matches,
                     isTrash: isTrash
                 )
             }
         }
+        .findsLibrarySearch(
+            store: store, recording: recording, transcript: selectedTranscript,
+            selectedEngineID: $selectedEngineID, matches: $matches
+        )
         .onChange(of: transcripts.count) { _, newCount in
             if newCount < 2 { isComparingEngines = false }
         }
@@ -1432,8 +1454,7 @@ private struct MacScrubber: View {
     }
 
     private var displayedSeconds: Double {
-        if isScrubbing { return scrubSeconds }
-        return isLoaded ? playback.currentTimeSeconds : 0
+        isScrubbing ? scrubSeconds : store.playheadSeconds(of: recording.id)
     }
 
     var body: some View {
@@ -1665,12 +1686,15 @@ private struct MacTranscriptReader: View {
     let store: AfterwordStore
     let recording: StoredRecording
     let transcript: Transcript?
+    let matches: TranscriptMatches?
     let isTrash: Bool
 
     @State private var speakerToRename: MacSpeakerRenameTarget?
     @State private var segmentToAssignSpeaker: MacSegmentSpeakerTarget?
     /// The segment being played.
     @State private var activeIndex: Int?
+    /// Off once a search goes to a line other than the one playing, until a line is played from here.
+    @State private var followsPlayback = true
 
     var body: some View {
         if let transcript, !transcript.segments.isEmpty {
@@ -1705,6 +1729,8 @@ private struct MacTranscriptReader: View {
                             MacSegmentRow(
                                 segment: segment,
                                 isActive: activeIndex == segment.index,
+                                search: matches?.search,
+                                isMatch: matches?.current.index == segment.index,
                                 speaker: speaker,
                                 speakerMenu: SegmentSpeakerMenu(
                                     store: store,
@@ -1723,6 +1749,7 @@ private struct MacTranscriptReader: View {
                                     }
                                 )
                             ) {
+                                followsPlayback = true
                                 Task {
                                     await store.playOrToggle(recording: recording, seekToMilliseconds: segment.startMs)
                                 }
@@ -1744,9 +1771,15 @@ private struct MacTranscriptReader: View {
                 }
                 .onChange(of: activeIndex) { _, newValue in
                     guard let newValue, store.playback.isPlaying else { return }
+                    if matches == nil || newValue == matches?.current.index { followsPlayback = true }
+                    guard followsPlayback else { return }
                     withAnimation(.easeInOut(duration: 0.3)) {
                         proxy.scrollTo(newValue, anchor: .center)
                     }
+                }
+                .scrollsToMatch(matches, proxy)
+                .onChange(of: matches) { _, matches in
+                    if let matches, activeIndex != nil, activeIndex != matches.current.index { followsPlayback = false }
                 }
             }
             .sheet(item: $speakerToRename) { target in
@@ -1862,6 +1895,9 @@ private struct MacTranscriptReader: View {
 private struct MacSegmentRow: View {
     let segment: TranscriptSegment
     let isActive: Bool
+    let search: TranscriptSearch?
+    /// The match a search is on.
+    let isMatch: Bool
     let speaker: MacSpeakerPill?
     let speakerMenu: SegmentSpeakerMenu
     let onActivate: () -> Void
@@ -1882,7 +1918,7 @@ private struct MacSegmentRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 if let speaker { speaker }
                 Button(action: onActivate) {
-                    Text(segment.text)
+                    Text(segment.text, marking: search)
                         .font(.system(size: 15))
                         .lineSpacing(4)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1910,6 +1946,12 @@ private struct MacSegmentRow: View {
                     .fill(Color.accentColor)
                     .frame(width: 3)
                     .padding(.vertical, 6)
+            }
+        }
+        .overlay {
+            if isMatch {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(.yellow, lineWidth: 2)
             }
         }
         .contentShape(Rectangle())

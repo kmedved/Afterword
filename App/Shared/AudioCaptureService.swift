@@ -100,6 +100,9 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
     private var writerCloseTask: Task<EngineAudioWriter.Metrics?, Never>?
     private var activeDraftDirectory: URL?
     private var activeDraftMetadata: DraftMetadata?
+    /// The last draft this launch made. Launch recovery leaves it alone from its first moment: an intent can start a
+    /// recording while the app is still launching, before `activeRecordingID` is set.
+    private var latestDraftID: UUID?
     private var triedBackends: [CaptureBackend] = []
     private var watchdogTask: Task<Void, Never>?
     private var isStarting = false
@@ -177,7 +180,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         var recovered: [CapturedClip] = []
         for directory in entries {
             guard let id = UUID(uuidString: directory.lastPathComponent) else { continue }
-            if id == activeRecordingID { continue }
+            if id == latestDraftID { continue }
             #if os(macOS)
             // Still being recorded or saved, by this copy or by one that is waiting for the library.
             if case .inUse = ExclusiveFileLock.claim(ExclusiveFileLock.draftLockURL(draftDirectory: directory)) { continue }
@@ -216,6 +219,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         activeCall = call
 
         let id = UUID()
+        latestDraftID = id
         let directory = draftsDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
         do {
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)

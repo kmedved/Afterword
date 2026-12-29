@@ -12,7 +12,7 @@ set -euo pipefail
 #   distribution  AfterwordCore built for distribution holds no Training Capture code.
 #   keyboard      AfterwordKeyboardKit tests on an iOS Simulator (iPhone 17, or any available iPhone).
 #   mac           Unsigned Mac build; the app carries its privacy manifest and notices.
-#   iphone        Unsigned iPhone + embedded Watch, Share, and Keyboard build for the iOS Simulator; every bundle
+#   iphone        Unsigned iPhone + embedded Watch, Share, Keyboard, and widgets build for the iOS Simulator; every bundle
 #                 carries its privacy manifest.
 #   core          Builds AfterwordCore and its tests; makes the distribution lane's check on a personal build.
 # Then the AfterwordCore tests run on their own: several have deadlines a Mac busy with builds can miss.
@@ -113,7 +113,7 @@ for line in sys.stdin:
     if m and current is not None:
         current[m.group(1)] = m.group(2)
 apps = {t: v for t, v in targets.items() if t.startswith("Afterword-")}
-required = {"Afterword-Mac", "Afterword-iPhone", "Afterword-Watch", "Afterword-WatchWidgets", "Afterword-Share", "Afterword-Keyboard"}
+required = {"Afterword-Mac", "Afterword-iPhone", "Afterword-Watch", "Afterword-WatchWidgets", "Afterword-Share", "Afterword-Keyboard", "Afterword-iPhoneWidgets"}
 if not required <= apps.keys():
     sys.exit(f"xcodebuild -showBuildSettings is missing targets {sorted(required - apps.keys())}")
 for target, settings in sorted(apps.items()):
@@ -201,6 +201,7 @@ check_iphone() {
   require_in_bundle "$watch/PlugIns/Afterword-WatchWidgets.appex" PrivacyInfo.xcprivacy
   require_in_bundle "$phone/PlugIns/Afterword-Share.appex" PrivacyInfo.xcprivacy
   require_in_bundle "$phone/PlugIns/Afterword-Keyboard.appex" PrivacyInfo.xcprivacy
+  require_in_bundle "$phone/PlugIns/Afterword-iPhoneWidgets.appex" PrivacyInfo.xcprivacy
   leftover="$(find "$phone" -name 'FluidAudio_LuxTtsG2pResources.bundle' 2>/dev/null || true)"
   [[ -z "$leftover" ]] || fail "iOS bundle still contains unused FluidAudio_LuxTtsG2pResources.bundle: $leftover"
   echo "[OK] FluidAudio_LuxTtsG2pResources.bundle stripped from Afterword-iPhone.app and embedded targets"

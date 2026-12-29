@@ -2,7 +2,7 @@ import AfterwordCore
 import Foundation
 import Testing
 
-struct WatchQuickCaptureTests {
+struct QuickCaptureTests {
     @Test func urlParsingRecognizesSupportedActionsAndRejectsUnknowns() {
         #expect(WatchQuickCaptureURL.parse(WatchQuickCaptureURL.recordURL) == .startRecording)
         #expect(WatchQuickCaptureURL.parse(URL(string: "afterword-watch://start")!) == .startRecording)
@@ -17,29 +17,44 @@ struct WatchQuickCaptureTests {
         #expect(WatchQuickCaptureURL.parse(URL(string: "afterword-watch://")!) == nil)
     }
 
+    @Test func phoneLinksRecordAndLeaveTheAppsOtherLinksAlone() throws {
+        #expect(PhoneQuickCaptureURL.parse(PhoneQuickCaptureURL.recordURL) == .startRecording)
+        #expect(PhoneQuickCaptureURL.parse(try #require(URL(string: "AFTERWORD://Record?from=lock-screen"))) == .startRecording)
+        #expect(PhoneQuickCaptureURL.parse(try #require(URL(string: "afterword://toggle"))) == .toggleRecording)
+        #expect(PhoneQuickCaptureURL.parse(try #require(URL(string: "afterword://stop"))) == .stopRecording)
+
+        // The keyboard's own `/record` link needs its single-use handoff, so it must never start a recording here.
+        let keyboard = KeyboardLaunchRequest.startRecording(jobID: "J", requestedAt: 1, style: nil).url
+        #expect(PhoneQuickCaptureURL.parse(keyboard) == nil)
+        #expect(KeyboardLaunchRequest(url: PhoneQuickCaptureURL.recordURL) == nil)
+        for other in ["afterword://import-shared", "afterword://outbox", "afterword://", "afterword-watch://record", "https://record"] {
+            #expect(PhoneQuickCaptureURL.parse(try #require(URL(string: other))) == nil, "\(other)")
+        }
+    }
+
     @Test func plannerEnforcesIdempotencyAndTransitionGuards() {
-        #expect(WatchQuickCapturePlanner.resolve(action: .startRecording, isRecording: false, isTransitioning: false) == .start)
-        #expect(WatchQuickCapturePlanner.resolve(action: .startRecording, isRecording: true, isTransitioning: false) == .alreadyRecording)
-        #expect(WatchQuickCapturePlanner.resolve(action: .startRecording, isRecording: true, isTransitioning: true) == .alreadyRecording)
-        #expect(WatchQuickCapturePlanner.resolve(action: .startRecording, isRecording: false, isTransitioning: true) == .busy)
+        #expect(QuickCapturePlanner.resolve(action: .startRecording, isRecording: false, isTransitioning: false) == .start)
+        #expect(QuickCapturePlanner.resolve(action: .startRecording, isRecording: true, isTransitioning: false) == .alreadyRecording)
+        #expect(QuickCapturePlanner.resolve(action: .startRecording, isRecording: true, isTransitioning: true) == .alreadyRecording)
+        #expect(QuickCapturePlanner.resolve(action: .startRecording, isRecording: false, isTransitioning: true) == .busy)
 
-        #expect(WatchQuickCapturePlanner.resolve(action: .stopRecording, isRecording: true, isTransitioning: false) == .stop)
-        #expect(WatchQuickCapturePlanner.resolve(action: .stopRecording, isRecording: false, isTransitioning: false) == .alreadyStopped)
-        #expect(WatchQuickCapturePlanner.resolve(action: .stopRecording, isRecording: true, isTransitioning: true) == .busy)
+        #expect(QuickCapturePlanner.resolve(action: .stopRecording, isRecording: true, isTransitioning: false) == .stop)
+        #expect(QuickCapturePlanner.resolve(action: .stopRecording, isRecording: false, isTransitioning: false) == .alreadyStopped)
+        #expect(QuickCapturePlanner.resolve(action: .stopRecording, isRecording: true, isTransitioning: true) == .busy)
 
-        #expect(WatchQuickCapturePlanner.resolve(action: .toggleRecording, isRecording: false, isTransitioning: false) == .start)
-        #expect(WatchQuickCapturePlanner.resolve(action: .toggleRecording, isRecording: true, isTransitioning: false) == .stop)
-        #expect(WatchQuickCapturePlanner.resolve(action: .toggleRecording, isRecording: false, isTransitioning: true) == .busy)
+        #expect(QuickCapturePlanner.resolve(action: .toggleRecording, isRecording: false, isTransitioning: false) == .start)
+        #expect(QuickCapturePlanner.resolve(action: .toggleRecording, isRecording: true, isTransitioning: false) == .stop)
+        #expect(QuickCapturePlanner.resolve(action: .toggleRecording, isRecording: false, isTransitioning: true) == .busy)
 
         // A toggle that lands just after a tap started the recording joins it; an explicit stop still stops.
-        #expect(WatchQuickCapturePlanner.resolve(action: .toggleRecording, isRecording: true, isTransitioning: false, justStarted: true) == .alreadyRecording)
-        #expect(WatchQuickCapturePlanner.resolve(action: .stopRecording, isRecording: true, isTransitioning: false, justStarted: true) == .stop)
+        #expect(QuickCapturePlanner.resolve(action: .toggleRecording, isRecording: true, isTransitioning: false, justStarted: true) == .alreadyRecording)
+        #expect(QuickCapturePlanner.resolve(action: .stopRecording, isRecording: true, isTransitioning: false, justStarted: true) == .stop)
 
-        #expect(WatchQuickCapturePlanner.resolve(action: .openOutbox, isRecording: true, isTransitioning: true) == .openOutbox)
+        #expect(QuickCapturePlanner.resolve(action: .openOutbox, isRecording: true, isTransitioning: true) == .openOutbox)
     }
 
     @Test @MainActor func dispatcherStartsIdempotentlyAndNeverDoubleStarts() async {
-        let dispatcher = WatchQuickCaptureDispatcher()
+        let dispatcher = QuickCaptureDispatcher()
         var isRecording = false
         var selectedPage: WatchQuickCapturePage = .outbox
         var startCount = 0
@@ -119,7 +134,7 @@ struct WatchQuickCaptureTests {
     }
 
     @Test @MainActor func dispatcherBlocksOverlappingStartWhileInFlight() async {
-        let dispatcher = WatchQuickCaptureDispatcher()
+        let dispatcher = QuickCaptureDispatcher()
         var isRecording = false
         var startCount = 0
         var resumeStart: CheckedContinuation<Void, Never>?
@@ -168,7 +183,7 @@ struct WatchQuickCaptureTests {
     }
 
     @Test @MainActor func dispatcherReportsFailedStartAndAllowsOutboxNavigation() async {
-        let dispatcher = WatchQuickCaptureDispatcher()
+        let dispatcher = QuickCaptureDispatcher()
         var page: WatchQuickCapturePage = .record
 
         let failed = await dispatcher.handle(

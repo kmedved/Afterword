@@ -10,7 +10,7 @@ Both channels share the same Private CloudKit container (`iCloud.com.kmedved.aft
 
 | Platform / Targets | Channel | Signing & Runtime |
 |---|---|---|
-| `Afterword-iPhone` + embedded `Afterword-Watch`, `Afterword-Share`, `Afterword-Keyboard` | **TestFlight & iOS App Store** | Automatic App Store Connect signing, `Distribution.xcconfig` (`Production`) |
+| `Afterword-iPhone` + embedded `Afterword-Watch`, `Afterword-Share`, `Afterword-Keyboard`, `Afterword-iPhoneWidgets` | **TestFlight & iOS App Store** | Automatic App Store Connect signing, `Distribution.xcconfig` (`Production`) |
 | `Afterword-Mac` | **Direct Distribution (Developer ID + Notarized)** | Hardened Runtime (non-sandboxed, required for system-wide `CGEventTap` + Accessibility push-to-talk), `Distribution.xcconfig` (`Production`) |
 
 > Why Mac distributes outside the Mac App Store: system-wide push-to-talk hotkey capture (`CGEventTap`) and cross-app text insertion (Accessibility / `⌘V`) are disallowed inside the Mac App Store App Sandbox. Direct Developer ID notarization is the standard path used by native Mac dictation tools while still sharing the same Production iCloud container with the iOS App Store app.

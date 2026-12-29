@@ -21,7 +21,7 @@ listening (`--all`) ([TRAINING_CAPTURE.md](docs/TRAINING_CAPTURE.md)).
 | `Packages/AfterwordKeyboardKit` | The iPhone keyboard, adapted from Hex. Read `UPSTREAM.md` before touching `FullKeyboard/` |
 | `App/Shared` | Capture, playback, CloudKit sync, engines, `AfterwordStore` |
 | `App/Mac`, `App/Mac/Dictation`, `App/Mac/Calls` | Mac app, push-to-talk, and call recording ([CALL_RECORDING.md](docs/CALL_RECORDING.md)) |
-| `App/iPhone`, `App/Keyboard`, `App/Watch`, `App/ShareExtension` | The other targets |
+| `App/iPhone`, `App/iPhoneWidgets`, `App/Keyboard`, `App/Watch`, `App/ShareExtension` | The other targets |
 | `scripts/training-pull.py` | The hub: collects devices' captures, nightly analysis, HTTPS listener |
 | `scripts/asr-bench` | Speech-engine accuracy and latency bench |
 
