@@ -31,6 +31,7 @@ public struct HandheldRecording: Codable, Equatable, Sendable {
         /// Paired Wi-Fi only. Recording audio only prepares a review. A new connection
         /// naming that recording is required to confirm or look up its delivery.
         case pm, pmList, pmSend, pmStatus, pmBack, pmHidden, pmTimeout
+        case pmReply, pmHub, pmSpeak
         /// Clicked on and off: saved in the library with its audio.
         case note
     }
@@ -53,6 +54,11 @@ public struct HandheldRecording: Codable, Equatable, Sendable {
     public var earlyBlock: Bool?
     public var appBuild: Int?
     public var pmKey: String?
+    /// A specific earlier PM request, a displayed Hub option, or a chunk to read aloud.
+    public var replyTo: UUID?
+    public var pageID: UUID?
+    public var option: Int?
+    public var part: Int?
     public enum DeviceFault: String, Codable, Sendable {
         case microphone, noAudio, button, connection, confirmation, pmConnection, editorCheck
     }
@@ -129,6 +135,8 @@ public enum HandheldReply: Equatable, Sendable {
     case t3Ready(Bool)
     case typedDraft(app: String?)
     case pm(state: String, targets: [HandheldPMTarget])
+    case pocket(state: String, cards: [HandheldPMCard], next: String?, partial: Bool)
+    case speech(bytes: Int, more: Bool)
     case result(HandheldOutcome)
     case busy
     case unauthorized
@@ -160,7 +168,8 @@ public enum HandheldReply: Equatable, Sendable {
             case "Draft only": return "draftOnly"
             default: return "notInserted"
             }
-        case .pm(let state, _):
+        case .speech: return nil
+        case .pm(let state, _), .pocket(let state, _, _, _):
             switch state {
             case "offline", "unavailable", "unconfirmed", "locked", "expired", "refused", "changed", "stopped":
                 return "pm-" + state
@@ -179,6 +188,11 @@ public enum HandheldReply: Equatable, Sendable {
         case .ready(let received): ["ready": received]
         case .t3Ready(let ready): ["t3Ready": ready]
         case .typedDraft(let app): ["result": "inserted", "detail": app ?? "", "canSend": true]
+        case .pocket(let state, let cards, let next, let partial):
+            ["result": "pmReceipt", "state": state, "targets": [], "cards": cards.map(\.json),
+             "next": next ?? "", "partial": partial]
+        case .speech(let bytes, let more):
+            ["result": "speech", "bytes": bytes, "more": more]
         case .pm(let state, let targets):
             ["result": "pmReceipt", "state": state, "targets": targets.map {
                 ["key": $0.key, "title": $0.title, "mac": $0.mac, "state": $0.state]
