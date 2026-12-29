@@ -1224,17 +1224,28 @@ struct T3HandheldComposer: @unchecked Sendable {
     private let pid: pid_t
     let draft: HandheldDraft
 
-    private static let sendActions = ["Submit message", "Queue message", "Steer message"]
+    private static let sendActions = HandheldDraft.sendActions
 
     @MainActor static func capture(_ target: MacDictationTarget, log: AppLog) async -> Self? {
         guard target.appBundleID == "local.t3tabs.desktop", !target.isSecure, !target.isSearchOrURLField,
               let pid = target.processID, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
         return await AXWorker.run {
             let ax = AXSession()
-            guard let field = target.element, ax.string(field, kAXRoleAttribute) == kAXTextAreaRole,
-                  let label = ax.string(field, kAXDescriptionAttribute), label.hasPrefix("Message "),
-                  let window = ax.element(field, kAXWindowAttribute) else {
-                log.info("R1 send: the focused field is not a named T3 message editor")
+            guard let field = target.element else {
+                log.info("R1 send: no focused T3 element")
+                return nil
+            }
+            let role = ax.string(field, kAXRoleAttribute)
+            guard role == kAXTextAreaRole else {
+                log.info("R1 send: T3 focus role \(role ?? "unavailable")")
+                return nil
+            }
+            guard let label = ax.string(field, kAXDescriptionAttribute), label.hasPrefix("Message ") else {
+                log.info("R1 send: T3 text area has no message label")
+                return nil
+            }
+            guard let window = ax.element(field, kAXWindowAttribute) else {
+                log.info("R1 send: T3 editor has no window")
                 return nil
             }
             guard let draft = Self.readDraft(field, ax) else {
@@ -1270,12 +1281,15 @@ struct T3HandheldComposer: @unchecked Sendable {
                     else { continue }
                     // Pasted text can already enable Submit. An enabled button without any readable
                     // words might instead send an attachment that the text check cannot verify.
-                    let primary = buttons.filter { sendActions.contains($0.name) }
-                    let hasText = !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    guard primary.count == 1 && (hasText || !primary[0].enabled)
-                        || primary.isEmpty && buttons.contains(where: { $0.name == "Stop generation" }) else {
-                        log.info("R1 send: cannot identify a regular text prompt (\(buttons.count) controls, \(primary.count) primary)")
+                    let controls = buttons.map { (name: $0.name, enabled: $0.enabled) }
+                    guard draft.canStartSend(controls: controls) else {
+                        let count = controls.filter { sendActions.contains($0.name) }.count
+                        log.info("R1 send: cannot identify a regular text prompt (\(controls.count) controls, \(count) primary)")
                         return nil
+                    }
+                    if draft.isBlankLine {
+                        let action = controls.first { sendActions.contains($0.name) || HandheldDraft.idleActions.contains($0.name) }
+                        log.info("R1 send: empty line \(draft.text.utf16.count), caret \(draft.caretOffset), control \(action?.name ?? "unknown")")
                     }
                     group = parent
                 }
@@ -1303,7 +1317,7 @@ struct T3HandheldComposer: @unchecked Sendable {
                 if role == kAXButtonRole || role == kAXPopUpButtonRole {
                     guard let enabled = values[3] as? Bool else { continue }
                     let names = [values[1], values[2]].compactMap { $0 as? String }.filter { !$0.isEmpty }
-                    if let name = names.first(where: { sendActions.contains($0) }) ?? names.first {
+                    if let name = names.first(where: { sendActions.contains($0) || HandheldDraft.idleActions.contains($0) }) ?? names.first {
                         found.append((name, enabled, element))
                     }
                 } else if depth < 7, role == kAXGroupRole || role == kAXToolbarRole {
@@ -1374,8 +1388,9 @@ struct T3HandheldComposer: @unchecked Sendable {
                 guard primary.count == 1 else { return .wait("no unique enabled send button") }
                 guard matches(ax) else { return .changedTarget }
                 if requireCaret {
-                    guard draft.matchesInsertion(text, current: Self.readDraft(field, ax)) else {
-                        return .wait("draft or cursor changed")
+                    guard let current = Self.readDraft(field, ax) else { return .wait("selection unreadable or not collapsed") }
+                    guard draft.matchesInsertion(text, current: current) else {
+                        return .wait("draft or cursor changed (length \(current.text.utf16.count), caret \(current.caretOffset), insertion \(text.utf16.count))")
                     }
                 } else {
                     guard Self.value(field, ax) == expected else { return .wait("draft changed before send") }

@@ -184,6 +184,41 @@ struct HandheldMicrophoneTests {
         #expect(HandheldDraft(text: original, selection: nil) == nil)
     }
 
+    @Test func aFirstPasteReplacesAnEmptyEditorLineButNeverOtherText() throws {
+        let words = "Testing the double click, does this come through?"
+        let end = NSRange(location: words.utf16.count, length: 0)
+        let actual = try #require(HandheldDraft(text: words, selection: end))
+        let start = NSRange(location: 0, length: 0)
+        for blank in ["", "\n", "\r\n"] {
+            let draft = try #require(HandheldDraft(text: blank, selection: start))
+            #expect(draft.matchesInsertion(words, current: actual))
+            #expect(!draft.matchesInsertion(words, current: HandheldDraft(text: words, selection: start)))
+            #expect(!draft.matchesInsertion(words, current: HandheldDraft(text: words + "!", selection: end)))
+        }
+        for prefix in [" ", "\n\n", "+", "Pasted text\n"] {
+            let draft = try #require(HandheldDraft(text: prefix, selection: start))
+            #expect(!draft.matchesInsertion(words, current: actual))
+        }
+    }
+
+    @Test func aHoldDistinguishesIdleComposerActionsFromRealSendButtons() throws {
+        let empty = try #require(HandheldDraft(text: "", selection: nil))
+        let typed = try #require(HandheldDraft(text: "+", selection: NSRange(location: 1, length: 0)))
+        for idle in ["Stop generation", "Resume thread"] {
+            #expect(empty.canStartSend(controls: [("Start voice input", true), (idle, true)]))
+            #expect(!HandheldDraft.sendActions.contains(idle))
+        }
+        for send in ["Submit message", "Queue message", "Steer message", "Compact and send"] {
+            #expect(empty.canStartSend(controls: [(send, false)]))
+            #expect(!empty.canStartSend(controls: [(send, true)]))
+            #expect(typed.canStartSend(controls: [(send, true)]))
+        }
+        #expect(!typed.canStartSend(controls: [("Submit message", true), ("Queue message", true)]))
+        #expect(!typed.canStartSend(controls: [("Resume thread", true)]))
+        #expect(!empty.canStartSend(controls: [("Update queued message", false)]))
+        #expect(!empty.canStartSend(controls: [("Submit answers", false)]))
+    }
+
     @Test func aT3HoldUsesOneCaretForSpacingAndForSendVerification() throws {
         let words = "Test does this work now?"
         for prefix in ["+", "+ "] {

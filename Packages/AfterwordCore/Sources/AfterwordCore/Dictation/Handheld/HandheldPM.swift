@@ -23,6 +23,7 @@ public final class HandheldPMBridge {
         let key: String?
         let draftId: UUID?
         let text: String?
+        let deadline: Double?
     }
 
     public struct Answer: Decodable, Sendable {
@@ -111,14 +112,20 @@ public final class HandheldPMBridge {
 
     public func request(_ action: String, key: String? = nil, draftId: UUID? = nil, text: String? = nil) async -> Answer? {
         let id = UUID()
-        let message = Request(id: id, action: action, key: key, draftId: draftId, text: text)
+        // A focus request is useful only at the start of a live hold. Do not let an old
+        // client that ignores it delay a dictation for the normal PM response timeout.
+        let focusing = action == "focusComposer"
+        let message = Request(
+            id: id, action: action, key: key, draftId: draftId, text: text,
+            deadline: focusing ? Date().addingTimeInterval(0.4).timeIntervalSince1970 * 1_000 : nil
+        )
         guard ready, let data = try? JSONEncoder().encode(message) else { return nil }
         guard PrivateUnixSocket.write(data + [10], to: peer, timeoutMs: 0) else {
             disconnect()
             return nil
         }
         let deadline = Task {
-            try? await Task.sleep(for: .seconds(13))
+            try? await Task.sleep(for: focusing ? .milliseconds(450) : .seconds(13))
             if !Task.isCancelled { pending.removeValue(forKey: id)?.resume(returning: nil) }
         }
         defer { deadline.cancel() }

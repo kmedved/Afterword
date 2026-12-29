@@ -43,6 +43,7 @@ final class MacHandheldDictation {
     var isLive = true
     var sendToT3 = false
     var offerSend = false
+    var focusComposer: (@MainActor () async -> Bool)?
     var sendDraft: (@MainActor () async -> HandheldOutcome?)?
     var copyOnly = false
     var reviewPM = false
@@ -130,6 +131,12 @@ private final class HandheldPMDesk {
         guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
         return session[kCGSessionOnConsoleKey as String] as? Bool == true &&
             session["CGSSessionScreenIsLocked"] as? Bool != true
+    }
+
+    func focusComposer() async -> Bool {
+        guard unlocked, bridge.isConnected else { return false }
+        let reply = await bridge.request("focusComposer")
+        return reply?.state == "ready" && unlocked
     }
 
     func prepare(_ recording: HandheldRecording, device: String, text: String, keep: (@MainActor () -> Void)?) -> Bool {
@@ -447,6 +454,9 @@ final class MacHandheldReceiver {
         dictation.reviewPM = recording.kind == .pm
         if dictation.reviewPM { dictation.isLive = dictation.isLive && recording.live == true }
         dictation.sendToT3 = recording.kind == .dictation && dictation.isLive && recording.live == true && recording.sendToT3 == true
+        if route == .wifi, dictation.sendToT3 {
+            dictation.focusComposer = { [weak pmDesk] in await pmDesk?.focusComposer() == true }
+        }
         dictation.offerSend = route == .wifi && recording.kind == .dictation && dictation.isLive && recording.live == true
             && recording.offerSend == true && !dictation.sendToT3
         guard let controller, controller.startHandheld(dictation, pressed: recording.ageMs / 1_000), let sink = dictation.sink else {

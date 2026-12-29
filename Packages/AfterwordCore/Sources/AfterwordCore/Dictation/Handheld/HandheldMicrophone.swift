@@ -246,10 +246,30 @@ public struct HandheldDraft: Equatable, Sendable {
         String(text[..<caret]) + words + text[caret...]
     }
 
-    /// Both text and caret must still match the result of this particular insertion.
+    /// T3's empty contenteditable can expose its only paragraph break as the field's value.
+    /// Pasting the first words replaces that break. Do not trim a user's existing draft.
+    public var isBlankLine: Bool { text.isEmpty || text == "\n" || text == "\r\n" }
+
+    public var caretOffset: Int { caret.utf16Offset(in: text) }
+
     public func matchesInsertion(_ words: String, current: HandheldDraft?) -> Bool {
-        guard let current, current.text == inserting(words) else { return false }
-        return current.caret.utf16Offset(in: current.text) == caret.utf16Offset(in: text) + words.utf16.count
+        guard let current else { return false }
+        if current.text == inserting(words), current.caretOffset == caretOffset + words.utf16.count { return true }
+        return isBlankLine && current.text == words && current.caret == current.text.endIndex
+    }
+
+    /// The ordinary T3 submit action has different labels for an active or idle conversation.
+    /// Stop and Resume occupy its place only before typing. Neither is ever a send target.
+    public static let sendActions = ["Submit message", "Queue message", "Steer message", "Compact and send"]
+    public static let idleActions = ["Stop generation", "Resume thread"]
+
+    public func canStartSend(controls: [(name: String, enabled: Bool)]) -> Bool {
+        let primary = controls.filter { Self.sendActions.contains($0.name) }
+        let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if primary.isEmpty {
+            return controls.contains { $0.name == "Stop generation" || ($0.name == "Resume thread" && !hasText) }
+        }
+        return primary.count == 1 && (hasText || !primary[0].enabled)
     }
 }
 

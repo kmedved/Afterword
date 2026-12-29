@@ -40,8 +40,13 @@ R1 Mic 1.7.1 remembers the last address that passed the Studio's TLS checks. A f
 on the initial live connection and only in T3 Tabs. You may paste first. Put the caret where you want to dictate and leave
 the selection collapsed. The same named composer, window, thread route, text and caret must remain in place through release.
 Afterword reads the editor text and caret together and uses that same snapshot to choose spaces and verify the insertion.
+When a paired live hold starts in the T3 conversation outside the editor, Afterword can ask the front T3 window
+to focus its only visible message editor. T3 restores its own cursor. Another text input, a dialog, a selection in
+the editor or multiple visible editors prevents automatic focus. The request expires after 400 ms and carries
+no prompt. Afterword verifies the window, editor and draft after focus and again before sending. Normal taps
+stay with the original cursor. When T3 cannot restore focus, Afterword can only reread the same field.
 It checks for input on the Mac and inserts the dictated words once. T3 can briefly show an intermediate value, so Afterword
-can reread the editor over 300 ms. It activates Submit, Queue or Steer only when the whole draft matches the original with
+can reread the editor over 300 ms. An empty editor can show Stop or Resume in place of the submit button. Afterword never presses those controls. It activates Submit, Queue, Steer or the configured Compact and send action only when the whole draft matches the original with
 the exact insertion and the same chat still has focus. A failed verification leaves a draft and logs the reason without the text.
 The button is pressed at most once. If T3 does not clear the draft, the R1 says to check T3. It never presses Return.
 
@@ -51,7 +56,7 @@ as inserted text. The original composer draft is used in memory to check the sen
 
 ### Changing a draft to a send
 
-On paired Wi-Fi with R1 Mic 1.9, click to start, then double-click at the end to submit the focused T3 draft. Start the extra click within 400 ms of releasing the stop click. The first stop click types immediately. Only a live draft whose original editor and caret were verified can offer an extra click. The separate `sendDraft` command names that recording and carries no text. The offer is consumed once, expires after four seconds and is omitted from replayed receipts. Before pressing the T3 button Afterword rechecks the unlocked session, chat, entire draft and caret. It never retypes the words or retries a button press.
+On paired Wi-Fi with R1 Mic 1.9, click to start, then double-click at the end to submit the focused T3 draft. Start the extra click within 400 ms of releasing the stop click. The first stop click types immediately. Only a live draft whose original editor and caret were verified can offer an extra click. The separate `sendDraft` command names that recording and carries no text. The offer is consumed once, expires after four seconds and is omitted from replayed receipts. Before pressing the T3 button Afterword rechecks the unlocked session, chat, entire draft and caret. When T3 exposes the empty paragraph as one line break, the first paste can replace it. Afterword accepts this only if the entire result equals the dictated insertion and the cursor is at its end. Existing text and line breaks in a nonempty draft are verified exactly. It never retypes the words or retries a button press.
 
 For cable-free diagnosis, the Studio's `afterword.log` records `R1 Wi-Fi:` events with app build number, command, short recording identifier and PM state. A PM review can finish with a confirmation, Back, loss of focus or timeout. The log includes no PM transcript or pairing credential.
 
