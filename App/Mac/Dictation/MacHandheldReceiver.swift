@@ -134,7 +134,7 @@ private final class HandheldPMDesk {
         expiry?.cancel()
     }
 
-    private var unlocked: Bool {
+    var unlocked: Bool {
         guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
         return session[kCGSessionOnConsoleKey as String] as? Bool == true &&
             session["CGSSessionScreenIsLocked"] as? Bool != true
@@ -459,6 +459,10 @@ final class MacHandheldReceiver {
             }
             switch recording.kind {
             case .checkT3:
+                if route.usesTLS, recording.earlyBlock == true, MacDictationPermissions.isSecureInputActive {
+                    log.info("R1 send: Secure Input active at mode selection")
+                    return await connection.send(.result(.blocked))
+                }
                 let ready = await controller?.handheldT3Ready() == true
                 log.info("R1 send: T3 editor ready at mode selection: \(ready)")
                 await connection.send(.t3Ready(ready))
@@ -484,6 +488,12 @@ final class MacHandheldReceiver {
     private func dictate(
         _ recording: HandheldRecording, from device: HandheldDevices.Device, over connection: HandheldConnection, route: Route
     ) async throws {
+        // A protected live cursor can't accept speech. Tell a capable R1 before it streams any
+        // audio. Leave offline recovery, locked-Mac history, notes, PM review and copy unchanged.
+        if route.usesTLS, recording.canRefuseLiveInput, MacDictationPermissions.isSecureInputActive, pmDesk.unlocked {
+            log.info("R1 send: Secure Input already on at press, stopped before audio")
+            return await finish(recording.id, .blocked, over: connection)
+        }
         let dictation = MacHandheldDictation(deviceName: device.name)
         dictation.isLive = recording.live != false && recording.ageMs <= 1_500
         dictation.copyOnly = recording.kind == .copy
@@ -520,6 +530,9 @@ final class MacHandheldReceiver {
                 else { throw HandheldStreamParser.Failure.invalidLine }
                 dictation.isLive = dictation.isLive && end.afterReadyMs >= 0
                 hasEnded = true
+                if let tail = end.releaseToEndMs, let readyWait = end.readyWaitMs {
+                    log.info("R1 send: device release to final write \(tail) ms, initial ready wait \(readyWait) ms")
+                }
                 controller.finishHandheld(
                     dictation, released: Self.since(ready, end), durationMs: received * 1_000 / HandheldProtocol.bytesPerSecond
                 )
