@@ -55,6 +55,8 @@ The Studio must be unlocked. R1 Mic 1.8 sends PM audio as `pm`, which bypasses t
 
 T3 Tabs connects to `shared-speech/r1-pm.sock` using the existing app identity checks. The separate connection carries project lists, confirmations and status checks. T3 resolves the current Hub PM and queues the confirmed words. An interrupted acknowledgment can be checked with **Last request**. Afterword saves only the latest request ID, device digest, destination key and state in `Dictation/Handheld/last-pm.json`. The regular microphone works independently of this connection.
 
+T3 reads the runs from the destination Mac for each queue check and status lookup. Afterword rechecks stopped turns because they can resume. If a lookup fails, the R1 labels saved progress as **Last known status**. An uncertain send is never retried. Check the PM conversation before sending a new instruction.
+
 For an eligible recording, Training Capture receives the dictated words after T3 acknowledges delivery. The training record uses `rabbit-r1` and delivery `t3-pm`. T3 adds its own project context separately.
 
 ## Rules

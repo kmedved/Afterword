@@ -163,11 +163,15 @@ private final class HandheldPMDesk {
         // A duplicate confirmation can only read the original receipt.
         if var receipt = last, receipt.id == request.id, receipt.device == device, receipt.key == key {
             guard request.kind == .pmStatus,
-                  ["accepted", "unconfirmed", "working", "queued", "waiting", "held"].contains(receipt.state),
-                  let reply = await bridge.request("status", key: key, draftId: receipt.id),
-                  last?.id == receipt.id,
-                  !["unconfirmed", "changed", "offline", "locked", "refused"].contains(reply.state)
+                  ["accepted", "unconfirmed", "working", "queued", "waiting", "held", "stopped"].contains(receipt.state)
             else { return answer(receipt.state) }
+            // A stopped turn can resume. Don't present a cached run state as a fresh observation.
+            guard let reply = await bridge.request("status", key: key, draftId: receipt.id),
+                  last?.id == receipt.id,
+                  ["working", "queued", "needs", "paused", "finished", "joined", "stopped"].contains(reply.state)
+            else {
+                return answer(["accepted", "unconfirmed"].contains(receipt.state) ? receipt.state : "unavailable")
+            }
             receipt.state = reply.state == "needs" ? "waiting" : reply.state == "paused" ? "held" : reply.state
             try? remember(receipt)
             keepIfAccepted?()
