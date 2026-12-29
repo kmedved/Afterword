@@ -135,6 +135,15 @@ final class TypingCaptureEndToEndTests: XCTestCase {
         XCTAssertFalse(corrections.contains { $0.hasPrefix("autocorrect_kept teh") }, "\(corrections)")
     }
 
+    func testNothingTypedInThePrivateSectionIsCaptured() throws {
+        let field = TestField("Private words")
+        XCTAssertNotNil(TypingLogger.shared.configured(forAllowedField: false, target: field, field: .text))
+        KeyboardPrivateField.override = true
+        defer { KeyboardPrivateField.override = nil }
+        XCTAssertNil(TypingLogger.shared.configured(forAllowedField: false, target: field, field: .text, newField: false))
+        XCTAssertFalse(keystrokes.contains { $0.end?.before == "Private words" })
+    }
+
     func testCaptureCoversFieldsTheDiagnosticsSkip() throws {
         let field = TestField("me@example", contentType: .emailAddress, keyboardType: .emailAddress)
         field.autocapitalizationType = UITextAutocapitalizationType.none

@@ -80,6 +80,11 @@ final class MacDictationController: ObservableObject {
     @Published private(set) var lastTimingSummary = ""
     /// The newest dictation (saved or not): what Paste Last pastes. Kept even with history off.
     @Published private(set) var lastDictation: DictationHistoryEntry?
+    /// Paste Last's instead, when the newest dictation was a private one: in memory only, and only until the Private
+    /// section locks (`forgetPrivateDictation`).
+    @Published private(set) var lastPrivateDictation: DictationHistoryEntry?
+    /// Private dictations between their release and their result.
+    private var finishingPrivate: [Dictation] = []
     /// Why the last dictation has no cloud cleanup, what it got instead and what to do, while its provider takes no key
     /// (this Mac's, or the hub's).
     @Published private(set) var cleanupProblem: String?
@@ -1237,22 +1242,36 @@ final class MacDictationController: ObservableObject {
             _ = machine.handle(.reset)
             return
         }
+        var privateNote = MacNoteTextView.focusedPrivate
+        #if AFTERWORD_OWNER_BUILD
+        // Its text is for another device, whatever has the cursor here.
+        if handheld?.usesCursor == false { privateNote = nil }
+        #endif
+        let isPrivate = privateNote != nil
+        if let privateNote, isRefused(in: privateNote) {
+            sharedSessionLock.release(sessionToken)
+            _ = machine.handle(.reset)
+            fail("Not available in Private")
+            return
+        }
 
         // 1. The microphone, before anything that takes time (this runs inside the key event): every
         //    sample from now on is kept, buffered until the session attaches.
         generation &+= 1
-        var keepsSamples = diagnostics.isActive
+        var keepsSamples = diagnostics.isActive && !isPrivate
         #if AFTERWORD_OWNER_BUILD
         // Training Capture keeps the samples too (its privacy checks run at the end), and the hub
         // race sends them.
-        let mayRaceHub = preferences.engine == .automatic && dictationModel != .cohere(CohereModelCatalog.cohere2BID)
-        keepsSamples = keepsSamples || mayRaceHub || MacTrainingCapture.shared.isCapturing
+        let mayRaceHub = !isPrivate && preferences.engine == .automatic
+            && dictationModel != .cohere(CohereModelCatalog.cohere2BID)
+        keepsSamples = keepsSamples || mayRaceHub || (!isPrivate && MacTrainingCapture.shared.isCapturing)
         #endif
         let sink = DictationForwardingSink(keepsSamples: keepsSamples)
         let dictation = Dictation(
             generation: generation,
             epoch: ownershipEpoch,
             preferences: preferences,
+            isPrivate: isPrivate,
             sessionLockToken: sessionToken,
             sink: sink,
             // Also ends the previous dictation's tail, so these first words never go to it.
@@ -1280,7 +1299,7 @@ final class MacDictationController: ObservableObject {
         dictation.mayRaceHub = mayRaceHub
         let vault = MacTrainingCapture.shared.vault
         // Reads files other work can hold locked, so not on the main thread.
-        dictation.hubEndpoint = Task.detached(priority: .userInitiated) {
+        dictation.hubEndpoint = isPrivate ? nil : Task.detached(priority: .userInitiated) {
             let endpoint = vault.localStore().hubEndpoint()
             if mayRaceHub { HubTranscriptionClient.shared.warmUp(endpoint: endpoint) }
             HubContextClient.shared.refresh(endpoint: endpoint)
@@ -1326,6 +1345,7 @@ final class MacDictationController: ObservableObject {
             if dictation.handheld?.usesCursor == false { return .nowhere }
             #endif
             var target = await self.inserter.currentTarget(
+                contextLength: isPrivate ? 0 : DictationCleanupPromptBuilder.surroundingCharacters,
                 readsSelection: selectionPolicy, readsSurroundings: readsSurroundings
             )
             #if AFTERWORD_OWNER_BUILD
@@ -1604,6 +1624,14 @@ final class MacDictationController: ObservableObject {
         // queue behind slower reads, so it must still agree with this.
         dictation.releaseProcessID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         dictation.releaseNote = MacNoteSelection.focused
+        if !dictation.isPrivate, dictation.usesCursor, MacNoteTextView.focusedPrivate != nil {
+            // Started elsewhere and let go in the Private section: private from here on.
+            dictation.isPrivate = true
+            #if AFTERWORD_OWNER_BUILD
+            Task { await dictation.hubStream?.value?.abort() }
+            #endif
+        }
+        if dictation.isPrivate { finishingPrivate.append(dictation) }
         isLatched = false
         isMuted = false
         level = 0
@@ -1646,6 +1674,7 @@ final class MacDictationController: ObservableObject {
     ) async {
         defer {
             finishingCount -= 1
+            finishingPrivate.removeAll { $0 === dictation }
             #if AFTERWORD_OWNER_BUILD
             dictation.handheld?.interrupt() // ended without a result: turned off, or handed to another copy
             #endif
@@ -1803,12 +1832,14 @@ final class MacDictationController: ObservableObject {
         }
         cleansUpInCloud = cleanupResolution.usesCloud && hasCloudKey && prepared == nil
         isEditModeActive = hasSelection && cleanupResolution.stage != nil
-        let background = MacCleanupBackground.now(recentDictations)
+        let background = dictation.isPrivate ? MacCleanupBackground(recentDictations: []) : MacCleanupBackground.now(recentDictations)
+        // Only to space and capitalize it where it goes: without surrounding context no model gets this.
+        let neighbors = dictation.isPrivate ? dictation.releaseNote?.neighbors : nil
         var input = DictationPipeline.Input(
             rawText: raw,
             appBundleID: targetBundleID,
-            textBefore: destination.textBefore,
-            textAfter: destination.textAfter,
+            textBefore: neighbors?.before ?? destination.textBefore,
+            textAfter: neighbors?.after ?? destination.textAfter,
             selectedText: selection.0,
             selectionLength: selection.1,
             isSecureTarget: secureTarget,
@@ -1890,6 +1921,8 @@ final class MacDictationController: ObservableObject {
             log.info("Dictation dropped: dictation was turned off or handed to another Afterword")
             return
         }
+        // The Private section locked meanwhile.
+        guard !dictation.isDiscarded else { return }
 
         // Focus moved since release (the AX read disagrees with the app in front at the release
         // instant), or the target is Afterword's own menu/settings: keep it for Paste Last
@@ -2050,8 +2083,9 @@ final class MacDictationController: ObservableObject {
             cleanupHTTPStatus: cloudAsked.withLock { $0?.httpStatus },
             cleanupProvider: cloudAsked.withLock { $0?.provider.rawValue }
         )
-        record(finished.entry, historyAllowed: prefs.historyEnabled, isNewest: isNewest)
-        let isPrivacyBlocked = releaseTarget.isSecure
+        guard !dictation.isDiscarded else { return }
+        record(finished.entry, historyAllowed: prefs.historyEnabled, isNewest: isNewest, isPrivate: dictation.isPrivate)
+        let isPrivacyBlocked = dictation.isPrivate || releaseTarget.isSecure
             || (keyDownTarget.isSecure && sameTarget)
             || DictationPrivacyDenyList.isDenied(bundleID: targetBundleID)
         if !isPrivacyBlocked {
@@ -2074,7 +2108,7 @@ final class MacDictationController: ObservableObject {
                     : HubHeardDictation(id: $0.streamID, raw: transcription.rawText, cleanup: hubCleanup)
             })
         }
-        if let winner = RecentDictationDiagnostic.Winner(
+        if !dictation.isPrivate, let winner = RecentDictationDiagnostic.Winner(
             engine: transcription.engineID, model: transcription.model, streamed: hubASRMs != nil
         ) {
             let usedFoundationFallback = usedLocalFallback.withLock { $0 }
@@ -2166,11 +2200,11 @@ final class MacDictationController: ObservableObject {
     }
 
     #if AFTERWORD_OWNER_BUILD
-    /// Whether the hub may hear a dictation into `target`: never a password field or a denied app, and not Verbatim,
+    /// Whether the hub may hear a dictation into `target`: never Private, a password field or a denied app, and not Verbatim,
     /// whose fillers the hub leaves out.
     private func hubMayHear(_ dictation: Dictation, into target: MacDictationTarget) -> Bool {
         let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        return dictation.mayRaceHub && dictation.preferences.resolvedProfile(forBundleID: frontBundle).style != .verbatim
+        return !dictation.isPrivate && dictation.mayRaceHub && dictation.preferences.resolvedProfile(forBundleID: frontBundle).style != .verbatim
             && !target.isSecure && !MacDictationPermissions.isSecureInputActive
             && !DictationPrivacyDenyList.isDenied(bundleID: target.appBundleID)
             && !DictationPrivacyDenyList.isDenied(bundleID: frontBundle)
@@ -2288,8 +2322,13 @@ final class MacDictationController: ObservableObject {
     }
     #endif
 
-    private func record(_ entry: DictationHistoryEntry, historyAllowed: Bool, isNewest: Bool = true) {
-        if isNewest { lastDictation = entry }
+    private func record(_ entry: DictationHistoryEntry, historyAllowed: Bool, isNewest: Bool = true, isPrivate: Bool = false) {
+        if isPrivate {
+            lastPrivateDictation = entry
+        } else if isNewest {
+            lastDictation = entry
+            lastPrivateDictation = nil
+        }
         if let releaseToInsert = entry.timings.releaseToInsertMs {
             latency.record(DictationLatencySample(
                 date: entry.createdAt,
@@ -2398,14 +2437,47 @@ final class MacDictationController: ObservableObject {
     }
 
     func pasteLastDictation() {
-        guard let entry = lastDictation ?? history.last else {
+        guard let entry = lastPrivateDictation ?? lastDictation ?? history.last else {
             fail("Nothing to paste yet")
             return
         }
-        paste(entry)
+        paste(entry, isPrivate: entry.id == lastPrivateDictation?.id)
     }
 
-    func paste(_ entry: DictationHistoryEntry) {
+    // MARK: Private section
+
+    /// What a private dictation says it can't do, rather than do less without a word: Edit Mode over a selection, and a
+    /// custom mode that asks a model elsewhere.
+    private func isRefused(in note: MacNoteTextView) -> Bool {
+        preferences.customModeNeedsNetwork
+            || Self.allowsEditMode(preferences, bundleID: Bundle.main.bundleIdentifier, isSecure: false)
+            && DictationPipeline.isSelectionToRewrite(note.selectedText, length: note.selectedRange().length)
+    }
+
+    /// The Private section locked: its last dictation can't be pasted any more, and one still being spoken or worked on
+    /// ends without a result.
+    func forgetPrivateDictation() {
+        lastPrivateDictation = nil
+        #if AFTERWORD_OWNER_BUILD
+        // Dropped here, so the device doesn't send it again.
+        for dictation in finishingPrivate + [capturing].compactMap(\.self) where dictation.isPrivate {
+            dictation.handheld?.settle(.blocked)
+        }
+        #endif
+        let isFinishing = !finishingPrivate.isEmpty
+        finishingPrivate.forEach { $0.isDiscarded = true }
+        finishingPrivate = []
+        if capturing?.isPrivate == true {
+            cancelCapture(reason: "Private locked")
+        } else if capturing == nil, isFinishing {
+            partialText = nil
+            setPhase(restingPhase())
+        }
+    }
+
+    // MARK: Paste and history
+
+    func paste(_ entry: DictationHistoryEntry, isPrivate: Bool = false) {
         let text = entry.text
         guard !text.isEmpty else { return }
         let prefs = preferences
@@ -2426,8 +2498,8 @@ final class MacDictationController: ObservableObject {
                     }
                     return
                 }
-                // Afterword's own window or menu is focused: put it on the clipboard instead.
-                self.copy(entry)
+                // Afterword's own window or menu is focused: put it on the clipboard instead, which other devices share.
+                if isPrivate { self.fail("Click where it goes, then press \(self.pasteLastShortcutDisplay)") } else { self.copy(entry) }
                 return
             }
             // A terminal gets one line here too (a pasted newline could run a command).
@@ -2435,7 +2507,7 @@ final class MacDictationController: ObservableObject {
                 ? DictationPipeline.flattenedToOneLine(text) : text
             do {
                 let outcome = try await self.inserter.insert(
-                    pasted, method: prefs.insertion, restoreClipboard: prefs.restoreClipboard,
+                    pasted, method: prefs.insertion, restoreClipboard: prefs.restoreClipboard || isPrivate,
                     expectedTarget: target
                 )
                 self.log.info("Pasted last dictation (\(text.count) chars, \(outcome.rawValue))")
@@ -2475,6 +2547,7 @@ final class MacDictationController: ObservableObject {
     func clearHistory() {
         history.removeAll()
         lastDictation = nil
+        lastPrivateDictation = nil
         editUndoHistory.clear()
         lastEditUndo = nil
         saveHistory()
@@ -3000,8 +3073,12 @@ private final class Dictation {
     let generation: UInt64
     /// `ownershipEpoch` at the key press.
     let epoch: UInt64
+    /// Spoken into the Private section. Every later step reads this or, through it, `preferences`: on this Mac's own
+    /// models, with nothing read around it and nothing kept.
+    var isPrivate: Bool
     /// Preferences as of the key press (a Settings change mid-dictation applies to the next one).
-    let preferences: MacDictationPreferences
+    var preferences: MacDictationPreferences { isPrivate ? chosenPreferences.onThisDeviceOnly : chosenPreferences }
+    private let chosenPreferences: MacDictationPreferences
     /// The frontmost app's process at the release instant.
     var releaseProcessID: pid_t?
     /// The note being edited in Afterword at the key press, and at the release instant.
@@ -3015,8 +3092,10 @@ private final class Dictation {
     var handheld: MacHandheldDictation?
     var handheldDurationMs = 0
     var isHandheld: Bool { handheld != nil }
+    var usesCursor: Bool { handheld?.usesCursor != false }
     #else
     var isHandheld: Bool { false }
+    var usesCursor: Bool { true }
     #endif
     /// The press, on this Mac's clock.
     var startedAt = Date()
@@ -3050,13 +3129,15 @@ private final class Dictation {
         generation: UInt64,
         epoch: UInt64,
         preferences: MacDictationPreferences,
+        isPrivate: Bool,
         sessionLockToken: SharedSpeechSessionLock.Token,
         sink: DictationForwardingSink,
         microphone: MacDictationAudioCapture.Start?
     ) {
         self.generation = generation
         self.epoch = epoch
-        self.preferences = preferences
+        chosenPreferences = preferences
+        self.isPrivate = isPrivate
         self.sessionLockToken = sessionLockToken
         self.sink = sink
         self.microphone = microphone

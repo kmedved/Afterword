@@ -31,6 +31,9 @@ public struct KeyboardPendingRecording: Codable, Equatable, Sendable {
     /// Captured in Voice Edit Mode with selected text. Because the selection is not persisted with
     /// the pending record, a retry must never hold or auto-insert the spoken instruction as plain text.
     public let isEdit: Bool
+    /// It was said in the Private section (`KeyboardCommand.isPrivate`): tried again only on this device, and only
+    /// while that section is open.
+    public let isPrivate: Bool
     /// How long it is: 0 until the keyboard hides or it's transcribed, so a retry reads the WAV's.
     public var seconds: TimeInterval
     public var recordedAt: TimeInterval
@@ -61,6 +64,7 @@ public struct KeyboardPendingRecording: Codable, Equatable, Sendable {
         style: DictationStyle,
         blocksCleanup: Bool = false,
         isEdit: Bool = false,
+        isPrivate: Bool = false,
         seconds: TimeInterval,
         recordedAt: TimeInterval = Date().timeIntervalSince1970,
         attempts: Int = 1,
@@ -73,6 +77,7 @@ public struct KeyboardPendingRecording: Codable, Equatable, Sendable {
         self.style = style
         self.blocksCleanup = blocksCleanup
         self.isEdit = isEdit
+        self.isPrivate = isPrivate
         self.seconds = seconds
         self.recordedAt = recordedAt
         self.attempts = attempts
@@ -90,6 +95,7 @@ public struct KeyboardPendingRecording: Codable, Equatable, Sendable {
         style = try container.decode(DictationStyle.self, forKey: .style)
         blocksCleanup = try container.decodeIfPresent(Bool.self, forKey: .blocksCleanup) ?? true
         isEdit = try container.decodeIfPresent(Bool.self, forKey: .isEdit) ?? false
+        isPrivate = try container.decodeIfPresent(Bool.self, forKey: .isPrivate) ?? false
         seconds = try container.decode(TimeInterval.self, forKey: .seconds)
         recordedAt = try container.decode(TimeInterval.self, forKey: .recordedAt)
         attempts = try container.decode(Int.self, forKey: .attempts)

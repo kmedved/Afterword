@@ -14,7 +14,7 @@ extension FullKeyboardView {
             word = first.lowercased() + word.dropFirst()
         }
         guard suggestion.kind == .keepLiteral, engine.autocorrect.vocabularyTerm(for: word) == nil,
-              word.filter({ $0.isLetter || $0.isNumber }).count >= 2 else { return }
+              word.filter({ $0.isLetter || $0.isNumber }).count >= 2, !refusesInPrivate() else { return }
         selectionFeedback()
         vocabularyOffer = word
         refreshStrip()

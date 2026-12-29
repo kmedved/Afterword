@@ -57,6 +57,9 @@ public struct KeyboardCommand: Codable, Equatable, Sendable {
     public var textAfter: String?
     /// Currently selected text when Select-to-Rewrite Edit Mode is on (nil in literal/secure fields).
     public var selectedText: String?
+    /// It started in the Private section (`KeyboardBridge.isPrivateField`): it stays on this device for good, and its
+    /// text goes nowhere once the section closes.
+    public var isPrivate: Bool?
     #if !AFTERWORD_DISTRIBUTION
     /// Start: the field lets its dictation be kept for training. Stop: false once the tray was tapped.
     public var keepsForTraining: Bool?
@@ -160,6 +163,8 @@ public struct KeyboardResult: Codable, Equatable, Sendable, Identifiable {
     public let cleanupNoticeDetail: String?
     /// Non-nil when this result is a Select-to-Rewrite Edit Mode replacement for `replacedSelection`.
     public let replacedSelection: String?
+    /// As in `KeyboardCommand`.
+    public var isPrivate: Bool?
     #if !AFTERWORD_DISTRIBUTION
     public var recentDictationDiagnostic: RecentDictationDiagnostic?
     public var hubDictation: HubHeardDictation?
@@ -205,6 +210,8 @@ public struct KeyboardHeldDictation: Codable, Equatable, Sendable {
     public let finishedAt: TimeInterval
     /// The style it was formatted in (Verbatim goes in with its indentation).
     public let style: DictationStyle?
+    /// As in `KeyboardCommand`.
+    public var isPrivate: Bool?
     #if !AFTERWORD_DISTRIBUTION
     public var recentDictationDiagnostic: RecentDictationDiagnostic?
     #endif
@@ -281,6 +288,7 @@ public struct KeyboardHandoffIntent: Codable, Equatable, Sendable {
     public let textBefore: String?
     public let textAfter: String?
     public let selectedText: String?
+    public var isPrivate: Bool?
     #if !AFTERWORD_DISTRIBUTION
     public var keepsForTraining: Bool?
     #endif
@@ -404,6 +412,19 @@ extension KeyboardPreferences {
     /// `.localLLM` choice stays stored for CloudKit round-tripping while iPhone uses `.automatic`.
     public var effectiveHostCleanupTier: DictationCleanupTier {
         hostCleanupTier == .localLLM ? .automatic : hostCleanupTier
+    }
+
+    /// These for a private dictation (`KeyboardBridge.isPrivateField`): the same engine, style and dictionary, with
+    /// everything that would send any of it off this iPhone turned off. Every step of the dictation reads them.
+    public var onThisDeviceOnly: KeyboardPreferences {
+        var local = self
+        // Only decides whether the hub hears the dictation too: `warmEngine` stays the engine.
+        local.automaticEngine = false
+        if hostCleanupTier == .anthropicCloud { local.hostCleanupTier = .automatic }
+        local.hostUsesCloudInAutomatic = false
+        local.hostSendsSurroundingContext = false
+        local.editModeEnabled = false
+        return local
     }
 
     /// The cleanup choices every device shares (`DictationCloudSettings`; setting ignores `modifiedAt`).

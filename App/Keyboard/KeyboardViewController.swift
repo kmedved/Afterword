@@ -243,6 +243,10 @@ final class KeyboardViewController: UIInputViewController {
         registerController()
         Self.activeController = self
         evictOtherControllers()
+        if let bridge {
+            // Left by an Afterword that was ended with its Private section open.
+            Task.detached(priority: .utility) { if !bridge.isPrivateField() { bridge.forgetPrivateText() } }
+        }
         inKeyboardUnavailable = false
         KeyboardCohereNano.shared.keyboardWillShow()
         if MicCalibrationSession.current() != nil { MicCalibrationMarks.keyboard(shown: true) }
@@ -609,6 +613,13 @@ final class KeyboardViewController: UIInputViewController {
         observers = [
             KeyboardBridgeSignalObserver(.snapshot) { [weak self] in
                 MainActor.assumeIsolated { self?.syncDictation() }
+            },
+            KeyboardBridgeSignalObserver(.privateField) { [weak self] in
+                MainActor.assumeIsolated {
+                    // Typing capture ends or starts again, and a private text is no longer offered.
+                    self?.host?.syncSettings()
+                    self?.syncDictation()
+                }
             },
             KeyboardBridgeSignalObserver(.preferences) { [weak self] in
                 MainActor.assumeIsolated {
@@ -988,6 +999,12 @@ final class KeyboardViewController: UIInputViewController {
     /// what the touch-down armed, which only a committed dictation would ever stop. Every way a dictation starts asks
     /// first, so that selection is neither rewritten nor typed over by an ordinary dictation.
     private func rejectsEditSelection() -> Bool {
+        if KeyboardPrivateField.isOn, preferences.editModeEnabled, !model.translatesNextDictation,
+           textDocumentProxy.selectedText?.contains(where: { !$0.isWhitespace }) == true {
+            localDictation?.discard()
+            showFailure("Not available in Private")
+            return true
+        }
         guard editModeApplies, let rejection = KeyboardSelectionGuard.editRejection(textDocumentProxy.selectedText) else {
             return false
         }
@@ -1074,11 +1091,13 @@ final class KeyboardViewController: UIInputViewController {
         KeyboardTrainingHooks.skipsCurrentDictation = false
         #endif
         let around = textAroundCursor
+        let isPrivate = KeyboardPrivateField.isOn
         bridge.send(
             .start, jobID: job, style: model.style, sentAt: warmJobSentAt, document: warmJobDocument,
             blocksCleanup: isSearchOrURLTarget, textBefore: around.before, textAfter: around.after,
             selectedText: selectionForEdit
         ) { command in
+            if isPrivate { command.isPrivate = true }
             #if AFTERWORD_OWNER_BUILD
             command.keepsForTraining = KeyboardCapturePolicy.allowsCapture(traits)
             #endif
@@ -1102,10 +1121,11 @@ final class KeyboardViewController: UIInputViewController {
         let now = Date().timeIntervalSince1970
         let document = currentDocument
         let around = textAroundCursor
-        let handoff = KeyboardHandoffIntent(
+        var handoff = KeyboardHandoffIntent(
             id: job, createdAt: now, document: document, blocksCleanup: isSearchOrURLTarget,
             textBefore: around.before, textAfter: around.after, selectedText: selectionForEdit
         )
+        if KeyboardPrivateField.isOn { handoff.isPrivate = true }
         #if AFTERWORD_OWNER_BUILD
         let traits = KeyboardFieldTraits(textDocumentProxy)
         var intent = handoff

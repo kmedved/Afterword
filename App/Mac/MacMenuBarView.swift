@@ -343,6 +343,7 @@ private struct MacMenuBarDictationSection: View {
 
             if let lastText = controller.lastDictation?.text.trimmingCharacters(in: .whitespacesAndNewlines),
                !lastText.isEmpty,
+               controller.lastPrivateDictation == nil,
                controller.phase != .listening,
                controller.phase != .transcribing {
                 Text("“\(lastText)”")
@@ -397,7 +398,7 @@ private struct MacMenuBarDictationSection: View {
                         }
                         .frame(maxWidth: .infinity)
                     }
-                    .disabled(controller.lastDictation == nil)
+                    .disabled(controller.lastDictation == nil && controller.lastPrivateDictation == nil)
                     .help("Paste your most recent dictation into the focused app")
                 }
                 .buttonStyle(.bordered)

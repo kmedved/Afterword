@@ -22,11 +22,12 @@ public struct KeyboardCleanupBackground: Equatable, Sendable {
 
     public init() {}
 
-    /// Reads the App Group's files (off the main thread, please).
+    /// Reads the App Group's files (off the main thread, please). A private dictation gets none of it.
     public static func load(
-        textBefore: String?, textAfter: String?, bridge: KeyboardBridge?, now: Date = Date()
+        textBefore: String?, textAfter: String?, isPrivate: Bool = false, bridge: KeyboardBridge?, now: Date = Date()
     ) -> KeyboardCleanupBackground {
         var background = KeyboardCleanupBackground()
+        guard !isPrivate else { return background }
         background.textBefore = textBefore
         background.textAfter = textAfter
         background.projectSymbols = SharedProjectSymbols.load(bridge: bridge).symbols

@@ -28,6 +28,11 @@ Hex, and Superwhisper; the iPhone half is `Afterword-Keyboard`
   for **Paste Last** (⌃⌥⌘V) instead of being typed elsewhere.
 - **Of Afterword's own windows, only the note being edited.** Its title or text takes the dictation directly
   ([NOTES.md](NOTES.md#dictating-on-the-mac)); settings, search and every other field keep it for Paste Last.
+- **Private stays on this Mac.** A dictation started, or let go, on a page of the Private section is private for good
+  (`Dictation.isPrivate`, `MacDictationPreferences.onThisDeviceOnly`): on-device engine and cleanup only, no hub, no
+  context read or passed on, and nothing in the history, Training Capture or diagnostics. Edit Mode over a selection and
+  a custom mode set to a cloud model say "Not available in Private". Paste Last has it until the section locks
+  (`forgetPrivateDictation`).
 - **One hotkey owner per Mac.** `flock` on `~/Library/Application Support/Afterword/Dictation/hotkey.lock`;
   a second running Afterword (e.g. a Debug build beside `/Applications/Afterword.app`) shows
   "Dictation is owned by another running Afterword" instead of double-pasting.

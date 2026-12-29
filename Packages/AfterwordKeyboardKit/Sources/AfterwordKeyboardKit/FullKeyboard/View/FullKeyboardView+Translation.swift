@@ -261,6 +261,14 @@ extension FullKeyboardView {
         refreshStrip()
     }
 
+    /// A translation may go to a cloud model, and a dictionary word to every device: in the Private section the strip
+    /// says so and nothing happens.
+    func refusesInPrivate() -> Bool {
+        guard KeyboardPrivateField.isOn else { return false }
+        showTranslationStatus(String(localized: "Not available in Private"), clearAfter: 3)
+        return true
+    }
+
     private func showTranslationStatus(_ text: String?, clearAfter seconds: TimeInterval? = nil) {
         translation.statusClear?.cancel()
         translation.statusClear = nil
@@ -316,7 +324,7 @@ extension FullKeyboardView {
         guard translation.settings.enabled else { return }
         keyFeedback()
         guard model.hasFullAccess else { return showFullAccessHint() }
-        guard !translation.isBusy, !fieldBlocksTranslation else { return }
+        guard !translation.isBusy, !fieldBlocksTranslation, !refusesInPrivate() else { return }
         hideTranslationNotice()
         hideUndo()
         hideTranslationResult()
@@ -337,6 +345,7 @@ extension FullKeyboardView {
     /// Runs `text` through the translator, with the busy state, and hands the outcome on unless
     /// a newer translation (or the keyboard going away) made it stale.
     private func runTranslation(_ text: String, then finish: @escaping @MainActor (TranslationOutcome) -> Void) {
+        guard !refusesInPrivate() else { return }
         guard let translator = translation.translator else {
             finish(.failed(cloud: "no_translator", onDevice: nil))
             return
@@ -519,7 +528,7 @@ extension FullKeyboardView {
     func translateKeyHeld() {
         guard translation.settings.enabled else { return }
         guard model.hasFullAccess else { return showFullAccessHint() }
-        guard !fieldBlocksTranslation, model.stagePhase == .idle || model.stagePhase == .failed else { return }
+        guard !fieldBlocksTranslation, model.stagePhase == .idle || model.stagePhase == .failed, !refusesInPrivate() else { return }
         guard model.route == .inKeyboard || model.route == .warmSession else {
             // Before iOS 26 the dictation records in Afterword, and its text comes back later.
             showTranslationNotice(

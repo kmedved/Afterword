@@ -925,4 +925,69 @@ struct KeyboardBridgeHardeningTests {
         #expect(bridge.preferences.hostCleanupTier == .localLLM)
         #expect(bridge.preferences.vocabulary.terms == ["Afterword"])
     }
+
+    @Test("The Private section is closed until Afterword says so, lapses by itself, and private text goes no further once it closes")
+    func privateField() {
+        let keyboard = KeyboardBridge(directory: directory)
+        #expect(!keyboard.isPrivateField())
+        #expect(bridge.setPrivateField(until: Date(timeIntervalSinceNow: 30)))
+        #expect(keyboard.isPrivateField())
+        #expect(!keyboard.isPrivateField(now: Date(timeIntervalSinceNow: 31)))
+
+        var result = KeyboardResult(jobID: "J", text: "Private words.", style: .clean, document: nil)
+        result.isPrivate = true
+        var held = KeyboardHeldDictation(text: "More private words.", document: nil)
+        held.isPrivate = true
+        #expect(bridge.publishResult(result) && keyboard.holdDictation(held))
+        #expect(keyboard.pendingResult() == result && keyboard.heldDictation == held)
+
+        #expect(bridge.setPrivateField(until: nil))
+        for name in ["result.json", "held-dictation.json", "private-field.json"] {
+            #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent(name).path), "\(name)")
+        }
+        #expect(!bridge.publishResult(result) && !keyboard.holdDictation(held))
+        #expect(keyboard.pendingResult() == nil && keyboard.heldDictation == nil)
+
+        // An Afterword that was ended with it open: hidden once the flag lapses, gone as it opens again.
+        bridge.setPrivateField(until: Date(timeIntervalSinceNow: 30))
+        #expect(keyboard.holdDictation(held))
+        bridge.setPrivateField(until: Date(timeIntervalSinceNow: -1))
+        #expect(keyboard.heldDictation == nil)
+        bridge.setPrivateField(until: Date(timeIntervalSinceNow: 30))
+        #expect(keyboard.heldDictation == nil)
+
+        // Anything else passes as ever.
+        bridge.setPrivateField(until: nil)
+        #expect(keyboard.holdDictation(KeyboardHeldDictation(text: "Ordinary words.", document: nil)))
+    }
+
+    @Test("A private dictation stays private wherever it is saved, and an older file is not private")
+    func privateMark() throws {
+        let command = bridge.send(.start, jobID: "J") { $0.isPrivate = true }
+        #expect(KeyboardBridge(directory: directory).latestCommand() == command && command.isPrivate == true)
+
+        let record = KeyboardPendingRecording(fileName: "a.wav", document: nil, style: .clean, isPrivate: true, seconds: 1)
+        let data = try JSONEncoder().encode(record)
+        #expect(try JSONDecoder().decode(KeyboardPendingRecording.self, from: data).isPrivate)
+        var older = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        older["isPrivate"] = nil
+        #expect(try !JSONDecoder().decode(KeyboardPendingRecording.self, from: JSONSerialization.data(withJSONObject: older)).isPrivate)
+    }
+
+    @Test("A private dictation keeps its engine and dictionary, and nothing in its preferences reaches another device")
+    func onThisDeviceOnly() {
+        var preferences = KeyboardPreferences.default
+        preferences.warmEngine = .parakeet
+        preferences.automaticEngine = true
+        preferences.hostCleanupTier = .anthropicCloud
+        preferences.editModeEnabled = true
+        preferences.vocabulary = DictationVocabulary(terms: ["Afterword"])
+        let kept = preferences.onThisDeviceOnly
+        #expect(kept.warmEngine == .parakeet && kept.vocabulary == preferences.vocabulary)
+        #expect(!kept.automaticEngine && !kept.editModeEnabled && !kept.hostSendsSurroundingContext)
+        #expect(kept.hostCleanupTier == .automatic && !kept.hostUsesCloudInAutomatic)
+
+        preferences.hostCleanupTier = .rulesOnly
+        #expect(preferences.onThisDeviceOnly.hostCleanupTier == .rulesOnly)
+    }
 }

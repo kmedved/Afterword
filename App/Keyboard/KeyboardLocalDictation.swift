@@ -107,6 +107,9 @@ final class KeyboardLocalDictation {
     /// Nothing of this dictation is kept (diagnostics, training): its field failed
     /// `KeyboardCapturePolicy` when it started.
     private var blocksCapture = true
+    /// It started in Afterword's Private section (`KeyboardPrivateField`): private for good. Transcribed and cleaned up
+    /// on this iPhone only (`dictationPreferences`), and nothing of it is kept.
+    private var isPrivate = false
     /// Set by the controller as this dictation finishes: it's still in the field it started in,
     /// whose traits still pass `KeyboardCapturePolicy`. Otherwise diagnostics and training keep
     /// nothing of it (the field may have become a code or card field while it was spoken).
@@ -247,6 +250,11 @@ final class KeyboardLocalDictation {
         Self.memoryDecision(for: capture == nil ? .coldCapture : .warmCapture)
     }
 
+    /// `preferences` as this dictation may use them.
+    private func dictationPreferences() -> KeyboardPreferences {
+        isPrivate ? preferences().onThisDeviceOnly : preferences()
+    }
+
     // MARK: - Starting
 
     /// Opens the microphone ahead of a tap. Returns false where memory is short. `pressedAt`: the
@@ -256,6 +264,7 @@ final class KeyboardLocalDictation {
         if phase != .idle { return true }
         guard captureMemory.isAllowed, let hostView else { return false }
         isCommitted = false
+        isPrivate = KeyboardPrivateField.isOn
         isFinishing = false
         stopped = nil
         capturePeak = 0
@@ -265,7 +274,7 @@ final class KeyboardLocalDictation {
         captureDeviceName = nil
         transcription?.cancel()
         transcription = nil
-        calibration = MicCalibrationSession.current()
+        calibration = isPrivate ? nil : MicCalibrationSession.current()
         armedAt = pressedAt
         armedWallMs = (Date().timeIntervalSince1970 - pressedAt.duration(to: .now).seconds) * 1_000
         committedAt = nil
@@ -289,7 +298,7 @@ final class KeyboardLocalDictation {
         capture.start(microphone)
         microphone.didStart()
         #if AFTERWORD_OWNER_BUILD
-        if calibration == nil {
+        if calibration == nil, !isPrivate {
             let hub = KeyboardTrainingCapture.shared?.store.hubEndpoint()
             if preferences().automaticEngine { HubTranscriptionClient.shared.warmUp(endpoint: hub) }
             // For this dictation's cleanup, if it's back by then; else for the next one's.
@@ -310,6 +319,8 @@ final class KeyboardLocalDictation {
     ) -> Bool {
         if phase == .idle, !arm() { return false }
         guard phase == .arming else { return phase == .starting || phase == .recording }
+        isPrivate = isPrivate || KeyboardPrivateField.isOn
+        let blocksCapture = blocksCapture || isPrivate
         self.style = style
         self.isSearchOrURLField = isSearchOrURLField
         self.blocksCapture = blocksCapture
@@ -328,7 +339,7 @@ final class KeyboardLocalDictation {
         durationLimit = limit
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.maxDuration, execute: limit)
         startLivePreviewIfWanted()
-        let prefs = preferences()
+        let prefs = dictationPreferences()
         #if AFTERWORD_OWNER_BUILD
         startHubStream(prefs)
         #endif
@@ -381,7 +392,7 @@ final class KeyboardLocalDictation {
         guard isCommitted, phase == .starting || phase == .recording else { return }
         durationLimit?.cancel()
         durationLimit = nil
-        stopped = KeyboardDictationStop(preferences: preferences)
+        stopped = KeyboardDictationStop(preferences: dictationPreferences)
         phase = .transcribing
         // Never waited for: its recognizer goes now, so the dictation's engine has the room.
         freezeLivePreview()
@@ -455,6 +466,7 @@ final class KeyboardLocalDictation {
             fileName: pcm.url.lastPathComponent, document: jobDocument, style: style,
             blocksCleanup: isSearchOrURLField,
             isEdit: selectedText?.contains(where: { !$0.isWhitespace }) == true,
+            isPrivate: isPrivate,
             seconds: pcm.duration
         )
         noteTraining(in: &record)
@@ -558,7 +570,7 @@ final class KeyboardLocalDictation {
             }
             if pcm == nil {
                 do {
-                    let url = KeyboardCaptureFiles.makeURL()
+                    let url = KeyboardCaptureFiles.makeURL(isPrivate: isPrivate)
                     // Protected from any sweep until it's transcribed or discarded.
                     KeyboardCaptureFiles.protect(url)
                     do {
@@ -652,7 +664,7 @@ final class KeyboardLocalDictation {
         capture?.stop()
         durationLimit?.cancel()
         durationLimit = nil
-        stopped = KeyboardDictationStop(preferences: preferences)
+        stopped = KeyboardDictationStop(preferences: dictationPreferences)
         phase = .transcribing
         captureEndedEarly = true
         freezeLivePreview()
@@ -901,6 +913,7 @@ final class KeyboardLocalDictation {
             style: style,
             blocksCleanup: isSearchOrURLField,
             isEdit: context.selectedText?.contains(where: { !$0.isWhitespace }) == true,
+            isPrivate: isPrivate,
             seconds: pcm.duration
         )
         noteTraining(in: &pending)
@@ -960,7 +973,7 @@ final class KeyboardLocalDictation {
             }
             let outcome = finished.outcome
             #if AFTERWORD_OWNER_BUILD
-            var pipelineDiagnostic = finished.pipelineDiagnostic
+            var pipelineDiagnostic = record.isPrivate ? nil : finished.pipelineDiagnostic
             pipelineDiagnostic?.timestamp = stopDate
             #endif
             let observed: String?
@@ -1016,7 +1029,8 @@ final class KeyboardLocalDictation {
                 #if AFTERWORD_OWNER_BUILD
                 self.trainingDelivery = trainingDelivery
                 #endif
-                typed = self.onOutcome?(outcome) ?? false
+                // The Private section closed meanwhile: its text goes nowhere, and its audio waits for it to open again.
+                if !record.isPrivate || KeyboardPrivateField.isOn { typed = self.onOutcome?(outcome) ?? false }
                 #if AFTERWORD_OWNER_BUILD
                 if typed, var diagnostic = pipelineDiagnostic {
                     diagnostic.stopToInsertMs = stoppedAt.duration(to: .now).milliseconds
@@ -1054,7 +1068,8 @@ final class KeyboardLocalDictation {
             let delivery: KeyboardPendingRecordingStore.Delivery
             switch outcome {
             case .text(let text, let style):
-                let held = KeyboardHeldDictation(text: text, document: document, style: style)
+                var held = KeyboardHeldDictation(text: text, document: document, style: style)
+                if record.isPrivate { held.isPrivate = true }
                 #if AFTERWORD_OWNER_BUILD
                 var measured = held
                 measured.recentDictationDiagnostic = pipelineDiagnostic
@@ -1479,7 +1494,8 @@ final class KeyboardLocalDictation {
             && !context.blocksCapture
         let background = Task.detached(priority: .userInitiated) {
             var loaded = KeyboardCleanupBackground.load(
-                textBefore: context.textBefore, textAfter: context.textAfter, bridge: KeyboardKitStorage.bridge
+                textBefore: context.textBefore, textAfter: context.textAfter, isPrivate: record.isPrivate,
+                bridge: KeyboardKitStorage.bridge
             )
             if isEditMode, let originalSelection {
                 loaded.selectedText = originalSelection
@@ -2380,7 +2396,8 @@ enum KeyboardPendingRecordings {
                     peak: nil, typingState: typingState, isSearchOrURLField: record.blocksCleanup, measuresLevels: measuresLevels
                 )
                 guard let finished = await KeyboardLocalDictation.transcribe(
-                    url, record: record, preferences: preferences, context: context, retry: true
+                    url, record: record, preferences: record.isPrivate ? preferences.onThisDeviceOnly : preferences,
+                    context: context, retry: true
                 ) else { return nil }
                 box.finished = finished
                 box.record = record

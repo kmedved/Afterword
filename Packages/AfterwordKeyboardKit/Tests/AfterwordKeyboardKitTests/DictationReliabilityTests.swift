@@ -33,6 +33,23 @@ struct DictationDeliveryTests {
         #expect(!stopped.preferences.automaticEngine)
     }
 
+    @Test("A private text offered while the Private section is open can't be pasted once it closed")
+    func privateOffer() {
+        bridge.setPrivateField(until: Date(timeIntervalSinceNow: 30))
+        var result = KeyboardResult(jobID: "job-1", text: "Private words.", style: .clean, document: UUID())
+        result.isPrivate = true
+        bridge.publishResult(result)
+        let delivery = KeyboardDictationDelivery()
+        let context = KeyboardDictationDelivery.Context(isShown: true, currentDocument: UUID())
+        delivery.poll(bridge: bridge, context: context, insert: { _, _ in Issue.record("typed by itself") })
+        #expect(delivery.offer?.isPrivate == true)
+
+        bridge.setPrivateField(until: nil)
+        #expect(!delivery.paste(bridge: bridge) { _, _ in Issue.record("pasted") })
+        delivery.poll(bridge: bridge, context: context, insert: { _, _ in Issue.record("typed by itself") })
+        #expect(delivery.offer == nil)
+    }
+
     @Test("A result offered after a field switch stays offered across polls, then pastes exactly once and clears")
     func offerSurvivesPolls() throws {
         let started = UUID()
@@ -655,6 +672,23 @@ struct PendingRecordingDurabilityTests {
         #expect(KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: directory))
     }
 
+    @Test("A private dictation finished after the Private section closed is kept without its text, and shown only while it's open")
+    func privateWarmDictation() throws {
+        let app = directory.appendingPathComponent("app", isDirectory: true)
+        let recovery = WarmDictationRecovery(bridge: bridge, keyboardCanRetry: false, directory: app)
+        let (_, wav) = try makeWarmRecording(in: app)
+        let record = KeyboardPendingRecording(
+            fileName: wav.lastPathComponent, place: .appGroup, document: nil, style: .clean, isPrivate: true, seconds: 2
+        )
+        recovery.begin(record)
+        let ending = recovery.deliver("Private words.", of: record) { false }
+        recovery.finish(record, as: ending)
+        #expect(ending == .keptHere && recovery.kept.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: wav.path))
+        bridge.setPrivateField(until: Date(timeIntervalSinceNow: 30))
+        #expect(recovery.kept.map(\.record) == [record] && recovery.kept.first?.text == nil)
+    }
+
     @Test("When the keyboard's list can't forget it either, the keyboard has nothing to try, and the next launch leaves one owner", arguments: [false, true])
     func unforgottenHandOver(movesNextTime: Bool) throws {
         let app = directory.appendingPathComponent("app", isDirectory: true)
@@ -1017,6 +1051,36 @@ struct PendingRecordingDurabilityTests {
             #expect(recovery.kept.isEmpty)
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: temporary.path).isEmpty)
+    }
+
+    @Test("A private recording is tried again only while the Private section is open; closed again by then, its text goes nowhere and its audio stays")
+    func privateRecordingWaits() async throws {
+        let audio = directory.appendingPathComponent("audio", isDirectory: true)
+        try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
+        let wav = KeyboardCaptureFiles.makeURL(isPrivate: true, in: audio)
+        try Data(repeating: 1, count: 4096).write(to: wav)
+        bridge.savePendingRecording(KeyboardPendingRecording(
+            fileName: wav.lastPathComponent, document: UUID(), style: .clean, isPrivate: true, seconds: 4, reported: true
+        ))
+        #expect(KeyboardPendingRecordingStore.protectFromSweep(bridge: bridge, directory: audio))
+        #expect(KeyboardPendingRecordingStore.savedRecording(bridge: bridge, directory: audio) == nil)
+        #expect(!KeyboardPendingRecordingStore.canRetry(bridge: bridge, directory: audio, again: true))
+
+        bridge.setPrivateField(until: Date(timeIntervalSinceNow: 30))
+        #expect(KeyboardPendingRecordingStore.savedRecording(bridge: bridge, directory: audio) != nil)
+        let started = KeyboardPendingRecordingStore.retry(bridge: bridge, directory: audio, transcribe: { [bridge] _, record in
+            #expect(record.isPrivate)
+            bridge.setPrivateField(until: nil)
+            return .init(text: "Private words.", style: .clean, keep: false)
+        })
+        #expect(await (try #require(started)).value == .holdFailed)
+        #expect(bridge.heldDictation == nil)
+        #expect(FileManager.default.fileExists(atPath: wav.path))
+
+        bridge.setPrivateField(until: Date(timeIntervalSinceNow: 30))
+        let (_, settlement) = try await retryNext(bridge: bridge, audio: audio, again: true, text: "Private words.")
+        #expect(settlement == .held && bridge.heldDictation?.isPrivate == true)
+        #expect(!FileManager.default.fileExists(atPath: wav.path))
     }
 
     @Test("A recording checkpointed as the keyboard hid survives the next keyboard's sweep")
