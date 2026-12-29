@@ -782,7 +782,7 @@ The keyboard still had exclusions from before personal builds dropped their priv
 
 ---
 
-## 42. A Mac's Live Transcript Is a Temporary Preview (CBT-179 / DEC-129, 2026-12-29)
+## 43. A Mac's Live Transcript Is a Temporary Preview (CBT-179 / DEC-129, 2026-12-29)
 
 Revises DEC-06, under which the live transcript of anything but a call was final: saved under the hub's engine and model, it kept the hub from transcribing the recording. But the live speech detector goes by loudness and can skip quiet speech, which then stayed missing.
 
@@ -793,7 +793,7 @@ Revises DEC-06, under which the live transcript of anything but a call was final
 
 ---
 
-## 42. Recording from Outside the App, Mac Shortcuts, and Search That Opens at the Words (CBT-175 / DEC-132, 2026-12-29)
+## 44. Recording from Outside the App, Mac Shortcuts, and Search That Opens at the Words (CBT-175 / DEC-132, 2026-12-29)
 
 - **The iPhone starts and stops a recording from Siri, Shortcuts, the Action Button, Control Center and the Lock Screen.** Start and Toggle are `AudioRecordingIntent`s that open the app and go through the same dispatcher as the Watch's (`QuickCapture`), so capture, limits and crash recovery are the app's own. Stop runs without opening it.
 - **A Live Activity runs for as long as the recording does,** with the clock and Stop. It isn't optional: AppIntents crashes the app when an `AudioRecordingIntent` returns while recording without one. So Start and Toggle are `LiveActivityIntent`s too, which lets them start it before the app is in front, and with Live Activities off for Afterword they record and end in an error instead of returning. One left behind by a killed app is taken down at the next launch.
@@ -805,7 +805,7 @@ Revises DEC-06, under which the live transcript of anything but a call was final
 
 ---
 
-## 42. Typing Bench: Deeper Candidates and Mid-Word Repairs (CBT-177 / DEC-126, 2026-12-29)
+## 45. Typing Bench: Deeper Candidates and Mid-Word Repairs (CBT-177 / DEC-126, 2026-12-29)
 
 CBT-45 decides on Jan 5 whether TapSpanNet-10M is worth building: only if 25-30% of real misses are words the decoder can't reach at all. The audit's 65% (58 of 89) couldn't say. It read the phone's log, which kept three readings and two near misses, so a word further down the decoder's list looked the same as one that wasn't on it.
 
