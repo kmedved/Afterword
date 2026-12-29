@@ -156,6 +156,24 @@ struct HandheldMicrophoneTests {
         }
     }
 
+    @Test func failedReceiptsNeverReportContentOrSuccessfulDrafts() throws {
+        #expect(HandheldReply.typedDraft(app: "private").failureCode(hold: false) == nil)
+        #expect(HandheldReply.typedDraft(app: "private").failureCode(hold: true) == "draftOnly")
+        #expect(HandheldReply.result(.pmDraft("private")).failureCode(hold: true) == nil)
+        #expect(HandheldReply.result(.submitted(confirmed: true)).failureCode(hold: true) == nil)
+        #expect(HandheldReply.result(.submitted(confirmed: false)).failureCode(hold: true) == "unconfirmed")
+        #expect(HandheldReply.result(.failed(why: "private")).failureCode(hold: false) == "processingFailed")
+        #expect(HandheldReply.result(.kept(why: "private")).failureCode(hold: true) == "notInserted")
+        #expect(HandheldReply.result(.kept(why: "Another control is open in T3 — private")).failureCode(hold: true) == "otherControl")
+        var parser = HandheldStreamParser()
+        let wire = Data(#"{"v":1,"token":"paired","id":"\#(Self.id.uuidString)","kind":"incident","startedAt":1,"ageMs":0,"deviceFault":"connection"}"#.utf8)
+        guard case .begin(let report)? = try parser.feed(wire + [10]).first else {
+            Issue.record("no incident")
+            return
+        }
+        #expect(report.kind == .incident && report.deviceFault == .connection)
+    }
+
     @Test func samplesAreTheMicrophonesOwn() {
         #expect(HandheldAudio.samples(Data([0x00, 0x80, 0x00, 0x00, 0x00, 0x40])) == [-1, 0, 0.5])
         #expect(HandheldAudio.level([0, 0, 0]) == 0)
