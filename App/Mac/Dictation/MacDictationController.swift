@@ -1331,6 +1331,21 @@ final class MacDictationController: ObservableObject {
             if let handheld = dictation.handheld, self.capturing === dictation,
                handheld.sendToT3 || (handheld.offerSend && target.appBundleID == "local.t3tabs.desktop") {
                 handheld.composer = await T3HandheldComposer.capture(target, log: self.log)
+                // T3 can publish the editor's label and controls after the first focus read.
+                // Recheck the same element during speech. Never switch fields or retry a send.
+                if handheld.composer == nil, target.appBundleID == "local.t3tabs.desktop", target.element != nil,
+                   !target.isSecure, !target.isSearchOrURLField, target.selectionLength == 0,
+                   self.capturing === dictation, (try? await Task.sleep(for: .milliseconds(100))) != nil,
+                   self.capturing === dictation {
+                    let current = await self.inserter.currentTarget(contextLength: 0)
+                    if self.capturing === dictation, self.inserter.isSameTarget(target, current),
+                       current.windowTitle == target.windowTitle {
+                        handheld.composer = await T3HandheldComposer.capture(current, log: self.log)
+                        if handheld.composer != nil { self.log.info("R1 send: verified the same editor on second read") }
+                    } else {
+                        self.log.info("R1 send: editor changed or capture ended before second read")
+                    }
+                }
                 if let composer = handheld.composer {
                     let context = composer.draft.context
                     let corrected = (target.textBefore ?? "") != context.before || (target.textAfter ?? "") != context.after

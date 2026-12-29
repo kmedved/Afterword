@@ -1231,10 +1231,21 @@ struct T3HandheldComposer: @unchecked Sendable {
               let pid = target.processID, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
         return await AXWorker.run {
             let ax = AXSession()
-            guard let field = target.element, ax.string(field, kAXRoleAttribute) == kAXTextAreaRole,
-                  let label = ax.string(field, kAXDescriptionAttribute), label.hasPrefix("Message "),
-                  let window = ax.element(field, kAXWindowAttribute) else {
-                log.info("R1 send: the focused field is not a named T3 message editor")
+            guard let field = target.element else {
+                log.info("R1 send: no focused T3 element")
+                return nil
+            }
+            let role = ax.string(field, kAXRoleAttribute)
+            guard role == kAXTextAreaRole else {
+                log.info("R1 send: T3 focus role \(role ?? "unavailable")")
+                return nil
+            }
+            guard let label = ax.string(field, kAXDescriptionAttribute), label.hasPrefix("Message ") else {
+                log.info("R1 send: T3 text area has no message label")
+                return nil
+            }
+            guard let window = ax.element(field, kAXWindowAttribute) else {
+                log.info("R1 send: T3 editor has no window")
                 return nil
             }
             guard let draft = Self.readDraft(field, ax) else {
