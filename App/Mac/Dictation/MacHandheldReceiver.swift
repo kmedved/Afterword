@@ -1,5 +1,6 @@
 #if os(macOS) && AFTERWORD_OWNER_BUILD
 import AfterwordCore
+import AppKit
 import AVFoundation
 import CoreGraphics
 import CryptoKit
@@ -57,6 +58,13 @@ final class MacHandheldDictation {
     var usesCursor: Bool { !copyOnly && !reviewPM }
     var keepPMTraining: (@MainActor () -> Void)?
     var composer: T3HandheldComposer?
+    /// A reservation in the signed T3 client. This target is never used for system input.
+    struct Chat {
+        let target: MacDictationTarget
+        let insert: @MainActor (String) async -> String
+        let submit: @MainActor () async -> HandheldOutcome?
+    }
+    var chat: Chat?
     /// Decided as it ends.
     var delivery = HandheldDelivery.insert
     var wasLocked = false
@@ -144,6 +152,43 @@ private final class HandheldPMDesk {
         guard unlocked, bridge.isConnected else { return false }
         let reply = await bridge.request("focusComposer")
         return reply?.state == "ready" && unlocked
+    }
+
+    private var frontT3: NSRunningApplication? {
+        guard unlocked, bridge.isConnected, let app = NSWorkspace.shared.frontmostApplication,
+              app.bundleIdentifier == "local.t3tabs.desktop" else { return nil }
+        return app
+    }
+
+    func checkChat(_ id: UUID) async -> Bool {
+        guard let app = frontT3 else { return false }
+        let reply = await bridge.request("composer", key: "check", draftId: id)
+        return reply?.state == "ready" && frontT3?.processIdentifier == app.processIdentifier
+    }
+
+    func reserveChat(_ id: UUID, hold: Bool) async -> MacHandheldDictation.Chat? {
+        guard let app = frontT3 else { return nil }
+        let pid = app.processIdentifier
+        guard let reply = await bridge.request("composer", key: hold ? "hold" : "draft", draftId: id),
+              reply.state == "ready", let before = reply.before, let after = reply.after,
+              frontT3?.processIdentifier == pid else { return nil }
+        let target = MacDictationTarget(
+            appBundleID: app.bundleIdentifier, appName: app.localizedName, processID: pid,
+            windowTitle: nil, element: nil, isSecure: false, textBefore: before, textAfter: after, selectedText: nil
+        )
+        return .init(target: target, insert: { [weak self] text in
+            guard let self, self.frontT3?.processIdentifier == pid else { return "changed" }
+            let reply = await self.bridge.request("composer", key: "insert", draftId: id, text: text)
+            return reply?.state ?? "unconfirmed"
+        }, submit: { [weak self] in
+            guard let self, self.frontT3?.processIdentifier == pid else { return nil }
+            let reply = await self.bridge.request("composer", key: "submit", draftId: id)
+            switch reply?.state {
+            case "submitted": return .submitted(confirmed: true)
+            case nil, "unconfirmed": return .submitted(confirmed: false)
+            default: return nil
+            }
+        })
     }
 
     func prepare(_ recording: HandheldRecording, device: String, text: String, keep: (@MainActor () -> Void)?) -> Bool {
@@ -459,6 +504,10 @@ final class MacHandheldReceiver {
             }
             switch recording.kind {
             case .checkT3:
+                if route.usesTLS, await pmDesk.checkChat(recording.id) {
+                    log.info("R1 send: T3 verified its own chat editor")
+                    return await connection.send(.t3Ready(true))
+                }
                 if route.usesTLS, recording.earlyBlock == true, MacDictationPermissions.isSecureInputActive {
                     log.info("R1 send: Secure Input active at mode selection")
                     return await connection.send(.result(.blocked))
@@ -488,12 +537,7 @@ final class MacHandheldReceiver {
     private func dictate(
         _ recording: HandheldRecording, from device: HandheldDevices.Device, over connection: HandheldConnection, route: Route
     ) async throws {
-        // A protected live cursor can't accept speech. Tell a capable R1 before it streams any
-        // audio. Leave offline recovery, locked-Mac history, notes, PM review and copy unchanged.
-        if route.usesTLS, recording.canRefuseLiveInput, MacDictationPermissions.isSecureInputActive, pmDesk.unlocked {
-            log.info("R1 send: Secure Input already on at press, stopped before audio")
-            return await finish(recording.id, .blocked, over: connection)
-        }
+        let opened = ProcessInfo.processInfo.systemUptime
         let dictation = MacHandheldDictation(deviceName: device.name)
         dictation.isLive = recording.live != false && recording.ageMs <= 1_500
         dictation.copyOnly = recording.kind == .copy
@@ -505,7 +549,19 @@ final class MacHandheldReceiver {
         }
         dictation.offerSend = route.usesTLS && recording.kind == .dictation && dictation.isLive && recording.live == true
             && recording.offerSend == true && !dictation.sendToT3
-        guard let controller, controller.startHandheld(dictation, pressed: recording.ageMs / 1_000), let sink = dictation.sink else {
+        if route.usesTLS, dictation.sendToT3 || dictation.offerSend {
+            dictation.chat = await pmDesk.reserveChat(recording.id, hold: dictation.sendToT3)
+        }
+        // Secure Input is desktop-wide. Only an editor verified by the foreground T3
+        // app has a separate delivery path. System input keeps its full protection.
+        if dictation.chat != nil {
+            log.info("R1 send: reserved native T3 editor, Secure Input \(MacDictationPermissions.isSecureInputActive)")
+        } else if route.usesTLS, recording.canRefuseLiveInput, MacDictationPermissions.isSecureInputActive, pmDesk.unlocked {
+            log.info("R1 send: Secure Input already on at press, stopped before audio")
+            return await finish(recording.id, .blocked, over: connection)
+        }
+        let age = recording.ageMs / 1_000 + (ProcessInfo.processInfo.systemUptime - opened)
+        guard let controller, controller.startHandheld(dictation, pressed: age), let sink = dictation.sink else {
             return await connection.send(.busy)
         }
         var hasEnded = false
@@ -547,9 +603,9 @@ final class MacHandheldReceiver {
                 }
                 if case .inserted(let app) = outcome, let send = dictation.sendDraft {
                     let id = recording.id
-                    typedDraft = TypedDraft(id: id, device: device.tokenSHA256, expires: .now + .seconds(4), send: send)
+                    typedDraft = TypedDraft(id: id, device: device.tokenSHA256, expires: .now + .seconds(9), send: send)
                     Task { [weak self] in
-                        try? await Task.sleep(for: .seconds(4))
+                        try? await Task.sleep(for: .seconds(9))
                         if self?.typedDraft?.id == id { self?.typedDraft = nil }
                     }
                     // A reconnect can recover the original receipt but cannot arm a second send.

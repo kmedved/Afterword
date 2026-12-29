@@ -1352,6 +1352,13 @@ final class MacDictationController: ObservableObject {
             #if AFTERWORD_OWNER_BUILD
             // The text is for another Apple device. The Mac's selection and surrounding app are unrelated.
             if dictation.handheld?.usesCursor == false { return .nowhere }
+            if let chat = dictation.handheld?.chat {
+                if self.capturing === dictation {
+                    self.targetAppName = chat.target.appName
+                    self.activeStyle = dictation.preferences.resolvedProfile(forBundleID: chat.target.appBundleID).style
+                }
+                return chat.target
+            }
             #endif
             var target = await self.inserter.currentTarget(
                 readsSelection: selectionPolicy, readsSurroundings: readsSurroundings
@@ -1771,7 +1778,14 @@ final class MacDictationController: ObservableObject {
         #else
         let staysHere = false
         #endif
-        let releaseTargetRead = Task { staysHere ? .nowhere : await inserter.currentTarget(contextLength: 0) }
+        let releaseTargetRead = Task<MacDictationTarget, Never> {
+            if staysHere { return .nowhere }
+            #if AFTERWORD_OWNER_BUILD
+            // The T3 editor will compare the original chat, draft and caret at commit.
+            if let chat = dictation.handheld?.chat { return chat.target }
+            #endif
+            return await inserter.currentTarget(contextLength: 0)
+        }
 
         // The session attaches to the sink before its task returns, so samples buffered while a
         // model was still loading are delivered before the sink closes.
@@ -2023,10 +2037,11 @@ final class MacDictationController: ObservableObject {
         let offerSend = dictation.handheld?.offerSend == true || dictation.dji != nil
         let djiComposer = sameTarget && summary.deviceName == "DJI MIC MINI" ? dictation.djiComposer : nil
         var composer = dictation.handheld?.composer ?? djiComposer
-        if keptFor == nil, sendNow || (offerSend && composer != nil) {
+        let nativeChat = dictation.handheld?.chat
+        if keptFor == nil, nativeChat != nil || sendNow || (offerSend && composer != nil) {
             var refusal: String?
-            if let composer, let pressed = dictation.timings.keyDown, !output.isSelectionRewrite,
-               await composer.stillUnchanged(), lastAppSwitch <= pressed {
+            let unchanged = nativeChat != nil ? true : await composer?.stillUnchanged() == true
+            if unchanged, let pressed = dictation.timings.keyDown, !output.isSelectionRewrite, lastAppSwitch <= pressed {
                 let age = ProcessInfo.processInfo.systemUptime - pressed
                 if [CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown].contains(where: {
                     CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < age
@@ -2035,8 +2050,34 @@ final class MacDictationController: ObservableObject {
                 refusal = "Check the T3 draft and cursor"
             }
             // A normal tap still types when T3 confirmation is unavailable.
-            if sendNow { keptFor = refusal }
+            if sendNow || nativeChat != nil { keptFor = refusal }
             else if refusal != nil { composer = nil }
+        }
+        // Once T3 has reserved an editor, never follow this request with a paste or a second send.
+        if keptFor == nil, let handheld = dictation.handheld, let chat = nativeChat {
+            let state = await chat.insert(text)
+            dictation.timings.insertEnd = ProcessInfo.processInfo.systemUptime
+            switch state {
+            case "submitted", "inserted":
+                insertion = .accessibility
+                if state == "submitted" {
+                    submission = .submitted(confirmed: true)
+                } else if let pressed = dictation.timings.keyDown {
+                    // A native "inserted" receipt guarantees T3 hasn't clicked Send.
+                    // A later explicit double-click can finish a hold as well as a tap.
+                    handheld.sendDraft = { [weak self] in
+                        guard let self, self.preferences.isEnabled, self.lockDescriptor >= 0, self.capturing == nil,
+                              self.lastAppSwitch <= pressed, !Task.isCancelled else { return nil }
+                        return await chat.submit()
+                    }
+                }
+                log.info("R1 send: native T3 \(state)")
+            case "unconfirmed":
+                keptFor = "Check T3 before sending again"
+                submission = .submitted(confirmed: false)
+            default:
+                keptFor = "Check the T3 draft and cursor"
+            }
         }
         let reviewingPM = dictation.handheld?.reviewPM == true
         if reviewingPM, text.utf8.count > 16_000 { keptFor = "Too long to review on the R1" }
@@ -2051,7 +2092,9 @@ final class MacDictationController: ObservableObject {
         let reviewingPM = false
         let keptFor: String? = nil
         #endif
-        if copied || (reviewingPM && keptFor == nil) {
+        if insertion != .notInserted {
+            resultPhase = .inserted(.accessibility)
+        } else if copied || (reviewingPM && keptFor == nil) {
             resultPhase = .idle
         } else if let keptFor {
             // With the history off there is nowhere else for it.
@@ -2264,8 +2307,10 @@ final class MacDictationController: ObservableObject {
                 handheld.settle(.pmDraft(text))
             } else if copied {
                 handheld.settle(.copied)
+            } else if let submission {
+                handheld.settle(submission)
             } else if insertion != .notInserted {
-                handheld.settle(submission ?? .inserted(app: releaseTarget.appName))
+                handheld.settle(.inserted(app: releaseTarget.appName))
             } else if case .notInserted(let why) = resultPhase {
                 // Its own copy goes once it hears this, so not before the text is on disk (with the history on).
                 let isSaved = await historySaveTask?.value ?? true
