@@ -53,6 +53,9 @@ The inserted text contains the dictated addition only, even when the composer al
 Earlier R1 records did not have this microphone label. Library notes, clipboard-only copies and held-back dictations
 do not count as inserted dictations.
 
+With Tag My Voice as Me on, the device that holds these clips learns the owner's voiceprint from them
+([DECISIONS.md §49](DECISIONS.md)). It only reads them, and the voiceprint isn't part of the capture.
+
 **Typing is never filtered** (owner builds, DEC-22): the keyboard keeps everything typed with its
 keys in every field it types in, including literal, search and code fields, and passwords or API
 keys typed into ordinary fields. (iOS hands secure text entry to the system keyboard, so the keys

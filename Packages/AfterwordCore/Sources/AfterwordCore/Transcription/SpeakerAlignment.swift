@@ -19,17 +19,33 @@ public enum SpeakerAlignment {
     /// Sorts turns chronologically and normalizes raw diarizer IDs (e.g. `"S2"`, `"SPEAKER_00"`)
     /// into deterministic human-friendly labels (`"Speaker 1"`, `"Speaker 2"`, …) by order of first appearance.
     public static func normalizeTurns(_ turns: [DiarizedTurn]) -> [DiarizedTurn] {
+        numbering(turns).turns
+    }
+
+    /// The speakers of `turns` under the labels `normalizeTurns` gives them, with how each sounds (`embeddings`, by raw
+    /// diarizer ID). One without an embedding keeps an empty one.
+    public static func voices(of turns: [DiarizedTurn], embeddings: [String: [Float]]) -> [SpeakerVoice] {
+        let (normalized, labels) = numbering(turns)
+        let turnCounts = Dictionary(grouping: normalized, by: \.speakerId).mapValues(\.count)
+        return labels.map { id, label in
+            SpeakerVoice(speakerId: label, embedding: embeddings[id] ?? [], turnCount: turnCounts[label] ?? 0)
+        }
+        .sorted { $0.speakerId.compare($1.speakerId, options: .numeric) == .orderedAscending }
+    }
+
+    private static func numbering(_ turns: [DiarizedTurn]) -> (turns: [DiarizedTurn], labels: [String: String]) {
         let sorted = turns
             .filter { !$0.speakerId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.endMs > $0.startMs }
             .sorted { ($0.startMs, $0.endMs) < ($1.startMs, $1.endMs) }
 
-        var numbers: [String: Int] = [:]
-        return sorted.map { turn in
+        var labels: [String: String] = [:]
+        let normalized = sorted.map { turn in
             let key = turn.speakerId.trimmingCharacters(in: .whitespacesAndNewlines)
-            let number = numbers[key] ?? numbers.count + 1
-            numbers[key] = number
-            return DiarizedTurn(speakerId: "Speaker \(number)", startMs: turn.startMs, endMs: turn.endMs)
+            let label = labels[key] ?? "Speaker \(labels.count + 1)"
+            labels[key] = label
+            return DiarizedTurn(speakerId: label, startMs: turn.startMs, endMs: turn.endMs)
         }
+        return (normalized, labels)
     }
 
     /// Assigns the best-matching speaker label to each timed word/phrase piece before segment grouping.

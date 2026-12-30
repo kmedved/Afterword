@@ -1130,7 +1130,7 @@ extension MacEngineVerifier {
             var turns: [DiarizedTurn] = []
             if let diarizer {
                 let stage = ContinuousClock.now
-                turns = try await diarizer.diarize(audioURL: workingURL)
+                turns = try await diarizer.diarize(audioURL: workingURL).turns
                 stages["diarize"] = seconds(since: stage)
             }
             let stage = ContinuousClock.now

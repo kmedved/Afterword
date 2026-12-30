@@ -383,8 +383,35 @@ struct AudioEnhancementSection: View {
                     title: "Speaker Identification Model", size: SpeakerDiarizationService.approximateModelSizeLabel,
                     model: .speakers, transcription: transcription
                 )
+                if let transcription {
+                    Toggle("Tag My Voice as Me", isOn: Binding(
+                        get: { settings.tagMyVoiceAsMe },
+                        set: { transcription.setTagsMyVoiceAsMe($0) }
+                    ))
+                    .explained(voiceNote(transcription.ownerVoice))
+                }
             }
         }
+    }
+
+    #if AFTERWORD_OWNER_BUILD
+    private static let voiceSources = "your dictations, your side of recorded calls and speakers you named Me"
+    #else
+    private static let voiceSources = "your side of recorded calls and speakers you named Me"
+    #endif
+
+    private func voiceNote(_ voice: OwnerVoice) -> String {
+        guard settings.tagMyVoiceAsMe else {
+            return "Names a speaker Me when the voice is clearly yours. It learns your voice from \(Self.voiceSources), on this device only, and never from Private."
+        }
+        if voice.isLearning { return "Learning your voice…" }
+        if let voiceprint = voice.voiceprint {
+            return "Learned from \(voiceprint.clipCount) clips, on this device only. Turning this off deletes your voiceprint."
+        }
+        if voice.needsMoreSpeech {
+            return "Not enough of your voice here yet. Name yourself Me in a recording or two, and it is learned the next time speakers are identified."
+        }
+        return "Your voice is learned the next time speakers are identified."
     }
 }
 

@@ -183,6 +183,7 @@ final class TranscriptionCoordinator {
     #endif
     private let denoiseService: AudioDenoiseService
     private let diarizerService: SpeakerDiarizationService
+    let ownerVoice: OwnerVoice
     private let log: AppLog
     private let supportsAutomaticQueue: Bool
     /// Where the Private section's recordings are opened while they are worked on. Nil in the library's own coordinator.
@@ -259,6 +260,7 @@ final class TranscriptionCoordinator {
         #endif
         self.denoiseService = AudioDenoiseService(modelsRootURL: denoiseModelsRootURL, log: log)
         self.diarizerService = SpeakerDiarizationService(modelsRootURL: diarizerModelsRootURL, log: log)
+        self.ownerVoice = OwnerVoice(library: repository, diarizer: diarizerService, settings: settings, log: log)
         self.settings = settings
         self.supportsAutomaticQueue = supportsAutomaticQueue
         self.openedFiles = nil
@@ -299,6 +301,7 @@ final class TranscriptionCoordinator {
         #endif
         denoiseService = library.denoiseService
         diarizerService = library.diarizerService
+        ownerVoice = library.ownerVoice
         settings = library.settings
         supportsAutomaticQueue = true
         self.openedFiles = openedFiles
@@ -317,7 +320,7 @@ final class TranscriptionCoordinator {
     /// This one is using a model, or is about to: the other waits.
     private var isBusyWithModel: Bool {
         #if os(iOS)
-        if isWarmDictationRunning || activeDiarizationRecordingID != nil || isDownloadingAnyModel { return true }
+        if isWarmDictationRunning || isUsingDiarizer || isDownloadingAnyModel { return true }
         #endif
         return hasTurn
     }
@@ -357,7 +360,7 @@ final class TranscriptionCoordinator {
     /// A transcription, speaker identification or keyboard dictation is using a model. iPhone keeps one resident at a
     /// time, so nothing else may load or download one now.
     private var isModelInUse: Bool {
-        activeAttempt != nil || isWorkerRunning || activeDiarizationRecordingID != nil || isWarmDictationRunning
+        activeAttempt != nil || isWorkerRunning || isUsingDiarizer || isWarmDictationRunning
             || neighbour?.isBusyWithModel == true
     }
 
@@ -931,6 +934,35 @@ final class TranscriptionCoordinator {
         failures.first { $0.key.recordingId == recordingID }
     }
 
+    // MARK: - The owner's voice
+
+    /// The diarizer is in use outside the queue: for a recording's speakers, or to learn the owner's voice.
+    private var isUsingDiarizer: Bool { activeDiarizationRecordingID != nil || isLearningOwnerVoice }
+    private var isLearningOwnerVoice = false
+
+    /// Turns "Tag My Voice as Me" on and learns the voice, or off, which deletes the voiceprint. Without the models, or
+    /// while an iPhone uses another one, the voice is learned the next time speakers are identified.
+    func setTagsMyVoiceAsMe(_ isOn: Bool) {
+        settings.tagMyVoiceAsMe = isOn
+        guard isOn else { return ownerVoice.forget() }
+        guard installedModels.contains(.speakers), !isLearningOwnerVoice else { return }
+        #if os(iOS)
+        guard !isModelInUse, !isDownloadingAnyModel else { return }
+        #endif
+        isLearningOwnerVoice = true
+        Task {
+            await prepareMemory(for: .speakers)
+            await ownerVoice.learn()
+            #if os(iOS)
+            await diarizerService.unloadCachedModels()
+            #endif
+            isLearningOwnerVoice = false
+            // An iPhone's queue stood aside.
+            wakeNeighbour()
+            scheduleDrain()
+        }
+    }
+
     // MARK: - Standalone speaker identification
 
     /// Runs offline diarization on `audioURL` and assigns speakers to an existing transcript's segments,
@@ -969,13 +1001,15 @@ final class TranscriptionCoordinator {
         let stage = beginStage("Identifying speakers…", progress: 0)
         // In a call only the others are told apart: which words are Me's is already known.
         let isPerChannel = existingTranscript.audioLayout == .stereoMeOthers
-        let diarizeTask = Task<[DiarizedTurn], any Error> {
+        let diarizeTask = Task<FoundSpeakers, any Error> {
             let audioURL = try await openedAudio(of: recordingID, at: audioURL)
             defer { close(audioURL) }
-            guard isPerChannel else { return try await diarize(audioURL, stage: stage) }
+            guard isPerChannel else {
+                return try await diarize(audioURL, stage: stage, findsMe: existingTranscript.speakerFixups == nil)
+            }
             let channels = try await splitCall(audioURL)
             defer { channels.delete() }
-            return try await diarize(channels.others.url, stage: stage)
+            return try await diarize(channels.others.url, stage: stage, findsMe: false)
         }
         activeDiarizationCancel = { diarizeTask.cancel() }
         let job = RunningJob("Identifying speakers in Afterword recording \(recordingID.uuidString)") { diarizeTask.cancel() }
@@ -989,7 +1023,7 @@ final class TranscriptionCoordinator {
             scheduleDrain()
         }
 
-        let turns = try await withTaskCancellationHandler {
+        let (turns, me) = try await withTaskCancellationHandler {
             try await diarizeTask.value
         } onCancel: {
             diarizeTask.cancel()
@@ -1020,7 +1054,10 @@ final class TranscriptionCoordinator {
         let aligned = isPerChannel
             ? CallTranscript.identifyingOthers(in: base.segments, turns: turns)
             : SpeakerAlignment.assignSpeakers(to: base.segments, turns: turns)
-        let updated = Self.pruningStaleSpeakerNames(base.withSegments(aligned))
+        try Task.checkCancellation()
+        // Check segment fix-ups before `withSegments` clears them, and re-check the setting in case it was turned off.
+        let allowAutoMe = base.speakerFixups == nil && settings.tagMyVoiceAsMe
+        let updated = Self.pruningStaleSpeakerNames(base.withSegments(aligned)).taggingMe(allowAutoMe ? me : nil)
         try await repository.saveTranscript(updated, allowTrashed: latest.manifest.isTrashed)
         log.info("Identified \(updated.orderedSpeakers.count) speaker(s) for \(recordingID) (\(engineID))")
         await onTranscriptSaved(recordingID, updated.engine, .update)
@@ -1074,7 +1111,7 @@ final class TranscriptionCoordinator {
                 #if os(iOS)
                 // iPhone keeps one ML model resident: never start a job while speaker identification or a Settings
                 // model download runs. Both reschedule the queue when they finish.
-                if activeDiarizationRecordingID != nil || isDownloadingAnyModel { break drain }
+                if isUsingDiarizer || isDownloadingAnyModel { break drain }
                 if isWarmDictationRunning {
                     drainDeferredForWarmDictation = true
                     break drain
@@ -1127,7 +1164,7 @@ final class TranscriptionCoordinator {
                         break drain
                     }
                     #if os(iOS)
-                    if activeDiarizationRecordingID != nil {
+                    if isUsingDiarizer {
                         // Speaker identification started meanwhile: hand the attempt back and resume afterwards.
                         _ = try? await queue.releaseActiveAttempt(attemptId: attempt.attemptId, preserveManualRetry: true)
                         await refreshPublishedQueueState()
@@ -1268,16 +1305,18 @@ final class TranscriptionCoordinator {
             throw TranscriptionError.unsupportedLocale(locale?.identifier ?? "unknown")
         }
 
-        func transcript(of audioURL: URL, diarize: Bool) async throws -> Transcript {
+        func transcript(of audioURL: URL, diarize: Bool, findsMe: Bool = false) async throws -> Transcript {
             try await runStages(
                 attempt: attempt, audioURL: audioURL, engine: engine, locale: locale, denoiseQuality: denoiseQuality,
-                shouldDiarize: diarize, choices: choices
+                shouldDiarize: diarize, findsMe: findsMe, choices: choices
             )
         }
         let audio = try await openedAudio(of: attempt.key.recordingId, at: attempt.audioURL)
         defer { close(audio) }
         guard manifest?.isCall == true else {
-            return try await transcript(of: audio, diarize: shouldDiarize)
+            // Where the user has sorted out the speakers of the transcript this replaces, only they say who is Me.
+            let replaced = try await repository.loadRecording(id: attempt.key.recordingId)?.transcriptsByEngine[engine.descriptor.id]
+            return try await transcript(of: audio, diarize: shouldDiarize, findsMe: replaced?.hasEditedSpeakers != true)
         }
         let channels = try await splitCall(audio)
         defer { channels.delete() }
@@ -1327,6 +1366,7 @@ final class TranscriptionCoordinator {
         locale: Locale?,
         denoiseQuality: DenoiseQuality,
         shouldDiarize: Bool,
+        findsMe: Bool,
         choices: ManualOverride
     ) async throws -> Transcript {
         let requireDenoise = choices.requireDenoise
@@ -1402,9 +1442,9 @@ final class TranscriptionCoordinator {
 
         // Speakers first for an engine that gives every word its speaker (Parakeet, Cohere), so segments split cleanly
         // on every speaker turn; after the transcript for the others.
-        var wordSpeakers: [DiarizedTurn]?
+        var wordSpeakers: FoundSpeakers?
         if shouldDiarize, engine.supportsWordSpeakers {
-            wordSpeakers = try await optionalSpeakers(attempt: attempt, audioURL: workingAudioURL)
+            wordSpeakers = try await optionalSpeakers(attempt: attempt, audioURL: workingAudioURL, findsMe: findsMe)
         }
         try Task.checkCancellation()
 
@@ -1414,43 +1454,50 @@ final class TranscriptionCoordinator {
             recordingId: attempt.key.recordingId,
             audioURL: workingAudioURL,
             locale: locale,
-            diarizedTurns: wordSpeakers
+            diarizedTurns: wordSpeakers?.turns
         )
         guard shouldDiarize, !engine.supportsWordSpeakers, !transcript.segments.isEmpty, !Task.isCancelled else {
-            return transcript
+            return transcript.taggingMe(settings.tagMyVoiceAsMe ? wordSpeakers?.me : nil)
         }
         // A finished transcript is NEVER discarded because this stage was cancelled (removal is still fenced by the
         // caller via `attemptId`).
-        guard let turns = try? await optionalSpeakers(attempt: attempt, audioURL: workingAudioURL), !turns.isEmpty else {
+        guard let (turns, me) = try? await optionalSpeakers(attempt: attempt, audioURL: workingAudioURL, findsMe: findsMe),
+              !turns.isEmpty else {
             return transcript
         }
         return transcript.withSegments(SpeakerAlignment.assignSpeakers(to: transcript.segments, turns: turns))
+            .taggingMe(settings.tagMyVoiceAsMe ? me : nil)
     }
+
+    /// Who spoke when, and which of them is the owner, if that was asked for and is certain.
+    private typealias FoundSpeakers = (turns: [DiarizedTurn], me: String?)
 
     /// Who spoke when, for a transcription that goes on without speakers when that can't be told. Throws only when
     /// cancelled.
-    private func optionalSpeakers(attempt: TranscriptionAttempt, audioURL: URL) async throws -> [DiarizedTurn] {
+    private func optionalSpeakers(attempt: TranscriptionAttempt, audioURL: URL, findsMe: Bool) async throws -> FoundSpeakers {
         do {
-            let turns = try await diarize(audioURL, stage: beginStage("Identifying speakers…", progress: 0))
-            if turns.isEmpty {
+            let found = try await diarize(audioURL, stage: beginStage("Identifying speakers…", progress: 0), findsMe: findsMe)
+            if found.turns.isEmpty {
                 log.info("Speaker identification found no speakers for \(attempt.key.recordingId)")
             }
-            return turns
+            return found
         } catch let error where Self.isCancellation(error) || Task.isCancelled {
             throw TranscriptionError.cancelled
         } catch {
             log.warning("Speaker identification failed for \(attempt.key.recordingId); its transcript has no speakers: \(error.localizedDescription)")
-            return []
+            return ([], nil)
         }
     }
 
-    private func diarize(_ audioURL: URL, stage: UInt64) async throws -> [DiarizedTurn] {
+    private func diarize(_ audioURL: URL, stage: UInt64, findsMe: Bool) async throws -> FoundSpeakers {
         await prepareMemory(for: .speakers)
-        return try await diarizerService.diarize(
+        let found = try await diarizerService.diarize(
             audioURL: audioURL,
             downloadProgressHandler: stageDownloadHandler(stage, label: "speaker identification models"),
             processingProgressHandler: stageProgressHandler(stage)
         )
+        let me = findsMe ? try await ownerVoice.owner(among: found.voices, isPrivate: isPrivate) : nil
+        return (found.turns, me)
     }
 
     private func reportEnhancementFallback(attempt: TranscriptionAttempt, message: String) {

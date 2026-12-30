@@ -18,7 +18,8 @@ One unlock opens both. Why it is built this way: [DECISIONS.md §47 and §48](DE
 - **It stays on the device while it is open:** transcription with an installed model or Apple Speech, summaries, titles
   and questions with Apple Intelligence, dictation with this device's own engine and cleanup.
 - **Nothing outside can see it:** the open library's search, `afterword`, Shortcuts, Training Capture, the hub's scripts
-  and the speech bench read `Recordings/` and `Notes/`, never `Private/`.
+  and the speech bench read `Recordings/` and `Notes/`, never `Private/`. The owner's voiceprint is never learned from it
+  either ([DECISIONS.md §49](DECISIONS.md)).
 
 ## Files
 

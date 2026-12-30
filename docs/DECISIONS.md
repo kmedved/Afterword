@@ -884,6 +884,20 @@ How they work: [PRIVATE.md](PRIVATE.md), [NOTES.md](NOTES.md).
 
 ---
 
+## 49. A Voiceprint Says Who Is Me, Only When It Is Sure (CBT-199 / DEC-153, 2026-12-30)
+
+**Tag My Voice as Me** (Settings, Audio Enhancement & Speakers) is off until it is turned on, per device.
+
+- **The models that tell speakers apart also tell who is Me.** Diarizing already leaves each speaker's average WeSpeaker embedding (256 numbers, compared at length 1), so a match costs no model and no second pass.
+- **Three conditions, all of them:** a similarity of at least 0.45, a lead of at least 0.10 over the next speaker, and at least 3 turns. A recording of one speaker has no lead to measure. Anything else stays "Speaker 1" for the user. CBT-191 measured 96.5% recall against 1.5% false matches at 0.45.
+- **An ordinary name, dated 1970.** Me goes into `speakerNames` over the raw label, so the chips edit it, exports show it and older builds understand it. Its time in `speakerNamesModifiedAt` is older than any edit, so a name or reset by the user wins every sync merge. It is never given where the user has named that speaker or Me or fixed up segments, and identifying speakers again drops it.
+- **Calls are left alone.** The left channel is Me. The voiceprint isn't even compared there.
+- **Learned on the device, from what is known to be the owner:** their channel of calls and speakers they named Me themselves (never one the voiceprint named), and in personal builds the dictations Training Capture keeps, as many from each device. Clips that sound like someone else are left out. Never from Private, though a recording in there can be tagged while the section is open.
+- **`OwnerVoiceprint.json` stays here:** out of backups, never synced, no audio in it. Turning the setting off deletes it.
+- **Dropped:** syncing the voiceprint (each device can learn it), a "read this aloud" screen (the voice is already there), and tagging older transcripts in bulk (Identify Speakers does one).
+
+---
+
 ## Spike 0 Decision Gates & Fallbacks
 
 | Spike 0 Check | If It Passes | If It Fails (Pre-Agreed Fallback) |

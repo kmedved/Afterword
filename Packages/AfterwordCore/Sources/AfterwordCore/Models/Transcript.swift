@@ -216,16 +216,56 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         let key = rawSpeaker.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return self }
         var updated = speakerNames ?? [:]
+        var times = speakerNamesModifiedAt ?? [:]
         let cleaned = newName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if cleaned.isEmpty || cleaned == key {
             updated.removeValue(forKey: key)
         } else {
             updated[key] = cleaned
+            // Naming someone Me replaces any automatic Me on another speaker so two speakers never become Me.
+            if SpeakerNameMemory.normalized(cleaned) == Self.meSpeakerLabel {
+                for otherKey in Array(times.keys) where otherKey != key && times[otherKey] == Self.automaticNameTime {
+                    updated.removeValue(forKey: otherKey)
+                    times.removeValue(forKey: otherKey)
+                }
+            }
         }
         let nextTimestamp = max(updatedAt, completedAt.addingTimeInterval(0.001))
-        var times = speakerNamesModifiedAt ?? [:]
         times[key] = nextTimestamp
         return withSpeakerNames(updated, times, completedAt: nextTimestamp)
+    }
+
+    // MARK: - Me, by voice
+
+    /// The time on a name the voiceprint gave. Older than any edit, so what the user calls a speaker, or resets, wins on
+    /// every device, whichever was saved first.
+    private static let automaticNameTime = Date(timeIntervalSince1970: 0)
+
+    /// True when the voiceprint called this speaker Me and nobody has changed it.
+    public func isAutomaticName(of rawSpeaker: String) -> Bool {
+        speakerNamesModifiedAt?[rawSpeaker] == Self.automaticNameTime
+    }
+
+    /// Whether the user has named, reset, moved or merged a speaker here.
+    public var hasEditedSpeakers: Bool {
+        speakerFixups != nil || Set((speakerNames ?? [:]).keys).union((speakerNamesModifiedAt ?? [:]).keys).contains { !isAutomaticName(of: $0) }
+    }
+
+    /// Calls `speaker` Me, because their voice is the owner's. It is an ordinary name that can be changed or reset. Nothing
+    /// changes in a call, whose channels tell who is Me, or where the user has already said who this speaker is, who Me
+    /// is, or who said what.
+    public func taggingMe(_ speaker: String?) -> Transcript {
+        let speakers = orderedSpeakers
+        guard let speaker, audioLayout == nil, speakerFixups == nil, speakers.contains(speaker),
+              speakerNames?[speaker] == nil, speakerNamesModifiedAt?[speaker] == nil,
+              !speakers.contains(where: { SpeakerNameMemory.normalized(displaySpeakerName(for: $0)) == Self.meSpeakerLabel }) else {
+            return self
+        }
+        return withSpeakerNames(
+            (speakerNames ?? [:]).merging([speaker: Self.meSpeakerLabel]) { $1 },
+            (speakerNamesModifiedAt ?? [:]).merging([speaker: Self.automaticNameTime]) { $1 },
+            completedAt: completedAt
+        )
     }
 
     /// Keeps only names (and their timestamps) for speakers that still appear, e.g. after re-diarization.
@@ -261,16 +301,70 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         var names: [String: String] = [:]
         var times: [String: Date] = [:]
         for key in keys {
+            let ownName = ownNames[key]
+            let otherName = otherNames[key]
             let ownTime = ownTimes[key]
             let otherTime = otherTimes[key]
-            if ownTime == nil && otherTime == nil {
-                if let name = ownNames[key] ?? otherNames[key] { names[key] = name }
-            } else if (otherTime ?? .distantPast) > (ownTime ?? .distantPast) {
-                if let name = otherNames[key] { names[key] = name }
-                times[key] = otherTime
-            } else {
-                if let name = ownNames[key] { names[key] = name }
-                times[key] = ownTime
+            let ownAuto = ownTime == Self.automaticNameTime
+            let otherAuto = otherTime == Self.automaticNameTime
+            let ownHumanTime = ownAuto ? nil : ownTime
+            let otherHumanTime = otherAuto ? nil : otherTime
+
+            if ownHumanTime != nil || otherHumanTime != nil {
+                // Any real user edit or reset wins over legacy names, automatic names, and absent entries.
+                if (otherHumanTime ?? .distantPast) > (ownHumanTime ?? .distantPast) {
+                    if let otherName { names[key] = otherName }
+                    times[key] = otherHumanTime
+                } else {
+                    if let ownName { names[key] = ownName }
+                    times[key] = ownHumanTime
+                }
+            } else if (!ownAuto && ownName != nil) || (!otherAuto && otherName != nil) {
+                // Legacy user names (no timestamp) beat automatic names and fill gaps.
+                if let name = (!ownAuto ? ownName : nil) ?? (!otherAuto ? otherName : nil) {
+                    names[key] = name
+                }
+            } else if ownAuto && otherAuto {
+                if let name = ownName ?? otherName { names[key] = name }
+                times[key] = Self.automaticNameTime
+            } else if ownAuto || otherAuto {
+                // Automatic name vs absent: a strictly newer re-identification that dropped the automatic label wins,
+                // while an automatic label on the same or newer transcript still fills an untouched gap.
+                let keepOwn = ownAuto && completedAt >= other.completedAt
+                let keepOther = otherAuto && other.completedAt >= completedAt
+                if keepOwn, let ownName {
+                    names[key] = ownName
+                    times[key] = Self.automaticNameTime
+                } else if keepOther, let otherName {
+                    names[key] = otherName
+                    times[key] = Self.automaticNameTime
+                }
+            }
+        }
+        // If a user explicitly named any speaker Me, drop any automatic Me so two speakers never become Me.
+        let hasUserMe = names.contains { key, value in
+            times[key] != Self.automaticNameTime && SpeakerNameMemory.normalized(value) == Self.meSpeakerLabel
+        }
+        if hasUserMe {
+            for key in Array(times.keys) where times[key] == Self.automaticNameTime {
+                names.removeValue(forKey: key)
+                times.removeValue(forKey: key)
+            }
+        } else {
+            let autoMeKeys = times.keys.filter { times[$0] == Self.automaticNameTime }.sorted()
+            if autoMeKeys.count > 1 {
+                // Disambiguate if two devices auto-tagged different speakers on the same timeline.
+                let keep: String? = if completedAt > other.completedAt {
+                    autoMeKeys.first { ownTimes[$0] == Self.automaticNameTime }
+                } else if other.completedAt > completedAt {
+                    autoMeKeys.first { otherTimes[$0] == Self.automaticNameTime }
+                } else {
+                    autoMeKeys.first
+                }
+                for key in autoMeKeys where key != keep {
+                    names.removeValue(forKey: key)
+                    times.removeValue(forKey: key)
+                }
             }
         }
         let fixups = SpeakerFixups.merging(speakerFixups, other.speakerFixups)
@@ -280,9 +374,14 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         return merged
     }
 
-    /// New segments (re-diarization): fix-ups made against the old labels and segments no longer apply.
+    /// New segments (re-diarization): fix-ups made against the old labels and segments no longer apply, nor does the
+    /// voiceprint's choice among the old speakers.
     public func withSegments(_ newSegments: [TranscriptSegment], updatedAt: Date = Date()) -> Transcript {
-        var copy = self
+        var copy = withSpeakerNames(
+            (speakerNames ?? [:]).filter { !isAutomaticName(of: $0.key) },
+            (speakerNamesModifiedAt ?? [:]).filter { !isAutomaticName(of: $0.key) },
+            completedAt: completedAt
+        )
         copy.segments = Self.numbered(newSegments)
         copy.speakerFixups = nil
         copy.completedAt = max(updatedAt, completedAt.addingTimeInterval(0.001))

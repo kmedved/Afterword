@@ -15,7 +15,7 @@ import SwiftUI
 final class MacTrainingCapture: ObservableObject {
     static let shared = MacTrainingCapture(root: MacTrainingCapture.defaultVaultURL)
 
-    static var defaultVaultURL: URL {
+    nonisolated static var defaultVaultURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL.applicationSupportDirectory
         return appSupport
