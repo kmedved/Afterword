@@ -113,6 +113,10 @@ final class KeyboardViewController: UIInputViewController {
     private var warmCaptureStart: (job: String, traits: KeyboardFieldTraits, document: UUID?, translates: Bool)?
     /// Another keyboard's job whose clip this one settled as its result was first offered.
     private var offeredClipJobID: String?
+    /// Active Dictate-key hold exchange with the owner's T3 Tabs app (`tabs-release/`).
+    private var tabsReleaseOp: TabsReleaseOperation?
+    private var tabsReleaseObserver: TabsReleaseResponseObserver?
+    private var isInsertingForTabsRelease = false
     #endif
 
     // MARK: - Lifecycle
@@ -232,6 +236,11 @@ final class KeyboardViewController: UIInputViewController {
             self.host = nil
         }
         observers.removeAll()
+        #if AFTERWORD_OWNER_BUILD
+        tabsReleaseOp?.cancelIfArmed()
+        tabsReleaseOp = nil
+        tabsReleaseObserver = nil
+        #endif
         if localDictation?.isActive != true {
             localDictation = nil
         }
@@ -383,6 +392,8 @@ final class KeyboardViewController: UIInputViewController {
         localDictation?.keyboardWillHide()
         host?.keyboardWillDisappear()
         #if AFTERWORD_OWNER_BUILD
+        tabsReleaseOp?.cancelIfArmed()
+        tabsReleaseOp = nil
         KeyboardTrainingCapture.shared?.keyboardWillDisappear()
         #endif
         pollTimer?.invalidate()
@@ -541,6 +552,9 @@ final class KeyboardViewController: UIInputViewController {
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
         host?.textDidChange()
+        #if AFTERWORD_OWNER_BUILD
+        validateTabsReleaseTarget()
+        #endif
         if localDictation?.isActive != true, warmJobID == nil {
             let resolved = effectiveStyleForCurrentField()
             if model.style != resolved { model.style = resolved }
@@ -550,6 +564,9 @@ final class KeyboardViewController: UIInputViewController {
     override func selectionDidChange(_ textInput: UITextInput?) {
         super.selectionDidChange(textInput)
         host?.textDidChange()
+        #if AFTERWORD_OWNER_BUILD
+        validateTabsReleaseTarget()
+        #endif
     }
 
     /// The keyboard's height, never animated: iOS sizes the panel from it while it swaps keyboards.
@@ -582,6 +599,14 @@ final class KeyboardViewController: UIInputViewController {
             self.localDictation?.discard()
         }
         model.onDictateTap = { [weak self] in self?.dictateTapped() }
+        #if AFTERWORD_OWNER_BUILD
+        model.onDictateHoldStart = { [weak self] in self?.beginTabsReleaseHold() }
+        model.onDictateHoldRelease = { [weak self] in self?.tabsReleaseOp?.markReleasedByFinger() }
+        model.onDictateHoldInterrupted = { [weak self] in
+            self?.tabsReleaseOp?.cancelIfArmed()
+            self?.tabsReleaseOp = nil
+        }
+        #endif
         model.onStopTap = { [weak self] in self?.stopTapped() }
         model.onCancelTap = { [weak self] in self?.cancelTapped() }
         model.onStyleSelected = { [weak self] style in self?.select(style) }
@@ -616,6 +641,12 @@ final class KeyboardViewController: UIInputViewController {
             },
             KeyboardBridgeSignalObserver(.privateField) { [weak self] in
                 MainActor.assumeIsolated {
+                    #if AFTERWORD_OWNER_BUILD
+                    if KeyboardPrivateField.isOn {
+                        self?.tabsReleaseOp?.cancelIfArmed()
+                        self?.tabsReleaseOp = nil
+                    }
+                    #endif
                     // Typing capture ends or starts again, and a private text is no longer offered.
                     self?.host?.syncSettings()
                     self?.syncDictation()
@@ -767,6 +798,12 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func settleWarmJob() {
+        #if AFTERWORD_OWNER_BUILD
+        if let op = tabsReleaseOp, op.warmJobID != nil, op.warmJobID == warmJobID {
+            op.cancelIfArmed()
+            tabsReleaseOp = nil
+        }
+        #endif
         if let warmJobID { settledJobIDs.insert(warmJobID) }
         warmJobID = nil
         warmJobDocument = nil
@@ -874,6 +911,10 @@ final class KeyboardViewController: UIInputViewController {
         // A tap before the model check finished waits for it (it's quick), so a dictation that
         // couldn't be transcribed here goes to Afterword before anything records.
         if #available(iOS 26.0, *), hasFullAccess, !inKeyboardBlocked, !model.isWarmAvailable, speechAssets != .ready {
+            #if AFTERWORD_OWNER_BUILD
+            tabsReleaseOp?.cancelIfArmed()
+            tabsReleaseOp = nil
+            #endif
             if speechAssets == .unavailable {
                 inKeyboardUnavailable = true
             } else {
@@ -923,12 +964,31 @@ final class KeyboardViewController: UIInputViewController {
         ] + ProcessMemory.current().fields))
         switch route {
         case .needsFullAccess:
+            #if AFTERWORD_OWNER_BUILD
+            tabsReleaseOp?.cancelIfArmed()
+            tabsReleaseOp = nil
+            #endif
             host?.showFullAccessHint()
         case .warmSession:
-            if rejectsEditSelection() { return }
+            if rejectsEditSelection() {
+                #if AFTERWORD_OWNER_BUILD
+                tabsReleaseOp?.cancelIfArmed()
+                tabsReleaseOp = nil
+                #endif
+                return
+            }
             startWarm()
+            #if AFTERWORD_OWNER_BUILD
+            tabsReleaseOp?.warmJobID = warmJobID
+            #endif
         case .inKeyboard:
-            if rejectsEditSelection() { return }
+            if rejectsEditSelection() {
+                #if AFTERWORD_OWNER_BUILD
+                tabsReleaseOp?.cancelIfArmed()
+                tabsReleaseOp = nil
+                #endif
+                return
+            }
             localJobDocument = currentDocument
             let local = makeLocalDictation()
             local.jobDocument = localJobDocument
@@ -945,14 +1005,30 @@ final class KeyboardViewController: UIInputViewController {
                 textAround: textAroundCursor,
                 selectedText: selectionForEdit
             ) {
+                #if AFTERWORD_OWNER_BUILD
+                tabsReleaseOp?.cancelIfArmed()
+                tabsReleaseOp = nil
+                #endif
                 model.dictationBlock = .memory
             }
         case .insufficientMemory:
+            #if AFTERWORD_OWNER_BUILD
+            tabsReleaseOp?.cancelIfArmed()
+            tabsReleaseOp = nil
+            #endif
             model.dictationBlock = .memory
         case .openAppForWarmSession where captureBlockedHere:
+            #if AFTERWORD_OWNER_BUILD
+            tabsReleaseOp?.cancelIfArmed()
+            tabsReleaseOp = nil
+            #endif
             // Lockdown Mode: say why, with Open Afterword (which records there) and ✕.
             model.dictationBlock = .captureUnavailable(KeyboardCaptureAvailability.lockdownLine)
         case .openAppForWarmSession:
+            #if AFTERWORD_OWNER_BUILD
+            tabsReleaseOp?.cancelIfArmed()
+            tabsReleaseOp = nil
+            #endif
             openAppToRecord()
         }
     }
@@ -1031,6 +1107,13 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func stopTapped() {
+        #if AFTERWORD_OWNER_BUILD
+        if let op = tabsReleaseOp, !op.isReleasedByFinger {
+            // Stopped via Done (not a finger release off the held Dictate key): stay draft-only.
+            op.cancelIfArmed()
+            tabsReleaseOp = nil
+        }
+        #endif
         if dictateAwaitsAssetCheck {
             dictateAwaitsAssetCheck = false
             localDictation?.discard()
@@ -1050,6 +1133,10 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func cancelTapped() {
+        #if AFTERWORD_OWNER_BUILD
+        tabsReleaseOp?.cancelIfArmed()
+        tabsReleaseOp = nil
+        #endif
         dictateAwaitsAssetCheck = false
         if let local = localDictation, local.isActive {
             local.cancel()
@@ -1163,6 +1250,11 @@ final class KeyboardViewController: UIInputViewController {
     @discardableResult
     private func finishLocal(_ outcome: KeyboardLocalDictation.Outcome) -> Bool {
         var typed = false
+        #if AFTERWORD_OWNER_BUILD
+        let releaseOp = tabsReleaseOp
+        defer { if tabsReleaseOp === releaseOp { tabsReleaseOp = nil } }
+        releaseOp?.pollResponse()
+        #endif
         // The second privacy check: still the field it started in, with the same allowed traits.
         let start = captureStart
         let finishedTraits = KeyboardFieldTraits(textDocumentProxy)
@@ -1175,15 +1267,43 @@ final class KeyboardViewController: UIInputViewController {
         localDictation?.finishedFieldAllowsCapture = finishedAllowsCapture
         switch outcome {
         case .text(let text, let style):
-            typed = KeyboardDocument.autoInserts(isShown: isShown, started: localJobDocument, current: currentDocument)
-            let inserted = typed ? host?.insertDictation(text, style: style) ?? "" : nil
+            let canInsert = KeyboardDocument.autoInserts(isShown: isShown, started: localJobDocument, current: currentDocument)
             #if AFTERWORD_OWNER_BUILD
+            let inserted: String?
+            if let releaseOp, releaseOp.readyToReleaseAfterInsert {
+                let targetOK = canInsert && !KeyboardPrivateField.isOn && !model.translatesNextDictation
+                    && textDocumentProxy.selectedText?.isEmpty != false
+                if targetOK {
+                    let singleLine = DictationPipeline.flattenedToOneLine(text)
+                    isInsertingForTabsRelease = true
+                    let put = host?.insertDictation(singleLine, style: style) ?? ""
+                    isInsertingForTabsRelease = false
+                    if !put.isEmpty {
+                        typed = true
+                        inserted = put
+                        _ = releaseOp.sendRelease(insertedText: put)
+                    } else {
+                        inserted = nil
+                        releaseOp.cancelIfArmed()
+                    }
+                } else {
+                    // Armed target changed or keyboard hid: never redirect into another field/thread; keep recoverable.
+                    typed = false
+                    inserted = nil
+                    releaseOp.cancelIfArmed()
+                }
+            } else {
+                releaseOp?.cancelIfArmed()
+                typed = canInsert
+                inserted = typed ? host?.insertDictation(text, style: style) ?? "" : nil
+            }
             localDictation?.trainingDelivery = KeyboardTrainingDelivery.decide(
                 started: start?.traits, startedIn: start?.document, finished: finishedTraits, finishedIn: currentDocument,
                 inserted: inserted, translates: start?.translates == true, isSkipped: KeyboardTrainingHooks.skipsCurrentDictation
             )
             #else
-            _ = inserted
+            typed = canInsert
+            _ = typed ? host?.insertDictation(text, style: style) ?? "" : nil
             #endif
             // Otherwise (hidden, or now in another or an unnamed field) it's held and offered as
             // Paste dictation rather than typed into a field it wasn't meant for.
@@ -1196,6 +1316,9 @@ final class KeyboardViewController: UIInputViewController {
             ]))
             setPhase(.idle)
         case .edit(let replacement, let originalSelection, _):
+            #if AFTERWORD_OWNER_BUILD
+            releaseOp?.cancelIfArmed()
+            #endif
             let canInsert = KeyboardDocument.autoInserts(isShown: isShown, started: localJobDocument, current: currentDocument)
             if canInsert, let host, host.insertEditRewrite(replacement, replacing: originalSelection) != nil {
                 typed = true
@@ -1204,8 +1327,14 @@ final class KeyboardViewController: UIInputViewController {
                 showFailure("Selection changed, unchanged")
             }
         case .nothingHeard:
+            #if AFTERWORD_OWNER_BUILD
+            releaseOp?.cancelIfArmed()
+            #endif
             showFailure("No speech heard")
         case .blocked(let block):
+            #if AFTERWORD_OWNER_BUILD
+            releaseOp?.cancelIfArmed()
+            #endif
             switch block {
             // Apple Speech's model is missing, but Parakeet or Cohere Nano still takes the next
             // dictation here once loaded: only without one does the next go to Afterword.
@@ -1216,6 +1345,9 @@ final class KeyboardViewController: UIInputViewController {
             setPhase(.idle)
             model.dictationBlock = block
         case .failed(let message):
+            #if AFTERWORD_OWNER_BUILD
+            releaseOp?.cancelIfArmed()
+            #endif
             showFailure(message)
         }
         localJobDocument = nil
@@ -1229,6 +1361,22 @@ final class KeyboardViewController: UIInputViewController {
     /// and stay offered on every poll until pasted, dismissed, or expired.
     private func deliverResults(bridge: KeyboardBridge, now: TimeInterval) {
         let handoff = Self.handoffJob
+        #if AFTERWORD_OWNER_BUILD
+        let activeOp = tabsReleaseOp.flatMap { $0.warmJobID != nil && $0.warmJobID == warmJobID ? $0 : nil }
+        activeOp?.pollResponse()
+        let armedForRelease = activeOp?.readyToReleaseAfterInsert == true
+        let armedTargetBlocked = armedForRelease && (
+            KeyboardPrivateField.isOn || model.translatesNextDictation || textDocumentProxy.selectedText?.isEmpty == false
+        )
+        let context = KeyboardDictationDelivery.Context(
+            isShown: isShown && !armedTargetBlocked,
+            currentDocument: currentDocument,
+            warmJobID: warmJobID,
+            warmJobDocument: warmJobDocument,
+            handoffJobID: handoff?.id,
+            handoffDocument: handoff?.document
+        )
+        #else
         let context = KeyboardDictationDelivery.Context(
             isShown: isShown,
             currentDocument: currentDocument,
@@ -1237,8 +1385,19 @@ final class KeyboardViewController: UIInputViewController {
             handoffJobID: handoff?.id,
             handoffDocument: handoff?.document
         )
+        #endif
         var inserted: [String] = []
         let report = delivery.poll(bridge: bridge, context: context, at: now, insert: { [weak self] text, style in
+            #if AFTERWORD_OWNER_BUILD
+            if armedForRelease, !armedTargetBlocked {
+                let singleLine = DictationPipeline.flattenedToOneLine(text)
+                self?.isInsertingForTabsRelease = true
+                let out = self?.host?.insertDictation(singleLine, style: style) ?? ""
+                self?.isInsertingForTabsRelease = false
+                inserted.append(out)
+                return
+            }
+            #endif
             inserted.append(self?.host?.insertDictation(text, style: style) ?? "")
         }, insertEdit: { [weak self] replacement, originalSelection in
             guard let applied = self?.host?.insertEditRewrite(replacement, replacing: originalSelection) else { return false }
@@ -1249,6 +1408,15 @@ final class KeyboardViewController: UIInputViewController {
             showFailure("Selection changed, unchanged")
         }
         #if AFTERWORD_OWNER_BUILD
+        if let activeOp, report.finishedJobID == activeOp.warmJobID {
+            if report.finishedJobInserted, !armedTargetBlocked, let text = inserted.first, !text.isEmpty,
+               activeOp.readyToReleaseAfterInsert {
+                _ = activeOp.sendRelease(insertedText: text)
+            } else {
+                activeOp.cancelIfArmed()
+            }
+            if tabsReleaseOp === activeOp { tabsReleaseOp = nil }
+        }
         for (id, text) in zip(report.insertedIDs, inserted) where !text.isEmpty {
             if let diagnostic = report.insertedDiagnostics[id] {
                 RecentDictationDiagnostics.record(diagnostic, in: KeyboardKitStorage.defaults)
@@ -1286,6 +1454,38 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     #if AFTERWORD_OWNER_BUILD
+    /// Starts a T3 Tabs release-to-send exchange when the Dictate key itself crosses its hold
+    /// threshold (never on tap, translation, edit mode, search/secure fields, or Private).
+    private func beginTabsReleaseHold() {
+        tabsReleaseOp?.cancelIfArmed()
+        tabsReleaseOp = nil
+        guard hasFullAccess,
+              !KeyboardPrivateField.isOn,
+              !model.translatesNextDictation,
+              selectionForEdit == nil,
+              textDocumentProxy.selectedText?.isEmpty != false,
+              !isSearchOrURLTarget,
+              let dir = TabsReleaseContract.directoryURL() else { return }
+        if tabsReleaseObserver == nil {
+            tabsReleaseObserver = TabsReleaseResponseObserver { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.tabsReleaseOp?.pollResponse()
+                }
+            }
+        }
+        let op = TabsReleaseOperation(startedDocument: currentDocument, transport: TabsReleaseTransport(directoryURL: dir))
+        if op.beginHold() {
+            tabsReleaseOp = op
+        }
+    }
+
+    private func validateTabsReleaseTarget() {
+        guard !isInsertingForTabsRelease, let op = tabsReleaseOp else { return }
+        if currentDocument != op.startedDocument || textDocumentProxy.selectedText?.isEmpty == false {
+            op.invalidateTarget()
+        }
+    }
+
     /// Keeps the warm session's clip for a finished dictation (`KeyboardTrainingDelivery.decide`), or
     /// drops it: also when its text was neither typed nor offered here (another keyboard took it, or
     /// an edit's selection changed). The app stages a clip only when the field it was said in allows

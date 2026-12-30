@@ -15,7 +15,7 @@ struct MacDictationSettingsView: View {
     @Bindable var settings: AfterwordSettings
 
     #if AFTERWORD_OWNER_BUILD
-    @AppStorage(MacDictationController.djiHoldToSendKey) private var djiHoldToSend = false
+    @AppStorage(MacDictationController.t3HoldToSendKey) private var t3HoldToSend = true
     #endif
     @State private var newTerm = ""
     @State private var newReplacementFrom = ""
@@ -221,11 +221,9 @@ struct MacDictationSettingsView: View {
             .explained(preferences.activation.shortDescription)
 
             #if AFTERWORD_OWNER_BUILD
-            if controller.usesDJIMic || djiHoldToSend {
-                Toggle("Hold Hotkey to Send in T3 with DJI Mic Mini", isOn: $djiHoldToSend)
-                    .disabled(preferences.activation == .toggleOnly && !djiHoldToSend)
-                    .explained("Hold the keyboard hotkey while speaking and release to send in the same T3 chat. A tap leaves a draft. The clip-on sends clicks only.")
-            }
+            Toggle("Hold Hotkey to Send in T3 Tabs", isOn: $t3HoldToSend)
+                .disabled(preferences.activation == .toggleOnly && !t3HoldToSend)
+                .explained("Hold the dictation hotkey in a focused T3 Tabs chat composer and release to send with any microphone. A quick tap to start and tap to stop stays a draft.")
             #endif
 
             Toggle("Hold Space to Mute", isOn: $controller.preferences.holdSpaceToMute)

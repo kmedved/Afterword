@@ -8,6 +8,7 @@
 
 AFTERWORD_CLOUDKIT_ENVIRONMENT = Production
 AFTERWORD_APS_ENVIRONMENT = production
+AFTERWORD_KEYBOARD_ENTITLEMENTS = App/Config/Keyboard.entitlements
 
 // No Training Capture in anything distributed (docs/TRAINING_CAPTURE.md): the apps and the
 // packages compile without it, and the permission strings make no such offer.

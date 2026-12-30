@@ -95,6 +95,12 @@ public final class KeyboardDictationModel: ObservableObject {
     public var onDictateKeyAbandon: (() -> Void)?
     /// A tap (or hold): the host dictates along `KeyboardDictationRoute`.
     public var onDictateTap: (() -> Void)?
+    /// The Dictate key itself crossed its hold threshold (not a tap or bar hold).
+    public var onDictateHoldStart: (() -> Void)?
+    /// The finger lifted off the Dictate key after a hold (not Done or bar release).
+    public var onDictateHoldRelease: (() -> Void)?
+    /// A Dictate-key hold's touch was cancelled by the system after firing (stays draft-only).
+    public var onDictateHoldInterrupted: (() -> Void)?
     public var onStopTap: (() -> Void)?
     public var onCancelTap: (() -> Void)?
     public var onStyleSelected: ((DictationStyle) -> Void)?
