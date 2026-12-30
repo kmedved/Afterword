@@ -144,13 +144,16 @@ public struct PrivateDraft: Sendable {
     private let url: URL
     private let keys: PrivateKeyRing
 
-    /// Nil when nothing was recorded in it. Throws when it can't be read (yet).
+    /// Nil when nothing was recorded in it. Throws when it can't be read (yet), or is damaged before any sound.
     init?(_ id: UUID, at url: URL, with keys: PrivateKeyRing) throws {
         (self.id, self.url, self.keys) = (id, url, keys)
         guard FileManager.default.fileExists(atPath: url.path),
               try StoreFiles.plainByteCount(at: url) > PrivateDraftFormat.headerSize else { return nil }
         let chunks = try Chunks(id, at: url, keys)
-        guard let first = try chunks.next(), first.chunk == .details else { return nil }
+        guard let first = try chunks.next(), first.chunk == .details else {
+            if chunks.isDamaged { throw SealedFileError.damaged }
+            return nil
+        }
         details = try AfterwordJSONCoding.makeDecoder().decode(PrivateDraftDetails.self, from: first.data)
 
         var (bytes, packets, hasher, reason) = (0, 0, SHA256(), RecordingEndReason.recovered)
@@ -165,12 +168,14 @@ public struct PrivateDraft: Sendable {
             case .details: throw SealedFileError.damaged
             }
         }
-        guard !CaptureHealthPolicy.isEmptyDraft(isADTS: true, byteCount: Int64(bytes), knownWrittenFrames: nil) else { return nil }
+        guard !CaptureHealthPolicy.isEmptyDraft(isADTS: true, byteCount: Int64(bytes), knownWrittenFrames: nil) else {
+            if chunks.isDamaged { throw SealedFileError.damaged }
+            return nil
+        }
         (byteCount, endReason) = (Int64(bytes), reason)
         sha256 = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         durationMs = Int((Double(packets * ADTSEncoder.framesPerPacket) / details.sampleRate * 1_000).rounded())
-        // A chunk that was being written when Afterword was killed isn't whole, and is shorter than this.
-        isDamaged = chunks.isBroken || chunks.rest > PrivateDraftFormat.maximumChunkSize + 4 + PrivateDraftFormat.tagSize
+        isDamaged = chunks.isDamaged
     }
 
     var manifest: RecordingManifest {
@@ -200,9 +205,13 @@ public struct PrivateDraft: Sendable {
         private let context: Data
         private var number: UInt64 = 0
         /// How much is left after the last whole chunk.
-        private(set) var rest: Int
-        /// A whole chunk didn't open.
-        private(set) var isBroken = false
+        private var rest: Int
+        /// A whole chunk didn't open, or can't have had the size it says.
+        private var isBroken = false
+
+        /// Asked once there is no next one: whether that is more than where it was cut off. A chunk that was being written when
+        /// Afterword was killed isn't whole, and is shorter than this.
+        var isDamaged: Bool { isBroken || rest > PrivateDraftFormat.maximumChunkSize + 4 + PrivateDraftFormat.tagSize }
 
         init(_ id: UUID, at url: URL, _ keys: PrivateKeyRing) throws {
             rest = Int(try StoreFiles.plainByteCount(at: url)) - PrivateDraftFormat.headerSize
@@ -220,8 +229,11 @@ public struct PrivateDraft: Sendable {
             try autoreleasepool {
                 guard let start = try file.read(upToCount: 4), start.count == 4 else { return nil }
                 let size = Int(start.bigEndian(UInt32.self, at: 0)) + PrivateDraftFormat.tagSize
-                guard size <= PrivateDraftFormat.maximumChunkSize + PrivateDraftFormat.tagSize,
-                      let sealed = try file.read(upToCount: size), sealed.count == size else { return nil }
+                guard size <= PrivateDraftFormat.maximumChunkSize + PrivateDraftFormat.tagSize else {
+                    isBroken = true
+                    return nil
+                }
+                guard let sealed = try file.read(upToCount: size), sealed.count == size else { return nil }
                 guard let plain = try? PrivateDraftFormat.open(sealed, number: number, key, context), let kind = plain.first else {
                     isBroken = true
                     return nil
@@ -258,25 +270,23 @@ extension PrivateStores {
     }
 
     /// Puts what was recorded straight into the section among its recordings, whether it was stopped or cut off. None of
-    /// `ids` may still be recorded. A draft goes only when its recording is there; one that can't be read stays for the next
-    /// time.
+    /// `ids` may still be recorded. A draft goes only when its recording is there. One that can't be read stays for the next
+    /// time, and one that is damaged is kept beside them.
     public func takeInDrafts(_ ids: [UUID]) async -> (saved: [UUID], problems: [any Error]) {
         var (saved, problems): ([UUID], [any Error]) = ([], [])
         for id in ids {
             let folder = draftFolder(for: id)
+            func setAside() throws { try FileManager.default.moveItem(at: folder, to: drafts.appendingPathComponent("\(id.uuidString).damaged")) }
             do {
+                let draft = try PrivateDraft(id, at: folder.appendingPathComponent(PrivateDraftFormat.filename), with: keys)
                 // It may be there already, and renamed or deleted since, if Afterword stopped before the draft was gone.
-                if try await recordings.manifestState(id: id) == nil,
-                   let draft = try PrivateDraft(id, at: folder.appendingPathComponent(PrivateDraftFormat.filename), with: keys) {
+                if let draft, try await recordings.manifestState(id: id) == nil {
                     _ = try await recordings.saveRecording(from: draft)
                     saved.append(id)
-                    if draft.isDamaged {
-                        try FileManager.default.moveItem(at: folder, to: drafts.appendingPathComponent("\(id.uuidString).damaged"))
-                        continue
-                    }
                 }
-                try FileManager.default.removeItem(at: folder)
+                if draft?.isDamaged == true { try setAside() } else { try FileManager.default.removeItem(at: folder) }
             } catch {
+                if case SealedFileError.damaged = error { try? setAside() }
                 problems.append(error)
             }
         }

@@ -62,6 +62,12 @@ enum NoteHistory {
         return versions
     }
 
+    /// Whether `theirs` leaves out one of these though it had room for it. The device it comes from never knew of that one.
+    static func isUnknown(anyOf versions: [NoteVersion], to theirs: [NoteVersion]) -> Bool {
+        let (known, bytes) = (Set(theirs.map(\.id)), theirs.reduce(0) { $0 + $1.text.utf8.count })
+        return theirs.count < maximumCount && versions.contains { !known.contains($0.id) && bytes + $0.text.utf8.count <= maximumBytes }
+    }
+
     static func encode(_ versions: [NoteVersion]) throws -> Data { try AfterwordJSONCoding.makeEncoder().encode(File(versions: versions)) }
 
     static func decode(_ data: Data) throws -> [NoteVersion] {

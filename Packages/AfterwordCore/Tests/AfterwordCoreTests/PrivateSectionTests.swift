@@ -142,7 +142,7 @@ struct PrivateSectionTests {
         writer.close()
         try writer.finish(.userStopped)
         #expect(throws: SealedFileError.missingKey(keys.sealing.name)) { try PrivateDraft(id, at: file, with: PrivateKeyRing([PrivateKey()])!) }
-        #expect(try PrivateDraft(UUID(), at: file, with: keys) == nil)
+        #expect(throws: SealedFileError.damaged) { try PrivateDraft(UUID(), at: file, with: keys) }
         var bytes = try Data(contentsOf: file)
         bytes[bytes.count / 3] ^= 1
         try bytes.write(to: file)
@@ -152,8 +152,33 @@ struct PrivateSectionTests {
         #expect((bytes.count / 3 - 6_000...bytes.count / 3).contains(Int(changed.byteCount)))
         // What was before that is a recording. The rest isn't thrown away.
         #expect(await stores.takeInDrafts(stores.draftIDs()).saved == [id])
-        #expect(FileManager.default.fileExists(atPath: stores.draftFolder(for: id).path + ".damaged"))
+        let folder = stores.draftFolder(for: id), kept = URL(fileURLWithPath: folder.path + ".damaged")
+        #expect(FileManager.default.fileExists(atPath: kept.path))
         #expect(await stores.takeInDrafts(stores.draftIDs()).saved.isEmpty)
+        // Nor when Afterword stopped between the two.
+        try FileManager.default.moveItem(at: kept, to: folder)
+        #expect(await stores.takeInDrafts([id]).saved.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: kept.path))
+    }
+
+    /// The first chunk, or the first sound, or the size of a late one: nothing after it can be read, and all of it is kept.
+    @Test func aDraftDamagedAtItsStartIsNotTakenForAnEmptyOne() async throws {
+        for place in [60, 260] {
+            let (id, writer, file) = try draft(seconds: 2)
+            writer.close()
+            try writer.finish(.userStopped)
+            var bytes = try Data(contentsOf: file)
+            bytes[place] ^= 1
+            try bytes.write(to: file)
+            let (saved, problems) = await stores.takeInDrafts([id])
+            #expect(saved.isEmpty)
+            #expect(problems.count == 1)
+            #expect(FileManager.default.fileExists(atPath: stores.draftFolder(for: id).path + ".damaged"))
+        }
+        let (id, _, file) = try draft(seconds: 2)
+        let bytes = try Data(contentsOf: file)
+        try (bytes + [0xFF, 0, 0, 0]).write(to: file)
+        #expect(try #require(try PrivateDraft(id, at: file, with: keys)).isDamaged)
     }
 
     @Test func aDraftNeverBringsBackADeletedRecording() async throws {
@@ -189,7 +214,12 @@ struct PrivateSectionTests {
         #expect(inbox.pending().isEmpty)
         #expect(inbox.pendingPrivate() == [item.id])
         #expect(try inbox.privateItem(item.id, with: keys) == item)
-        let opened = try inbox.open(letter, of: item.id, in: folder.url.appendingPathComponent("opened"), with: keys)
+        // Locked meanwhile: the folder for opened files is gone, and stays gone.
+        let openedFiles = folder.url.appendingPathComponent("opened")
+        #expect(throws: (any Error).self) { try inbox.open(letter, of: item.id, in: openedFiles, with: keys) }
+        #expect(!FileManager.default.fileExists(atPath: openedFiles.path))
+        try FileManager.default.createDirectory(at: openedFiles, withIntermediateDirectories: false)
+        let opened = try inbox.open(letter, of: item.id, in: openedFiles, with: keys)
         #expect(opened.lastPathComponent == "Severance.pdf")
         #expect(try Data(contentsOf: opened) == bytes(SealedFile.pieceSize + 7))
         #expect(throws: SealedFileError.missingKey(keys.sealing.name)) { try inbox.privateItem(item.id, with: PrivateKeyRing([PrivateKey()])!) }
@@ -471,6 +501,33 @@ struct PrivateSectionTests {
         #expect(try other.stores.notes.listNotes().count == 1)
     }
 
+    /// Its Afterword was from before there were versions, and is newer now.
+    @Test func versionsLeftOutBeforeAnUpdateAreNotLost() async throws {
+        let first = "Version one, as it was first written down"
+        let note = try stores.notes.create(StoredNote(manifest: NoteManifest(), text: first))
+        try stores.notes.saveText("Two", of: note.id)
+        let item = PrivateItem.note(note.id), other = Device(keys)
+        let sent = try #require(try replica.content(of: item))
+        #expect(sent.history != nil)
+        let without = PrivateContent(main: sent.main, text: sent.text)
+        #expect(try other.replica.store(without, as: item, lastExchanged: nil) == .stored)
+        #expect(throws: NoteRepositoryError.versionsNotHere(note.id)) { try other.stores.notes.versions(of: note.id) }
+        // Fetched once more, they are there.
+        #expect(try other.replica.store(sent, as: item, lastExchanged: sent.digest) == .stored)
+        #expect(try other.stores.notes.versions(of: note.id).map(\.text) == [first])
+        #expect(try other.replica.store(sent, as: item, lastExchanged: sent.digest) == .unchanged)
+
+        // Also after something was written here first.
+        let third = Device(keys)
+        #expect(try third.replica.store(without, as: item, lastExchanged: nil) == .stored)
+        try third.stores.notes.saveText("Two and a half, which is longer than the forty bytes", of: note.id)
+        try third.stores.notes.saveText("Three", of: note.id)
+        #expect(try third.replica.store(sent, as: item, lastExchanged: sent.digest) == .conflict)
+        try await third.stores.merge(sent, as: item, base: sent.main)
+        #expect(try third.stores.notes.loadNote(note.id)?.text == "Three")
+        #expect(try third.stores.notes.versions(of: note.id).map(\.text) == [first])
+    }
+
     @Test func whatAnotherDeviceWroteIsNeverDropped() async throws {
         let note = try stores.notes.create(StoredNote(manifest: NoteManifest(), text: "One"))
         let item = PrivateItem.note(note.id), other = Device(keys)
@@ -504,6 +561,11 @@ struct PrivateSectionTests {
         // A picture that was attached on another device, with nothing written.
         theirs.attachments = [NoteAttachment(filename: "Bill.jpg", contentType: "public.jpeg", byteCount: 3, sha256: "abc")]
         #expect(try notes.bringBack(theirs, text: "One", base: note.manifest)?.attachments == theirs.attachments)
+        // Written there and put back: what it said in between is only there.
+        try notes.purge(note.id)
+        let between = NoteVersion(date: Date(), keptAt: Date(), text: "Two")
+        #expect(try notes.bringBack(note.manifest, text: "One", versions: [between], base: note.manifest) != nil)
+        #expect(try notes.versions(of: note.id).map(\.text) == ["Two"])
         // Deleted there too: it stays deleted.
         try notes.purge(note.id)
         #expect(try notes.bringBack(theirs.strippedTombstone(deletedAt: Date()), text: "", base: note.manifest) == nil)

@@ -12,6 +12,8 @@ import Foundation
 struct ExchangedPrivateItem: Codable {
     let digest: String
     let main: Data?
+    /// Nil from an Afterword that didn't know of a note's earlier versions, and so didn't keep them.
+    let hasVersions: Bool?
 }
 
 /// Something that has been in the Private section's Recently Deleted for 30 days. It is deleted here once iCloud has its
@@ -30,7 +32,7 @@ enum PrivateSyncError: Error {
 
 extension CloudKitSchema {
     /// The fields that hold files.
-    static let assetKeys = ["file", "mainFile", "textFile", "historyFile"]
+    static let assetKeys = ["file", "history", "mainFile", "textFile", "historyFile"]
 
     /// Deletes the copies `fetchRecords(copyingAssets:)` made.
     static func removeFiles(of record: CKRecord) {
@@ -51,6 +53,8 @@ extension CloudKitSchema {
         record["isDeleted"] = isDeleted ? 1 : 0
         // Both forms of a part are always written, so none is left over from before.
         for (key, part) in [("main", content.main), ("text", content.text ?? Data()), ("history", content.history ?? Data())] {
+            // They are never taken away from a note. This device doesn't have them yet.
+            if key == "history", content.history == nil, !isDeleted { continue }
             let isInline = part.count <= inlineLimit
             record[key] = isInline ? part : Data()
             if isInline {
@@ -81,7 +85,7 @@ extension CloudKitSchema {
         case .note, .topic: true
         default: false
         }
-        return ExchangedPrivateItem(digest: digest, main: isMergedFromBase ? record["main"] as? Data : nil)
+        return ExchangedPrivateItem(digest: digest, main: isMergedFromBase ? record["main"] as? Data : nil, hasVersions: true)
     }
 }
 
@@ -208,9 +212,9 @@ extension AfterwordCloudSync {
         for item in replica.items() {
             let kind = CloudKitSchema.RecordKind.privateItem(item)
             guard !item.isAsset || !isAwaitingUnlock(item) else { continue }
-            let isInCloud = item.isAsset
-                ? hasCachedServerRecord(kind)
-                : (try? replica.content(of: item))?.digest == cachedServerContent(ExchangedPrivateItem.self, of: kind)?.digest
+            let last = item.isAsset ? nil : cachedServerContent(ExchangedPrivateItem.self, of: kind)
+            if case .note = item, let last, last.hasVersions == nil { requeueFetch(of: item) }
+            let isInCloud = item.isAsset ? hasCachedServerRecord(kind) : (try? replica.content(of: item))?.digest == last?.digest
             if !isInCloud { privateUploads.insert(item) }
         }
     }

@@ -200,7 +200,12 @@ public struct PrivateReplica: Sendable {
                     }
                 }
             } else if let local, !isTombstone {
-                if local.digest == remote.digest { return .unchanged }
+                if local.digest == remote.digest {
+                    guard case .note(let id) = item, local.history == nil, let history = remote.history else { return .unchanged }
+                    // An Afterword that didn't know of versions left them out.
+                    try place(history, at: notes.historyURL(for: id))
+                    return .stored
+                }
                 guard local.digest == lastExchanged else { return .conflict }
             }
             try write(remote, as: item)

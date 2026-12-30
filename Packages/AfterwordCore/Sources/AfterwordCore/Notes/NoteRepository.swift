@@ -45,6 +45,8 @@ public enum NoteRepositoryError: Error, Sendable, Equatable {
     case unreadable(UUID)
     case attachmentNotFound(UUID)
     case attachmentMismatch(UUID)
+    /// It has earlier versions, but an Afterword that didn't know of them brought it here. They are still to come from iCloud.
+    case versionsNotHere(UUID)
 }
 
 /// What merging a note from iCloud changed.
@@ -213,7 +215,9 @@ public final class NoteRepository: Sendable {
 
     /// The earlier texts of a note, the oldest first.
     public func versions(of id: UUID) throws -> [NoteVersion] {
-        try history(of: id).map(Self.versions(in:)) ?? []
+        if let history = try history(of: id) { return try Self.versions(in: history) }
+        guard try read(id)?.manifest.history == nil else { throw NoteRepositoryError.versionsNotHere(id) }
+        return []
     }
 
     /// The same as one piece of data, for iCloud. Nil when there are none.
@@ -351,9 +355,12 @@ public final class NoteRepository: Sendable {
     /// before iCloud heard of its deletion. Nothing else undoes one. Nil when it stays deleted. `base` is as in `merge`.
     public func bringBack(_ remote: NoteManifest, text: String, versions: [NoteVersion] = [], base: NoteManifest?) throws -> StoredNote? {
         try withLock(remote.id) {
+            let history = try NoteHistory.summary(of: versions, encoded: NoteHistory.encode(versions))
             guard !remote.isTombstoned, let here = try read(remote.id)?.manifest, here.isTombstoned,
                   remote.textSHA256 != base?.textSHA256 || remote.fields != base?.fields
-                  || remote.attachments.contains(where: { !here.removedAttachmentIDs.contains($0.id) }) else { return nil }
+                  || remote.attachments.contains(where: { !here.removedAttachmentIDs.contains($0.id) })
+                  // It says what it did, but said something else in between.
+                  || (history != nil && history != base?.history) else { return nil }
             return try write(remote, text: text, versions: versions)
         }
     }
@@ -376,8 +383,13 @@ public final class NoteRepository: Sendable {
             var history: [NoteVersion]?
             if !manifest.isTombstoned {
                 manifest.history = local.manifest.history
-                if theirs != nil, theirs != local.manifest.history, theirs != base?.history {
-                    history = local.manifest.history == base?.history ? versions : NoteHistory.merge(try self.versions(of: remote.id), versions)
+                let isHere = FileManager.default.fileExists(atPath: layout.historyURL(for: remote.id).path)
+                if theirs != nil, local.manifest.history != nil, !isHere {
+                    history = versions
+                } else if theirs != nil, theirs != local.manifest.history, theirs != base?.history {
+                    let mine = try self.versions(of: remote.id)
+                    let isNewer = local.manifest.history == base?.history && !NoteHistory.isUnknown(anyOf: mine, to: versions)
+                    history = isNewer ? versions : NoteHistory.merge(mine, versions)
                 }
             }
             let isUnchanged = manifest == local.manifest && merged.text == local.text && history == nil

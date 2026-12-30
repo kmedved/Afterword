@@ -51,6 +51,8 @@ private final class ShareModel {
     var isPrivate = false
     /// What the note says.
     var text = ""
+    /// Words and links are still coming from the other app. Until they are here a note can't be typed in or saved.
+    private(set) var isReading = true
     private(set) var phase = Phase.composing
     private(set) var files: [Attachment]
     /// Nil until the Private section was opened on this iPhone.
@@ -76,7 +78,11 @@ private final class ShareModel {
     var hasMedia: Bool { files.contains(where: \.isMedia) }
     /// The files that are saved: a recording is made of audio and video only.
     var chosenFiles: [Attachment] { kind == .recording ? files.filter(\.isMedia) : files }
-    var canSave: Bool { phase == .composing && (!chosenFiles.isEmpty || (kind == .note && !NoteText.isEffectivelyEmpty(text))) }
+    var canSave: Bool {
+        guard phase == .composing, kind == .recording || !isReading else { return false }
+        return !chosenFiles.isEmpty || (kind == .note && !NoteText.isEffectivelyEmpty(text))
+    }
+    var isTypingForPrivate: Bool { isPrivate && kind == .note && phase == .composing }
 
     // MARK: - What was shared
 
@@ -87,14 +93,17 @@ private final class ShareModel {
                   let url = await Self.words(of: files[index].provider).flatMap(URL.init(string:)), url.isFileURL else { continue }
             files[index].name = url.lastPathComponent
         }
-        await readText()
+        text = await sharedText()
+        isReading = false
     }
 
     /// The words and links among it, as a note would say them.
-    private func readText() async {
+    private func sharedText() async -> String {
         var parts: [String] = []
         func add(_ part: String?) {
-            guard let part = part?.trimmingCharacters(in: .whitespacesAndNewlines), !part.isEmpty, !parts.contains(where: { $0.contains(part) }) else { return }
+            guard let part = part?.trimmingCharacters(in: .whitespacesAndNewlines), !part.isEmpty,
+                  // A page's link is often in the words that come with it too.
+                  !parts.contains(where: { $0 == part || $0.components(separatedBy: .whitespacesAndNewlines).contains(part) }) else { return }
             parts.append(part)
         }
         for item in items {
@@ -105,8 +114,7 @@ private final class ShareModel {
             }
         }
         if parts.isEmpty, let file = files.first { add((file.name as NSString).deletingPathExtension) }
-        // Not over what was typed meanwhile.
-        if text.isEmpty { text = parts.joined(separator: "\n") }
+        return parts.joined(separator: "\n")
     }
 
     /// The type to load a file as. Nil for words and links, which go into the note's text. Types are listed by fidelity, so a
@@ -114,9 +122,10 @@ private final class ShareModel {
     private static func fileType(of provider: NSItemProvider) -> UTType? {
         let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }
         let isFile = types.contains { $0.conforms(to: .fileURL) }
-        if !isFile, types.contains(where: { $0.conforms(to: .url) || $0.conforms(to: .text) }) { return nil }
         let data = types.filter { $0.conforms(to: .data) && !$0.conforms(to: .url) }
-        let media = data.filter { type in mediaTypes.contains { type.conforms(to: $0) } }
+        // Whatever else it is offered as: a video can come with its link or a caption.
+        let media = data.filter { type in (mediaTypes + [.image]).contains { type.conforms(to: $0) } }
+        if media.isEmpty, !isFile, types.contains(where: { $0.conforms(to: .url) || $0.conforms(to: .text) }) { return nil }
         return (media + data).first { $0.preferredFilenameExtension != nil } ?? media.first ?? data.first ?? (isFile ? .data : nil)
     }
 
@@ -184,12 +193,15 @@ private final class ShareModel {
         }
 
         if kind == .recording {
+            var items: [SharedItem] = []
             for file in files {
                 let id = UUID()
                 guard let copy = await add(file, to: id) else { inbox.remove(id); continue }
                 let name = file.provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                commit(SharedItem(id: id, kind: .recording, title: name.isEmpty ? (copy.name as NSString).deletingPathExtension : name, files: [copy]))
+                items.append(SharedItem(id: id, kind: .recording, title: name.isEmpty ? (copy.name as NSString).deletingPathExtension : name, files: [copy]))
             }
+            // Only now, so Cancel leaves none of them behind.
+            items.forEach(commit)
         } else {
             let id = UUID()
             var copies: [SharedItem.File] = []
@@ -261,6 +273,12 @@ private struct ShareSheet: View {
             }
         }
         .task { await model.read() }
+        // What is typed or dictated for Private stays on this iPhone, as in the section itself (`PrivateSection.tellKeyboard`).
+        .task(id: model.isTypingForPrivate) {
+            guard model.isTypingForPrivate, let bridge = KeyboardBridge.shared() else { return }
+            repeat { bridge.setPrivateField(until: .now + 30) } while (try? await Task.sleep(for: .seconds(10))) != nil
+            bridge.setPrivateField(until: nil)
+        }
     }
 
     private var form: some View {
@@ -276,10 +294,14 @@ private struct ShareSheet: View {
             }
             if model.kind == .note {
                 Section("Note") {
-                    TextField("Text", text: $model.text, axis: .vertical)
-                        .lineLimit(3...12)
-                        .focused($isTyping)
-                        .accessibilityIdentifier("share-text")
+                    if model.isReading {
+                        ProgressView().frame(maxWidth: .infinity)
+                    } else {
+                        TextField("Text", text: $model.text, axis: .vertical)
+                            .lineLimit(3...12)
+                            .focused($isTyping)
+                            .accessibilityIdentifier("share-text")
+                    }
                 }
             }
             if !model.chosenFiles.isEmpty {

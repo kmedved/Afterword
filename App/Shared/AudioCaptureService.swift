@@ -323,7 +323,7 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         deactivateAudioSession()
         let savedMetadata = activeDraftMetadata
         if let privateDraft {
-            let isSaved = await finish(privateDraft, in: directory, reason: reason, writtenFrames: writerMetrics?.writtenFrames ?? 0)
+            let isSaved = await finish(privateDraft, in: directory, reason: reason, writtenFrames: writerMetrics?.writtenFrames)
             clearActiveCapture()
             if isSaved { await onPrivateDraftFinished() }
             return isSaved
@@ -369,9 +369,10 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         }
     }
 
-    /// Closes what was recorded straight into the Private section. It is sealed and whole already.
-    private func finish(_ draft: PrivateDraftWriter, in directory: URL, reason: RecordingEndReason, writtenFrames: Int64) async -> Bool {
-        guard writtenFrames > 0 else {
+    /// Closes what was recorded straight into the Private section. It is sealed and whole already. `writtenFrames` is nil when
+    /// the watchdog closed its writer before, which only stops a recording that has some.
+    private func finish(_ draft: PrivateDraftWriter, in directory: URL, reason: RecordingEndReason, writtenFrames: Int64?) async -> Bool {
+        guard writtenFrames != 0 else {
             try? fileManager.removeItem(at: directory)
             lastError = "Recording contained no audio frames."
             return false
@@ -379,8 +380,9 @@ final class AudioCaptureService: NSObject, AVAudioRecorderDelegate {
         do {
             try await Task.detached(priority: .userInitiated) { try draft.finish(reason) }.value
         } catch {
-            // Only its end is missing: it is taken in like one that was cut off.
+            // It is taken in up to where the disk took it, like one that was cut off.
             log.error("Couldn't close a private recording: \(error)")
+            lastError = "The end of your private recording couldn’t be saved: \(error.localizedDescription) What came before it is in Private."
         }
         if reason == .interrupted, lastError == nil {
             lastError = "Your private recording was interrupted. The audio up to that point is in Private."

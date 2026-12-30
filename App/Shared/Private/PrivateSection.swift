@@ -285,6 +285,13 @@ final class PrivateSection {
             await store.transcription?.prepareForGracefulTermination()
             if !isMoving { try? FileManager.default.removeItem(at: session.openedFiles) }
         }
+        // What was being taken in may have opened one more file since.
+        if !isMoving, let takingIn {
+            Task {
+                await takingIn.value
+                try? FileManager.default.removeItem(at: session.openedFiles)
+            }
+        }
         locking = task
         return task
     }
@@ -449,15 +456,17 @@ final class PrivateSection {
         guard let inbox, let store, let session else { return }
         let keys = session.stores.keys
         for id in inbox.pendingPrivate() {
+            // Locked meanwhile, its opened files are gone. The rest waits for the next time.
+            guard self.session?.openedFiles == session.openedFiles else { return }
             let opened = session.openedFiles.appendingPathComponent("Shared-\(id.uuidString)", isDirectory: true)
             defer { try? FileManager.default.removeItem(at: opened) }
             do {
+                try FileManager.default.createDirectory(at: opened, withIntermediateDirectories: false)
                 try await store.takeIn(inbox.privateItem(id, with: keys)) { try inbox.open($0, of: id, in: opened, with: keys) }
                 inbox.remove(id)
                 library.log.info("Private: took in something that was shared")
             } catch {
                 library.log.error("Private: something shared couldn't be taken in: \((error as NSError).domain) \((error as NSError).code)")
-                // Locked meanwhile, its opened files are gone. It waits for the next time.
                 guard self.session?.openedFiles == session.openedFiles else { return }
                 switch error {
                 case SealedFileError.damaged, SealedFileError.unreadableFormat, is AudioImportService.ImportError:

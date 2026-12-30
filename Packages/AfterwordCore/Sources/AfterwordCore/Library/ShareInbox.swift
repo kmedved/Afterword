@@ -160,12 +160,12 @@ public struct ShareInbox: Sendable {
         return item
     }
 
-    /// Opens a file of a private item in `folder`, under its own name, for the caller to delete.
+    /// Opens a file of a private item in `folder`, under its own name, for the caller to delete. The folder has to be there:
+    /// once the section has locked it is gone, and nothing is opened anymore.
     public func open(_ file: SharedItem.File, of id: UUID, in folder: URL, with keys: PrivateKeyRing) throws -> URL {
         let place = folder.appendingPathComponent(file.id.uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: place, withIntermediateDirectories: false)
         let opened = place.appendingPathComponent(file.name)
-        try? FileManager.default.removeItem(at: opened)
         try SealedFile.open(location(of: file, in: id, isPrivate: true), to: opened, path: path(of: file, in: id), with: keys, .inbox)
         return opened
     }

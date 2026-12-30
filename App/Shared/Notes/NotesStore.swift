@@ -188,6 +188,7 @@ final class NotesStore {
         case .unreadable: "The note’s files are damaged, or from a newer Afterword."
         case .attachmentNotFound: "This file isn’t on the note anymore."
         case .attachmentMismatch: "The file arrived damaged. Try again."
+        case .versionsNotHere: "They haven’t arrived from iCloud yet. Try again in a moment."
         case nil: error.localizedDescription
         }
     }
@@ -339,7 +340,8 @@ final class NotesStore {
 
     /// Puts an earlier text back. The one it replaces stays as a version.
     func restore(_ version: NoteVersion, of id: UUID) {
-        guard write(id) else { return }
+        // Not over typing that couldn't be saved.
+        guard write(id), typing[id] == nil else { return }
         save("Couldn’t Restore") { try repository.restoreVersion(version, of: id) }
     }
 
@@ -567,12 +569,13 @@ final class NotesStore {
     }
 
     #if os(iOS)
-    /// Makes the note that was shared from another app (`ShareInbox`). Doing it again adds only what is still missing.
+    /// Makes the note that was shared from another app (`ShareInbox`). Doing it again adds only what is still missing. That
+    /// fails, and waits, while the note is in Recently Deleted.
     func takeIn(_ item: SharedItem, opening open: @escaping @Sendable (SharedItem.File) throws -> URL) async throws {
         do {
             try repository.create(StoredNote(manifest: NoteManifest(id: item.id, createdAt: item.stagedAt), text: item.text ?? ""))
         } catch NoteRepositoryError.alreadyExists {}
-        guard let note = try repository.loadNote(item.id), note.manifest.isLive else { return }
+        guard let note = try repository.loadNote(item.id), !note.manifest.isTombstoned else { return }
         defer {
             refresh(item.id)
             onChange([item.id], [])

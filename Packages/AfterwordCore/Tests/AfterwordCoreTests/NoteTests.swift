@@ -326,6 +326,10 @@ struct NoteTests {
         #expect(outcome.needsUpload)
         #expect(outcome.note.isPinned)
         #expect(outcome.note.manifest.history == merged.history)
+        // Nor does it know of any once it is newer, and starts over: both stay.
+        let started = NoteVersion(date: Date(), keptAt: Date(), text: "Started over")
+        #expect(try notes.merge(remote: outcome.note.manifest, text: "Theirs", versions: [started], base: outcome.note.manifest).needsUpload)
+        #expect(try notes.versions(of: note.id).count == 3)
     }
 
     @Test func aLongHistoryThinsOutButReachesBack() {
