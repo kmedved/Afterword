@@ -37,6 +37,8 @@ Keep the captured format directly in v1; only add off-Watch passthrough remuxing
 
 iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual `AudioFile` records on demand into an LRU cache. Mac fetches both zones as the full local archive.
 
+**Sync Now also reads the zones itself (CBT-203 / DEC-157, 2026-12-30):** `CKSyncEngine.fetchChanges` asks iCloud for nothing until a push has told it of changes, whatever its scope (measured on macOS 27), so a dropped push left Sync Now with nothing to do. A Sync Now button therefore reads each zone's changes since its last such look, with change tokens of its own, names and change tags only, and what isn't on the device goes through the same direct re-fetch and merge as a failed one. Everything else stays with the engine and its pushes.
+
 **Why two zones are required:** `CKSyncEngine` has **no `desiredKeys` filter** on record fetches (confirmed by Apple engineering). Without a separate `Audio` zone, syncing library metadata to the iPhone would automatically download every audio `CKAsset`.
 
 **Rejected alternatives:**

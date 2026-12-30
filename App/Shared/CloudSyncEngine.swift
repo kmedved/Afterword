@@ -264,6 +264,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         /// Private items changed both here and in iCloud, which only the key can bring together: "<zoneName>|<recordName>".
         /// They are fetched again once the section is unlocked, and nothing is saved over them before.
         @OrEmpty var awaitingUnlock: Set<String>
+        /// How far Sync Now's own look at each zone has read (`catchUp`), by zone name: an archived `CKServerChangeToken`.
+        /// Apart from `engineState`, which only `CKSyncEngine` writes.
+        @OrEmpty var catchUpTokens: [String: Data]
     }
 
     let role: Role
@@ -323,6 +326,8 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     private var pendingServerRecordCacheWrites: [CKRecord] = []
     private var activeSyncTask: Task<Bool, Never>?
     private var needsAnotherSyncPass = false
+    /// Sync Now was pressed, and no pass has looked at iCloud for it since (`catchUp`).
+    private var needsCatchUp = false
     private var hasReconciledLocalData = false
     /// Records this launch already gave another try after an earlier one gave up on them.
     private var hasRetriedQuarantined = false
@@ -484,8 +489,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     }
 
     /// Cloud copies can't be relied on anymore (purge, sign-out, account switch, zone reset): nothing may be
-    /// evicted until it is confirmed again under the current account.
+    /// evicted until it is confirmed again under the current account, and the next Sync Now reads every zone from the start.
     private func invalidateAudioConfirmations() {
+        state.catchUpTokens.removeAll()
         state.confirmedAudioUploads.removeAll()
         state.confirmedAudioUploadsAccount = nil
         state.confirmationGeneration &+= 1
@@ -496,6 +502,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// What this device knew about a zone's records no longer holds.
     private func forgetZone(_ zone: CloudZone) {
         state.zoneGenerations[zone.rawValue, default: 0] &+= 1
+        state.catchUpTokens[zone.rawValue] = nil
         removeCachedServerRecords(in: zone.id)
         if zone.isPrivate { hasReconciledLocalData = false }
     }
@@ -538,6 +545,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// CloudKit answered that a whole zone isn't there. The iPhone may learn it no other way, as it never fetches `Audio`.
     private func noteZoneLoss(_ zoneID: CKRecordZone.ID, _ error: CKError) {
         guard !isPaused(zoneID) else { return }
+        state.catchUpTokens[zoneID.zoneName] = nil
         if let zone = CloudZone(zoneID), zone.isPrivate {
             forgetZone(zone)
         } else if zoneID == CloudKitSchema.audioZoneID {
@@ -605,8 +613,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
     /// Zones excluded from `CKSyncEngine` `.allExcluding` fetches: always excludes `Audio` and `PrivateAssets` on iPhone
     /// (Invariant 3), any Private zone not yet created or paused for a user purge, and CloudKit's default zone.
-    /// Using `.allExcluding` rather than `.zoneIDs` ensures manual `Sync Now` and launch fetches run
-    /// `CKFetchDatabaseChangesOperation` so changes missed during a dropped APNs push are still discovered.
+    /// Even so the engine asks iCloud for nothing unless a push told it of changes, so Sync Now looks for itself (`catchUp`).
     private var excludedFetchZones: [CKRecordZone.ID] {
         var excluded = CloudZone.excludedFromFetch(
             byPhone: role == .phone,
@@ -948,10 +955,14 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
     /// Awaits an in-progress sync (so background leases don't return prematurely!) or starts a new one.
     /// Returns `true` if a live sync pass completed against CloudKit. `userInitiated`: a Sync Now button, which also
-    /// ends the wait after a full iCloud storage, as the user may just have made room.
+    /// looks for what no push announced (`catchUp`), and ends the wait after a full iCloud storage, as the user may just
+    /// have made room.
     @discardableResult
     func syncNow(userInitiated: Bool = false) async -> Bool {
-        if userInitiated { quotaBlockedUntil = nil }
+        if userInitiated {
+            quotaBlockedUntil = nil
+            needsCatchUp = true
+        }
         if let active = activeSyncTask {
             needsAnotherSyncPass = true
             let result = await active.value
@@ -1095,7 +1106,16 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                     try await engine.fetchChanges(.init(scope: .allExcluding(excludedFetchZones)))
                     requeueQuarantinedOnce()
                     try await findSkippedRecords()
-                    await retryPendingRefetches(on: engine)
+                    let isCatchingUp = needsCatchUp
+                    if isCatchingUp {
+                        // Before it starts: pressed again meanwhile, it is due again. So it is without an answer from iCloud.
+                        needsCatchUp = false
+                        do { try await catchUp(on: engine) } catch {
+                            needsCatchUp = true
+                            throw error
+                        }
+                    }
+                    await retryPendingRefetches(on: engine, quality: isCatchingUp ? .userInitiated : .utility)
                     await drainIncomingStaging()
                     await retryConfirmedPurges()
                     await verifyPendingAudioConfirmations()
@@ -1377,6 +1397,72 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         state.hasFoundSkippedNotes = true
         if zones.contains(where: { CloudZone($0)?.isPrivate == true }) { state.hasFoundSkippedPrivateItems = true }
         persistState()
+    }
+
+    /// Sync Now's own look at iCloud (CBT-203). `CKSyncEngine` fetches nothing until a push tells it of changes, so what a
+    /// dropped push announced would wait for the next one. This reads what changed in each zone this device follows (never
+    /// an iPhone's large files: Invariant 3) since the last look, change tags only, and queues what isn't here for
+    /// `retryPendingRefetches`, which applies it like anything else that is fetched. The engine's own state is left alone:
+    /// it brings the same changes again with its next push, and they change nothing.
+    private func catchUp(on engine: CKSyncEngine) async throws {
+        for zoneID in fetchZones {
+            let zone = zoneID.zoneName
+            let generations = (state.confirmationGeneration, generation(of: zoneID))
+            /// Sync wasn't paused, nor the zone lost or started afresh, while an answer was on its way.
+            func isCurrent() -> Bool {
+                !isPaused(zoneID) && !state.lostZones.contains(zone) && generations == (state.confirmationGeneration, generation(of: zoneID))
+            }
+            var token = state.catchUpTokens[zone].flatMap {
+                try? NSKeyedUnarchiver.unarchivedObject(ofClass: CKServerChangeToken.self, from: $0)
+            }
+            var isMoreComing = true
+            while isMoreComing, isCurrent() {
+                do {
+                    let page = try await container.privateCloudDatabase.recordZoneChanges(inZoneWith: zoneID, since: token, desiredKeys: [])
+                    guard isCurrent() else { break }
+                    var missed = 0
+                    for (recordID, result) in page.modificationResultsByID {
+                        guard await !isUpToDate(recordID, changeTag: try? result.get().record.recordChangeTag) else { continue }
+                        state.pendingRefetches[Self.token(recordID)] = state.pendingRefetches[Self.token(recordID)] ?? 0
+                        missed += 1
+                    }
+                    var removedIDs: Set<UUID> = []
+                    // One this device deleted itself, or never had, is old news.
+                    for deletion in page.deletions where hasCachedServerRecord(deletion.recordID) {
+                        missed += 1
+                        if let removedID = await applyFetchedDeletion(of: deletion.recordID) { removedIDs.insert(removedID) }
+                    }
+                    // Saved together with what it is past.
+                    if isCurrent() {
+                        state.catchUpTokens[zone] = try? NSKeyedArchiver.archivedData(withRootObject: page.changeToken, requiringSecureCoding: true)
+                    }
+                    finishRecordChanges(on: engine, libraryChanged: !removedIDs.isEmpty, removedIDs: removedIDs)
+                    log.info("Sync Now read \(page.modificationResultsByID.count + page.deletions.count) change(s) in \(zone); \(missed) not here yet")
+                    (token, isMoreComing) = (page.changeToken, page.moreComing)
+                } catch let error as CKError where error.code == .changeTokenExpired && token != nil {
+                    // Once more from the start, where there is no token to expire.
+                    (token, state.catchUpTokens[zone]) = (nil, nil)
+                } catch let error as CKError where Self.isZoneMissing(error) {
+                    noteZoneLoss(zoneID, error)
+                }
+            }
+        }
+    }
+
+    /// Whether this device has a record as iCloud has it now. A large file never changes, so one that is here is never
+    /// downloaded again, whatever is known of its record.
+    private func isUpToDate(_ recordID: CKRecord.ID, changeTag: String?) async -> Bool {
+        guard CloudZone(recordID.zoneID)?.holdsLargeFiles == true else {
+            return changeTag != nil && loadCachedServerRecord(recordID)?.recordChangeTag == changeTag
+        }
+        if hasCachedServerRecord(recordID) { return true }
+        switch CloudKitSchema.RecordKind(recordID: recordID) {
+        case .audio(let id): return (try? await repository.loadRecording(id: id))?.hasLocalAudio == true
+        // Every attached file that is here and not known to be in iCloud is queued to go there.
+        case .notes(.attachment(let id)): return noteUploads.attachments[id] != nil
+        case .privateItem(let item): return replica.fileURL(of: item) != nil
+        default: return true // Nothing this build knows.
+        }
     }
 
     /// For dirty transcripts whose server record we know only by cached system fields (e.g. after an app
@@ -1911,51 +1997,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 }
             }
             for deletion in result.deletions {
-                removeCachedServerRecord(deletion.recordID)
-                switch CloudKitSchema.RecordKind(recordID: deletion.recordID) {
-                case .recording(let id):
-                    log.warning("Unexpected server deletion of Recording \(id); tombstoning locally and re-uploading tombstone")
-                    if (try? await repository.purgeToTombstone(id: id)) != nil {
-                        // Re-create the server tombstone so late writers (stale devices, Watch retries via a
-                        // reinstalled iPhone) cannot resurrect this UUID (Invariant #4).
-                        markRecordingDirty(id)
-                        state.pendingAudioUploads.remove(id)
-                        state.confirmedAudioUploads.remove(id)
-                        dropDirtyChildren(for: id)
-                    }
-                    cleanupIncomingStaging(for: id)
-                    removedIDs.insert(id)
-                    changed = true
-                case .audio(let id):
-                    // The cloud copy is gone: never evict local audio on the assumption it can be re-downloaded,
-                    // and re-upload it if this device still holds a live recording's audio.
-                    state.confirmedAudioUploads.remove(id)
-                    state.pendingAudioVerifications.remove(id)
-                    if let local = try? await repository.loadRecording(id: id),
-                       !local.manifest.isTombstoned, !state.pendingPurges.contains(id), local.hasLocalAudio {
-                        state.pendingAudioUploads.insert(id)
-                    }
-                case .transcript:
-                    state.serverTranscriptModels.removeValue(forKey: deletion.recordID.recordName)
-                case .summary, .dictation:
-                    break
-                case .notes(let kind):
-                    didFindNoteRecordDeleted(kind)
-                case .privateItem(let item):
-                    didFindPrivateRecordDeleted(item)
-                case nil:
-                    if let hostID = DictationProjectSymbols.hostID(of: deletion.recordID) {
-                        if hostID == projectSymbolsHostID {
-                            // Deleted elsewhere (iCloud data management): put it back while this Mac has symbols.
-                            if state.localProjectSymbols != nil { state.dirtyProjectSymbols = true }
-                        } else {
-                            onProjectSymbolsChanged?(.removed(hostID: hostID))
-                        }
-                    } else if deletion.recordID == DictationCloudSettings.recordID, state.cloudSettings?.current != nil {
-                        // Deleted elsewhere (iCloud data management): put it back.
-                        state.dirtyCloudSettings = true
-                    }
-                }
+                guard let removedID = await applyFetchedDeletion(of: deletion.recordID) else { continue }
+                removedIDs.insert(removedID)
+                changed = true
             }
             finishRecordChanges(on: syncEngine, libraryChanged: changed, removedIDs: removedIDs)
 
@@ -2389,6 +2433,55 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         let removedID = try await applyFetchedRecord(record, kind: kind)
         queueServerRecordCache(record)
         return removedID
+    }
+
+    /// Applies that a record is gone from iCloud. Returns the ID of a Recording, which is then deleted here too.
+    private func applyFetchedDeletion(of recordID: CKRecord.ID) async -> UUID? {
+        removeCachedServerRecord(recordID)
+        switch CloudKitSchema.RecordKind(recordID: recordID) {
+        case .recording(let id):
+            log.warning("Unexpected server deletion of Recording \(id); tombstoning locally and re-uploading tombstone")
+            if (try? await repository.purgeToTombstone(id: id)) != nil {
+                // Re-create the server tombstone so late writers (stale devices, Watch retries via a
+                // reinstalled iPhone) cannot resurrect this UUID (Invariant #4).
+                markRecordingDirty(id)
+                state.pendingAudioUploads.remove(id)
+                state.confirmedAudioUploads.remove(id)
+                dropDirtyChildren(for: id)
+            }
+            cleanupIncomingStaging(for: id)
+            return id
+        case .audio(let id):
+            // The cloud copy is gone: never evict local audio on the assumption it can be re-downloaded,
+            // and re-upload it if this device still holds a live recording's audio.
+            state.confirmedAudioUploads.remove(id)
+            state.pendingAudioVerifications.remove(id)
+            if let local = try? await repository.loadRecording(id: id),
+               !local.manifest.isTombstoned, !state.pendingPurges.contains(id), local.hasLocalAudio {
+                state.pendingAudioUploads.insert(id)
+            }
+        case .transcript:
+            state.serverTranscriptModels.removeValue(forKey: recordID.recordName)
+        case .summary, .dictation:
+            break
+        case .notes(let kind):
+            didFindNoteRecordDeleted(kind)
+        case .privateItem(let item):
+            didFindPrivateRecordDeleted(item)
+        case nil:
+            if let hostID = DictationProjectSymbols.hostID(of: recordID) {
+                if hostID == projectSymbolsHostID {
+                    // Deleted elsewhere (iCloud data management): put it back while this Mac has symbols.
+                    if state.localProjectSymbols != nil { state.dirtyProjectSymbols = true }
+                } else {
+                    onProjectSymbolsChanged?(.removed(hostID: hostID))
+                }
+            } else if recordID == DictationCloudSettings.recordID, state.cloudSettings?.current != nil {
+                // Deleted elsewhere (iCloud data management): put it back.
+                state.dirtyCloudSettings = true
+            }
+        }
+        return nil
     }
 
     private func applyFetchedRecord(_ record: CKRecord, kind: CloudKitSchema.RecordKind) async throws -> UUID? {
