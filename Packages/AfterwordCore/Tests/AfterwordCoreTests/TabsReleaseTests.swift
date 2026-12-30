@@ -102,6 +102,8 @@ struct TabsReleaseTests {
 
         try slot.setResponse(TabsReleaseResponse(id: "op-cancel", phase: .hold, at: 1_767_100_000_020, state: .armed))
         op.pollResponse()
+        #expect(op.wasEverArmed)
+        #expect(op.hasSentTerminal)
         let cancelData = try #require(slot.request.withLock { $0 })
         let cancelReq = try JSONDecoder().decode(TabsReleaseRequest.self, from: cancelData)
         #expect(cancelReq == TabsReleaseRequest(id: "op-cancel", phase: .cancel, at: 1_767_100_000_000))

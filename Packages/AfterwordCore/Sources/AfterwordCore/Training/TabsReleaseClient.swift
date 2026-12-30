@@ -292,11 +292,13 @@ public final class TabsReleaseOperation {
     public let startedDocument: UUID?
     public var warmJobID: String?
     public private(set) var isArmed = false
+    public private(set) var wasEverArmed = false
     public private(set) var isRefused = false
     public private(set) var isReleasedByFinger = false
     public private(set) var isTargetInvalidated = false
     public private(set) var isSettled = false
     private var sentTerminal = false
+    public var hasSentTerminal: Bool { sentTerminal }
     public private(set) var lastState: TabsReleaseState?
     public private(set) var lastReason: String?
 
@@ -324,6 +326,7 @@ public final class TabsReleaseOperation {
         if response.phase == .hold {
             switch response.state {
             case .armed:
+                wasEverArmed = true
                 if isSettled || isTargetInvalidated {
                     // Late `armed` arrived after we already cancelled/invalidated: tell T3 once to drop it.
                     if !sentTerminal {

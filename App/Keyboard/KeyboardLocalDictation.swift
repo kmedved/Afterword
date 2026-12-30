@@ -81,6 +81,11 @@ final class KeyboardLocalDictation {
     /// controller going away mid-transcription.
     var heldDictationBridge: () -> KeyboardBridge? = { nil }
     var jobDocument: UUID?
+    /// True while `onOutcome` runs if capture ended early / was interrupted (incomplete audio).
+    private(set) var lastCaptureWasInterrupted = false
+    /// Set by `onOutcome` when untyped text must be offered as Paste dictation without auto-inserting
+    /// back into the same document (e.g. a cancelled/invalidated armed T3 Tabs hold).
+    var holdWithoutAutoInsert = false
     /// The microphone couldn't open in the keyboard (permission, or the page failed).
     var onCaptureUnavailable: (() -> Void)?
     /// The page's probe changed the kept Lockdown Mode verdict (`captureAvailability`).
@@ -1030,9 +1035,12 @@ final class KeyboardLocalDictation {
                 self.trainingDelivery = trainingDelivery
                 #endif
                 // The Private section closed meanwhile: its text goes nowhere, and its audio waits for it to open again.
+                self.lastCaptureWasInterrupted = capture.interrupted
+                self.holdWithoutAutoInsert = false
                 if !record.isPrivate || bridge?.mayPass(isPrivate: true, recordedAt: record.recordedAt) == true {
                     typed = self.onOutcome?(outcome) ?? false
                 }
+                self.lastCaptureWasInterrupted = false
                 #if AFTERWORD_OWNER_BUILD
                 if typed, var diagnostic = pipelineDiagnostic {
                     diagnostic.stopToInsertMs = stoppedAt.duration(to: .now).milliseconds
@@ -1068,9 +1076,11 @@ final class KeyboardLocalDictation {
             // The text is made safe (typed, or held and read back) before the WAV goes; the
             // bridge is this task's own, so a controller gone meanwhile loses nothing.
             let delivery: KeyboardPendingRecordingStore.Delivery
+            let heldDocument = self?.holdWithoutAutoInsert == true ? nil : document
+            self?.holdWithoutAutoInsert = false
             switch outcome {
             case .text(let text, let style):
-                var held = KeyboardHeldDictation(text: text, document: document, style: style)
+                var held = KeyboardHeldDictation(text: text, document: heldDocument, style: style)
                 if record.isPrivate { (held.isPrivate, held.recordedAt) = (true, record.recordedAt) }
                 #if AFTERWORD_OWNER_BUILD
                 var measured = held

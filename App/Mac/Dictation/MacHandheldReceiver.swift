@@ -287,22 +287,23 @@ private final class HandheldPMDesk {
 
     /// Strictly reserves a focused T3 Tabs thread composer for a Mac hotkey hold (`key: "dictate"`).
     /// Never redirects from search boxes, terminals, or embedded browsers (R1's `hold` stays unchanged).
-    func reserveHotkeyChat(_ id: UUID) async -> MacHandheldDictation.Chat? {
-        guard let app = frontT3 else { return nil }
+    func reserveHotkeyChat(_ id: UUID) async -> MacHandheldReceiver.HotkeyChatReservation {
+        guard let app = frontT3 else { return .targetLost }
         let pid = app.processIdentifier
         let response = await bridge.request("composer", key: "dictate", draftId: id)
-        guard let reply = response, reply.state == "ready", let before = reply.before, let after = reply.after,
-              frontT3?.processIdentifier == pid else {
+        guard frontT3?.processIdentifier == pid else { return .targetLost }
+        guard let reply = response, reply.state == "ready", let before = reply.before, let after = reply.after else {
             if let response {
                 log.info("Hotkey send: native T3 dictate unavailable, \(response.reason ?? response.state)")
+                if response.reason == "background" { return .targetLost }
             }
-            return nil
+            return .refused
         }
         let target = MacDictationTarget(
             appBundleID: app.bundleIdentifier, appName: app.localizedName, processID: pid,
             windowTitle: nil, element: nil, isSecure: false, textBefore: before, textAfter: after, selectedText: nil
         )
-        return .init(target: target, separateSpeech: reply.separateSpeech == true, insert: { [weak self] text in
+        return .armed(.init(target: target, separateSpeech: reply.separateSpeech == true, insert: { [weak self] text in
             guard let self, self.frontT3?.processIdentifier == pid else { return "foreground" }
             let reply = await self.bridge.request("composer", key: "insert", draftId: id, text: text)
             if reply?.state == "inserted", reply?.reason == "recording" { return "recordingDraft" }
@@ -311,7 +312,7 @@ private final class HandheldPMDesk {
                 return "declined-" + reason
             }
             return reply?.state ?? "unconfirmed"
-        }, submit: { nil })
+        }, submit: { nil }))
     }
 
     func reserveChat(_ id: UUID, hold: Bool, connection: HandheldConnection) async -> MacHandheldDictation.Chat? {
@@ -608,9 +609,15 @@ final class MacHandheldReceiver {
         try? pmDesk.start()
     }
 
+    enum HotkeyChatReservation {
+        case armed(MacHandheldDictation.Chat)
+        case refused
+        case targetLost
+    }
+
     var isUnlocked: Bool { pmDesk.unlocked }
 
-    func reserveHotkeyChat(_ id: UUID) async -> MacHandheldDictation.Chat? {
+    func reserveHotkeyChat(_ id: UUID) async -> HotkeyChatReservation {
         await pmDesk.reserveHotkeyChat(id)
     }
 
