@@ -41,6 +41,7 @@ tool's own functions) and --vault DIR (its BenchVault, which is also the suite f
 import argparse
 import array
 import base64
+import bisect
 import concurrent.futures
 import contextlib
 import datetime
@@ -54,6 +55,7 @@ import math
 import os
 import re
 import shutil
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -169,6 +171,27 @@ STEP2_CHUNK, STEP2_EARLIER = 20, 2  # clips answered in one call, and how many b
 INVENTED_WORDS = 8  # this many words in a row that Step 1 never had, or lost, is a rewrite, not a correction
 CLAUDE_PRICE = {"opus": (4.0, 20.0), "sonnet": (2.0, 10.0), "haiku": (0.5, 2.5)}  # $ per million tokens in, out
 CLAUDE_PRICE_OTHER = (8.0, 40.0)
+CLAUDE_PROXY_FILE = "claude-proxy.json"
+
+T3_PRIOR_MESSAGES = 6
+T3_CONTEXT_MAX_CHARS = 6000
+T3_CAUSAL_MARGIN_S = 2.0
+T3_MATCH_BEFORE_S, T3_MATCH_AFTER_S = 5.0, 120.0
+T3_MATCH_STOPWORDS = frozenset(
+    "the and for that this with from you your are was were have has had not but what all can will just like about "
+    "into than then them they there their when where which who how why out get got let one two our its".split()
+)
+T3_CHROME_PATTERNS = tuple(re.compile(pattern, flags) for pattern, flags in (
+    (r"\s*\[Product workstreams:.*\Z", re.S),
+    (r"\s*\[Product PM role[^\]]*\].*\Z", re.S),
+    (r"\s*\[Lead rules\].*?\[/Lead rules\]", re.S),
+    (r"\[T3 Tabs browser:[^\]]*\]\s*(?:Mac:[^\n]*\n?)?", re.S),
+    (r"\[Tab group:[^\]]*\]", re.S),
+    (r"\bAnswered on the Hub:\s*", 0),
+))
+T3_LINK_RE = re.compile(r"\[([^\]]{1,120})\]\((?:https?|file|t3-thread|t3-context)://[^)]+\)")
+T3_INTERNAL_URI_RE = re.compile(r"(?:t3-thread|t3-context|file)://\S+")
+T3_INTERNAL_ID_RE = re.compile(r"\b(?:(?:node|message|run|mcp):[\w:%.-]{8,}|command%3A\S+|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\b")
 
 GEMINI_MODEL = "gemini-4-hydrogen"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent"
@@ -1091,6 +1114,71 @@ def gemini_key(training_vault, key_file=None):
     return key
 
 
+def _valid_proxy_url(url):
+    """Allow https:// with a non-empty hostname or plaintext http:// strictly to loopback."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme == "https" and bool(parsed.hostname):
+        return True
+    return parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1")
+
+
+def claude_proxy_env(training_vault=None, proxy_file=None):
+    """Environment overrides to route headless Claude CLI through the owner's CLIProxyAPI pool (zero pay-as-you-go
+    Anthropic API charges), or None when no proxy is configured. Never logs or exposes token values."""
+    env_url = os.environ.get("ANTHROPIC_BASE_URL", "").strip()
+    env_tok = os.environ.get("ANTHROPIC_AUTH_TOKEN", "").strip()
+    if env_url and env_tok:
+        if not _valid_proxy_url(env_url):
+            raise SystemExit("ANTHROPIC_BASE_URL must use https:// or loopback http://")
+        return {"ANTHROPIC_BASE_URL": env_url, "ANTHROPIC_AUTH_TOKEN": env_tok, "ANTHROPIC_API_KEY": ""}
+    explicit = proxy_file is not None
+    if explicit:
+        path = Path(proxy_file).expanduser()
+    elif training_vault is not None:
+        path = Path(training_vault.root) / "hub" / CLAUDE_PROXY_FILE
+    else:
+        return None
+    if not path.is_file():
+        if explicit:
+            raise SystemExit(f"no Claude proxy config at {path}")
+        return None
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        cfg_mode = path.stat().st_mode & 0o777
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"unreadable Claude proxy config at {path}: {error}") from None
+    if not isinstance(cfg, dict):
+        raise SystemExit(f"invalid Claude proxy config at {path}: expected JSON object")
+    base_url = str(cfg.get("base_url") or "").strip()
+    if not _valid_proxy_url(base_url):
+        raise SystemExit(f"invalid base_url in {path}: must use https:// or loopback http://")
+    token = str(cfg.get("auth_token") or "").strip()
+    if token:
+        if cfg_mode & 0o077:
+            raise SystemExit(f"refusing group/world-readable Claude proxy secret file {path} (mode {cfg_mode:o}); chmod 600 it")
+    elif cfg.get("token_file"):
+        tok_path = Path(str(cfg["token_file"])).expanduser()
+        try:
+            raw_tok = tok_path.read_text(encoding="utf-8")
+            tok_mode = tok_path.stat().st_mode & 0o777
+        except OSError as error:
+            raise SystemExit(f"unreadable Claude proxy token file {tok_path}: {error.strerror}") from None
+        if tok_mode & 0o077:
+            raise SystemExit(f"refusing group/world-readable Claude proxy token file {tok_path} (mode {tok_mode:o}); chmod 600 it")
+        json_key = cfg.get("token_json_key")
+        if json_key:
+            try:
+                tok_obj = json.loads(raw_tok)
+            except ValueError:
+                raise SystemExit(f"invalid JSON in Claude proxy token file {tok_path}") from None
+            token = str((tok_obj if isinstance(tok_obj, dict) else {}).get(json_key) or "").strip()
+        else:
+            token = raw_tok.strip()
+    if not token:
+        raise SystemExit(f"no auth token resolved from {path}")
+    return {"ANTHROPIC_BASE_URL": base_url, "ANTHROPIC_AUTH_TOKEN": token, "ANTHROPIC_API_KEY": ""}
+
+
 def resolve_codex(codex=None):
     """Executable path for the Codex CLI, or None when not installed."""
     path = codex or shutil.which("codex") or os.path.expanduser("~/.local/bin/codex")
@@ -1344,7 +1432,281 @@ def personal_terms(library):
     return [t for t in terms if isinstance(t, str)] if isinstance(terms, list) else []
 
 
-def session_context(library, labels, clips, session, members):
+def parse_iso_utc(text):
+    """ISO-8601 UTC timestamp string -> epoch seconds float, or None. Normalizes arbitrary fractional-second lengths
+    (e.g. `.12Z`) so macOS Python 3.9 `fromisoformat` never rejects valid ISO-8601 timestamps."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    s = text.strip()
+    if s.endswith("Z") or s.endswith("z"):
+        s = s[:-1] + "+00:00"
+    s = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], s, count=1)
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.timestamp()
+
+
+def clean_t3_text(text):
+    """Strip T3 Code system chrome and internal IDs while keeping technical terms, symbols and prose."""
+    if not isinstance(text, str):
+        return ""
+    for pattern in T3_CHROME_PATTERNS:
+        text = pattern.sub(" ", text)
+    text = T3_LINK_RE.sub(r"\1", text)
+    text = T3_INTERNAL_URI_RE.sub(" ", text)
+    text = T3_INTERNAL_ID_RE.sub(" ", text)
+    return " ".join(text.split())
+
+
+def head_tail_trim(text, limit):
+    """Trim `text` to at most `limit` chars keeping both head (~45%) and tail (~55%) on word boundaries."""
+    if len(text) <= limit:
+        return text
+    if limit <= 5:
+        return text[:max(0, limit)]
+    marker = " … "
+    avail = limit - len(marker)
+    head_n = max(1, int(avail * 0.45))
+    tail_n = max(1, avail - head_n)
+    head = text[:head_n]
+    sp = head.rfind(" ")
+    if sp >= head_n // 2:
+        head = head[:sp]
+    tail = text[-tail_n:]
+    sp = tail.find(" ")
+    if 0 <= sp <= tail_n // 2:
+        tail = tail[sp + 1:]
+    out = f"{head.rstrip(' ,;:-')}{marker}{tail.lstrip(' ,;:-')}"
+    return out[:limit]
+
+
+def allocate_t3_messages(messages, max_chars=T3_CONTEXT_MAX_CHARS):
+    """Pack chronological `messages` into `max_chars` total chars using shortest-first head+tail trimming."""
+    kept = list(messages[-T3_PRIOR_MESSAGES:])
+    if not kept:
+        return []
+    trimmed = [""] * len(kept)
+    remaining = max_chars
+    order = sorted(range(len(kept)), key=lambda i: len(kept[i]["text"]))
+    for pos, idx in enumerate(order):
+        share = max(0, remaining // (len(kept) - pos))
+        text = head_tail_trim(kept[idx]["text"], share)
+        trimmed[idx] = text
+        remaining = max(0, remaining - len(text))
+    return [dict(m, text=trimmed[i]) for i, m in enumerate(kept) if trimmed[i]]
+
+
+def is_private_clip(clip):
+    """Defense-in-depth guard: never attach external context to a Private clip."""
+    if clip.get("is_private"):
+        return True
+    for field in ("audio", "source_id"):
+        val = str(clip.get(field) or "")
+        if "/Private/" in val or val.startswith("Private/"):
+            return True
+    return False
+
+
+def _match_words(text):
+    return {w for w in re.findall(r"[a-z0-9]{3,}", (text or "").lower()) if w not in T3_MATCH_STOPWORDS}
+
+
+def build_t3_contexts(library, members, heard, t3_db):
+    """Strictly causal prior T3 Code thread messages for dictation clips in `members`.
+
+    Matches each dictation clip's blind Step 1 transcript (never owner edits) + timestamp to its sent T3 user message
+    only to recover `thread_id`, then returns ONLY strictly prior messages (`created_at` and `updated_at` both `<
+    min(clip_ts, matched_msg_ts) - 2s`), excluding every clip's own sent message and all other clips' sent messages in
+    the session. Never reads `Private/` items.
+    """
+    if not t3_db or not members or members[0].get("source_kind") != "dictation":
+        return {}
+    try:
+        resolved_db = Path(os.path.expanduser(str(t3_db))).resolve()
+        private_root = (Path(library) / "Private").resolve()
+        if resolved_db == private_root or private_root in resolved_db.parents:
+            return {}
+    except OSError:
+        return {}
+    hub = training_pull()
+    db = hub.open_t3(str(t3_db))
+    if db is None:
+        return {}
+    eligible = [c for c in members if c.get("source_kind") == "dictation" and not is_private_clip(c) and c["id"] in heard]
+    if not eligible:
+        db.close()
+        return {}
+    min_ts = min(clip_time(c) for c in eligible) - 86400.0
+    max_ts = max(clip_time(c) for c in eligible) + 86400.0
+    min_iso = utc(min_ts)
+    max_iso = utc(max_ts)
+    with contextlib.closing(db):
+        try:
+            user_rows = db.execute(f"""SELECT m.message_id, m.thread_id, m.created_at,
+                    json_extract(m.payload_json, '$.text'), p.title
+                FROM orchestration_v2_projection_messages m
+                JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id
+                LEFT JOIN projection_projects p ON p.project_id = t.project_id
+                WHERE m.role = 'user'
+                  AND json_extract(m.payload_json, '$.createdBy') = 'user'
+                  AND t.deleted_at IS NULL
+                  AND json_valid(t.payload_json)
+                  AND {hub.T3_TOP_LEVEL}
+                  AND m.created_at >= ? AND m.created_at <= ?""", (min_iso, max_iso)).fetchall()
+        except sqlite3.Error:
+            return {}
+        candidates = []
+        for mid, tid, cat, txt, proj in user_rows:
+            ts = parse_iso_utc(cat)
+            if ts is None or not isinstance(txt, str) or not txt.strip():
+                continue
+            cleaned = clean_t3_text(txt)
+            cw = _match_words(cleaned)
+            if cw:
+                candidates.append((ts, mid, tid, cw, hub.one_line(proj or "", 60)))
+        if not candidates:
+            return {}
+        candidates.sort(key=lambda x: x[0])
+        cand_ts = [x[0] for x in candidates]
+
+        matches = {}
+        unmatched_windows = []
+        for clip in eligible:
+            step1_text = reference(heard[clip["id"]]["transcript"])[0]
+            cw = _match_words(step1_text)
+            cts = clip_time(clip)
+            if len(cw) < 2:
+                unmatched_windows.append((cts - T3_MATCH_BEFORE_S, cts + T3_MATCH_AFTER_S))
+                continue
+            lo = bisect.bisect_left(cand_ts, cts - T3_MATCH_BEFORE_S)
+            hi = bisect.bisect_right(cand_ts, cts + T3_MATCH_AFTER_S)
+            scored = []
+            min_ov = 2 if len(cw) <= 3 else 3
+            for i in range(lo, hi):
+                mts, mid, tid, mw, proj = candidates[i]
+                ov = len(cw & mw)
+                cov = ov / len(cw)
+                if ov >= min_ov and cov >= 0.5:
+                    scored.append((cov, ov, -abs(mts - cts), mts, mid, tid, proj))
+            if not scored:
+                unmatched_windows.append((cts - T3_MATCH_BEFORE_S, cts + T3_MATCH_AFTER_S))
+                continue
+            scored.sort(reverse=True)
+            if len(scored) > 1 and scored[1][5] != scored[0][5] and scored[1][0] >= scored[0][0] - 0.1:
+                unmatched_windows.append((cts - T3_MATCH_BEFORE_S, cts + T3_MATCH_AFTER_S))
+                continue
+            _, _, _, mts, mid, tid, proj = scored[0]
+            matches[clip["id"]] = {"thread_id": tid, "message_id": mid, "msg_ts": mts, "project": proj}
+        if not matches:
+            return {}
+
+        excluded_mids = {m["message_id"] for m in matches.values()}
+        by_thread = {}
+        for tid in {m["thread_id"] for m in matches.values()}:
+            try:
+                rows = db.execute("""SELECT message_id, role, created_at, updated_at,
+                        json_extract(payload_json, '$.text'), json_extract(payload_json, '$.createdBy'), streaming
+                    FROM orchestration_v2_projection_messages
+                    WHERE thread_id = ? AND role IN ('user', 'assistant')
+                    ORDER BY created_at ASC""", (tid,)).fetchall()
+            except sqlite3.Error:
+                continue
+            parsed = []
+            for mid, role, cat, uat, txt, created_by, streaming in rows:
+                if streaming:
+                    continue
+                cts = parse_iso_utc(cat)
+                if cts is None or not isinstance(txt, str):
+                    continue
+                # Fail closed if a non-empty updated_at timestamp cannot be parsed.
+                if uat is not None and str(uat).strip():
+                    uts = parse_iso_utc(uat)
+                    if uts is None:
+                        continue
+                else:
+                    uts = None
+                # Never expose any owner user message that could be the sent text of an unmatched dictation clip.
+                if role == "user" and created_by == "user":
+                    if any(lo <= cts <= hi for lo, hi in unmatched_windows):
+                        continue
+                cleaned = clean_t3_text(txt)
+                if not cleaned:
+                    continue
+                latest_ts = max(cts, uts) if uts is not None else cts
+                parsed.append((cts, latest_ts, mid, role, cleaned))
+            by_thread[tid] = parsed
+
+        out = {}
+        for clip in eligible:
+            match = matches.get(clip["id"])
+            if not match:
+                continue
+            cutoff = min(clip_time(clip), match["msg_ts"]) - T3_CAUSAL_MARGIN_S
+            prior = []
+            for cts, latest_ts, mid, role, cleaned in by_thread.get(match["thread_id"], ()):
+                if mid in excluded_mids:
+                    continue
+                if cts < cutoff and latest_ts < cutoff:
+                    prior.append({"role": role, "at": utc(cts), "text": cleaned, "_ts": latest_ts})
+            packed = allocate_t3_messages(prior, T3_CONTEXT_MAX_CHARS)
+            if not packed:
+                continue
+            latest_prior_ts = max(m["_ts"] for m in packed)
+            # Omit mutable current thread titles (which can be auto-renamed after dictation); keep static project name.
+            out[clip["id"]] = {
+                "project": match["project"],
+                "prior_messages": [{"role": m["role"], "at": m["at"], "text": m["text"]} for m in packed],
+                "thread_id": match["thread_id"],
+                "latest_prior_ts": latest_prior_ts,
+                "cutoff_ts": cutoff,
+            }
+        return out
+
+
+def public_t3_context(entry):
+    """Strip internal chunking metadata from a frozen `t3_threads` entry before sending to Claude or hashing."""
+    if not entry:
+        return None
+    out = {"prior_messages": entry["prior_messages"]}
+    if entry.get("project"):
+        out["project"] = entry["project"]
+    return out
+
+
+def step2_chunks(todo, t3_threads=None):
+    """Split `todo` into chunks of at most `STEP2_CHUNK` clips without letting any clip's `t3_thread` introduce a message
+    at or after an earlier clip's strict causal cutoff (`cutoff_ts`, or `clip_time - T3_MATCH_BEFORE_S - T3_CAUSAL_MARGIN_S`
+    for unmatched clips)."""
+    t3_threads = t3_threads or {}
+
+    def clip_cutoff(clip):
+        meta = t3_threads.get(clip["id"])
+        if isinstance(meta, dict) and isinstance(meta.get("cutoff_ts"), (int, float)):
+            return float(meta["cutoff_ts"])
+        return clip_time(clip) - T3_MATCH_BEFORE_S - T3_CAUSAL_MARGIN_S
+
+    chunks, current, earliest_cutoff = [], [], None
+    for clip in todo:
+        meta = t3_threads.get(clip["id"])
+        latest_ts = meta.get("latest_prior_ts") if isinstance(meta, dict) else None
+        if current and (len(current) >= STEP2_CHUNK
+                        or (latest_ts is not None and earliest_cutoff is not None
+                            and latest_ts >= earliest_cutoff)):
+            chunks.append(current)
+            current, earliest_cutoff = [], None
+        current.append(clip)
+        cc = clip_cutoff(clip)
+        earliest_cutoff = cc if earliest_cutoff is None else min(earliest_cutoff, cc)
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def session_context(library, labels, clips, session, members, heard=None, t3_db=None):
     """What Step 2 is told about a session besides Step 1's text, fixed in labels/context the first time so that a word
     added to the dictionary later changes no label. Phrases come from the Step 1 labels of clips from before it, never
     from its own source and never from the eval split."""
@@ -1358,9 +1720,9 @@ def session_context(library, labels, clips, session, members):
         if (clip["split"] == "eval" or clip["is_silence_control"] or clip["source_id"] in sources
                 or not 0 < clip_time(clip) < begins):
             continue
-        heard = read_step1(labels, clip)
-        if heard:
-            texts.setdefault(clip["source_id"], []).append(reference(heard["transcript"])[0])
+        heard_clip = read_step1(labels, clip)
+        if heard_clip:
+            texts.setdefault(clip["source_id"], []).append(reference(heard_clip["transcript"])[0])
     first, terms = members[0], personal_terms(library)
     context = {"kind": first["source_kind"], "personal_dictionary": terms,
                "recurring_phrases": hub.domain_phrases([". ".join(t) for t in texts.values()], terms, english_words())}
@@ -1368,8 +1730,31 @@ def session_context(library, labels, clips, session, members):
         context.update(title=first.get("title"), recorded_at=first.get("recorded_at"), device=first.get("capture_device"))
     elif first["source_kind"] == "dictation":
         context["day"] = hub.utc_day(first["captured_at"])
-    write_json(path, {"schema": CONTEXT_SCHEMA_ID, "session": session, "at": ledger.utc_now(), "context": context})
+    payload = {"schema": CONTEXT_SCHEMA_ID, "session": session, "at": ledger.utc_now(), "context": context}
+    if first["source_kind"] == "dictation" and t3_db and heard is not None:
+        t3_threads = build_t3_contexts(library, members, heard, t3_db)
+        if t3_threads:
+            payload["t3_threads"] = t3_threads
+    write_json(path, payload)
     return context
+
+
+def session_t3_threads(library, labels, session, members, heard, t3_db=None):
+    """Per-clip causal T3 thread context frozen alongside `labels/context/<session>.json`."""
+    if not t3_db or not members or members[0].get("source_kind") != "dictation":
+        return {}
+    path = labels / "context" / f"{session_file(session)}.json"
+    saved = read_json(path) or {}
+    if "t3_threads" in saved:
+        return saved["t3_threads"] if isinstance(saved["t3_threads"], dict) else {}
+    # Upgrade a pre-CBT-207 dictation context file only if no Step 2 label has been written for this session yet.
+    if any(read_json(labels / "step2" / f"{c['id']}.json") for c in members):
+        return {}
+    t3_threads = build_t3_contexts(library, members, heard, t3_db)
+    if t3_threads and saved:
+        saved["t3_threads"] = t3_threads
+        write_json(path, saved)
+    return t3_threads
 
 
 @functools.lru_cache(maxsize=None)
@@ -1377,12 +1762,17 @@ def english_words():
     return frozenset(training_pull().english_words())
 
 
-def step2_input(context, earlier, chunk, heard):
+def step2_input(context, earlier, chunk, heard, t3_threads=None):
     """The message Step 2 reads. Never the owner's edit: that is what its answer is checked against."""
+    t3_threads = t3_threads or {}
+
     def entry(clip):
         out = {"id": clip["id"], "transcript": heard[clip["id"]]["transcript"], "at_s": clip["offset_s"]}
         if clip["source_kind"] == "dictation":
             out.update(time=utc(clip_time(clip)), app=clip.get("appName") or clip.get("appBundleID"), window=clip.get("windowTitle"))
+            t3 = public_t3_context(t3_threads.get(clip["id"]))
+            if t3:
+                out["t3_thread"] = t3
         return {k: v for k, v in out.items() if v is not None}
     return json.dumps({"session": {k: v for k, v in context.items() if v}, "earlier": [
         {"transcript": heard[c["id"]]["transcript"]} for c in earlier if c["id"] in heard],
@@ -1392,10 +1782,11 @@ def step2_input(context, earlier, chunk, heard):
 class ClaudeReviewer:
     """The headless Claude CLI with no tools and none of this Mac's own settings, instructions or servers."""
 
-    def __init__(self, model, budget, claude=None, run=subprocess.run, timeout=STEP2_TIMEOUT):
+    def __init__(self, model, budget, claude=None, run=subprocess.run, timeout=STEP2_TIMEOUT, proxy_env=None):
         refuse_model(model)
         self.model, self.budget, self.run, self.timeout = model.strip(), budget, run, timeout
         self.claude = claude or os.path.expanduser("~/.local/bin/claude")
+        self.proxy_env = dict(proxy_env) if proxy_env else None
 
     def worst_case(self, message):
         tokens_in, tokens_out = price(CLAUDE_PRICE, self.model.replace("claude-", ""), CLAUDE_PRICE_OTHER)
@@ -1414,11 +1805,18 @@ class ClaudeReviewer:
         cost = reserved  # retain worst case if Claude times out or exits with unreadable output
         try:
             with tempfile.TemporaryDirectory(prefix="step2-") as empty:
+                env = dict(os.environ)
+                env["ANTHROPIC_API_KEY"] = ""  # never fall back to pay-as-you-go Anthropic API credentials
+                if self.proxy_env:
+                    env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+                    env["CLAUDE_CONFIG_DIR"] = empty
+                    env.update(self.proxy_env)
+                run_kwargs = dict(input=message, capture_output=True, text=True, timeout=self.timeout, cwd=empty, env=env)
                 try:
                     done = self.run([
                         self.claude, "-p", "--model", self.model, "--no-session-persistence", "--tools", "", "--effort", "high",
                         "--output-format", "json", "--json-schema", json.dumps(STEP2_ANSWER_SCHEMA), "--safe-mode",
-                        *([] if floor_left is None else ["--max-budget-usd", f"{floor_left:.2f}"]), "--system-prompt", STEP2_PROMPT], input=message, capture_output=True, text=True, timeout=self.timeout, cwd=empty)
+                        *([] if floor_left is None else ["--max-budget-usd", f"{floor_left:.2f}"]), "--system-prompt", STEP2_PROMPT], **run_kwargs)
                 except subprocess.TimeoutExpired:
                     raise hub.CodexFailed(f"no answer from Claude in {self.timeout} s") from None
                 except OSError as error:
@@ -1435,6 +1833,9 @@ class ClaudeReviewer:
             self.budget.settle(reserved, cost, count_total=False)
         if done.returncode != 0 or reply.get("is_error") or not reply:
             said = f"{reply.get('result') or ''} {done.stderr or ''}".strip()
+            secret = (self.proxy_env or {}).get("ANTHROPIC_AUTH_TOKEN")
+            if secret:
+                said = said.replace(secret, "<redacted>")
             if reply.get("subtype") == "error_max_budget_usd":
                 raise OverBudget(f"--max-usd {self.budget.max_usd:.2f}: Claude stopped at ${cost:.2f}")
             if hub.USAGE_RE.search(said):
@@ -1537,7 +1938,7 @@ def due_sessions(labels, clips, model, today=None, without=(), allow_partial=Fal
 
 
 def review_sessions(library, base, labels, clips, reviewer, today=None, limit=None, here=lambda clip: True, tries=None,
-                    without=(), allow_partial=False):
+                    without=(), allow_partial=False, t3_db=None):
     """Step 2 on every session that is due, the oldest first. Returns {"labeled", "failed", "waiting", "stopped"}."""
     hub, tries = training_pull(), {} if tries is None else tries
     due, waiting = due_sessions(labels, clips, reviewer.model, today, without, allow_partial=allow_partial)
@@ -1546,24 +1947,32 @@ def review_sessions(library, base, labels, clips, reviewer, today=None, limit=No
         todo = [c for c in todo if tries.get(c["id"], 0) < CLIP_TRIES and here(c)]
         if not todo:
             continue
-        context = session_context(library, labels, clips, session, members)
+        context = session_context(library, labels, clips, session, members, heard=heard, t3_db=t3_db)
+        t3_threads = session_t3_threads(library, labels, session, members, heard, t3_db=t3_db)
+        base_context_sha = sha256_text(canonical_json(context))
         common = {"schema": STEP2_SCHEMA_ID, "model": reviewer.model, "prompt_sha256": step2_prompt_key(),
-                  "context_sha256": sha256_text(canonical_json(context)), "session": session}
+                  "context_sha256": base_context_sha, "session": session}
+
+        def clip_context_sha(clip):
+            pub = public_t3_context(t3_threads.get(clip["id"]))
+            return sha256_text(canonical_json({"session": context, "t3_thread": pub})) if pub else base_context_sha
+
         for clip in [c for c in todo if not plain_words(heard[c["id"]]["transcript"])]:  # nothing to work out
             text = heard[clip["id"]]["transcript"]
             write_label(labels, "step2", clip, dict(
-                common, step1_sha256=step1_key(heard[clip["id"]]), at=ledger.utc_now(), intended_verbatim=text, intended_clean="",
-                edits=[], needs_audio_recheck=False, unlisted_changes=0, took_s=0.0, usage=None, est_cost_usd=0.0, served_models=[]))
+                common, context_sha256=clip_context_sha(clip), step1_sha256=step1_key(heard[clip["id"]]), at=ledger.utc_now(),
+                intended_verbatim=text, intended_clean="", edits=[], needs_audio_recheck=False, unlisted_changes=0,
+                took_s=0.0, usage=None, est_cost_usd=0.0, served_models=[]))
             todo.remove(clip)
             result["labeled"] += 1
-        for start in range(0, len(todo), STEP2_CHUNK):
-            chunk = [c for c in todo[start:start + STEP2_CHUNK] if here(c)]
+        for raw_chunk in step2_chunks(todo, t3_threads):
+            chunk = [c for c in raw_chunk if here(c)]
             if not chunk:
                 continue
             before = [c for c in members[:members.index(chunk[0])] if here(c)][-STEP2_EARLIER:]
             started = time.time()
             try:
-                answers, made = reviewer.review(step2_input(context, before, chunk, heard))
+                answers, made = reviewer.review(step2_input(context, before, chunk, heard, t3_threads=t3_threads))
             except hub.OutOfUsage as error:
                 result["stopped"] = (f"{reviewer.model} is out of usage; run this again in "
                                      f"{max(1, round(hub.usage_retry_after(str(error)) / 60))} min")
@@ -1593,7 +2002,8 @@ def review_sessions(library, base, labels, clips, reviewer, today=None, limit=No
                         print(f"  FAILED {clip['id']}: {error}")
                         continue
                     write_label(labels, "step2", clip, dict(
-                        common, **checked, step1_sha256=step1_key(heard[clip["id"]]), at=ledger.utc_now(),
+                        common, **checked, context_sha256=clip_context_sha(clip),
+                        step1_sha256=step1_key(heard[clip["id"]]), at=ledger.utc_now(),
                         took_s=round(took / len(chunk), 2), usage=made["usage"], served_models=made["served_models"],
                         est_cost_usd=round(made["est_cost_usd"] / len(chunk), 6), answered_with=len(chunk)))
                     if not here(clip):
@@ -1608,7 +2018,7 @@ def review_sessions(library, base, labels, clips, reviewer, today=None, limit=No
     return result
 
 
-def step2(library, vault, reviewer, limit=None, dry_run=False, now=None):
+def step2(library, vault, reviewer, limit=None, dry_run=False, now=None, t3_db=None):
     clips, labels = need_manifest(vault)["clips"], vault / "labels"
     today = training_pull().utc_day(time.time() if now is None else now)
     allow_partial = step1_paused_at_cap(vault)
@@ -1619,7 +2029,7 @@ def step2(library, vault, reviewer, limit=None, dry_run=False, now=None):
         print(f"dry run: {len(due[:limit])} sessions ready for {reviewer.model}, for at most about ${cost:.2f}; nothing sent or written")
         return 0
     result = review_sessions(library, vault, labels, clips, reviewer, today, limit, still_here(library, vault),
-                             without=given_up(vault), allow_partial=allow_partial)
+                             without=given_up(vault), allow_partial=allow_partial, t3_db=t3_db)
     print(f"step2: {result['labeled']} clips labeled, {result['failed']} failed, {result['waiting']} sessions still waiting for "
           f"Step 1 or the end of their day; ${reviewer.budget.spent:.2f} by Claude Code's estimate"
           + (f"\nSTOPPED: {result['stopped']}" if result["stopped"] else ""))
@@ -2162,7 +2572,7 @@ def clip_tier(clip):
 
 
 def queue(library, vault, training_vault, listener, reviewer=None, max_clips=60, workers=1, dry_run=False, now=None,
-          fallback=None):
+          fallback=None, t3_db=None):
     """One round of everything that is due, for a scheduled job: deletions, then dictations, then the backlog of recordings,
     then Step 2. It never touches the tailnet listener or the hub's transcription socket."""
     hub, labels, now = training_pull(), vault / "labels", time.time() if now is None else now
@@ -2323,7 +2733,7 @@ def queue(library, vault, training_vault, listener, reviewer=None, max_clips=60,
             lost |= recitation
         result = review_sessions(library, vault, labels, open_manifest(vault)["clips"], reviewer, hub.utc_day(now),
                                  here=still_here(library, vault), tries=tries["step2"], without=lost,
-                                 allow_partial=total_cap_reached)
+                                 allow_partial=total_cap_reached, t3_db=t3_db)
         print(f"step2: {result['labeled']} labeled, {result['failed']} failed, {result['waiting']} sessions waiting"
               + (f"\nSTOPPED Step 2: {result['stopped']}" if result["stopped"] else ""))
         if result["failed"]:
@@ -2462,7 +2872,7 @@ def project(rates, hours, workers=4):
 
 
 def pilot(library, vault, training_vault, listeners, reviewer_of, budget, count=40, fixtures=SUITES / PILOT_FIXTURES, workers=4,
-          dry_run=False, normalizers=None, now=None):
+          dry_run=False, normalizers=None, now=None, t3_db=None):
     """The calibration before any backfill: a few clips with known words, a few the owner corrected and a few from recordings
     through both steps with each listener, scored, timed and priced."""
     hub, folder, now = training_pull(), vault / "pilot", time.time() if now is None else now
@@ -2502,7 +2912,7 @@ def pilot(library, vault, training_vault, listeners, reviewer_of, budget, count=
                        if ours else "listen-auto is listening"]
         reviewer = reviewer_of(budget)
         unheard = {c["id"] for c in clips if not read_step1(labels, c)}  # a session with a failed clip still says something
-        stopped.append(review_sessions(library, folder, labels, clips, reviewer, here=here, without=unheard)["stopped"])
+        stopped.append(review_sessions(library, folder, labels, clips, reviewer, here=here, without=unheard, t3_db=t3_db)["stopped"])
         scores, wrong = pilot_score(clips, labels, normalizers)
         rates = pilot_rates(clips, labels)
         speech = hours * (manifest["speech_fraction"] or 1)
@@ -2578,6 +2988,10 @@ def main(argv=None):
     hears.add_argument("--max-total-usd", type=float, default=None, help="hard cumulative Gemini spend cap across this vault")
     reviews.add_argument("--step2-model", default=STEP2_MODEL)
     reviews.add_argument("--claude", help="Claude CLI (default: ~/.local/bin/claude)")
+    reviews.add_argument("--claude-proxy-file", type=Path,
+                         help=f"default: <training vault>/hub/{CLAUDE_PROXY_FILE}; ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN come first")
+    reviews.add_argument("--t3-db", default=training_pull().T3_DATABASE,
+                         help="T3 Code SQLite database for strictly causal Step 2 dictation context (empty to disable)")
     spends.add_argument("--max-usd", type=float, default=MAX_USD, help=f"most this run may spend, Claude's estimate included (default {MAX_USD:.2f})")
     scores.add_argument("--split", choices=(*SPLITS, "all"), default="eval")
     scores.add_argument("--ledger", type=Path, default=LEDGER)
@@ -2646,15 +3060,19 @@ def command(args, extra, vault, training_vault, budget, dry_run):
     if args.command == "score":
         return score(vault, training_vault, args.ledger, args.split)
     if args.command == "step2":
-        return step2(args.library, vault, ClaudeReviewer(args.step2_model, budget, args.claude), args.limit, dry_run)
+        proxy = claude_proxy_env(training_vault, args.claude_proxy_file)
+        return step2(args.library, vault, ClaudeReviewer(args.step2_model, budget, args.claude, proxy_env=proxy),
+                     args.limit, dry_run, t3_db=args.t3_db or None)
     if args.command == "pilot":
         return pilot_command(args, vault, training_vault, budget, dry_run)
     listener = make_listener(args, vault, training_vault, budget)
     fallback = make_recitation_fallback(args, vault, listener)
     if args.command == "queue":
-        reviewer = ClaudeReviewer(args.step2_model, budget, args.claude) if args.step2 else None
+        reviewer = (ClaudeReviewer(args.step2_model, budget, args.claude,
+                                   proxy_env=claude_proxy_env(training_vault, args.claude_proxy_file))
+                    if args.step2 else None)
         return queue(args.library, vault, training_vault, listener, reviewer, args.max_clips, args.workers, dry_run,
-                     fallback=fallback)
+                     fallback=fallback, t3_db=args.t3_db or None)
     if args.command == "recheck-audio":
         return recheck_audio(args.library, vault, training_vault, listener, args.limit, dry_run, fallback=fallback)
     return label(args.library, vault, training_vault, listener, args.limit, args.workers, dry_run, fallback=fallback)
@@ -2673,8 +3091,10 @@ def pilot_command(args, vault, training_vault, budget, dry_run):
             print(f"leaving Gemini out: {error}")
     if not listeners:
         raise SystemExit("no listener to try")
-    return pilot(args.library, vault, training_vault, listeners, lambda spend: ClaudeReviewer(args.step2_model, spend, args.claude), budget,
-                 args.count, args.fixtures_suite, args.workers, dry_run)
+    proxy = claude_proxy_env(training_vault, args.claude_proxy_file)
+    return pilot(args.library, vault, training_vault, listeners,
+                 lambda spend: ClaudeReviewer(args.step2_model, spend, args.claude, proxy_env=proxy), budget,
+                 args.count, args.fixtures_suite, args.workers, dry_run, t3_db=args.t3_db or None)
 
 
 if __name__ == "__main__":
