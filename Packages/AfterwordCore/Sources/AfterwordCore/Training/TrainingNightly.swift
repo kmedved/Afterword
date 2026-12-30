@@ -12,8 +12,9 @@ public struct TrainingEngineUnavailable: Error, CustomStringConvertible, Sendabl
 }
 
 /// The Mac Studio's nightly pass over the vault (`docs/TRAINING_CAPTURE.md`, Phase 2):
-/// re-transcribe new clips with the Studio's engines, attribute every mistake, score proposals,
-/// update the trend lines, and write the daily (and weekly) report. Nothing it finds is applied.
+/// re-transcribe new clips with the Studio's engines, attribute every mistake, optionally score
+/// proposals (off by default, DEC-139), update the trend lines, and write the daily (and weekly)
+/// report. Nothing it finds is applied.
 public enum TrainingNightly {
     public static let defaultEngines = ["cohere-2b", "parakeet"]
 
@@ -23,6 +24,8 @@ public enum TrainingNightly {
         public var retranscribe: Bool
         public var daily: Bool
         public var weekly: Bool
+        /// Whether to generate and score rule/dictionary proposals (disabled by default, DEC-139).
+        public var propose: Bool
         /// Sentences that must come through a proposal unchanged (the G2 bench's references).
         public var benchReferences: [String]
         /// Most clips to re-transcribe in one run (newest first); nil for all.
@@ -34,6 +37,7 @@ public enum TrainingNightly {
             retranscribe: Bool = true,
             daily: Bool = true,
             weekly: Bool = false,
+            propose: Bool = false,
             benchReferences: [String] = [],
             maxClips: Int? = nil,
             isCommonWord: (@Sendable (String) -> Bool)? = nil
@@ -42,6 +46,7 @@ public enum TrainingNightly {
             self.retranscribe = retranscribe
             self.daily = daily
             self.weekly = weekly
+            self.propose = propose
             self.benchReferences = benchReferences
             self.maxClips = maxClips
             self.isCommonWord = isCommonWord
@@ -231,10 +236,15 @@ public enum TrainingNightly {
         result.typing = typing.count
         result.attributed = analyzed.count
 
-        let corpus = TrainingCandidates.corpus(dictations: analyzed, fixtures: vault.fixtures(), benchReferences: options.benchReferences)
-        let candidates = TrainingCandidates.propose(
-            dictations: analyzed, typing: typing, corpus: corpus, isCommonWord: options.isCommonWord
-        )
+        let candidates: [TrainingCandidate]
+        if options.propose {
+            let corpus = TrainingCandidates.corpus(dictations: analyzed, fixtures: vault.fixtures(), benchReferences: options.benchReferences)
+            candidates = TrainingCandidates.propose(
+                dictations: analyzed, typing: typing, corpus: corpus, isCommonWord: options.isCommonWord
+            )
+        } else {
+            candidates = []
+        }
         result.candidates = candidates.count
 
         // Trend counts are rewritten only for days wholly inside the window.

@@ -1520,9 +1520,9 @@ def last_json_line(text):
 
 
 def nightly(vault, devices, group, app=None, weekly=None, retranscribe=True, max_clips=None, now=None,
-            clock=time.time, run=subprocess.run, make_device=None, corpus=None, out=sys.stdout):
-    """Pulls each phone, then runs the app's analysis (re-transcribe, attribute, propose, report). One line
-    per run in nightly.jsonl: counts only."""
+            clock=time.time, run=subprocess.run, make_device=None, corpus=None, propose=False, out=sys.stdout):
+    """Pulls each phone, then runs the app's analysis (re-transcribe, attribute, report; proposals are off by
+    default per DEC-139). One line per run in nightly.jsonl: counts only."""
     started = clock() if now is None else now
     rec = {"at": started, "ok": False, "error": None, "pulls": []}
     make_device = make_device or (lambda d: Devicectl(d, group))
@@ -1533,9 +1533,12 @@ def nightly(vault, devices, group, app=None, weekly=None, retranscribe=True, max
     if weekly is None:  # the weekly report on Sundays (local time)
         weekly = datetime.datetime.fromtimestamp(started).weekday() == 6
     binary = app_binary(app)
+    # Keep passing --g2-corpus so an older installed Mac app still scores proposals against G2 until
+    # it upgrades; newer builds ignore --g2-corpus unless --propose is set (DEC-139).
     corpus = corpus if corpus is not None else g2_corpus()
     cmd = [binary, "--training-nightly", "--vault", vault.root]
     cmd += ["--weekly"] if weekly else []
+    cmd += ["--propose"] if propose else []
     cmd += ["--g2-corpus", corpus] if corpus else []
     cmd += [] if retranscribe else ["--no-retranscribe"]
     cmd += ["--max-clips", str(int(max_clips))] if max_clips is not None else []
@@ -5880,10 +5883,22 @@ class TrainingPullTests(unittest.TestCase):
         with open(args_file) as f:
             args = f.read().split("\n")
         self.assertEqual(args[:4], ["--training-nightly", "--vault", self.vault.root, "--weekly"])
+        self.assertNotIn("--propose", args)
         self.assertEqual(args[args.index("--g2-corpus") + 1], corpus)
         self.assertEqual(args[args.index("--max-clips") + 1], "5")
+        # Default nightly omits --propose (DEC-139), while keeping --g2-corpus safe for older binaries.
+        rec_default = nightly(self.vault, [], None, app=app, weekly=False, now=NOW)
+        self.assertTrue(rec_default["ok"], rec_default["error"])
+        with open(args_file) as f:
+            default_args = f.read().split("\n")
+        self.assertNotIn("--propose", default_args)
+        rec_propose = nightly(self.vault, [], None, app=app, weekly=False, propose=True, now=NOW)
+        self.assertTrue(rec_propose["ok"], rec_propose["error"])
+        with open(args_file) as f:
+            propose_args = f.read().split("\n")
+        self.assertIn("--propose", propose_args)
         logged = [o for _, o, _ in jsonl(read_bytes(self.vault.p("nightly.jsonl")))]
-        self.assertEqual(len(logged), 1)
+        self.assertEqual(len(logged), 3)
         self.assertNotIn("secret", json.dumps(logged))
         with open(app, "w") as f:
             f.write("#!/bin/sh\necho boom >&2\nexit 3\n")
@@ -7871,6 +7886,7 @@ def parse_args(argv):
     w.add_argument("--no-weekly", dest="weekly", action="store_false", help="no weekly report (default: Sundays)")
     n.add_argument("--no-retranscribe", action="store_true", help="analyse with the transcripts already made")
     n.add_argument("--max-clips", type=int, help="most clips to re-transcribe this run (newest first)")
+    n.add_argument("--propose", action="store_true", help="also generate and score rule/dictionary proposals (off by default)")
     ck = sub.add_parser("check", parents=[common, dry],
                         help="raise clip-health alerts now (also runs after every pull and handoff)")
     ck.add_argument("--now", type=float, help="as if at this Unix time (replay a past day)")
@@ -8014,7 +8030,7 @@ def run_command(args):
     elif cmd == "nightly":
         group = resolve_app_group(args.app_group) if args.device else None
         rec = nightly(vault, args.device, group, app=args.app, weekly=args.weekly,
-                      retranscribe=not args.no_retranscribe, max_clips=args.max_clips)
+                      retranscribe=not args.no_retranscribe, max_clips=args.max_clips, propose=args.propose)
         print(json.dumps(rec, sort_keys=True), flush=True)
         return 0 if rec["ok"] and all(p["ok"] for p in rec["pulls"]) else 1
     elif cmd == "sweep":

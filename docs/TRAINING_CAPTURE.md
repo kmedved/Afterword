@@ -759,11 +759,10 @@ python3 scripts/training-pull.py fixtures [--remove <id>]
 ```
 
 `nightly` runs `Afterword.app/Contents/MacOS/Afterword-Mac --training-nightly --vault <vault>
-[--weekly] [--g2-corpus scripts/dictation-g2-corpus.tsv]`, which starts no window, menu bar item,
+[--weekly] [--propose [--g2-corpus scripts/dictation-g2-corpus.tsv]]`, which starts no window, menu bar item,
 hotkey or sync, prints one JSON line and exits. Only a personal build has the flag; the app must be
 one built from this branch or later. Each run appends a line of counts to `nightly.jsonl`; the
-agent's output goes to `TrainingVault/logs/nightly.log`. Mac Settings shows the latest report and
-its proposals.
+agent's output goes to `TrainingVault/logs/nightly.log`. Mac Settings shows the latest report.
 
 ### What a run does
 
@@ -801,7 +800,10 @@ its proposals.
      feed proposals. A dictation kept as typed that is probably misheard counts its misheard
      words in the error rate and is no longer a "must not change" case or the yardstick for
      engine comparisons (it used to be both, so the engine that ran could never lose).
-4. **Propose** fixes from the window's misses and typing, each scored **fixes N / breaks M**: the
+4. **Propose** *(off by default per DEC-139; opt-in with `--propose`)*: Hub `/v1/context` `autoDomainTerms`
+   and manual synced dictionary replacements handle vocabulary learning, while historical nightly rule
+   proposals generated noisy unused candidates (`0` applied). When explicitly enabled with `--propose`,
+   fixes from the window's misses and typing are scored **fixes N / breaks M**: the
    number of cases it moves closer to, and further from, what was wanted, on
    - your edits (what you changed them to),
    - the dictations you kept as typed (must not change, unless probably misheard),

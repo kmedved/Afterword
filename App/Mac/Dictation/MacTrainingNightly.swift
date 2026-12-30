@@ -10,8 +10,8 @@ import Foundation
 /// --training-nightly
 ///   [--vault <dir>]                 default ~/Library/Application Support/Afterword/TrainingVault
 ///   [--engines cohere-2b,parakeet]  Studio transcripts to make (default both; "" for none)
-///   [--no-retranscribe] [--weekly] [--no-daily]
-///   [--g2-corpus <tsv>]             reference sentences proposals must leave unchanged
+///   [--no-retranscribe] [--weekly] [--no-daily] [--propose]
+///   [--g2-corpus <tsv>]             reference sentences proposals must leave unchanged (with --propose)
 ///   [--max-clips <n>] [--parakeet-variant <id>] [--models-root <dir>]
 /// ```
 /// Prints one JSON line (`TrainingNightly.Result` plus `ok`) and exits 0, or 1 on a bad argument, a
@@ -55,8 +55,9 @@ enum MacTrainingNightly {
             }
             maxClips = parsed
         }
+        let propose = args.contains("--propose")
         var benchReferences: [String] = []
-        if let path = value("--g2-corpus", in: args) {
+        if propose, let path = value("--g2-corpus", in: args) {
             guard let tsv = try? String(contentsOfFile: path, encoding: .utf8) else {
                 fputs("[training] can't read --g2-corpus \(path)\n", stderr)
                 return 1
@@ -73,6 +74,7 @@ enum MacTrainingNightly {
             retranscribe: !args.contains("--no-retranscribe"),
             daily: !args.contains("--no-daily"),
             weekly: args.contains("--weekly"),
+            propose: propose,
             benchReferences: benchReferences,
             maxClips: maxClips,
             isCommonWord: TrainingCommonWords.load()
