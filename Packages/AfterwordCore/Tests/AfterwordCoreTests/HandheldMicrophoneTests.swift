@@ -243,6 +243,34 @@ struct HandheldMicrophoneTests {
         #expect(HandheldGrok.main.reply(id, in: lines).text == "First.\n\nSecond.")
     }
 
+    @Test func skydiveReservesStopForAnActiveTaskAndHoldsForAnEmptyEditor() {
+        typealias State = HandheldPanel.SkydiveState
+        #expect(HandheldPanel.delivery("skydive:studio") == "skydive")
+        #expect(HandheldPanel.delivery("skydive:other") == nil)
+        for state in [State.closed, .typing, .controls, .draft, .active] {
+            #expect(state.card.state != "ready")
+        }
+        for state in [State.closed, .typing, .controls, .draft, .ready] {
+            #expect(state.card.options == nil)
+        }
+        #expect(State.ready.card.state == "ready")
+        #expect(State.active.card.options == ["Stop Skydive"])
+    }
+
+    @Test func dotReadsOnlyItsOwnQuestionAndWaitsForTheFinishedAnswer() {
+        let question = HandheldPanel.Bubble.question(HandheldGrok.tag(Self.id) + " Ask Dot")
+        #expect(HandheldPanel.delivery("dot:primary") == "chatgpt-dot")
+        #expect(HandheldPanel.delivery("grok:main") == "grok-bot")
+        #expect(HandheldPanel.delivery("other") == nil)
+        #expect(HandheldPanel.dotReply(Self.id, in: [[.answer("Unrelated")]]).state == "checking")
+        #expect(HandheldPanel.dotReply(Self.id, in: [[question, .answer("Partial"), .typing]]).state == "waiting")
+        #expect(HandheldPanel.dotReply(Self.id, in: [[question], [.answer("Other")]]).state == "waiting")
+        let card = HandheldPanel.dotReply(Self.id, in: [
+            [.answer("Earlier"), question, .answer("One"), .answer("Two"), .question("Later"), .answer("Other")]
+        ])
+        #expect(card.key == "dot:primary" && card.text == "One\n\nTwo")
+    }
+
     @Test func oneNoticeForThreeDifferentFailedPressesUntilFiveQuietMinutes() {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         var prior: [(UUID, Date, HandheldFailureNotice)] = []

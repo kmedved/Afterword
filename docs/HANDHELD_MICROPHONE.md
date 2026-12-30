@@ -118,6 +118,16 @@ The owner build uses the signed desktop Grok Bot app on the unlocked Studio. Lea
 
 The Studio checks the sidebar entry, chat heading, personal Bot settings and empty prompt. It writes through the prompt’s own value, verifies the exact draft and presses the labeled Send control once. A visible R1 reference links the question to the chosen Bot’s reply. Refresh never sends or switches chats. A missing reference stays unconfirmed. Changes to desktop controls or Bot names may require reopening the picker. No clipboard, Return key, T3 socket or webhook is involved.
 
+### Primary Dot and Skydive on the Studio
+
+The personal Mac build uses the signed OpenAI desktop helpers on an unlocked Mac. The paired R1 can request these two destinations directly. Neither uses T3, the clipboard or a Return key event.
+
+**Dot.** Enable the primary Dot’s menu bar panel in ChatGPT. Tap **Dot**, hold the gray button, release to review and tap **Send to Dot**. The Studio checks the panel identity, empty editor and exact question before pressing its Send button. A short reference links a question and reply in the same transcript group. The R1 can read the reply aloud or reopen it with **Last reply**. A confirmed **Say hello** checks the connection without recording. Eligible voice samples use delivery `chatgpt-dot`.
+
+**Skydive.** First open the Skydive panel in typing mode with an empty Instructions box. The R1 does not launch Skydive or toggle its microphone. Tap **Skydive** and check for **Ready to act**. In this mode only, holding the gray button and releasing starts a task without a review tap. Afterword checks the empty Instructions field and the idle session again, writes the transcription, and tries the labeled submit control or the editor’s Confirm action once. If it can only fill the box, finish the draft on the Mac. Check the Studio before repeating any uncertain request.
+
+**Refresh** reads status. **Stop Skydive** requests the Mac’s Stop command for the active session. **Back** returns to the mic and leaves the session running. An active session after submission permits eligible Training Capture under `skydive`. The home screen keeps its usual T3 hold.
+
 ### Reading replies, Pocket Hub and speech
 
 With R1 Mic 1.13 and the Pocket Hub build of T3 Tabs, **Latest reply** requests the selected PM’s completed reply. **Last request** follows the original message ID through a handoff into a running turn or a resumed turn. An ordinary PM follow-up still requires a fresh review and Send. Neither a read nor a playback command touches the current editor.

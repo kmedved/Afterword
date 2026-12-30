@@ -1,0 +1,291 @@
+#if os(macOS) && AFTERWORD_OWNER_BUILD
+import AfterwordCore
+import AppKit
+import ApplicationServices
+
+extension MacHandheldDesktop {
+    private static let dotBundle = "com.openai.sky.app"
+    private static let openAITeam = "2DC432GLL2"
+
+    func readPanel(_ panel: HandheldPanel, replyTo id: UUID?, open: Bool) async -> HandheldPMCard {
+        if panel == .skydive { return skydive().state.card }
+        guard unlocked, let app = signedApp(bundle: Self.dotBundle, team: Self.openAITeam) else {
+            return panel.card("offline", "Open Dot on the Studio", "In ChatGPT, open Dot’s profile and enable Customize → Menu bar. Then tap Refresh.")
+        }
+        guard let id else {
+            return panel.card("ready", "Ready", "Hold the gray button and speak. Release to review.", options: [HandheldGrok.hello])
+        }
+        guard let current = await dotWindow(app, open: open) else {
+            return panel.card("offline", "Dot panel closed", "Go back and tap Last reply to reopen Dot on the Studio.")
+        }
+        if open, let expand = current.expand, unlocked {
+            AXUIElementPerformAction(expand, kAXPressAction as CFString)
+            try? await Task.sleep(for: .milliseconds(230))
+        }
+        guard unlocked, let reading = dotContents(app, transcript: true) else {
+            return panel.card("checking", "Checking delivery", "Waiting for the Dot panel…")
+        }
+        return HandheldPanel.dotReply(id, in: reading.turns)
+    }
+
+    /// Each destination has a separate signed process. Neither uses the
+    /// current ChatGPT thread, ordinary dictation, a voice call or a paste.
+    func sendPanel(_ panel: HandheldPanel, id: UUID, text: String) async -> String {
+        if panel == .skydive { return await startSkydive(text) }
+        guard unlocked, let app = signedApp(bundle: Self.dotBundle, team: Self.openAITeam),
+              let current = await dotWindow(app, open: true) else { return "unavailable" }
+        guard !current.busy, attribute(current.send, "AXEnabled") as? Bool == false,
+              value(current.field, "AXValue") == "" else {
+            log.info("R1 Dot: panel busy or no empty field")
+            return "draft"
+        }
+        let words = HandheldGrok.tag(id) + " " + text
+        guard unlocked, AXUIElementSetAttributeValue(current.field, kAXValueAttribute as CFString, words as CFString) == .success
+        else { return "refused" }
+        let deadline = ContinuousClock.now + .seconds(2)
+        repeat {
+            try? await Task.sleep(for: .milliseconds(65))
+            guard unlocked, let next = dotContents(app), CFEqual(current.window, next.window),
+                  CFEqual(current.field, next.field), !next.busy else {
+                log.info("R1 Dot: panel changed before confirmation")
+                return "changed"
+            }
+            guard enabled(next.send), value(next.field, "AXValue") == words else { continue }
+            // A timeout after pressing Send is ambiguous. Never press twice.
+            return AXUIElementPerformAction(next.send, kAXPressAction as CFString) == .success ? "checking" : "unconfirmed"
+        } while ContinuousClock.now < deadline
+        if unlocked, value(current.field, "AXValue") == words {
+            AXUIElementSetAttributeValue(current.field, kAXValueAttribute as CFString, "" as CFString)
+        }
+        return "refused"
+    }
+
+    private func enabled(_ control: AXUIElement) -> Bool {
+        attribute(control, "AXEnabled") as? Bool == true
+    }
+
+    private struct DotWindow {
+        let window: AXUIElement
+        let field: AXUIElement
+        let send: AXUIElement
+        let expand: AXUIElement?
+        let busy: Bool
+        let turns: [[HandheldPanel.Bubble]]
+    }
+
+    /// The menu bar helper is a separate, signed native application. Reopening
+    /// its existing instance reveals the panel without activating the main app.
+    private func dotWindow(_ app: AXUIElement, open: Bool) async -> DotWindow? {
+        if let current = dotContents(app) { return current }
+        var pid: pid_t = 0
+        guard open, unlocked, AXUIElementGetPid(app, &pid) == .success,
+              let url = NSRunningApplication(processIdentifier: pid)?.bundleURL else { return nil }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        config.addsToRecentItems = false
+        guard let running = try? await NSWorkspace.shared.openApplication(at: url, configuration: config),
+              running.processIdentifier == pid else { return nil }
+        for _ in 0..<30 {
+            try? await Task.sleep(for: .milliseconds(80))
+            guard unlocked else { return nil }
+            if let current = dotContents(app) { return current }
+        }
+        return dotContents(app, diagnose: true)
+    }
+
+    private func dotContents(_ app: AXUIElement, transcript: Bool = false, diagnose: Bool = false) -> DotWindow? {
+        let windows = attribute(app, "AXWindows") as? [AXUIElement] ?? []
+        // The menu bar panel can have a WindowServer title without an AX title.
+        // Its labeled controls identify the editor even in compact mode.
+        let matches = windows.compactMap { matchDot($0, transcript: transcript, diagnose: diagnose) }
+        guard matches.count == 1 else {
+            if diagnose { log.info("R1 Dot: windows \(windows.count), matching panels \(matches.count)") }
+            return nil
+        }
+        return matches[0]
+    }
+
+    private func matchDot(_ window: AXUIElement, transcript: Bool, diagnose: Bool) -> DotWindow? {
+        var fields: [AXUIElement] = [], sends: [AXUIElement] = []
+        var expand: AXUIElement?, identity = false, busy = false
+        var turns: [[HandheldPanel.Bubble]] = []
+        var bounds: [CGRect?] = []
+        let deadline = ContinuousClock.now + .seconds(2)
+        var buttons = 0, editors = 0
+
+        func frame(_ node: AXUIElement) -> CGRect? {
+            var rect = CGRect.zero
+            guard let position = attribute(node, "AXPosition"), let size = attribute(node, "AXSize"),
+                  CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID(),
+                  AXValueGetValue(position as! AXValue, .cgPoint, &rect.origin),
+                  AXValueGetValue(size as! AXValue, .cgSize, &rect.size), !rect.isEmpty else { return nil }
+            return rect
+        }
+
+        func walk(_ node: AXUIElement, depth: Int, turn: Int? = nil) -> Bool {
+            guard depth < 32, ContinuousClock.now < deadline else { return false }
+            let role = value(node, "AXRole") ?? "AXUnknown"
+            var group = turn
+            switch role {
+            case "AXSheet", "AXDialog": return false
+            case "AXList" where !transcript: return true
+            case "AXList" where group == nil:
+                group = turns.count
+                turns.append([])
+                bounds.append(frame(node))
+            case "AXTextArea":
+                editors += 1
+                let label = value(node, "AXDescription") ?? value(node, "AXTitle") ?? ""
+                if label == "Message dot", group == nil { fields.append(node) }
+                else if let group, let body = value(node, "AXValue"), !body.isEmpty {
+                    // Dot labels the live user bubble, then drops its label when
+                    // reopening the transcript. Older turns keep left/right layout.
+                    if label.hasPrefix("You: ") {
+                        turns[group].append(.question(body))
+                    } else if label.isEmpty, let list = bounds[group], let field = frame(node) {
+                        if field.midX > list.midX { turns[group].append(.question(body)) }
+                        if field.midX < list.midX { turns[group].append(.answer(body)) }
+                    }
+                }
+                return true
+            case "AXUnknown" where transcript:
+                if let group, value(node, "AXDescription") == "Dot is typing" { turns[group].append(.typing) }
+            case "AXButton" where group == nil:
+                buttons += 1
+                switch value(node, "AXDescription") ?? value(node, "AXTitle") {
+                case "Open dot in Codex": identity = true
+                case "Send": sends.append(node)
+                case "Expand transcript": expand = node
+                case "Remove attachment", "End call", "Stop dictation", "Approve", "Deny": busy = true
+                default: break
+                }
+            default: break
+            }
+            for child in attribute(node, "AXChildren") as? [AXUIElement] ?? [] {
+                if !walk(child, depth: depth + 1, turn: group) { return false }
+            }
+            return true
+        }
+        let complete = walk(window, depth: 0)
+        guard complete, identity, fields.count == 1, sends.count == 1 else {
+            if diagnose {
+                log.info("R1 Dot: complete \(complete), identified \(identity), editors \(editors), prompts \(fields.count), buttons \(buttons), send \(sends.count)")
+            }
+            return nil
+        }
+        return DotWindow(window: window, field: fields[0], send: sends[0], expand: expand, busy: busy, turns: turns)
+    }
+}
+
+extension MacHandheldDesktop {
+    private struct SkydivePanel {
+        let state: HandheldPanel.SkydiveState
+        var stop: AXUIElement?
+        var field: AXUIElement?
+        var send: AXUIElement?
+    }
+
+    /// Opening this app can turn on its microphone. Only inspect an already
+    /// running instance. The menu reports whether a task can be stopped even
+    /// when the composer itself is hidden.
+    private func skydive() -> SkydivePanel {
+        guard unlocked, let app = signedApp(bundle: "com.openai.sky.dive", team: Self.openAITeam)
+        else { return .init(state: .closed) }
+        guard let menu = attribute(app, "AXMenuBar"), CFGetTypeID(menu) == AXUIElementGetTypeID()
+        else { return .init(state: .controls) }
+        func children(_ node: AXUIElement) -> [AXUIElement] {
+            attribute(node, "AXChildren") as? [AXUIElement] ?? []
+        }
+        let items = children(menu as! AXUIElement).flatMap(children).flatMap(children)
+        let stops = items.filter { value($0, "AXTitle") == HandheldPanel.stopSkydive }
+        guard stops.count == 1, let active = attribute(stops[0], "AXEnabled") as? Bool
+        else { return .init(state: .controls) }
+        if active { return .init(state: .active, stop: stops[0]) }
+
+        var fields: [AXUIElement] = [], sends: [AXUIElement] = []
+        let deadline = ContinuousClock.now + .seconds(2)
+        func inspect(_ node: AXUIElement, depth: Int) -> Bool {
+            guard depth < 24, ContinuousClock.now < deadline else { return false }
+            let role = value(node, "AXRole")
+            let label = value(node, "AXDescription") ?? value(node, "AXTitle") ?? ""
+            switch role {
+            case "AXDialog", "AXSheet": return false
+            case "AXTextArea":
+                if label == "Instructions", value(node, "AXSubrole") != "AXSecureTextField",
+                   attribute(node, "AXEnabled") as? Bool != false { fields.append(node) }
+                return true
+            case "AXButton":
+                if ["Stop listening", "Mute microphone", "Switch to typing", "Stop dictation"].contains(label) { return false }
+                if ["Send", "Submit", "Send instructions", "Submit instructions"].contains(label) { sends.append(node) }
+            case "AXUnknown" where label == "Working" || label == "Listening": return false
+            default: break
+            }
+            return children(node).allSatisfy { inspect($0, depth: depth + 1) }
+        }
+
+        var editor: SkydivePanel?
+        for window in attribute(app, "AXWindows") as? [AXUIElement] ?? [] {
+            if attribute(window, "AXMinimized") as? Bool == true { continue }
+            fields.removeAll()
+            sends.removeAll()
+            guard inspect(window, depth: 0) else { return .init(state: .typing) }
+            if fields.isEmpty { continue }
+            guard editor == nil, fields.count == 1, sends.count <= 1,
+                  let draft = value(fields[0], "AXValue") else { return .init(state: .typing) }
+            editor = .init(state: draft.isEmpty ? .ready : .draft, field: fields[0], send: sends.first)
+        }
+        return editor ?? .init(state: .typing)
+    }
+
+    /// The handset requests this once on an intentional release. A successful
+    /// write alone is a draft. Only an enabled Stop control proves it started.
+    private func startSkydive(_ text: String) async -> String {
+        let current = skydive()
+        guard current.state == .ready, let field = current.field, !text.isEmpty, unlocked,
+              value(field, "AXValue") == "" else { return current.state == .draft ? "draft" : "changed" }
+        var writable = DarwinBoolean(false)
+        let key = kAXValueAttribute as CFString
+        let canSet = AXUIElementIsAttributeSettable(field, key, &writable) == .success && writable.boolValue
+        let write = canSet ? key : kAXSelectedTextAttribute as CFString
+        guard AXUIElementSetAttributeValue(field, write, text as CFString) == .success else { return "refused" }
+
+        let deadline = ContinuousClock.now + .milliseconds(1400)
+        repeat {
+            try? await Task.sleep(for: .milliseconds(90))
+            let next = skydive()
+            guard let same = next.field, CFEqual(field, same), unlocked else { return "changed" }
+            guard next.state == .draft, value(same, "AXValue") == text else { continue }
+            if let button = next.send {
+                guard enabled(button) else { continue }
+                AXUIElementPerformAction(button, kAXPressAction as CFString)
+            } else {
+                // Some native editors expose their own Confirm action. Never
+                // use a key event. Leave the draft alone if neither is present.
+                var actions: CFArray?
+                guard AXUIElementCopyActionNames(same, &actions) == .success,
+                      (actions as? [String])?.contains(kAXConfirmAction) == true else { continue }
+                AXUIElementPerformAction(same, kAXConfirmAction as CFString)
+            }
+            return await observeSkydive(active: true) ? "started" : "unconfirmed"
+        } while ContinuousClock.now < deadline
+        return unlocked && value(field, "AXValue") == text ? "drafted" : "changed"
+    }
+
+    func stopSkydive() async -> String {
+        guard let stop = skydive().stop, unlocked, enabled(stop) else { return "changed" }
+        AXUIElementPerformAction(stop, kAXPressAction as CFString)
+        return await observeSkydive(active: false) ? "stopped" : "unconfirmed"
+    }
+
+    private func observeSkydive(active: Bool) async -> Bool {
+        let deadline = ContinuousClock.now + .seconds(2)
+        repeat {
+            try? await Task.sleep(for: .milliseconds(120))
+            let state = skydive().state
+            if state == .closed || state == .controls { return false }
+            if (state == .active) == active { return true }
+        } while ContinuousClock.now < deadline
+        return false
+    }
+}
+#endif

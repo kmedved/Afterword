@@ -7,9 +7,9 @@ import Security
 /// The signed-in desktop app. Browsing the R1 picker only reads the sidebar.
 /// Only a reviewed send or an explicit Last reply may change the desktop chat.
 /// Accessibility calls run serially off the dictation and UI threads.
-actor MacHandheldGrok {
+actor MacHandheldDesktop {
     private let bundle = "com.anysphere.sand"
-    private let log: AppLog
+    let log: AppLog
 
     init(log: AppLog) { self.log = log }
 
@@ -35,7 +35,10 @@ actor MacHandheldGrok {
         }
     }
 
-    func read(key: String, replyTo id: UUID?, open: Bool) -> [HandheldPMCard] {
+    func read(key: String, replyTo id: UUID?, open: Bool) async -> [HandheldPMCard] {
+        if let panel = HandheldPanel(rawValue: key) {
+            return [await readPanel(panel, replyTo: id, open: open)]
+        }
         guard let app = signedApp(), let current = chat(in: app, readMessages: id != nil) else { return [] }
         if key == HandheldGrok.list {
             return current.rows.prefix(64).map { $0.bot.invitation }
@@ -77,7 +80,14 @@ actor MacHandheldGrok {
 
     /// An AX press can time out after taking effect. The handset checks for the
     /// tagged echo in either case. Only a new, reviewed question may press again.
-    func send(key: String, id: UUID, text: String) -> String {
+    func send(key: String, id: UUID, text: String) async -> String {
+        if let panel = HandheldPanel(rawValue: key) {
+            return await sendPanel(panel, id: id, text: text)
+        }
+        return sendGrok(key: key, id: id, text: text)
+    }
+
+    private func sendGrok(key: String, id: UUID, text: String) -> String {
         guard let app = signedApp(), let current = chat(in: app, readMessages: false),
               let row = current.rows.first(where: { $0.bot.key == key }) else { return "changed" }
         guard !current.occupied else { return "draft" }
@@ -113,31 +123,35 @@ actor MacHandheldGrok {
         return "refused"
     }
 
-    private var unlocked: Bool {
+    var unlocked: Bool {
         guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
         return session[kCGSessionOnConsoleKey as String] as? Bool == true && session["CGSSessionScreenIsLocked"] as? Bool != true
     }
 
     private func signedApp() -> AXUIElement? {
+        signedApp(bundle: bundle, team: "DCNK4UB866")
+    }
+
+    func signedApp(bundle: String, team: String) -> AXUIElement? {
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
         guard apps.count == 1, let pid = apps.first?.processIdentifier, AXIsProcessTrusted() else { return nil }
         var code: SecCode?
         var requirement: SecRequirement?
-        let signature = "anchor apple generic and identifier \"\(bundle)\" and certificate leaf[subject.OU] = \"DCNK4UB866\""
+        let signature = "anchor apple generic and identifier \"\(bundle)\" and certificate leaf[subject.OU] = \"\(team)\""
         guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: pid] as CFDictionary, [], &code) == errSecSuccess,
               let code, SecRequirementCreateWithString(signature as CFString, [], &requirement) == errSecSuccess,
               let requirement, SecCodeCheckValidity(code, [], requirement) == errSecSuccess else { return nil }
         return AXUIElementCreateApplication(pid)
     }
 
-    private func attribute(_ node: AXUIElement, _ name: String) -> AnyObject? {
+    func attribute(_ node: AXUIElement, _ name: String) -> AnyObject? {
         AXUIElementSetMessagingTimeout(node, 0.35)
         var result: CFTypeRef?
         guard AXUIElementCopyAttributeValue(node, name as CFString, &result) == .success else { return nil }
         return result
     }
 
-    private func value(_ node: AXUIElement, _ name: String) -> String? { attribute(node, name) as? String }
+    func value(_ node: AXUIElement, _ name: String) -> String? { attribute(node, name) as? String }
 
     /// Electron's empty contenteditable can expose a terminal line break for its
     /// caret. Keep spaces and any actual draft intact. Also require the voice

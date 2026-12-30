@@ -131,6 +131,90 @@ public struct HandheldGrok: Equatable, Sendable {
     }
 }
 
+/// Separate from T3 destinations. A paired handset can only name the built-in
+/// presentation, a locally held voice draft or the greeting it was shown.
+public enum HandheldPanel: String, Sendable {
+    case dot = "dot:primary"
+
+    case skydive = "skydive:studio"
+
+    public static let stopSkydive = "Stop Skydive"
+
+    public var title: String {
+        switch self {
+        case .dot: return "Dot"
+        case .skydive: return "Skydive"
+        }
+    }
+
+    public static func delivery(_ key: String?) -> String? {
+        if HandheldGrok.owns(key) { return "grok-bot" }
+        guard let key, let panel = Self(rawValue: key) else { return nil }
+        switch panel {
+        case .dot: return "chatgpt-dot"
+        case .skydive: return "skydive"
+        }
+    }
+
+    public static func recognizes(_ key: String?) -> Bool { delivery(key) != nil }
+
+    public func card(_ state: String, _ label: String, _ text: String, options: [String]? = nil) -> HandheldPMCard {
+        HandheldPMCard(key: rawValue, title: title, mac: "Mac Studio", state: state, label: label,
+                       text: text, details: nil, options: options, pick: nil)
+    }
+
+    public enum SkydiveState: Sendable {
+        case closed, controls, typing, draft, ready, active
+
+        public var card: HandheldPMCard {
+            let panel = HandheldPanel.skydive
+            switch self {
+            case .closed:
+                return panel.card("offline", "Open on Studio", "Open Skydive in typing mode on the Mac. Leave its box empty, then tap Refresh.")
+            case .controls:
+                return panel.card("offline", "Check Skydive", "Can’t see the Stop control. Open the Skydive panel on the Studio, then tap Refresh.")
+            case .typing:
+                return panel.card("offline", "Use typing mode", "Show the empty Instructions box in Skydive. Switch modes with ⌘D, then tap Refresh.")
+            case .draft:
+                return panel.card("draft", "Draft on Studio", "Finish the text in Skydive on the Mac, then tap Refresh. Your draft is still there.")
+            case .ready:
+                return panel.card("ready", "Ready to act", "Hold the gray button and speak. Release to start on the Studio.")
+            case .active:
+                return panel.card("active", "Skydive active", "Back leaves Skydive running. Tap Stop to end the current task on the Studio.", options: [HandheldPanel.stopSkydive])
+            }
+        }
+    }
+
+    public enum Bubble: Sendable {
+        case question(String), answer(String), typing
+    }
+
+    /// Each visible Dot turn is a list of bubbles. A newer user message closes
+    /// the previous turn even while a response is still being composed.
+    public static func dotReply(_ id: UUID, in turns: [[Bubble]]) -> HandheldPMCard {
+        let marker = HandheldGrok.tag(id)
+        for turn in turns.reversed() {
+            guard let start = turn.lastIndex(where: {
+                if case .question(let text) = $0 { return text == marker || text.hasPrefix(marker + " ") }
+                return false
+            }) else { continue }
+            var parts = [String]()
+            var typing = false
+            message: for bubble in turn.dropFirst(start + 1) {
+                switch bubble {
+                case .question: break message
+                case .answer(let text): if !text.isEmpty { parts.append(text) }
+                case .typing: typing = true
+                }
+            }
+            let body = parts.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if body.isEmpty || typing { return dot.card("waiting", "Delivered", "Waiting for Dot…") }
+            return dot.card("ready", "Reply", body.count > 4000 ? String(body.prefix(4000)) + "… Full reply in Dot." : body)
+        }
+        return dot.card("checking", "Checking delivery", "This question isn’t visible in Dot yet.")
+    }
+}
+
 #if os(macOS)
 import Darwin
 import Dispatch
