@@ -1038,6 +1038,7 @@ final class FullKeyboardEngine {
             }
             return false
         }
+        let blockedReplacement = autocorrect.takeBlockedDismantledReplacement()
         #if !AFTERWORD_DISTRIBUTION
         if let handFix = autocorrect.takeHandFix() {
             typingLog?.edit("autocorrect_handfix", [
@@ -1053,7 +1054,8 @@ final class FullKeyboardEngine {
            let merged = autocorrect.merge(
                first: finished.rejoin?.typed ?? finished.typed, firstTaps: taps, space: space, second: token,
                before: String(finished.before.dropLast()), standing: finished.text, standingIsTyped: finished.rejoin == nil
-           ) {
+           ),
+           blockedReplacement.map({ merged.caseInsensitiveCompare($0) != .orderedSame }) ?? true {
             let decodeUs = Int((DispatchTime.now().uptimeNanoseconds - decodeStarted) / 1_000)
             adaptiveTouch?.forget()
             stagedOwnWord = nil
@@ -1085,6 +1087,10 @@ final class FullKeyboardEngine {
         var fix = sureOnly
             ? autocorrect.replacementBeforeSlash(beforeInput: before, field: field, autocorrectionType: target.autocorrectionType)
             : autocorrect.replacementOnSpace(beforeInput: before, field: field, autocorrectionType: target.autocorrectionType)
+        if let blocked = blockedReplacement, let proposed = fix,
+           proposed.replacement.caseInsensitiveCompare(blocked) == .orderedSame {
+            fix = nil
+        }
         // Afterword (CBT-36, DEC-21 Option 3): a two- or three-letter leftover right after a
         // word left as typed that is no word ("thenautocror ct") is the rest of that word, not
         // a word to complete with more letters ("act"): it stays as typed. Fixes that keep its

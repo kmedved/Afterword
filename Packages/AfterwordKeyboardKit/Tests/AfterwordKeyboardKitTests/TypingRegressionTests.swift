@@ -290,4 +290,122 @@ final class TypingRegressionTests: XCTestCase {
         LearnedWordsStore.beginSession()
         XCTAssertEqual(often.filter { one.recordStood($0) }, often)
     }
+
+    // MARK: - DEC-140: Don't re-apply just-backspaced phone autocorrections
+
+    /// Partial backspace into a wrong autocorrection ("rapm" -> "ramp", erase "mp ", retype "pm")
+    /// keeps the user's word instead of re-applying the correction.
+    func testPartialBackspaceAndRetypeKeepsOriginalWord() throws {
+        let keys = try TestEngine(TestField("check "))
+        // Simulate an applied autocorrection where the user only backspaces the wrong suffix.
+        keys.field.text = "check ramp "
+        keys.field.cursor = keys.field.text.count
+        keys.engine.textDidChange()
+        keys.engine.autocorrect.recordAppliedCorrection(
+            original: "rapm",
+            corrected: "ramp",
+            anchor: "check ramp",
+            changes: [.init(from: "rapm", to: "ramp")]
+        )
+        // User typed two letters of the next word, noticed, and backspaced through "es", " ", "p", "m".
+        try keys.type("es")
+        for _ in 0..<5 { try keys.tap(.delete) }
+        XCTAssertEqual(keys.field.text, "check ra")
+        try keys.type("pm ")
+        XCTAssertEqual(keys.field.text, "check rapm ")
+        XCTAssertTrue(keys.engine.autocorrect.suppressedInSession.contains("rapm"))
+    }
+
+    /// Deleting only the trailing space after a truncated correction ("Mehr" -> "Meh ") and
+    /// appending the missing letter keeps "Mehr" instead of re-correcting it to "Meh".
+    func testTrailingSpaceDeleteAndAppendRestoresOriginal() throws {
+        let keys = try TestEngine(TestField("ask "))
+        keys.field.text = "ask Meh "
+        keys.field.cursor = keys.field.text.count
+        keys.engine.textDidChange()
+        keys.engine.autocorrect.recordAppliedCorrection(
+            original: "Mehr",
+            corrected: "Meh",
+            anchor: "ask Meh",
+            changes: [.init(from: "Mehr", to: "Meh")]
+        )
+        try keys.tap(.delete)
+        XCTAssertEqual(keys.field.text, "ask Meh")
+        try keys.type("r ")
+        XCTAssertEqual(keys.field.text, "ask Mehr ")
+        XCTAssertTrue(keys.engine.autocorrect.suppressedInSession.contains("mehr"))
+    }
+
+    /// Partial backspace into a split correction ending in punctuation ("Tillis" -> "Till is,")
+    /// keeps the rejoined word when closed with punctuation again.
+    func testPartialBackspaceAcrossSplitCorrectionAndPunctuation() throws {
+        let keys = try TestEngine(TestField("senator "))
+        keys.field.text = "senator Till is,"
+        keys.field.cursor = keys.field.text.count
+        keys.engine.textDidChange()
+        keys.engine.autocorrect.recordAppliedCorrection(
+            original: "Tillis",
+            corrected: "Till is",
+            anchor: "senator Till is",
+            changes: [.init(from: "Tillis", to: "Till is")]
+        )
+        // Erase ",", "s", "i", " " -> "senator Till", then type "is,"
+        for _ in 0..<4 { try keys.tap(.delete) }
+        XCTAssertEqual(keys.field.text, "senator Till")
+        try keys.type("is")
+        try keys.tap(.layerSwitch(.numbers))
+        try keys.tap(.character(","))
+        XCTAssertEqual(keys.field.text, "senator Tillis,")
+        XCTAssertTrue(keys.engine.autocorrect.suppressedInSession.contains("tillis"))
+    }
+
+    /// Full backspace all the way to empty + one extra space overshoot still preserves suppression
+    /// when the user puts the space back and retypes the original word.
+    func testFullBackspaceWithOneSpaceOvershootKeepsOriginal() throws {
+        let keys = try TestEngine(TestField("set "))
+        keys.field.text = "set high "
+        keys.field.cursor = keys.field.text.count
+        keys.engine.textDidChange()
+        keys.engine.autocorrect.recordAppliedCorrection(
+            original: "xhigh",
+            corrected: "high",
+            anchor: "set high",
+            changes: [.init(from: "xhigh", to: "high")]
+        )
+        // Erase "high " (5) plus 1 overshoot space -> "set", then retype " xhigh ".
+        for _ in 0..<6 { try keys.tap(.delete) }
+        XCTAssertEqual(keys.field.text, "set")
+        try keys.type(" xhigh ")
+        XCTAssertEqual(keys.field.text, "set xhigh ")
+        XCTAssertTrue(keys.engine.autocorrect.suppressedInSession.contains("xhigh"))
+    }
+
+    /// Erasing letters of a correction ("teh" -> "the") and typing a different typo ("hte") does
+    /// not immediately re-apply the exact erased word ("the"), while typing a different valid fix
+    /// ("whats" after "Whata" -> "What") still autocorrects normally.
+    func testErasedCorrectionTargetIsNotReappliedWhileDifferentValidFixesStillApply() throws {
+        let keys = try TestEngine(TestField("i said "))
+        try keys.type("teh ")
+        XCTAssertEqual(keys.field.text, "i said the ")
+        // Erase "the " completely and type a variant typo ("hte") that would otherwise map to "the".
+        for _ in 0..<4 { try keys.tap(.delete) }
+        XCTAssertEqual(keys.field.text, "i said ")
+        try keys.type("hte ")
+        XCTAssertEqual(keys.field.text, "i said hte ")
+
+        // Valid edit after trailing-space delete ("Whata" -> "What " -> delete " " -> type "s " -> "What's ").
+        let valid = try TestEngine(TestField("so "))
+        valid.field.text = "so What "
+        valid.field.cursor = valid.field.text.count
+        valid.engine.textDidChange()
+        valid.engine.autocorrect.recordAppliedCorrection(
+            original: "Whata",
+            corrected: "What",
+            anchor: "so What",
+            changes: [.init(from: "Whata", to: "What")]
+        )
+        try valid.tap(.delete)
+        try valid.type("s ")
+        XCTAssertEqual(SmartPunctuation.plain(valid.field.text), "so What's ")
+    }
 }

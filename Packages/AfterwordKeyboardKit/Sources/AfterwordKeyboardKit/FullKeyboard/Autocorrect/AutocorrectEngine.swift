@@ -61,10 +61,16 @@ final class AutocorrectEngine {
     /// Learn how I type: typos you fixed the same way twice, and words you explicitly turned down.
     private(set) var learning = TypingLearning()
     private(set) var lastCorrection: AppliedCorrection?
-    /// Set when the user manually erases `lastCorrection` via Backspace all the way to its
-    /// start; if they immediately retype the exact original words, Space respects them.
+    /// Set when the user manually backspaces the delimiter after `lastCorrection` or erases
+    /// partway or all the way through `lastCorrection.corrected` (DEC-140): if they retype the
+    /// original text, Space respects it; if they erased letters of `corrected` and type a variant,
+    /// Space will not immediately re-apply `corrected`.
     private(set) var dismantledCorrection: AppliedCorrection?
     private var dismantledTypedAny = false
+    private var dismantledErasedLetters = false
+    private var dismantledLowestCount = 0
+    /// One-shot replacement suppressed for the current `finishWord` after erasing letters of it.
+    private var blockedDismantledReplacement: String?
     /// Whether the fix space would apply is autocorrect's own (`ownReplacement`), not a text
     /// replacement or a vocabulary spelling.
     private(set) var lastFixIsOwn = false
@@ -234,6 +240,9 @@ final class AutocorrectEngine {
     func clearDismantledCorrection() {
         dismantledCorrection = nil
         dismantledTypedAny = false
+        dismantledErasedLetters = false
+        dismantledLowestCount = 0
+        blockedDismantledReplacement = nil
     }
 
     func recordAppliedCorrection(original: String, corrected: String, anchor: String, changes: [AppliedCorrection.Change]) {
@@ -241,26 +250,52 @@ final class AutocorrectEngine {
         clearDismantledCorrection()
     }
 
-    /// Records when Backspace erased a just-applied autocorrection back to where it began.
+    /// Records when Backspace strips the delimiter after `lastCorrection` or erases partway or all
+    /// the way through `lastCorrection.corrected` (DEC-140).
     func noteDeleteAcrossCorrection(beforeDelete: String?, afterDelete: String?) {
         guard let lastCorrection,
-              let after = afterDelete,
-              lastCorrection.suffixAfterPrefix(in: after)?.isEmpty == true,
               let before = beforeDelete,
-              let remaining = lastCorrection.suffixAfterPrefix(in: before),
-              !remaining.isEmpty,
-              remaining.count <= lastCorrection.corrected.count + 2,
-              lastCorrection.corrected.hasPrefix(remaining.prefix(lastCorrection.corrected.count))
+              let after = afterDelete,
+              let remainingBefore = lastCorrection.suffixAfterPrefix(in: before),
+              let remainingAfter = lastCorrection.suffixAfterPrefix(in: after),
+              remainingAfter.count < remainingBefore.count,
+              remainingBefore.count <= lastCorrection.corrected.count + 2,
+              lastCorrection.corrected.hasPrefix(remainingAfter),
+              lastCorrection.corrected.hasPrefix(remainingBefore.prefix(lastCorrection.corrected.count))
         else { return }
-        dismantledCorrection = lastCorrection
+        let erasedIntoWord = remainingAfter.count < lastCorrection.corrected.count
+        if dismantledCorrection == lastCorrection {
+            dismantledErasedLetters = dismantledErasedLetters || erasedIntoWord
+            dismantledLowestCount = min(dismantledLowestCount, remainingAfter.count)
+        } else {
+            dismantledCorrection = lastCorrection
+            dismantledErasedLetters = erasedIntoWord
+            dismantledLowestCount = remainingAfter.count
+        }
         dismantledTypedAny = false
+        blockedDismantledReplacement = nil
+    }
+
+    /// True when the cursor sits exactly one trailing space before `dismantled.prefixAnchor`
+    /// (a one-space backspace overshoot right after erasing the corrected word), including
+    /// when a long field's host window trims the front of the text.
+    private func isOneSpaceBeforeAnchor(_ before: String, of dismantled: AppliedCorrection) -> Bool {
+        dismantled.prefixAnchor.count >= 2
+            && dismantled.prefixAnchor.last == " "
+            && !before.isEmpty
+            && dismantled.suffixAfterPrefix(in: before + " ")?.isEmpty == true
     }
 
     /// Drops `dismantledCorrection` when the host moves the cursor away from its prefix or
-    /// clears text typed since the erase (such as after Send), while keeping delayed echoes.
+    /// clears text typed since the erase (such as after Send), while keeping delayed echoes
+    /// and a one-space overshoot right before `prefixAnchor`.
     func hostDidChange(beforeInput: String?) {
         guard let dismantled = dismantledCorrection else { return }
-        guard let typed = dismantled.suffixAfterPrefix(in: beforeInput ?? "") else {
+        let before = beforeInput ?? ""
+        guard let typed = dismantled.suffixAfterPrefix(in: before) else {
+            if isOneSpaceBeforeAnchor(before, of: dismantled) {
+                return
+            }
             return clearDismantledCorrection()
         }
         if typed.isEmpty, dismantledTypedAny {
@@ -272,8 +307,25 @@ final class AutocorrectEngine {
     func isDismantledRetype(beforeInput: String?) -> Bool {
         guard let dismantled = dismantledCorrection,
               let typed = dismantled.suffixAfterPrefix(in: beforeInput ?? "") else { return false }
-        if !typed.isEmpty { dismantledTypedAny = true }
+        if typed.count > dismantledLowestCount || !dismantled.corrected.hasPrefix(typed) {
+            dismantledTypedAny = true
+        }
         return typed.caseInsensitiveCompare(dismantled.original) == .orderedSame
+    }
+
+    /// Whether `replacement` is the exact correction whose letters the user just erased at this anchor.
+    private func isBlockedDismantledReplacement(_ replacement: String, beforeInput: String?) -> Bool {
+        guard let dismantled = dismantledCorrection,
+              dismantledErasedLetters,
+              dismantled.suffixAfterPrefix(in: beforeInput ?? "") != nil else { return false }
+        return replacement.caseInsensitiveCompare(dismantled.corrected) == .orderedSame
+    }
+
+    /// Reads and clears the one-shot replacement blocked by `consumeDismantledRetype` when the user
+    /// erased letters of a correction and typed a variant instead of the exact original word.
+    func takeBlockedDismantledReplacement() -> String? {
+        defer { blockedDismantledReplacement = nil }
+        return blockedDismantledReplacement
     }
 
     #if !AFTERWORD_DISTRIBUTION
@@ -291,8 +343,13 @@ final class AutocorrectEngine {
     /// at the same anchor, suppressing the unwanted correction and returning its undone changes.
     @discardableResult
     func consumeDismantledRetype(beforeInput: String?) -> [AppliedCorrection.Change]? {
+        blockedDismantledReplacement = nil
         guard let dismantled = dismantledCorrection else { return nil }
-        guard let typed = dismantled.suffixAfterPrefix(in: beforeInput ?? ""), !typed.isEmpty else {
+        let before = beforeInput ?? ""
+        guard let typed = dismantled.suffixAfterPrefix(in: before), !typed.isEmpty else {
+            if isOneSpaceBeforeAnchor(before, of: dismantled) {
+                return nil
+            }
             clearDismantledCorrection()
             return nil
         }
@@ -309,12 +366,16 @@ final class AutocorrectEngine {
            dismantled.original.lowercased().hasPrefix(typed.lowercased() + " ") {
             return nil
         }
+        let erasedLetters = dismantledErasedLetters
         #if !AFTERWORD_DISTRIBUTION
-        if typed.caseInsensitiveCompare(dismantled.corrected) != .orderedSame {
+        if erasedLetters, typed.caseInsensitiveCompare(dismantled.corrected) != .orderedSame {
             handFix = (dismantled.original, dismantled.corrected, String(typed))
         }
         #endif
         clearDismantledCorrection()
+        if erasedLetters {
+            blockedDismantledReplacement = dismantled.corrected
+        }
         return nil
     }
 
@@ -455,7 +516,10 @@ final class AutocorrectEngine {
             && !isDismantledRetype(beforeInput: beforeInput)
 
         // Autocorrect off: your text replacements only.
-        let autoFix = replaced?.replacement ?? (allowAuto && isEnabled ? cautiousReplacement(for: token) : nil)
+        var autoFix = replaced?.replacement ?? (allowAuto && isEnabled ? cautiousReplacement(for: token) : nil)
+        if let candidate = autoFix, replaced == nil, isBlockedDismantledReplacement(candidate, beforeInput: beforeInput) {
+            autoFix = nil
+        }
         var pool: [String] = autoFix.map { [$0] } ?? []
 
         pool += candidates(for: token, autoFix: autoFix, limit: 2 - pool.count, model: predictionModel, corrects: isEnabled)
