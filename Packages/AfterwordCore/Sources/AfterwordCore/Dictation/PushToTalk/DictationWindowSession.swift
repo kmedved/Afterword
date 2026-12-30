@@ -25,9 +25,12 @@ public final class DictationWindowSession: Sendable {
     private let onEnd: @Sendable () -> Void
 
     /// `onEnd` runs once, when the session finishes or is cancelled.
+    /// `biasVersion` is read before each window is decoded and again at `finish()`; any window decoded under an earlier
+    /// version is decoded once more so a dictation that moved into Private drops terms heard under hub context.
     public init(
         configuration: WhisperUtteranceDecoder.Configuration,
         preview previewConfiguration: LiveTranscriptionSession.Configuration,
+        biasVersion: @escaping @Sendable () -> Int = { 0 },
         onEnd: @escaping @Sendable () -> Void = {},
         previewDecode: @escaping LiveTranscriptionSession.Decoder,
         decode: @escaping WhisperUtteranceDecoder.WindowDecoder
@@ -56,12 +59,27 @@ public final class DictationWindowSession: Sendable {
         let (stream, windows) = AsyncStream<[Float]>.makeStream()
         self.windows = windows
         worker = Task.detached(priority: .userInitiated) {
-            var texts: [String] = []
+            var decoded: [(samples: [Float], text: String, version: Int)] = []
             for await window in stream {
                 try Task.checkCancellation()
-                texts.append(try await WhisperUtteranceDecoder.decode(
+                let version = biasVersion()
+                let text = try await WhisperUtteranceDecoder.decode(
                     samples: window, configuration: configuration, decode: decode
-                ))
+                )
+                decoded.append((window, text, version))
+            }
+            let finalVersion = biasVersion()
+            var texts: [String] = []
+            texts.reserveCapacity(decoded.count)
+            for item in decoded {
+                try Task.checkCancellation()
+                if item.version == finalVersion {
+                    texts.append(item.text)
+                } else {
+                    texts.append(try await WhisperUtteranceDecoder.decode(
+                        samples: item.samples, configuration: configuration, decode: decode
+                    ))
+                }
             }
             return WhisperUtteranceDecoder.stitchOverlappingChunks(texts, maxOverlapWords: configuration.maxOverlapWords)
         }

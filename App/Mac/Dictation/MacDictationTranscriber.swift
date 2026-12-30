@@ -99,16 +99,25 @@ struct MacDictationRecognitionContext: Sendable {
 #if AFTERWORD_OWNER_BUILD
 /// The hub's learned terms for one dictation, which may turn out to be private after it has begun.
 final class MacLearnedTerms: Sendable {
-    private let isWithheld = OSAllocatedUnfairLock(initialState: false)
+    private let state = OSAllocatedUnfairLock(initialState: (isWithheld: false, version: 0))
+
+    /// Monotonic version that bumps when `withhold()` runs so earlier windows decoded with hub terms are re-decoded.
+    var version: Int { state.withLock(\.version) }
 
     /// What the hub last said, without the terms the owner ignores. From memory, never the network.
     var current: [String] {
-        guard !isWithheld.withLock({ $0 }) else { return [] }
+        guard !state.withLock(\.isWithheld) else { return [] }
         return HubContextClient.shared.snapshot()?.ignoring(AutoDomainTermBlocklist.shared.terms).autoDomainTerms ?? []
     }
 
     /// The Private section hears nothing of the hub's from here on.
-    func withhold() { isWithheld.withLock { $0 = true } }
+    func withhold() {
+        state.withLock { state in
+            guard !state.isWithheld else { return }
+            state.isWithheld = true
+            state.version += 1
+        }
+    }
 }
 #endif
 
@@ -456,9 +465,16 @@ actor MacDictationTranscriber {
         case .parakeet: .parakeetDictation
         default: .general
         }
+        #if AFTERWORD_OWNER_BUILD
+        let learnedTerms = context.learnedTerms
+        let biasVersion: @Sendable () -> Int = { learnedTerms?.version ?? 0 }
+        #else
+        let biasVersion: @Sendable () -> Int = { 0 }
+        #endif
         return MacWindowDictationSession(model: model, windows: DictationWindowSession(
             configuration: configuration,
             preview: previewConfiguration,
+            biasVersion: biasVersion,
             onEnd: { ledger.release(model) },
             previewDecode: { samples, includeTiming in
                 try await gate.tryRunIfIdle { try await preview(samples, includeTiming) } ?? LiveTranscriptionDecodeResult(text: "")

@@ -25,9 +25,10 @@ public final class HubTranscribeSocketServer: Sendable {
     }
 
     public typealias TranscribeHandler = @Sendable (_ samples: [Float], _ locale: Locale?) async -> Response
-    /// The same with the words to lean towards: nil from a device that sent none of its own.
+    /// The same with the words to lean towards: `biasTerms` is set when the caller sent `cleanup` (combining its
+    /// dictionary and filtered hub terms); otherwise `relayLearnedTerms` carries any learned terms attached by the relay.
     public typealias BiasedTranscribeHandler = @Sendable (
-        _ samples: [Float], _ locale: Locale?, _ biasTerms: [String]?
+        _ samples: [Float], _ locale: Locale?, _ biasTerms: [String]?, _ relayLearnedTerms: [String]?
     ) async -> Response
     public typealias CleanupHandler = @Sendable (_ text: String, _ request: HubCleanupRequest) async -> HubPipelinedCleanup?
     public typealias WarmHandler = @Sendable () async -> Void
@@ -44,8 +45,9 @@ public final class HubTranscribeSocketServer: Sendable {
         var bytes: Int?
         var locale: String?
         var cleanup: HubCleanupRequest?
+        var learnedTerms: [String]?
 
-        private enum CodingKeys: String, CodingKey { case v, op, sampleRate, bytes, locale, cleanup }
+        private enum CodingKeys: String, CodingKey { case v, op, sampleRate, bytes, locale, cleanup, learnedTerms }
 
         /// A `cleanup` it can't read never costs the transcription.
         init(from decoder: Decoder) throws {
@@ -56,6 +58,7 @@ public final class HubTranscribeSocketServer: Sendable {
             bytes = try header.decodeIfPresent(Int.self, forKey: .bytes)
             locale = try header.decodeIfPresent(String.self, forKey: .locale)
             header.read(.cleanup, into: &cleanup)
+            header.read(.learnedTerms, into: &learnedTerms)
         }
     }
 
@@ -74,7 +77,7 @@ public final class HubTranscribeSocketServer: Sendable {
         log: @escaping @Sendable (String) -> Void = { _ in }
     ) {
         self.init(
-            socketURL: socketURL, onWarm: onWarm, onBiasedTranscribe: { samples, locale, _ in await onTranscribe(samples, locale) },
+            socketURL: socketURL, onWarm: onWarm, onBiasedTranscribe: { samples, locale, _, _ in await onTranscribe(samples, locale) },
             onCleanup: onCleanup, log: log
         )
     }
@@ -166,7 +169,10 @@ public final class HubTranscribeSocketServer: Sendable {
 
         let locale = header.locale?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         switch await onTranscribe(
-            Self.decodeInt16LEToFloat(pcm), locale.isEmpty ? nil : Locale(identifier: locale), header.cleanup?.recognitionTerms
+            Self.decodeInt16LEToFloat(pcm),
+            locale.isEmpty ? nil : Locale(identifier: locale),
+            header.cleanup?.recognitionTerms,
+            header.learnedTerms
         ) {
         case .ok(let text, let engine, let asrMs, let audioMs):
             var reply: [String: Any] = ["ok": true, "text": text, "engine": engine, "asrMs": asrMs, "audioMs": audioMs]

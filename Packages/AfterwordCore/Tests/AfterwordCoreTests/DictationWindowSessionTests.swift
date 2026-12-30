@@ -68,4 +68,32 @@ struct DictationWindowSessionTests {
         room.append([Float](repeating: 0, count: 1_600) + tone(-20, ms: 500) + tone(Self.roomDB, ms: 120))
         #expect(room.samplesSinceSpeech == 1_920)
     }
+
+    @Test("Windows decoded before hub terms were withheld are decoded again for Private")
+    func redecodesEarlierWindowWhenBiasVersionChanges() async throws {
+        let version = Mutex(0)
+        let firstWindowDecoded = AsyncStream<Void>.makeStream()
+        let configuration = WhisperUtteranceDecoder.Configuration(
+            maxWindowSamples: 16_000, overlapSamples: 0, minimumClipSamples: 160, maxOverlapWords: 0
+        )
+        let session = DictationWindowSession(
+            configuration: configuration,
+            preview: .general,
+            biasVersion: { version.withLock { $0 } },
+            previewDecode: { _, _ in LiveTranscriptionDecodeResult(text: "") },
+            decode: { _ in
+                let v = version.withLock { $0 }
+                if v == 0 { firstWindowDecoded.continuation.yield() }
+                return v == 0 ? "hub-biased" : "plain-private"
+            }
+        )
+        // First full window (1 s = 16,000 samples) decodes under version 0 (with hub terms).
+        session.append(tone(-20, ms: 1_000))
+        for await _ in firstWindowDecoded.stream { break }
+        // Dictation transitions into Private before release, bumping version and adding a second window.
+        version.withLock { $0 = 1 }
+        session.append(tone(-20, ms: 200))
+        let result = try await session.finish()
+        #expect(result.text == "plain-private plain-private")
+    }
 }

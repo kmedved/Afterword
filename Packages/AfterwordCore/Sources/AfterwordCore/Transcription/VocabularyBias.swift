@@ -50,6 +50,8 @@ public struct VocabularyBiasTrie: Sendable {
     public static let maximumWeight: Float = 3
     /// `State.pending` has a bit per token of a term.
     static let maximumTermTokens = 64
+    /// Rejects prose hints in O(1) before quadratic BPE merge tokenization.
+    static let maximumTermBytes = 256
 
     /// `weight` as it may be used; 0 turns biasing off.
     public static func clampedWeight(_ weight: Float) -> Float {
@@ -72,12 +74,14 @@ public struct VocabularyBiasTrie: Sendable {
         var pending: UInt64 = 0
         /// Tokens of a term that is complete if its word ends here.
         var completes = 0
+        /// Weights of a term followed by a plural `s`, earned only if the word ends at the next token or EOS.
+        var pluralPending = 0
         var isInsideWord = false
         /// Tokens of finished terms: theirs to keep.
         public internal(set) var earned = 0
 
         /// The weights in the hypothesis's score now.
-        public var weights: Int { earned + pending.nonzeroBitCount }
+        public var weights: Int { earned + max(pending.nonzeroBitCount, pluralPending) }
 
         mutating func earn() {
             let term = VocabularyBiasTrie.lowBits(completes)
@@ -165,8 +169,9 @@ public struct VocabularyBiasTrie: Sendable {
         "why", "will", "with", "work", "would", "yeah", "yes", "yet", "you", "your",
     ]
 
-    /// Not a stopword or a phrase of nothing else, and of one or two characters only an acronym ("T3").
+    /// Not a stopword or a phrase of nothing else, within the byte cap, and of one or two characters only an acronym ("T3").
     static func isUseful(_ term: String) -> Bool {
+        guard term.utf8.count <= maximumTermBytes else { return false }
         let words = term.split { !$0.isLetter && !$0.isNumber && $0 != "'" }
         guard words.contains(where: { !stopwords.contains($0.lowercased()) }) else { return false }
         return words.reduce(0) { $0 + $1.count } > 2 || isAcronym(term)
@@ -203,8 +208,18 @@ public struct VocabularyBiasTrie: Sendable {
     func advance(_ state: State, by token: Int) -> State {
         var next = state
         let isSameWord = continuesWord[token] && state.isInsideWord
-        if next.completes > 0, !isSameWord || token == plural { next.earn() }
+        var deferredPlural = 0
+        if !isSameWord {
+            if next.completes > 0 {
+                next.earn()
+            } else if next.pluralPending > 0 {
+                next.earned += next.pluralPending
+            }
+        } else if next.completes > 0, token == plural {
+            deferredPlural = (next.pending & Self.lowBits(next.completes)).nonzeroBitCount
+        }
         next.completes = 0
+        next.pluralPending = deferredPlural
         next.isInsideWord = endsInsideWord[token]
 
         var node = state.node
@@ -227,7 +242,12 @@ public struct VocabularyBiasTrie: Sendable {
     /// The end of the text: a complete term is earned, and the rest is given back.
     func finish(_ state: State) -> State {
         var last = state
-        last.earn()
+        if last.completes > 0 {
+            last.earn()
+        } else if last.pluralPending > 0 {
+            last.earned += last.pluralPending
+        }
+        last.pluralPending = 0
         last.pending = 0
         last.node = 0
         return last

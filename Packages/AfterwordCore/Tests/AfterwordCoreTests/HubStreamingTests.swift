@@ -570,9 +570,9 @@ struct HubStreamingTests {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hub-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: dir) }
         let socket = dir.appendingPathComponent("hub.sock")
-        let heard = Mutex<[[String]?]>([])
-        let server = HubTranscribeSocketServer(socketURL: socket, onBiasedTranscribe: { _, _, terms in
-            heard.withLock { $0.append(terms) }
+        let heard = Mutex<[([String]?, [String]?)]>([])
+        let server = HubTranscribeSocketServer(socketURL: socket, onBiasedTranscribe: { _, _, terms, learned in
+            heard.withLock { $0.append((terms, learned)) }
             return .ok(text: "ask Kalshi", engine: "cohere-2.0", asrMs: 12, audioMs: 100)
         })
         try server.start()
@@ -583,13 +583,17 @@ struct HubStreamingTests {
         asked.ignoredTerms = ["pressed twice"]
         asked.hubContext = HubContextSnapshot(autoDomainTerms: ["Kalshi", "Pressed Twice"])
         let cleanup = String(decoding: try JSONEncoder().encode(asked), as: UTF8.self)
-        for field in [#","cleanup":\#(cleanup)"#, ""] {
+        for field in [#","cleanup":\#(cleanup)"#, #","learnedTerms":["Kalshi"]"#, ""] {
             let header = #"{"v":1,"sampleRate":16000,"bytes":3200\#(field)}"#
             _ = try await Task.detached {
                 try TrainingHubUploadTests.sendUnixRequest(to: socket, header: header, payload: Data(count: 3_200))
             }.value
         }
-        #expect(heard.withLock { $0 } == [["shot clock", "Kalshi"], nil])
+        let received = heard.withLock { $0 }
+        #expect(received.count == 3)
+        #expect(received[0].0 == ["shot clock", "Kalshi"] && received[0].1 == nil)
+        #expect(received[1].0 == nil && received[1].1 == ["Kalshi"])
+        #expect(received[2].0 == nil && received[2].1 == nil)
     }
 
     @Test("A disconnected relay cancels an in-flight hub cleanup")

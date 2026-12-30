@@ -55,7 +55,7 @@ public struct VocabularyBeamSearch: Sendable {
             hypothesis.logProbability + weight * Float(weights(hypothesis))
         }
         let leaning = hypotheses.max { settled($0) < settled($1) }
-        let best = leaning.flatMap { weights($0) > weights(plain) ? $0 : nil } ?? plain
+        let best = leaning.flatMap { weights($0) > weights(plain) && settled($0) > settled(plain) ? $0 : nil } ?? plain
         return (best.tokens, best.isFinished)
     }
 

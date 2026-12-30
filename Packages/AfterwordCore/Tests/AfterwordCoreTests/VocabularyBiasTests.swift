@@ -106,6 +106,17 @@ struct VocabularyBiasTrieTests {
         #expect(Tiny.read("▁play", "er", in: trie).weights == 0)
         #expect(Tiny.read("▁play", "▁the", in: trie).weights == 1)
         #expect(Tiny.read("▁play", "s", in: trie).weights == 1)
+        #expect(Tiny.read("▁play", "s", "▁the", in: trie).earned == 1)
+        #expect(trie.finish(Tiny.read("▁play", "s", in: trie)).earned == 1)
+        // A word that keeps going after `s` ("plays" inside "playst...") never keeps the plural bonus.
+        #expect(Tiny.read("▁play", "s", "t", in: trie).weights == 0)
+        #expect(trie.finish(Tiny.read("▁play", "s", "t", in: trie)).earned == 0)
+    }
+
+    @Test func rejectsLongProseHintsBeforeTokenizing() {
+        let prose = String(repeating: "Kalman ", count: 2_300) // ~16,100 chars
+        #expect(!VocabularyBiasTrie.isUseful(prose))
+        #expect(Tiny.trie(prose).isEmpty)
     }
 
     @Test func aLongerTermGoesOnFromAShorterOne() {
@@ -222,6 +233,20 @@ struct VocabularyBeamSearchTests {
             texts = search.active.map { $0.tokens.map { Tiny.pieces[$0] }.joined() }
         }
         #expect(search.best.tokens.map { Tiny.pieces[$0] }.joined() == "▁Bibigon")
+    }
+
+    @Test func finishedGreedyBeatsLowerScoringTerms() {
+        // Greedy ends immediately (logit 0), while four single-token terms (-2.25) momentarily outrank it with +2.5
+        // pending and evict it from the 4-wide beam, then pay log(0.55) to end (-0.348 net below greedy).
+        let trie = Tiny.trie("Kal", "mul", "bot", "pla")
+        let result = Tiny.decode(trie, weight: 2.5) { text in
+            if text.isEmpty {
+                return ["end": 0, "▁Kal": -2.25, "▁mul": -2.25, "▁bot": -2.25, "▁pla": -2.25]
+            }
+            return ["end": log(0.55), ".": log(0.45)]
+        }
+        #expect(result.text == "")
+        #expect(result.isFinished)
     }
 
     @Test func stopsAtTheLimitWithoutAnEnd() {

@@ -558,10 +558,21 @@ final class MacDictationController: ObservableObject {
                     if let model = await self?.preferences.cloudCleanup.model { cleanup.prewarm(primary: model, isAutomatic: true) }
                     await transcriber.warmCohere2BForHub()
                 },
-                onBiasedTranscribe: { [weak self] samples, locale, terms in
-                    // The dictionary is the same on every device, for one that sent nothing with its audio.
-                    let mine = terms == nil ? await self?.preferences.vocabulary.recognitionHints : nil
-                    return await transcriber.transcribeForHub(samples: samples, locale: locale, biasTerms: terms ?? mine ?? [])
+                onBiasedTranscribe: { [weak self] samples, locale, terms, relayLearned in
+                    // With `cleanup`, `terms` already combines the caller's dictionary and filtered hub terms.
+                    // Without `cleanup`, combine this hub's synced dictionary with the relay's learned terms (or cached
+                    // hub snapshot), still honoring the ignored-term blocklist.
+                    let biasTerms: [String]
+                    if let terms {
+                        biasTerms = terms
+                    } else {
+                        let mine = await self?.preferences.vocabulary.recognitionHints ?? []
+                        let ignored = Set(AutoDomainTermBlocklist.shared.terms.map { $0.lowercased() })
+                        let learned = (relayLearned ?? HubContextClient.shared.snapshot()?.autoDomainTerms ?? [])
+                            .filter { !ignored.contains($0.lowercased()) }
+                        biasTerms = mine + learned
+                    }
+                    return await transcriber.transcribeForHub(samples: samples, locale: locale, biasTerms: biasTerms)
                 },
                 onCleanup: { text, request in await cleanup.run(text, for: request) },
                 log: { message in log.info(message) }

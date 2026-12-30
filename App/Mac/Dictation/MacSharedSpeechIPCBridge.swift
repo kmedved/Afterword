@@ -586,6 +586,8 @@ private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandl
             // The hub remembers what it hears for the owner's other devices, unless it's told to keep nothing.
             var keepsNothing = HubCleanupRequest()
             keepsNothing.blocksCleanup = true
+            keepsNothing.vocabulary = context.preferences.vocabulary
+            keepsNothing.ignoredTerms = AutoDomainTermBlocklist.shared.terms
             return keepsNothing
         }
         guard request.runPipeline, var asked = HubCleanupRequest(context.preferences, bundleID: context.bundleID) else { return nil }
