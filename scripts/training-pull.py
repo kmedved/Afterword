@@ -1029,7 +1029,8 @@ def sweep_locked(vault, now):
     filter_jsonl(vault.p("pulls.jsonl"), lambda o: is_num(o.get("at")) and o["at"] > now - KEEP_PULLS)
     filter_jsonl(vault.p("nightly.jsonl"), lambda o: is_num(o.get("at")) and o["at"] > now - KEEP_PULLS)
     with flocked(vault.p(ALERTS_LOCK)):  # never between an alert's read and its append
-        sweep_alerts(vault.p(ALERTS), lambda o: floors.get(o.get("deviceID"), vault_floor))
+        sweep_alerts(vault.p(ALERTS),
+                     lambda o: (now - KEEP_PULLS) if o.get("kind") == "pull" else floors.get(o.get("deviceID"), vault_floor))
     sweep_reports(vault, now, vault_floor)
 
     fixtures_path = vault.p("fixtures", "fixtures.json")
@@ -2118,7 +2119,7 @@ def find_pull_alerts(vault, now, notified_up_to):
     path = vault.p("pulls.jsonl")
     if not is_file(path):
         return []
-    by_channel, channel_to_dev, last_ok_by_dev = {}, {}, {}
+    by_channel, channel_to_dev, last_ok_by_ch = {}, {}, {}
     for _, o, term in jsonl(read_bytes(path)):
         if not (term and o and is_num(o.get("at")) and o["at"] <= now and isinstance(o.get("device"), str) and o["device"]):
             continue
@@ -2127,7 +2128,7 @@ def find_pull_alerts(vault, now, notified_up_to):
         dev_id = o.get("deviceID")
         if o.get("ok") is True and is_uuid(dev_id):
             channel_to_dev[ch] = dev_id
-            last_ok_by_dev[dev_id] = max(last_ok_by_dev.get(dev_id, -math.inf), o["at"])
+            last_ok_by_ch[ch] = max(last_ok_by_ch.get(ch, -math.inf), o["at"])
     alerts = []
     for ch, rows in sorted(by_channel.items()):
         rows.sort(key=lambda r: r["at"])
@@ -2148,15 +2149,19 @@ def find_pull_alerts(vault, now, notified_up_to):
                 dev_id = tail
         dev_name = (read_json(vault.p("devices", dev_id, "device.json")) or {}).get("name") if dev_id else None
         label = f"{dev_name} ({ch})" if dev_name else ch
-        other_ok = bool(dev_id and last_ok_by_dev.get(dev_id, -math.inf) > first)
-        sync_note = "another channel for this device is still syncing" if other_ok else "no other channel has synced since"
+        other_ok = bool(dev_id and any(
+            ch2 != ch and channel_to_dev.get(ch2) == dev_id and t_ok > max(first, last - PULL_ALERT_SPAN)
+            for ch2, t_ok in last_ok_by_ch.items()
+        ))
+        sync_note = ("another channel for this device is still syncing" if other_ok
+                     else "no other channel has synced in the last 24 h")
         errs = [r["error"].splitlines()[0].strip()[:120] for r in failed
                 if isinstance(r.get("error"), str) and r["error"].strip()]
         reasons = count_by(errs) if errs else {"pull_failed": len(failed)}
-        top_err = max(reasons, key=lambda k: (reasons[k], k))
+        last_err = errs[-1] if errs else "pull failed"
         hours = round((last - first) / 3600.0)
         message = (f"{label}: {len(failed)} consecutive pulls failed over {hours} h since {local_time(first, now)} "
-                   f"({sync_note}; last error: {top_err}).")
+                   f"({sync_note}; last error: {last_err}).")
         alerts.append({"deviceID": ch, "device": dev_name or ch, "kind": "pull", "count": len(failed),
                        "of": len(failed), "firstCapturedAt": first, "upTo": last, "engines": {},
                        "selected": {}, "reasons": reasons, "message": message})
@@ -7639,26 +7644,43 @@ class TrainingPullTests(unittest.TestCase):
         alerts = check_alerts(self.vault, now=NOW)
         self.assertEqual([(a["kind"], a["deviceID"], a["count"]) for a in alerts], [("pull", ch, 27)])
         self.assertIn("27 consecutive pulls failed over 26 h", alerts[0]["message"])
-        self.assertIn("no other channel has synced since", alerts[0]["message"])
-        # Additional failures in the same outage do not re-alert.
+        self.assertIn("no other channel has synced in the last 24 h", alerts[0]["message"])
+        # Additional failures (including past the 21-day dictation retention window & Delete Everything) do not re-alert.
         write_pulls([fail(NOW + 3600)])
         self.assertEqual(check_alerts(self.vault, now=NOW + 3600), [])
+        later_outage = NOW + 25 * DAY
+        write_pulls([fail(later_outage, err="latest transport error")])
+        self.settings(purgeBefore=later_outage)
+        sweep(self.vault, now=later_outage)
+        self.assertEqual(check_alerts(self.vault, now=later_outage), [])
+        self.settings(purgeBefore=0)
         # A successful pull ends the outage and teaches the friendly name + re-arms for a future outage.
+        t_ok = later_outage + 3600
         with open(os.path.join(self.train, "device.json"), "w") as f:
             json.dump({"schema": "afterword.training.device", "v": 1, "deviceID": DEV, "platform": "ios",
                        "name": "Konstantin's iPhone", "generation": 1, "retentionDays": 21}, f)
-        self.dictation(1, NOW + 7200)
-        self.pull(now=NOW + 7200)
-        write_pulls([ok(NOW + 7200)])
-        # New outage while tailnet HTTPS still syncs for the same deviceID.
-        t0 = NOW + 10800
-        write_pulls([fail(t0 + i * 3600) for i in range(25)] + [ok(t0 + 10 * 3600, device=f"tailnet:{DEV}")])
+        self.dictation(1, t_ok)
+        self.pull(now=t_ok)
+        write_pulls([ok(t_ok)])
+        # New outage while tailnet HTTPS still syncs within the last 24 h (and reports the actual latest error).
+        t0 = t_ok + 3600
+        write_pulls([fail(t0 + i * 3600) for i in range(24)]
+                    + [fail(t0 + 24 * 3600, err="brand new latest error")]
+                    + [ok(t0 + 10 * 3600, device=f"tailnet:{DEV}")])
         alerts2 = check_alerts(self.vault, now=t0 + 25 * 3600)
         self.assertEqual([(a["kind"], a["deviceID"], a["count"]) for a in alerts2], [("pull", ch, 25)])
         self.assertIn("Konstantin's iPhone", alerts2[0]["message"])
         self.assertIn("another channel for this device is still syncing", alerts2[0]["message"])
+        self.assertIn("last error: brand new latest error", alerts2[0]["message"])
+        # If the other channel also went silent > 24 h ago, do not claim it is still syncing.
+        t_both = t0 + 60 * 3600
+        write_pulls([ok(t_both - 3600), fail(t_both)]
+                    + [fail(t_both + i * 3600) for i in range(1, 30)])
+        alerts3 = check_alerts(self.vault, now=t_both + 30 * 3600)
+        self.assertEqual(len(alerts3), 1)
+        self.assertIn("no other channel has synced in the last 24 h", alerts3[0]["message"])
         # Abandoned channel whose last failure is > ALERT_LOOKBACK old stays quiet.
-        self.assertEqual(check_alerts(self.vault, now=t0 + 25 * 3600 + ALERT_LOOKBACK + 60, dry_run=True), [])
+        self.assertEqual(check_alerts(self.vault, now=t_both + 30 * 3600 + ALERT_LOOKBACK + 60, dry_run=True), [])
 
     def test_truncation_alerts_on_hub_2b_or_blind_listening_without_words(self):
         t0 = time.time() - ALERT_COOLDOWN - 600
@@ -8006,6 +8028,10 @@ def run_command(args):
         alerts_to_t3(vault, args.thread, args.t3, args.off)
     elif cmd == "listen" and args.record:
         print(listen_record(vault, args.record, args.listener, sys.stdin.read(1 << 20), selection=args.selection))
+        try:
+            check_alerts(vault)
+        except Exception as e:
+            print(f"[check_alerts] {type(e).__name__}: {e}", file=sys.stderr)
     elif cmd == "listen":
         for clip in listen_queue(vault, args.days, include_unflagged=args.all):
             print(json.dumps(clip, sort_keys=True), flush=True)
