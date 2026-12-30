@@ -287,19 +287,15 @@ extension MacHandheldDesktop {
     /// A launcher can show a caret with the keyboard still in another app.
     /// Reactivate just Skydive on an intentional hold, never on Refresh.
     private func focusSkydive(_ pid: pid_t, field: AXUIElement) async {
-        guard !skydiveHasFocus(pid, field: field),
-              let app = NSRunningApplication(processIdentifier: pid), unlocked else { return }
-        // Activating an already visible floating panel alone leaves it unfocused.
-        app.hide()
-        try? await Task.sleep(for: .milliseconds(170))
-        app.activate(options: [])
-        // Activation is asynchronous. An immediate unhide can bring the
-        // window back without routing keyboard input to the editor.
+        guard unlocked, !skydiveHasFocus(pid, field: field) else { return }
+        // An ordinary activation request from a long-running background
+        // receiver can be refused. Ask the existing launcher directly.
+        let target = AXUIElementCreateApplication(pid)
+        AXUIElementSetAttributeValue(target, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         for _ in 0..<15 {
             try? await Task.sleep(for: .milliseconds(80))
             if skydiveHasFocus(pid, field: field) || !unlocked { return }
         }
-        if app.isHidden { app.unhide() }
     }
 
     // The launcher can report an AXValue while it still displays an empty
@@ -344,7 +340,8 @@ extension MacHandheldDesktop {
             if let previous, let pid = current.launcherPID, previous.processIdentifier != pid,
                !previous.isTerminated, !previous.isHidden, unlocked,
                attribute(AXUIElementCreateApplication(pid), "AXFrontmost") as? Bool == true {
-                previous.activate(options: [])
+                let original = AXUIElementCreateApplication(previous.processIdentifier)
+                AXUIElementSetAttributeValue(original, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
             }
         }
         var typed = false
@@ -401,7 +398,8 @@ extension MacHandheldDesktop {
             if await observeSkydive(active: true, editor: same) { return "started" }
             return unlocked && value(same, "AXValue") == text ? "drafted" : "unconfirmed"
         } while ContinuousClock.now < deadline
-        log.info("R1 Skydive: no submit control or focused launcher before timeout")
+        log.info(typed ? "R1 Skydive: could not confirm the complete draft before submit"
+                       : "R1 Skydive: left a draft because the typing panel could not take focus")
         return unlocked && value(field, "AXValue") == text ? "drafted" : "changed"
     }
 
