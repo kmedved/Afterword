@@ -280,20 +280,31 @@ extension MacHandheldDesktop {
             launcherPID = opened.processIdentifier
         }
 
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(8)
+        var handedBack = false
         repeat {
-            try? await Task.sleep(for: .milliseconds(125))
+            try? await Task.sleep(for: .milliseconds(100))
             guard unlocked else { break }
+            // A nonactivating launcher can intercept keys before its text
+            // field exists. Hand back the keyboard as soon as its window
+            // appears, independently of the slower editor readiness check.
+            if !handedBack, let previous, let pid = launcherPID, pid != previous.processIdentifier,
+               !previous.isHidden, !previous.isTerminated,
+               let app = signedApp(bundle: bundle, team: Self.openAITeam),
+               let windows = attribute(app, "AXWindows") as? [AXUIElement],
+               windows.contains(where: { value($0, "AXTitle") == "Skydive Launcher" }) {
+                handedBack = true
+                if previous.isActive {
+                    AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                    for _ in 0..<10 {
+                        try? await Task.sleep(for: .milliseconds(40))
+                        if !unlocked || attribute(app, "AXFrontmost") as? Bool == true { break }
+                    }
+                }
+                restoreFocus(previous, from: pid)
+            }
             let current = skydive()
             if current.state == .ready || current.state == .draft || current.state == .active {
-                // A floating launcher can own the keyboard while the original
-                // app still appears frontmost. Give the launcher normal focus
-                // first so the deferred handoff actually releases the keyboard.
-                if let previous, previous.isActive, !previous.isTerminated,
-                   let pid = current.launcherPID, pid == launcherPID, pid != previous.processIdentifier,
-                   let field = current.field, attribute(field, "AXFocused") as? Bool == true {
-                    await focusSkydive(pid, field: field)
-                }
                 return current.state.card
             }
         } while ContinuousClock.now < deadline
