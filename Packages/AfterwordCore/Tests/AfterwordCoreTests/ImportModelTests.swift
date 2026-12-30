@@ -544,6 +544,12 @@ struct ImportQueueAndUploadTests {
         #expect(CloudZone.fetched(byPhone: false).map(\.rawValue) == ["Library", "Audio", "Private", "PrivateAssets"])
 
         let allCreated = Set(CloudZone.allCases.map(\.rawValue))
+        // What Sync Now reads by itself as well.
+        #expect(CloudZone.fetched(byPhone: true, createdZones: allCreated, privatePaused: false) == [.library, .privateItems])
+        #expect(CloudZone.fetched(byPhone: true, createdZones: allCreated, privatePaused: true) == [.library])
+        #expect(CloudZone.fetched(byPhone: true, createdZones: [], privatePaused: false) == [.library])
+        #expect(CloudZone.fetched(byPhone: false, createdZones: allCreated, privatePaused: false) == CloudZone.allCases)
+        #expect(CloudZone.fetched(byPhone: false, createdZones: allCreated, privatePaused: true) == [.library, .audio])
         #expect(CloudZone.excludedFromFetch(byPhone: true, createdZones: allCreated, privatePaused: false).map(\.rawValue) == ["Audio", "PrivateAssets"])
         #expect(CloudZone.excludedFromFetch(byPhone: true, createdZones: ["Library"], privatePaused: false).map(\.rawValue) == ["Audio", "Private", "PrivateAssets"])
         #expect(CloudZone.excludedFromFetch(byPhone: true, createdZones: allCreated, privatePaused: true).map(\.rawValue) == ["Audio", "Private", "PrivateAssets"])
