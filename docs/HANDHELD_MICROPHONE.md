@@ -36,8 +36,13 @@ An offline recording can go to history but never overwrites a later clipboard.
 
 R1 Mic 1.10 remembers the last home address that passed the Studio's TLS checks. A miss while a VPN is active can try the Studio's paired Tailscale address before a fresh local lookup. Both TLS routes verify the same local hostname and paired certificate before transmitting the token. Only a verified home lookup changes the saved home address. Recordings whose first connection takes over 1.5 seconds go to history.
 
-**Dictate** is the default. Tapping it checks the current editor and sends no audio or text. A hold of 300 ms or longer requests a single submission only
-on the initial live connection and only in T3 Tabs. You may paste first. Put the caret where you want to dictate and leave
+**Mic → Dictate** is the default. In other Mac apps, focus an editable field, hold the gray button while
+speaking and release to type. The paired R1 uses Afterword’s normal dictation insertion. It never presses
+Return or offers a second click to submit. A successful hold returns `inserted` with `cursorOnly: true`.
+A tap, speech and another tap also types a draft, including in T3.
+
+In T3 Tabs, a hold of 300 ms or longer requests one submission on the initial live connection.
+A different app cannot receive a failed T3 send. You may paste first. Put the caret where you want to dictate and leave
 the selection collapsed. The same named composer, window, thread route, text and caret must remain in place through release.
 A paired live R1 uses the existing private connection to T3 Tabs 466 or later. The foreground desktop checks
 its chat editor at the press. Only a hold can restore the cursor in a single visible editor, and only when no
@@ -45,7 +50,7 @@ dialog, conflicting input or selection is active. The editor keeps the original 
 Afterword receives short snippets around that caret for spacing. It transcribes as usual, including the
 non-activating live preview even if the library is hidden. On delivery, T3 compares the reservation, inserts the
 plain text once and, for a hold, activates the ordinary submit control. It never activates Stop or Resume.
-A lost acknowledgement means check T3. All R1 holds and all R1 typing in T3 require this direct
+A lost acknowledgement means check T3. All R1 typing and sending in T3 require this direct
 connection. If T3 cannot confirm the editor, Afterword keeps the words in dictation history when
 enabled. It never tries to paste or press a key in T3. **Copy** is still a separate, explicit action.
 

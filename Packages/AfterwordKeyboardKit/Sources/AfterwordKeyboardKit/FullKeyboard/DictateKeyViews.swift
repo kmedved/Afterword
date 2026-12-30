@@ -22,10 +22,14 @@ final class DictateKeyControl: UIControl {
     var onPress: ((TimeInterval) -> Void)?
     /// The press became a slide (the menu) or was cancelled before it was a tap or a hold.
     var onPressAbandoned: (() -> Void)?
-    /// A tap or still hold: dictate, or open Afterword.
+    /// A quick tap (or accessibility activate): toggle-style dictate, never release-to-send.
+    var onTap: (() -> Void)?
+    /// A still hold crossed `DictateKeyGesture.holdDuration`: push to talk start.
     var onHold: (() -> Void)?
     /// The finger lifted after a still hold: push to talk's finish.
     var onHoldRelease: (() -> Void)?
+    /// The touch was cancelled by iOS after a hold already fired (user will finish via Done instead).
+    var onHoldCancel: (() -> Void)?
     /// Points are in this control's coordinates.
     var onMenuOpen: ((CGPoint) -> Void)?
     var onMenuDrag: ((CGPoint) -> Void)?
@@ -66,7 +70,7 @@ final class DictateKeyControl: UIControl {
     }
 
     override func accessibilityActivate() -> Bool {
-        onHold?()
+        (onTap ?? onHold)?()
         return true
     }
 
@@ -115,7 +119,7 @@ final class DictateKeyControl: UIControl {
         case .releaseMenu:
             if let touch { onMenuRelease?(touch.location(in: self)) }
         case .tap:
-            onHold?()
+            (onTap ?? onHold)?()
         case .release:
             onHoldRelease?()
         default:
@@ -126,8 +130,11 @@ final class DictateKeyControl: UIControl {
     override func cancelTracking(with event: UIEvent?) {
         stopTimer()
         isHighlighted = false
+        let wasFired = gesture.state == .fired
         if gesture.cancel() == .abandon {
             onPressAbandoned?()
+        } else if wasFired {
+            onHoldCancel?()
         }
     }
 

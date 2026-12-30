@@ -50,6 +50,8 @@ final class MacHandheldDictation {
     /// The press got here as it happened, so what had the cursor then is where it was going.
     var isLive = true
     var sendToT3 = false
+    /// A hold outside T3 types into this app only. Never fall back to it after a failed T3 reservation.
+    var cursorHoldPID: pid_t?
     var sendDraft: (@MainActor () async -> HandheldOutcome?)?
     var copyOnly = false
     var reviewDelivery: String?
@@ -281,6 +283,36 @@ private final class HandheldPMDesk {
         guard let app = frontT3 else { return false }
         let reply = await bridge.request("composer", key: "check", draftId: id)
         return reply?.state == "ready" && frontT3?.processIdentifier == app.processIdentifier
+    }
+
+    /// Strictly reserves a focused T3 Tabs thread composer for a Mac hotkey hold (`key: "dictate"`).
+    /// Never redirects from search boxes, terminals, or embedded browsers (R1's `hold` stays unchanged).
+    func reserveHotkeyChat(_ id: UUID) async -> MacHandheldReceiver.HotkeyChatReservation {
+        guard let app = frontT3 else { return .targetLost }
+        let pid = app.processIdentifier
+        let response = await bridge.request("composer", key: "dictate", draftId: id)
+        guard frontT3?.processIdentifier == pid else { return .targetLost }
+        guard let reply = response, reply.state == "ready", let before = reply.before, let after = reply.after else {
+            if let response {
+                log.info("Hotkey send: native T3 dictate unavailable, \(response.reason ?? response.state)")
+                if response.reason == "background" { return .targetLost }
+            }
+            return .refused
+        }
+        let target = MacDictationTarget(
+            appBundleID: app.bundleIdentifier, appName: app.localizedName, processID: pid,
+            windowTitle: nil, element: nil, isSecure: false, textBefore: before, textAfter: after, selectedText: nil
+        )
+        return .armed(.init(target: target, separateSpeech: reply.separateSpeech == true, insert: { [weak self] text in
+            guard let self, self.frontT3?.processIdentifier == pid else { return "foreground" }
+            let reply = await self.bridge.request("composer", key: "insert", draftId: id, text: text)
+            if reply?.state == "inserted", reply?.reason == "recording" { return "recordingDraft" }
+            if let reason = reply?.reason, reply?.state == "refused" || reply?.state == "changed" {
+                self.log.info("Hotkey send: native T3 insert declined, \(reason)")
+                return "declined-" + reason
+            }
+            return reply?.state ?? "unconfirmed"
+        }, submit: { nil }))
     }
 
     func reserveChat(_ id: UUID, hold: Bool, connection: HandheldConnection) async -> MacHandheldDictation.Chat? {
@@ -567,16 +599,26 @@ final class MacHandheldReceiver {
     }
 
     /// Called every couple of seconds. Pairing and removal need no app restart.
+    /// `r1-pm.sock` stays listening in personal builds whenever Mac dictation is active so T3 Tabs
+    /// desktop can connect for Mac hotkey release-to-send even on Macs without a paired R1.
     func refresh(mayListen: Bool) {
         guard mayListen else { stop(); return }
         refresh(.tailnet, marker: devicesURL)
         refresh(.wifi, marker: wifiDirectory.appendingPathComponent("r1.sha256"))
         refresh(.tailscaleTLS, marker: wifiDirectory.appendingPathComponent("tailscale.json"))
-        if paired[.wifi]?.devices.isEmpty == false || paired[.tailscaleTLS]?.devices.isEmpty == false {
-            try? pmDesk.start()
-        } else {
-            pmDesk.stop()
-        }
+        try? pmDesk.start()
+    }
+
+    enum HotkeyChatReservation {
+        case armed(MacHandheldDictation.Chat)
+        case refused
+        case targetLost
+    }
+
+    var isUnlocked: Bool { pmDesk.unlocked }
+
+    func reserveHotkeyChat(_ id: UUID) async -> HotkeyChatReservation {
+        await pmDesk.reserveHotkeyChat(id)
     }
 
     private func refresh(_ route: Route, marker: URL) {
@@ -819,7 +861,11 @@ final class MacHandheldReceiver {
         dictation.sendToT3 = recording.kind == .dictation && dictation.isLive && recording.live == true && recording.sendToT3 == true
         let offerSend = recording.kind == .dictation && dictation.isLive && recording.live == true
             && recording.offerSend == true && !dictation.sendToT3
-        if route.usesTLS, dictation.sendToT3 || offerSend {
+        if route.usesTLS, dictation.sendToT3, pmDesk.unlocked,
+           let app = NSWorkspace.shared.frontmostApplication, let bundle = app.bundleIdentifier,
+           bundle != "local.t3tabs.desktop" {
+            dictation.cursorHoldPID = app.processIdentifier
+        } else if route.usesTLS, dictation.sendToT3 || offerSend {
             dictation.chat = await pmDesk.reserveChat(recording.id, hold: dictation.sendToT3, connection: connection)
         }
         // Secure Input is desktop-wide. Only an editor verified by the foreground T3
@@ -1000,7 +1046,7 @@ private final class HandheldConnection {
 
     func declined(_ stage: String, reason: String?) {
         guard let reason, ["background", "timeout", "overlay", "otherInput", "editor", "question",
-                           "missing", "thread", "text", "caret"].contains(reason) else { return }
+                           "missing", "thread", "text", "caret", "attachments"].contains(reason) else { return }
         decline = stage + "-" + reason
     }
 

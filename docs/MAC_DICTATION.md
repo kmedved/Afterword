@@ -16,11 +16,11 @@ drops rapid clicks. After a pause, double-tap to send a visible T3 draft or trip
 for the focused editor's Undo. Undo cannot recall a sent message.
 
 The first-generation Mic Mini reports clicks over USB. Holding its link button for two seconds
-starts pairing. For hold-to-send, select **Settings → Dictation → Shortcut → Hold Hotkey to
-Send in T3 with DJI Mic Mini**. This Mac-only option is off by default. With the DJI as the
-active input and Hold or Tap selected, hold the keyboard hotkey while speaking and release
-to send. A tap starts hands-free dictation and the next tap leaves a draft. Outside T3 the
-keyboard shortcut works as usual.
+starts pairing. For hold-to-send with any microphone, **Settings → Dictation → Shortcut → Hold
+Hotkey to Send in T3 Tabs** is on by default in personal builds. With Hold or Tap selected, hold
+the keyboard hotkey in a focused T3 Tabs chat composer and release to send. A quick tap starts
+hands-free dictation and the next tap leaves a draft. Search boxes, terminals, embedded browsers,
+and apps outside T3 stay ordinary dictation.
 
 A send after dictating requires the original T3 editor, chat, draft and caret, then the
 exact dictated insertion. Afterword never presses Return. The clip-on uses paste in other

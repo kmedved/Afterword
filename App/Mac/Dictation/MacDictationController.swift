@@ -59,6 +59,10 @@ final class MacDictationController: ObservableObject {
     @Published private(set) var isMuted = false
     /// A tap latched dictation on (toggle); release no longer stops it.
     @Published private(set) var isLatched = false
+    #if AFTERWORD_OWNER_BUILD
+    /// A genuine hotkey hold in a focused T3 Tabs thread composer is armed to auto-send on release.
+    @Published private(set) var isT3HoldArmed = false
+    #endif
     /// 0...1 microphone level while listening.
     @Published private(set) var level: Float = 0
     /// Live partial text (Parakeet phrase decoding), when available.
@@ -184,9 +188,10 @@ final class MacDictationController: ObservableObject {
     private var hubTranscribeServer: HubTranscribeSocketServer?
     private var handheldReceiver: MacHandheldReceiver?
     private var djiButton: MacDJIMicButton?
-    static let djiHoldToSendKey = "afterword.mac.dictation.djiHoldToSend"
-    var usesDJIMic: Bool { activeMicrophoneName == "DJI MIC MINI" && !activeMicrophoneIsBluetooth }
-    private var djiHoldEnabled: Bool { usesDJIMic && defaults.bool(forKey: Self.djiHoldToSendKey) }
+    static let t3HoldToSendKey = "afterword.mac.dictation.t3HoldToSend"
+    private var t3HoldToSendEnabled: Bool {
+        defaults.object(forKey: Self.t3HoldToSendKey) as? Bool ?? true
+    }
     /// When another app last came to the front (`systemUptime`): a handheld's late dictation isn't typed after one.
     private var lastAppSwitch: TimeInterval = 0
     private let launchedAt = ProcessInfo.processInfo.systemUptime
@@ -1174,13 +1179,23 @@ final class MacDictationController: ObservableObject {
         }
         #if AFTERWORD_OWNER_BUILD
         if event == .hotkeyDown, effects.contains(.startCapture), case .holding = machine.phase,
-           djiHoldEnabled, NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "local.t3tabs.desktop" {
-            capturing?.dji = .hotkey
-        } else if event == .hotkeyUp(physical: true), effects.contains(.finishCapture),
-                  let prior, prior.dji == .hotkey, let press = prior.timings.keyDown,
-                  time >= press + machine.configuration.tapThreshold, djiHoldEnabled {
-            let commit = commitChain
-            Task { [weak self] in await self?.confirmDJIDraft(prior, after: commit) }
+           t3HoldToSendEnabled,
+           let live = capturing, !live.isPrivate, !live.isHandheld, live.dji != .clip,
+           NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "local.t3tabs.desktop" {
+            let delay = machine.configuration.activation == .holdOnly ? 0 : machine.configuration.tapThreshold
+            armT3HotkeyHold(for: live, delay: delay)
+        } else if event == .hotkeyUp(physical: true) {
+            if machine.phase == .latched, let live = capturing {
+                // Quick tap became latched (draft-only): cancel any pending hold timer before talking to T3.
+                live.t3HoldTask?.cancel()
+                live.t3HoldTask = nil
+                live.t3HoldArmed = false
+                isT3HoldArmed = false
+            } else if effects.contains(.finishCapture), let prior, !prior.isHandheld, prior.dji != .clip,
+                      let press = prior.timings.keyDown,
+                      machine.configuration.activation == .holdOnly || time >= press + machine.configuration.tapThreshold {
+                prior.t3HoldReleased = true
+            }
         }
         #endif
         if isLatched != (machine.phase == .latched) {
@@ -1419,9 +1434,6 @@ final class MacDictationController: ObservableObject {
                     contextLength: isPrivate ? 0 : DictationCleanupPromptBuilder.surroundingCharacters,
                     readsSelection: selectionPolicy, readsSurroundings: readsSurroundings
                 )
-                if dictation.dji == .hotkey, self.capturing === dictation {
-                    dictation.djiComposer = await T3HandheldComposer.capture(cursorTarget, log: self.log)
-                }
                 if let composer = dictation.djiComposer, !cursorTarget.isSecure,
                    cursorTarget.appBundleID == "local.t3tabs.desktop", await composer.stillUnchanged() {
                     let context = composer.draft.context
@@ -1554,6 +1566,9 @@ final class MacDictationController: ObservableObject {
     private func discard(_ dictation: Dictation) {
         dictation.isDiscarded = true
         #if AFTERWORD_OWNER_BUILD
+        dictation.t3HoldTask?.cancel()
+        dictation.t3HoldTask = nil
+        dictation.t3HoldArmed = false
         dictation.handheld?.interrupt()
         #endif
         dictation.lengthLimit?.cancel()
@@ -1569,6 +1584,9 @@ final class MacDictationController: ObservableObject {
             capturing = nil
             isMuted = false
             isEditModeActive = false
+            #if AFTERWORD_OWNER_BUILD
+            isT3HoldArmed = false
+            #endif
             level = 0
             listeningSince = nil
             partialText = nil
@@ -1657,12 +1675,63 @@ final class MacDictationController: ObservableObject {
         }
     }
 
+    /// Arms T3 Tabs desktop release-to-send (`composer` `key: "dictate"`) once Afterword's hold
+    /// threshold elapses while a genuine hotkey hold is still active in T3 Tabs. Quick taps that
+    /// latch before `delay` cancel this task and never talk to T3.
+    private func armT3HotkeyHold(for dictation: Dictation, delay: TimeInterval) {
+        let opID = UUID()
+        dictation.t3HoldTask = Task { @MainActor [weak self, weak dictation] in
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            guard !Task.isCancelled, let self, let dictation, self.t3HoldToSendEnabled,
+                  self.capturing === dictation, case .holding = self.machine.phase,
+                  !dictation.isDiscarded, !dictation.isPrivate, !self.isLatched,
+                  dictation.dji != .clip, !self.isEditModeActive,
+                  !MacDictationPermissions.isSecureInputActive,
+                  NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "local.t3tabs.desktop" else {
+                return .refused
+            }
+            if let keyTarget = await dictation.keyDownTarget?.value {
+                guard !keyTarget.isSecure, !keyTarget.isSearchOrURLField,
+                      keyTarget.selectedText?.isEmpty != false else { return .refused }
+            }
+            // Never start a new T3 reservation after physical release or focus departure.
+            guard !Task.isCancelled, !dictation.isDiscarded, !dictation.isPrivate, dictation.dji != .clip,
+                  self.capturing === dictation, case .holding = self.machine.phase,
+                  !self.isLatched, !self.isEditModeActive else {
+                return .refused
+            }
+            guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "local.t3tabs.desktop" else {
+                return .targetLost
+            }
+            dictation.t3HoldAttempted = true
+            guard let reservation = await self.handheldReceiver?.reserveHotkeyChat(opID) else {
+                return .refused
+            }
+            guard !Task.isCancelled, !dictation.isDiscarded, !dictation.isPrivate, dictation.dji != .clip else {
+                return .refused
+            }
+            guard case .armed(let chat) = reservation else { return reservation }
+            if self.capturing === dictation {
+                guard case .holding = self.machine.phase else { return .refused }
+                dictation.t3HoldArmed = true
+                self.isT3HoldArmed = true
+            } else if dictation.t3HoldReleased {
+                dictation.t3HoldArmed = true
+            } else {
+                return .refused
+            }
+            return .armed(chat)
+        }
+    }
+
     private func confirmDJIDraft(_ dictation: Dictation, after commit: Task<Void, Never>?) async {
         await commit?.value
         guard !Task.isCancelled, isHotkeyActive, ownershipEpoch == dictation.epoch,
               generation == dictation.generation, sharedSessionLock.currentOwner == nil,
               let release = dictation.timings.keyUp, ProcessInfo.processInfo.systemUptime - release < 4,
-              dictation.dji != .hotkey || djiHoldEnabled, let send = dictation.sendDJIDraft else { return }
+              let send = dictation.sendDJIDraft else { return }
         dictation.sendDJIDraft = nil
         let result = await send()
         log.info(result == nil ? "DJI: left the draft in T3" : "DJI: pressed T3 send")
@@ -1732,11 +1801,17 @@ final class MacDictationController: ObservableObject {
             dictation.isPrivate = true
             #if AFTERWORD_OWNER_BUILD
             dictation.learnedTerms?.withhold()
+            dictation.t3HoldTask?.cancel()
+            dictation.t3HoldTask = nil
+            dictation.t3HoldArmed = false
             Task { await dictation.hubStream?.value?.abort() }
             #endif
         }
         if dictation.isPrivate { finishingPrivate.append(dictation) }
         isLatched = false
+        #if AFTERWORD_OWNER_BUILD
+        isT3HoldArmed = false
+        #endif
         isMuted = false
         level = 0
         listeningSince = nil
@@ -1953,11 +2028,30 @@ final class MacDictationController: ObservableObject {
         let background = dictation.isPrivate ? MacCleanupBackground(recentDictations: []) : MacCleanupBackground.now(recentDictations)
         // Only to space and capitalize it where it goes: without surrounding context no model gets this.
         let neighbors = dictation.isPrivate ? dictation.releaseNote?.neighbors : nil
+        #if AFTERWORD_OWNER_BUILD
+        let resolvedHotkeyReservation: MacHandheldReceiver.HotkeyChatReservation
+        if dictation.handheld == nil, dictation.t3HoldReleased, !dictation.isPrivate {
+            resolvedHotkeyReservation = await dictation.t3HoldTask?.value ?? .refused
+        } else {
+            dictation.t3HoldTask?.cancel()
+            resolvedHotkeyReservation = .refused
+        }
+        let resolvedHotkeyChat: MacHandheldDictation.Chat? = if case .armed(let chat) = resolvedHotkeyReservation {
+            chat
+        } else {
+            nil
+        }
+        let formattedBefore = neighbors?.before ?? resolvedHotkeyChat?.target.textBefore ?? destination.textBefore
+        let formattedAfter = neighbors?.after ?? resolvedHotkeyChat?.target.textAfter ?? destination.textAfter
+        #else
+        let formattedBefore = neighbors?.before ?? destination.textBefore
+        let formattedAfter = neighbors?.after ?? destination.textAfter
+        #endif
         var input = DictationPipeline.Input(
             rawText: raw,
             appBundleID: targetBundleID,
-            textBefore: neighbors?.before ?? destination.textBefore,
-            textAfter: neighbors?.after ?? destination.textAfter,
+            textBefore: formattedBefore,
+            textAfter: formattedAfter,
             selectedText: selection.0,
             selectionLength: selection.1,
             isSecureTarget: secureTarget,
@@ -2067,7 +2161,9 @@ final class MacDictationController: ObservableObject {
         case .some where !inserter.isSameTarget(keyDownTarget, releaseTarget): "Focus changed"
         default: nil
         }
-        let nativeChat = dictation.handheld?.chat
+        let hotkeyChat: MacHandheldDictation.Chat? = output.isSelectionRewrite ? nil : resolvedHotkeyChat
+        let nativeChat = dictation.handheld?.chat ?? hotkeyChat
+        let isHotkeyNative = dictation.handheld == nil && hotkeyChat != nil
         // A delayed Command-V can paste a previous clipboard image after the clipboard is restored.
         // All R1 sends and all R1 typing into T3 require a native chat reservation.
         if keptFor == nil, let handheld = dictation.handheld, handheld.usesCursor, nativeChat == nil {
@@ -2075,7 +2171,31 @@ final class MacDictationController: ObservableObject {
                 || NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "local.t3tabs.desktop" {
                 keptFor = "T3 editor unavailable"
             } else if handheld.sendToT3 {
-                keptFor = "Outside T3, tap, speak, tap"
+                // Only a hold that began outside T3 can use normal cursor insertion.
+                // The same-field check above and the inserter also check focus through delivery.
+                let pid = handheld.cursorHoldPID
+                if pid == nil || keyDownTarget.processID != pid
+                    || NSWorkspace.shared.frontmostApplication?.processIdentifier != pid
+                    || lastAppSwitch > (dictation.timings.keyDown ?? 0) {
+                    keptFor = "Focus changed"
+                }
+            }
+        }
+        if keptFor == nil, isHotkeyNative, let hotkeyChat {
+            if releaseTarget.processID != hotkeyChat.target.processID
+                || NSWorkspace.shared.frontmostApplication?.processIdentifier != hotkeyChat.target.processID {
+                keptFor = "T3 left the foreground"
+            } else if handheldReceiver?.isUnlocked == false {
+                keptFor = "The Mac was locked"
+            }
+        } else if keptFor == nil, dictation.handheld == nil, dictation.t3HoldAttempted {
+            // A hold started in T3 Tabs and attempted reservation: never redirect it into another app
+            // if focus left T3 while the reservation was pending or refused.
+            if case .targetLost = resolvedHotkeyReservation {
+                keptFor = "Focus changed"
+            } else if releaseTarget.appBundleID != "local.t3tabs.desktop"
+                || NSWorkspace.shared.frontmostApplication?.bundleIdentifier != "local.t3tabs.desktop" {
+                keptFor = "Focus changed"
             }
         }
         var composer = sameTarget && summary.deviceName == "DJI MIC MINI" ? dictation.djiComposer : nil
@@ -2093,30 +2213,32 @@ final class MacDictationController: ObservableObject {
             if nativeChat != nil { keptFor = refusal }
             else if refusal != nil { composer = nil }
         }
-        // Once T3 has reserved an editor, never follow this request with a paste or a second send.
-        if keptFor == nil, let handheld = dictation.handheld, let chat = nativeChat {
+        // Once T3 has reserved an editor, never follow this request with a paste or a second send,
+        // and never redirect the transcript into another field, app, or thread on failure.
+        if keptFor == nil, let chat = nativeChat {
             let state = await chat.insert(text)
             dictation.timings.insertEnd = ProcessInfo.processInfo.systemUptime
+            let tag = isHotkeyNative ? "Hotkey send" : "R1 send"
             switch state {
             case "recordingDraft":
                 // The same editor owns another recording. Never arm a second click
-                // that would submit that recording along with the R1 words.
+                // that would submit that recording along with these words.
                 insertion = .accessibility
-                log.info("R1 send: left a draft alongside the Mac mic in this chat")
+                log.info("\(tag): left a draft alongside T3's mic in this chat")
             case "submitted", "inserted":
                 insertion = .accessibility
                 if state == "submitted" {
                     submission = .submitted(confirmed: true)
-                } else if let pressed = dictation.timings.keyDown {
+                } else if let handheld = dictation.handheld, let pressed = dictation.timings.keyDown {
                     // A native "inserted" receipt guarantees T3 hasn't clicked Send.
-                    // A later explicit double-click can finish a hold as well as a tap.
+                    // A later explicit double-click can finish an R1 hold as well as a tap.
                     handheld.sendDraft = { [weak self] in
                         guard let self, self.preferences.isEnabled, self.lockDescriptor >= 0, self.capturing == nil,
                               self.lastAppSwitch <= pressed, !Task.isCancelled else { return nil }
                         return await chat.submit()
                     }
                 }
-                log.info("R1 send: native T3 \(state)")
+                log.info("\(tag): native T3 \(state)")
             case "unconfirmed":
                 keptFor = "Check T3 before sending again"
                 submission = .submitted(confirmed: false)
@@ -2126,12 +2248,14 @@ final class MacDictationController: ObservableObject {
                 keptFor = "T3 chat changed"
             case "declined-text", "declined-caret":
                 keptFor = "T3 draft or selection changed"
+            case "declined-attachments":
+                keptFor = "T3 attachments changed"
             case "declined-otherInput", "declined-overlay", "declined-question":
                 keptFor = "Another control is open in T3"
             case "declined-editor", "declined-missing", "declined-timeout":
                 keptFor = "T3 editor unavailable"
             default:
-                log.info("R1 send: native T3 delivery unavailable (\(state))")
+                log.info("\(tag): native T3 delivery unavailable (\(state))")
                 keptFor = "Check the T3 draft and cursor"
             }
         }
@@ -2156,7 +2280,12 @@ final class MacDictationController: ObservableObject {
             // With the history off there is nowhere else for it.
             isNewest = !(prefs.historyEnabled && preferences.historyEnabled)
                 || (lastDictation?.createdAt ?? .distantPast) < dictation.startedAt
-            log.info("Handheld dictation not inserted: \(keptFor)")
+            #if AFTERWORD_OWNER_BUILD
+            let label = isHotkeyNative ? "Hotkey" : "Handheld"
+            #else
+            let label = "Handheld"
+            #endif
+            log.info("\(label) dictation not inserted: \(keptFor)")
             resultPhase = .notInserted(
                 keptFor + " — " + (isNewest ? "press \(pasteLastShortcutDisplay) to paste" : "it's in the dictation history")
             )
@@ -2359,7 +2488,8 @@ final class MacDictationController: ObservableObject {
             } else if let submission {
                 handheld.settle(submission)
             } else if insertion != .notInserted {
-                handheld.settle(.inserted(app: releaseTarget.appName))
+                handheld.settle(handheld.cursorHoldPID != nil
+                    ? .cursorInserted(app: releaseTarget.appName) : .inserted(app: releaseTarget.appName))
             } else if case .notInserted(let why) = resultPhase {
                 // Its own copy goes once it hears this, so not before the text is on disk (with the history on).
                 let isSaved = await historySaveTask?.value ?? true
@@ -2587,8 +2717,8 @@ final class MacDictationController: ObservableObject {
         #if AFTERWORD_OWNER_BUILD
         if let live = capturing, let trigger = live.dji {
             if trigger == .clip { return live.djiComposer == nil ? "Tap mic to stop" : "2 taps to send" }
-            if !isLatched, live.djiComposer != nil, djiHoldEnabled { return "Release to send" }
         }
+        if isT3HoldArmed, !isLatched, capturing != nil { return "Release to send" }
         #endif
         return nil
     }
@@ -2642,6 +2772,10 @@ final class MacDictationController: ObservableObject {
         dictation.wasInPrivate = true
         #if AFTERWORD_OWNER_BUILD
         dictation.learnedTerms?.withhold()
+        dictation.t3HoldTask?.cancel()
+        dictation.t3HoldTask = nil
+        dictation.t3HoldArmed = false
+        isT3HoldArmed = false
         guard dictation.mayRaceHub else { return }
         dictation.mayRaceHub = false
         Task { await dictation.hubStream?.value?.abort() }
@@ -3286,10 +3420,14 @@ private final class Dictation {
     let microphone: MacDictationAudioCapture.Start?
     #if AFTERWORD_OWNER_BUILD
     var handheld: MacHandheldDictation?
-    enum DJITrigger { case clip, hotkey }
+    enum DJITrigger { case clip }
     var dji: DJITrigger?
     var djiComposer: T3HandheldComposer?
     var sendDJIDraft: (@MainActor () async -> HandheldOutcome?)?
+    var t3HoldTask: Task<MacHandheldReceiver.HotkeyChatReservation, Never>?
+    var t3HoldAttempted = false
+    var t3HoldArmed = false
+    var t3HoldReleased = false
     var handheldDurationMs = 0
     var isHandheld: Bool { handheld != nil }
     var usesCursor: Bool { handheld?.usesCursor != false }

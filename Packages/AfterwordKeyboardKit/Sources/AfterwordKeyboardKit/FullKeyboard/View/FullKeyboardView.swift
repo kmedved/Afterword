@@ -201,8 +201,13 @@ final class FullKeyboardView: UIView {
 
         dictateKey.onPress = { [weak self] at in self?.model.onDictateKeyPress?(at) }
         dictateKey.onPressAbandoned = { [weak self] in self?.model.onDictateKeyAbandon?() }
+        dictateKey.onTap = { [weak self] in self?.dictateKeyTapped() }
         dictateKey.onHold = { [weak self] in self?.dictateKeyHeld() }
         dictateKey.onHoldRelease = { [weak self] in self?.dictateKeyReleased() }
+        dictateKey.onHoldCancel = { [weak self] in
+            self?.dictatingFromDictateKey = false
+            self?.model.onDictateHoldInterrupted?()
+        }
         dictateKey.onMenuOpen = { [weak self] point in
             guard let self else { return }
             // Styles and languages are for dictation, which needs Full Access.
@@ -881,7 +886,22 @@ final class FullKeyboardView: UIView {
         }
     }
 
-    /// A tap or still hold on the Dictate key, or a hold on the bar where no word is (`from`).
+    /// A quick tap on the Dictate key: normal draft-only dictation (never arms release-to-send).
+    func dictateKeyTapped() {
+        if allowsHaptics() { haptics.impactOccurred() }
+        dismissStyleMenu()
+        dictatingFromDictateKey = false
+        switch model.route {
+        case .needsFullAccess:
+            showFullAccessHint()
+        case .warmSession, .inKeyboard, .insufficientMemory:
+            model.onDictateTap?()
+        case .openAppForWarmSession:
+            if model.dictationBlock == nil { model.onDictateTap?() }
+        }
+    }
+
+    /// A still hold on the Dictate key, or a hold on the bar where no word is (`from`).
     func dictateKeyHeld(from source: String = "dictate_key") {
         if allowsHaptics() { haptics.impactOccurred() }
         dismissStyleMenu()
@@ -893,6 +913,7 @@ final class FullKeyboardView: UIView {
             showFullAccessHint()
         case .warmSession, .inKeyboard, .insufficientMemory:
             dictatingFromDictateKey = true
+            if source == "dictate_key" { model.onDictateHoldStart?() }
             model.onDictateTap?()
         case .openAppForWarmSession:
             // The strip says why (with its button) when there's a reason; otherwise Afterword
@@ -907,6 +928,7 @@ final class FullKeyboardView: UIView {
     func dictateKeyReleased(from source: String = "dictate_key_release") {
         guard dictatingFromDictateKey else { return }
         dictatingFromDictateKey = false
+        if source == "dictate_key_release" { model.onDictateHoldRelease?() }
         model.onStopTap?()
     }
 
