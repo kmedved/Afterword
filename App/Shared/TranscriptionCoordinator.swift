@@ -1004,7 +1004,9 @@ final class TranscriptionCoordinator {
         let diarizeTask = Task<FoundSpeakers, any Error> {
             let audioURL = try await openedAudio(of: recordingID, at: audioURL)
             defer { close(audioURL) }
-            guard isPerChannel else { return try await diarize(audioURL, stage: stage, findsMe: true) }
+            guard isPerChannel else {
+                return try await diarize(audioURL, stage: stage, findsMe: existingTranscript.speakerFixups == nil)
+            }
             let channels = try await splitCall(audioURL)
             defer { channels.delete() }
             return try await diarize(channels.others.url, stage: stage, findsMe: false)
@@ -1052,7 +1054,10 @@ final class TranscriptionCoordinator {
         let aligned = isPerChannel
             ? CallTranscript.identifyingOthers(in: base.segments, turns: turns)
             : SpeakerAlignment.assignSpeakers(to: base.segments, turns: turns)
-        let updated = Self.pruningStaleSpeakerNames(base.withSegments(aligned)).taggingMe(me)
+        try Task.checkCancellation()
+        // Check segment fix-ups before `withSegments` clears them, and re-check the setting in case it was turned off.
+        let allowAutoMe = base.speakerFixups == nil && settings.tagMyVoiceAsMe
+        let updated = Self.pruningStaleSpeakerNames(base.withSegments(aligned)).taggingMe(allowAutoMe ? me : nil)
         try await repository.saveTranscript(updated, allowTrashed: latest.manifest.isTrashed)
         log.info("Identified \(updated.orderedSpeakers.count) speaker(s) for \(recordingID) (\(engineID))")
         await onTranscriptSaved(recordingID, updated.engine, .update)
@@ -1452,7 +1457,7 @@ final class TranscriptionCoordinator {
             diarizedTurns: wordSpeakers?.turns
         )
         guard shouldDiarize, !engine.supportsWordSpeakers, !transcript.segments.isEmpty, !Task.isCancelled else {
-            return transcript.taggingMe(wordSpeakers?.me)
+            return transcript.taggingMe(settings.tagMyVoiceAsMe ? wordSpeakers?.me : nil)
         }
         // A finished transcript is NEVER discarded because this stage was cancelled (removal is still fenced by the
         // caller via `attemptId`).
@@ -1460,7 +1465,8 @@ final class TranscriptionCoordinator {
               !turns.isEmpty else {
             return transcript
         }
-        return transcript.withSegments(SpeakerAlignment.assignSpeakers(to: transcript.segments, turns: turns)).taggingMe(me)
+        return transcript.withSegments(SpeakerAlignment.assignSpeakers(to: transcript.segments, turns: turns))
+            .taggingMe(settings.tagMyVoiceAsMe ? me : nil)
     }
 
     /// Who spoke when, and which of them is the owner, if that was asked for and is certain.
@@ -1490,7 +1496,8 @@ final class TranscriptionCoordinator {
             downloadProgressHandler: stageDownloadHandler(stage, label: "speaker identification models"),
             processingProgressHandler: stageProgressHandler(stage)
         )
-        return (found.turns, findsMe ? await ownerVoice.owner(among: found.voices) : nil)
+        let me = findsMe ? try await ownerVoice.owner(among: found.voices, isPrivate: isPrivate) : nil
+        return (found.turns, me)
     }
 
     private func reportEnhancementFallback(attempt: TranscriptionAttempt, message: String) {

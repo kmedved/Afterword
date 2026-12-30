@@ -173,6 +173,34 @@ struct AutomaticMeTests {
         #expect(transcript().mergingSpeakerNames(from: tagged).displaySpeakerName(for: "Speaker 1") == "Me")
         let decoded = try AfterwordJSONCoding.makeDecoder().decode(Transcript.self, from: AfterwordJSONCoding.makeEncoder().encode(tagged))
         #expect(decoded.isAutomaticName(of: "Speaker 1"))
+
+        // Re-identifying the same timeline without a match drops the automatic Me and sync never resurrects it.
+        let reidentified = tagged.withSegments(tagged.segments, updatedAt: tagged.completedAt.addingTimeInterval(60))
+        #expect(reidentified.mergingSpeakerNames(from: tagged).displaySpeakerName(for: "Speaker 1") == "Speaker 1")
+        #expect(tagged.mergingSpeakerNames(from: reidentified).displaySpeakerName(for: "Speaker 1") == "Speaker 1")
+
+        // Legacy user speaker names (without timestamps) beat an automatic Me in both directions.
+        let legacy = Transcript(
+            recordingId: base.recordingId,
+            engine: base.engine,
+            model: base.model,
+            localeIdentifier: base.localeIdentifier,
+            completedAt: completed,
+            segments: base.segments,
+            speakerNames: ["Speaker 1": "Alex"]
+        )
+        #expect(legacy.mergingSpeakerNames(from: tagged).displaySpeakerName(for: "Speaker 1") == "Alex")
+        #expect(tagged.mergingSpeakerNames(from: legacy).displaySpeakerName(for: "Speaker 1") == "Alex")
+
+        // Naming another speaker Me clears any automatic Me locally and across sync so two speakers never become Me.
+        let localMe = tagged.renamingSpeaker("Speaker 2", to: "Me", updatedAt: tagged.completedAt.addingTimeInterval(10))
+        #expect(localMe.displaySpeakerName(for: "Speaker 1") == "Speaker 1")
+        #expect(localMe.displaySpeakerName(for: "Speaker 2") == "Me")
+        let remoteMe = transcript().renamingSpeaker("Speaker 2", to: "Me", updatedAt: completed.addingTimeInterval(10))
+        for combined in [tagged.mergingSpeakerNames(from: remoteMe), remoteMe.mergingSpeakerNames(from: tagged)] {
+            #expect(combined.displaySpeakerName(for: "Speaker 1") == "Speaker 1")
+            #expect(combined.displaySpeakerName(for: "Speaker 2") == "Me")
+        }
     }
 
     @Test("Identifying the speakers again drops the automatic Me and keeps the user's names")
