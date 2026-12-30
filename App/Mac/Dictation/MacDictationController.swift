@@ -1388,43 +1388,48 @@ final class MacDictationController: ObservableObject {
             && !DictationPrivacyDenyList.isDenied(bundleID: frontBundle)
         dictation.keyDownTarget = Task { @MainActor [weak self] in
             guard let self else { return .unknown }
+            let target: MacDictationTarget
             #if AFTERWORD_OWNER_BUILD
-            // The text is for another Apple device. The Mac's selection and surrounding app are unrelated.
-            if dictation.handheld?.usesCursor == false { return .nowhere }
-            if let chat = dictation.handheld?.chat {
-                if self.capturing === dictation {
-                    self.targetAppName = chat.target.appName
-                    self.activeStyle = dictation.preferences.resolvedProfile(forBundleID: chat.target.appBundleID).style
+            if dictation.handheld?.usesCursor == false {
+                // The text is for another Apple device or a PM/Grok review. The Mac's selection and surrounding app are unrelated.
+                target = .nowhere
+            } else if let chat = dictation.handheld?.chat {
+                target = chat.target
+            } else {
+                var cursorTarget = await self.inserter.currentTarget(
+                    contextLength: isPrivate ? 0 : DictationCleanupPromptBuilder.surroundingCharacters,
+                    readsSelection: selectionPolicy, readsSurroundings: readsSurroundings
+                )
+                if dictation.dji == .hotkey, self.capturing === dictation {
+                    dictation.djiComposer = await T3HandheldComposer.capture(cursorTarget, log: self.log)
                 }
-                return chat.target
+                if let composer = dictation.djiComposer, !cursorTarget.isSecure,
+                   cursorTarget.appBundleID == "local.t3tabs.desktop", await composer.stillUnchanged() {
+                    let context = composer.draft.context
+                    cursorTarget.textBefore = context.before
+                    cursorTarget.textAfter = context.after
+                }
+                target = cursorTarget
             }
-            #endif
-            var target = await self.inserter.currentTarget(
+            #else
+            target = await self.inserter.currentTarget(
                 contextLength: isPrivate ? 0 : DictationCleanupPromptBuilder.surroundingCharacters,
                 readsSelection: selectionPolicy, readsSurroundings: readsSurroundings
             )
-            #if AFTERWORD_OWNER_BUILD
-            if dictation.dji == .hotkey, self.capturing === dictation {
-                dictation.djiComposer = await T3HandheldComposer.capture(target, log: self.log)
-            }
-            if let composer = dictation.djiComposer, !target.isSecure,
-               target.appBundleID == "local.t3tabs.desktop", await composer.stillUnchanged() {
-                let context = composer.draft.context
-                target.textBefore = context.before
-                target.textAfter = context.after
-            }
             #endif
             if self.capturing === dictation {
-                self.targetAppName = target.appName
+                if dictation.usesCursor {
+                    self.targetAppName = target.appName
+                }
                 let resolvedProfile = dictation.preferences.resolvedProfile(forBundleID: target.appBundleID)
                 self.activeStyle = resolvedProfile.style
                 let blocksSelectionEdit = target.isSecure || target.isSearchOrURLField
-                self.isEditModeActive = Self.allowsEditMode(
+                self.isEditModeActive = dictation.usesCursor && Self.allowsEditMode(
                     dictation.preferences,
                     bundleID: target.appBundleID,
                     isSecure: blocksSelectionEdit
                 ) && DictationPipeline.isSelectionToRewrite(target.selectedText, length: target.selectionLength)
-                // Prewarm Apple Foundation Models while the user is still speaking so cold loads
+                // Prewarm cleanup models and TLS connections while the user is still speaking so cold loads
                 // hide behind capture time.
                 let requestedTier = dictation.preferences.requestedCleanupTier(forBundleID: target.appBundleID)
                 let keyDownTier = dictation.preferences.resolvedCleanupTier(
@@ -1866,7 +1871,6 @@ final class MacDictationController: ObservableObject {
         let selection = destination.selection
         let hasSelection = destination.hasSelection
         #if AFTERWORD_OWNER_BUILD
-        prefs = dictation.formattingPreferences(for: destination)
         // Paste is one undoable edit. Direct accessibility writes can bypass the editor's undo stack.
         if dictation.dji == .clip { prefs.insertion = .paste }
         #endif
@@ -2362,7 +2366,7 @@ final class MacDictationController: ObservableObject {
     /// What the hub needs to clean up a dictation into `destination` as this Mac would, or nil when that isn't a cloud
     /// model's work (Edit Mode, a password or search field, another cleanup chosen).
     private func hubCleanupRequest(for dictation: Dictation, into destination: Destination) -> HubCleanupRequest? {
-        let prefs = dictation.formattingPreferences(for: destination)
+        let prefs = dictation.preferences
         let profile = prefs.resolvedProfile(forBundleID: destination.bundleID)
         guard !destination.hasSelection, !destination.blocksCleanup, profile.style != .verbatim,
               // The hub has the keys.
@@ -3276,17 +3280,6 @@ private final class Dictation {
     var keyDownTarget: Task<MacDictationTarget, Never>?
     #if AFTERWORD_OWNER_BUILD
     var hubEndpoint: Task<TrainingHubEndpoint?, Never>?
-    /// Keep the local formatter, dictionary and project terms, without a model round trip on ordinary R1 holds.
-    /// Explicit cleanup choices, custom modes, edits, and the Mac hotkey keep their usual behavior.
-    func formattingPreferences(for destination: Destination) -> MacDictationPreferences {
-        var current = preferences
-        if handheld != nil, !destination.hasSelection, current.activeCustomMode == nil,
-           current.cleanupTier == .automatic {
-            current.cleanupTier = .rulesOnly
-        }
-        return current
-    }
-
     /// The hub's model is better than the one this Mac dictates with, so they race.
     var mayRaceHub = false
     /// The audio on its way to the hub, once its address and the target are known; nil when the hub may not hear it.

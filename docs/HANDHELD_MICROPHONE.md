@@ -27,8 +27,7 @@ R1 ── TLS 47613, local Wi-Fi ┐
 | `App/Mac/Dictation/MacDictationController.swift` | `startHandheld`, `finishHandheld`, `cancelHandheld`: a second audio source for a dictation |
 
 A handheld dictation uses the same engine, formatting, cleanup, secure-field and focus checks, insertion, history and
-Paste Last as the hotkey. For speed, ordinary handheld holds on Automatic use Afterword's local formatting rules,
-dictionary and replacements. Explicit cleanup choices, custom modes, edits and the Mac hotkey keep their usual behavior.
+Paste Last as the hotkey.
 
 **Copy** sends the dictation to the Studio's general pasteboard only. It replaces the previous clipboard as
 a normal Copy would. Paste on a nearby iPhone using the same Apple Account with Handoff, Bluetooth and Wi-Fi on.
