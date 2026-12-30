@@ -548,6 +548,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         state.catchUpTokens[zoneID.zoneName] = nil
         if let zone = CloudZone(zoneID), zone.isPrivate {
             forgetZone(zone)
+        } else if zoneID == CloudKitSchema.libraryZoneID {
+            forgetZone(.library)
+            state.confirmedServerTombstones.removeAll()
+            state.serverTranscriptModels.removeAll()
+            hasReconciledLocalData = false
         } else if zoneID == CloudKitSchema.audioZoneID {
             // Every copy in it may be gone, not just this one: no local audio is evictable until the next pass has
             // compared it with the server again.
@@ -1115,7 +1120,11 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                             throw error
                         }
                     }
-                    await retryPendingRefetches(on: engine, quality: isCatchingUp ? .userInitiated : .utility)
+                    try await retryPendingRefetches(
+                        on: engine,
+                        quality: isCatchingUp ? .userInitiated : .utility,
+                        throwOnFetchError: isCatchingUp
+                    )
                     await drainIncomingStaging()
                     await retryConfirmedPurges()
                     await verifyPendingAudioConfirmations()
@@ -1405,46 +1414,60 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// `retryPendingRefetches`, which applies it like anything else that is fetched. The engine's own state is left alone:
     /// it brings the same changes again with its next push, and they change nothing.
     private func catchUp(on engine: CKSyncEngine) async throws {
-        for zoneID in fetchZones {
-            let zone = zoneID.zoneName
-            let generations = (state.confirmationGeneration, generation(of: zoneID))
-            /// Sync wasn't paused, nor the zone lost or started afresh, while an answer was on its way.
-            func isCurrent() -> Bool {
-                !isPaused(zoneID) && !state.lostZones.contains(zone) && generations == (state.confirmationGeneration, generation(of: zoneID))
+        // Scan metadata zones (Library, Private) and fetch their queued records before scanning asset zones (Audio,
+        // PrivateAssets), so a Recording tombstone is applied locally before its Audio deletion is processed.
+        let metadataZones = fetchZones.filter { CloudZone($0)?.holdsLargeFiles != true }
+        let assetZones = fetchZones.filter { CloudZone($0)?.holdsLargeFiles == true }
+        for zoneID in metadataZones {
+            try await catchUpZone(zoneID, on: engine)
+        }
+        if !assetZones.isEmpty {
+            try await retryPendingRefetches(on: engine, quality: .userInitiated, throwOnFetchError: true)
+            for zoneID in assetZones {
+                try await catchUpZone(zoneID, on: engine)
             }
-            var token = state.catchUpTokens[zone].flatMap {
-                try? NSKeyedUnarchiver.unarchivedObject(ofClass: CKServerChangeToken.self, from: $0)
-            }
-            var isMoreComing = true
-            while isMoreComing, isCurrent() {
-                do {
-                    let page = try await container.privateCloudDatabase.recordZoneChanges(inZoneWith: zoneID, since: token, desiredKeys: [])
-                    guard isCurrent() else { break }
-                    var missed = 0
-                    for (recordID, result) in page.modificationResultsByID {
-                        guard await !isUpToDate(recordID, changeTag: try? result.get().record.recordChangeTag) else { continue }
-                        state.pendingRefetches[Self.token(recordID)] = state.pendingRefetches[Self.token(recordID)] ?? 0
-                        missed += 1
-                    }
-                    var removedIDs: Set<UUID> = []
-                    // One this device deleted itself, or never had, is old news.
-                    for deletion in page.deletions where hasCachedServerRecord(deletion.recordID) {
-                        missed += 1
-                        if let removedID = await applyFetchedDeletion(of: deletion.recordID) { removedIDs.insert(removedID) }
-                    }
-                    // Saved together with what it is past.
-                    if isCurrent() {
-                        state.catchUpTokens[zone] = try? NSKeyedArchiver.archivedData(withRootObject: page.changeToken, requiringSecureCoding: true)
-                    }
-                    finishRecordChanges(on: engine, libraryChanged: !removedIDs.isEmpty, removedIDs: removedIDs)
-                    log.info("Sync Now read \(page.modificationResultsByID.count + page.deletions.count) change(s) in \(zone); \(missed) not here yet")
-                    (token, isMoreComing) = (page.changeToken, page.moreComing)
-                } catch let error as CKError where error.code == .changeTokenExpired && token != nil {
-                    // Once more from the start, where there is no token to expire.
-                    (token, state.catchUpTokens[zone]) = (nil, nil)
-                } catch let error as CKError where Self.isZoneMissing(error) {
-                    noteZoneLoss(zoneID, error)
+        }
+    }
+
+    private func catchUpZone(_ zoneID: CKRecordZone.ID, on engine: CKSyncEngine) async throws {
+        let zone = zoneID.zoneName
+        let generations = (state.confirmationGeneration, generation(of: zoneID))
+        /// Sync wasn't paused, nor the zone lost or started afresh, while an answer was on its way.
+        func isCurrent() -> Bool {
+            !isPaused(zoneID) && !state.lostZones.contains(zone) && generations == (state.confirmationGeneration, generation(of: zoneID))
+        }
+        var token = state.catchUpTokens[zone].flatMap {
+            try? NSKeyedUnarchiver.unarchivedObject(ofClass: CKServerChangeToken.self, from: $0)
+        }
+        var isMoreComing = true
+        while isMoreComing, isCurrent() {
+            do {
+                let page = try await container.privateCloudDatabase.recordZoneChanges(inZoneWith: zoneID, since: token, desiredKeys: [])
+                guard isCurrent() else { break }
+                var missed = 0
+                for (recordID, result) in page.modificationResultsByID {
+                    guard await !isUpToDate(recordID, changeTag: try? result.get().record.recordChangeTag) else { continue }
+                    state.pendingRefetches[Self.token(recordID)] = state.pendingRefetches[Self.token(recordID)] ?? 0
+                    missed += 1
                 }
+                var removedIDs: Set<UUID> = []
+                // One this device deleted itself, or never had, is old news.
+                for deletion in page.deletions where hasCachedServerRecord(deletion.recordID) {
+                    missed += 1
+                    if let removedID = try await applyFetchedDeletion(of: deletion.recordID) { removedIDs.insert(removedID) }
+                }
+                // Saved together with what it is past.
+                if isCurrent() {
+                    state.catchUpTokens[zone] = try? NSKeyedArchiver.archivedData(withRootObject: page.changeToken, requiringSecureCoding: true)
+                }
+                finishRecordChanges(on: engine, libraryChanged: !removedIDs.isEmpty, removedIDs: removedIDs)
+                log.info("Sync Now read \(page.modificationResultsByID.count + page.deletions.count) change(s) in \(zone); \(missed) not here yet")
+                (token, isMoreComing) = (page.changeToken, page.moreComing)
+            } catch let error as CKError where error.code == .changeTokenExpired && token != nil {
+                // Once more from the start, where there is no token to expire.
+                (token, state.catchUpTokens[zone]) = (nil, nil)
+            } catch let error as CKError where Self.isZoneMissing(error) {
+                noteZoneLoss(zoneID, error)
             }
         }
     }
@@ -1997,9 +2020,13 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 }
             }
             for deletion in result.deletions {
-                guard let removedID = await applyFetchedDeletion(of: deletion.recordID) else { continue }
-                removedIDs.insert(removedID)
-                changed = true
+                do {
+                    guard let removedID = try await applyFetchedDeletion(of: deletion.recordID) else { continue }
+                    removedIDs.insert(removedID)
+                    changed = true
+                } catch {
+                    log.warning("Couldn't apply server deletion of \(deletion.recordID.recordName): \(error)")
+                }
             }
             finishRecordChanges(on: syncEngine, libraryChanged: changed, removedIDs: removedIDs)
 
@@ -2436,12 +2463,21 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     }
 
     /// Applies that a record is gone from iCloud. Returns the ID of a Recording, which is then deleted here too.
-    private func applyFetchedDeletion(of recordID: CKRecord.ID) async -> UUID? {
-        removeCachedServerRecord(recordID)
+    /// Throws if a local Recording tombstone fails to write, keeping the cached server record intact so catch-up
+    /// will not advance past an unapplied server deletion.
+    private func applyFetchedDeletion(of recordID: CKRecord.ID) async throws -> UUID? {
         switch CloudKitSchema.RecordKind(recordID: recordID) {
         case .recording(let id):
             log.warning("Unexpected server deletion of Recording \(id); tombstoning locally and re-uploading tombstone")
-            if (try? await repository.purgeToTombstone(id: id)) != nil {
+            var tombstonedLocally = false
+            do {
+                _ = try await repository.purgeToTombstone(id: id)
+                tombstonedLocally = true
+            } catch RecordingRepositoryError.recordingNotFound {
+                // Already absent locally; nothing to tombstone on disk.
+            }
+            removeCachedServerRecord(recordID)
+            if tombstonedLocally {
                 // Re-create the server tombstone so late writers (stale devices, Watch retries via a
                 // reinstalled iPhone) cannot resurrect this UUID (Invariant #4).
                 markRecordingDirty(id)
@@ -2452,23 +2488,31 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             cleanupIncomingStaging(for: id)
             return id
         case .audio(let id):
+            removeCachedServerRecord(recordID)
             // The cloud copy is gone: never evict local audio on the assumption it can be re-downloaded,
-            // and re-upload it if this device still holds a live recording's audio.
+            // and re-upload it only if this device still holds a live recording with no pending Recording refetch
+            // (which could itself carry a tombstone).
             state.confirmedAudioUploads.remove(id)
             state.pendingAudioVerifications.remove(id)
-            if let local = try? await repository.loadRecording(id: id),
+            let recordingToken = Self.token(CloudKitSchema.RecordKind.recording(id).recordID)
+            if state.pendingRefetches[recordingToken] == nil,
+               let local = try? await repository.loadRecording(id: id),
                !local.manifest.isTombstoned, !state.pendingPurges.contains(id), local.hasLocalAudio {
                 state.pendingAudioUploads.insert(id)
             }
         case .transcript:
+            removeCachedServerRecord(recordID)
             state.serverTranscriptModels.removeValue(forKey: recordID.recordName)
         case .summary, .dictation:
-            break
+            removeCachedServerRecord(recordID)
         case .notes(let kind):
+            removeCachedServerRecord(recordID)
             didFindNoteRecordDeleted(kind)
         case .privateItem(let item):
+            removeCachedServerRecord(recordID)
             didFindPrivateRecordDeleted(item)
         case nil:
+            removeCachedServerRecord(recordID)
             if let hostID = DictationProjectSymbols.hostID(of: recordID) {
                 if hostID == projectSymbolsHostID {
                     // Deleted elsewhere (iCloud data management): put it back while this Mac has symbols.
@@ -3118,7 +3162,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         } catch {
             log.warning("Couldn't fetch the latest changes before a move: \(error)")
         }
-        await retryPendingRefetches(on: engine, quality: .userInitiated)
+        try? await retryPendingRefetches(on: engine, quality: .userInitiated)
     }
 
     /// A move has copied everything and deleted the originals here: both halves go up, the copies first.
@@ -3234,9 +3278,24 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         await sendPending()
     }
 
-    private func retryPendingRefetches(on engine: CKSyncEngine, quality: QualityOfService = .utility) async {
+    private func retryPendingRefetches(
+        on engine: CKSyncEngine,
+        quality: QualityOfService = .utility,
+        throwOnFetchError: Bool = false
+    ) async throws {
         guard !paused, !state.pendingRefetches.isEmpty else { return }
-        let recordIDs = state.pendingRefetches.keys.compactMap(Self.recordID(fromToken:)).filter { fetchZones.contains($0.zoneID) }
+        let accountGeneration = state.confirmationGeneration
+        let zoneGenerations = Dictionary(uniqueKeysWithValues: fetchZones.map { ($0.zoneName, generation(of: $0)) })
+        func isZoneCurrent(_ zoneID: CKRecordZone.ID) -> Bool {
+            !paused
+                && state.confirmationGeneration == accountGeneration
+                && !isPaused(zoneID)
+                && !state.lostZones.contains(zoneID.zoneName)
+                && fetchZones.contains(zoneID)
+                && zoneGenerations[zoneID.zoneName] == generation(of: zoneID)
+        }
+
+        let recordIDs = state.pendingRefetches.keys.compactMap(Self.recordID(fromToken:)).filter { isZoneCurrent($0.zoneID) }
         let zones = CloudZone.fetched(byPhone: role == .phone)
         state.pendingRefetches = state.pendingRefetches.filter { token, _ in
             Self.recordID(fromToken: token).flatMap { CloudZone($0.zoneID) }.map(zones.contains) == true
@@ -3248,24 +3307,32 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
         var changed = false
         var removedIDs: Set<UUID> = []
+        var fetchError: Error?
         // CloudKit refuses a request for too many records at once.
         for start in stride(from: 0, to: recordIDs.count, by: 200) {
-            guard !paused else { break }
-            let chunk = Array(recordIDs[start..<min(start + 200, recordIDs.count)])
+            guard !paused, state.confirmationGeneration == accountGeneration else { break }
+            let chunk = Array(recordIDs[start..<min(start + 200, recordIDs.count)]).filter { isZoneCurrent($0.zoneID) }
+            guard !chunk.isEmpty else { continue }
             let fetched: [CKRecord.ID: CKRecord]
             let missing: Set<CKRecord.ID>
             do {
                 (fetched, missing) = try await fetchRecords(chunk, quality: quality, copyingAssets: true)
             } catch {
                 log.warning("Direct re-fetch of \(chunk.count) CloudKit record(s) failed; will retry next sync: \(error)")
+                fetchError = error
                 break
             }
-            for missingID in missing {
+            guard !paused, state.confirmationGeneration == accountGeneration else {
+                for record in fetched.values { CloudKitSchema.removeFiles(of: record) }
+                break
+            }
+            for missingID in missing where isZoneCurrent(missingID.zoneID) {
                 // Deleted on the server meanwhile: nothing left to apply.
                 didApplyServerCopy(of: missingID)
             }
             for record in fetched.values {
                 defer { CloudKitSchema.removeFiles(of: record) }
+                guard isZoneCurrent(record.recordID.zoneID) else { continue }
                 // A sync event brought it while this was on its way. This copy may be the older one.
                 guard state.pendingRefetches[Self.token(record.recordID)] != nil else { continue }
                 do {
@@ -3282,6 +3349,9 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
             log.info("Applied \(fetched.count) re-fetched CloudKit record(s)")
         }
         finishRecordChanges(on: engine, libraryChanged: changed, removedIDs: removedIDs)
+        if let fetchError, throwOnFetchError {
+            throw fetchError
+        }
     }
 
     /// After every record of an event is handled: saves what changed, queues what that made sendable, tells the app.
