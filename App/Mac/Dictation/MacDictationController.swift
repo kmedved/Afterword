@@ -1418,9 +1418,7 @@ final class MacDictationController: ObservableObject {
             )
             #endif
             if self.capturing === dictation {
-                if dictation.usesCursor {
-                    self.targetAppName = target.appName
-                }
+                self.targetAppName = target.appName
                 let resolvedProfile = dictation.preferences.resolvedProfile(forBundleID: target.appBundleID)
                 self.activeStyle = resolvedProfile.style
                 let blocksSelectionEdit = target.isSecure || target.isSearchOrURLField
@@ -1820,8 +1818,14 @@ final class MacDictationController: ObservableObject {
             showResult(.notInserted(Self.secureMessage), for: dictation)
             return
         }
-        #endif
+        // Keep the original key-down target when a live cursor dictation started in a denied app or search/URL field
+        // and fell back to history (`staysHere`), so `Destination` and `hubMayHear` still block cloud cleanup and hub streaming.
+        let keepSpokenPrivacy = dictation.handheld.map { $0.usesCursor && $0.isLive && !$0.wasLocked } == true
+            && (spokenTo.isSecure || spokenTo.isSearchOrURLField || DictationPrivacyDenyList.isDenied(bundleID: spokenTo.appBundleID))
+        let keyDownTarget = staysHere && !keepSpokenPrivacy ? .nowhere : spokenTo
+        #else
         let keyDownTarget = staysHere ? .nowhere : spokenTo
+        #endif
         dictation.timings.asrStart = ProcessInfo.processInfo.systemUptime
         let transcription: MacDictationTranscription
         #if AFTERWORD_OWNER_BUILD
@@ -1959,10 +1963,12 @@ final class MacDictationController: ObservableObject {
             cleanupDeadline: cleanupResolution.deadline,
             prepared: prepared
         )
-        isEditModeActive = false
+        if capturing == nil {
+            isEditModeActive = false
+            activeStyle = output.style
+        }
         cleansUpInCloud = nil
         dictation.timings.formatEnd = ProcessInfo.processInfo.systemUptime
-        activeStyle = output.style
 
         var cloudFailure: CloudFailure?
         if output.cleanup != .applied || usedLocalFallback.withLock({ $0 }), output.cleanup != .skipped,
@@ -2230,6 +2236,7 @@ final class MacDictationController: ObservableObject {
         let isPrivacyBlocked = dictation.isPrivate || releaseTarget.isSecure
             || (keyDownTarget.isSecure && sameTarget)
             || DictationPrivacyDenyList.isDenied(bundleID: targetBundleID)
+            || (!sameTarget && DictationPrivacyDenyList.isDenied(bundleID: keyDownTarget.appBundleID))
         if !isPrivacyBlocked {
             remember(finished.entry)
             if output.isSelectionRewrite, insertion != .notInserted, let originalSelection = selection.0 {
