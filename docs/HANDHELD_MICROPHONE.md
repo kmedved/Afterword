@@ -125,13 +125,13 @@ The Studio checks the sidebar entry, chat heading, personal Bot settings and emp
 
 ### Primary Dot and Skydive on the Studio
 
-The personal Mac build uses the signed OpenAI desktop helpers on an unlocked Mac. The paired R1 can request these two destinations directly. Neither uses T3, the clipboard or a Return key event.
+The personal Mac build uses the signed OpenAI desktop helpers on an unlocked Mac. The paired R1 can request these two destinations directly. Neither uses T3 or the clipboard. Dot uses its own Send button.
 
 **Dot.** Enable the primary Dot’s menu bar panel in ChatGPT. Tap **Dot**, hold the gray button and release to send a question or follow-up. R1 Mic 1.19 sends spoken questions immediately. Earlier builds ask for a tap. The Studio checks the panel identity, empty editor and exact question before pressing its Send button. A short reference links a question and reply in the same transcript group. Once the answer arrives, Afterword dismisses the empty panel it opened so the Mac gets keyboard focus back. It leaves an existing panel or draft alone. The R1 can read the answer aloud or reopen it with **Last reply**. A confirmed **Say hello** checks the connection without recording. Eligible voice samples use delivery `chatgpt-dot`.
 
-**Skydive.** First open the Skydive panel in typing mode with an empty Instructions box. The R1 does not launch Skydive or toggle its microphone. Tap **Skydive** and check for **Ready to act**. Hold the gray button and release to start a task without a review tap. Afterword checks the empty Instructions field and the idle session again, writes the transcription, and tries the labeled submit control or the editor’s Confirm action once. If it can only fill the box, finish the draft on the Mac. Check the Studio before repeating any uncertain request.
+**Skydive.** First open the Skydive panel in typing mode with an empty Instructions box. The R1 does not launch Skydive or toggle its microphone. Tap **Skydive** and check for **Ready to act**. Hold the gray button and release to start a task without a review tap. Afterword checks the idle session and empty Instructions box, writes the transcription, then checks the same field and the full text again. On versions without a submit button or a Confirm action, the Skydive tab alone can bring the typing panel forward and send one Return directly to the signed Skydive process with its editor focused. If you are typing on the Mac, it leaves a draft. A start receipt requires the box to clear and the session to become active. Afterword never resubmits on a missing receipt. Check the Studio before repeating any uncertain request.
 
-**Refresh** reads status. **Stop Skydive** requests the Mac’s Stop command for the active session. **Back** returns to the mic and leaves the session running. An active session after submission permits eligible Training Capture under `skydive`. The home screen keeps its usual T3 hold.
+**Refresh** reads status. **Stop Skydive** requests the Mac’s Stop command for the active session. The **Mic** tab leaves the session running. An active session after submission permits eligible Training Capture under `skydive`. The home screen keeps its usual T3 hold.
 
 ### Reading replies, Pocket Hub and speech
 
