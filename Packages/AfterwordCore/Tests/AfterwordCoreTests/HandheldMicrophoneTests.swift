@@ -257,6 +257,25 @@ struct HandheldMicrophoneTests {
         #expect(draft.failureCode(hold: false, pmKey: skydive) == "pm-drafted")
     }
 
+    @Test func onlyAnExplicitSkydiveTabReadRequestsOpening() throws {
+        var request = try JSONDecoder().decode(HandheldRecording.self, from: Self.opening(kind: "pmReply"))
+        request.pmKey = HandheldPanel.skydive.rawValue
+        #expect(!request.requestsSkydiveOpen)
+        request.openSkydive = true
+        #expect(request.requestsSkydiveOpen)
+        request.pageID = Self.id
+        #expect(!request.requestsSkydiveOpen)
+        request.pageID = nil
+        request.replyTo = Self.id
+        #expect(!request.requestsSkydiveOpen)
+        request.replyTo = nil
+        request.kind = .pmSend
+        #expect(!request.requestsSkydiveOpen)
+        request.kind = .pmReply
+        request.pmKey = HandheldPanel.dot.rawValue
+        #expect(!request.requestsSkydiveOpen)
+    }
+
     @Test func skydiveReservesStopForAnActiveTaskAndHoldsForAnEmptyEditor() {
         typealias State = HandheldPanel.SkydiveState
         #expect(HandheldPanel.delivery("skydive:studio") == "skydive")

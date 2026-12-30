@@ -54,6 +54,8 @@ public struct HandheldRecording: Codable, Equatable, Sendable {
     public var earlyBlock: Bool?
     public var appBuild: Int?
     public var pmKey: String?
+    /// Only selecting the Skydive tab asks to reveal its typing panel.
+    public var openSkydive: Bool?
     /// A specific earlier PM request, a displayed Hub option, or a chunk to read aloud.
     public var replyTo: UUID?
     public var pageID: UUID?
@@ -63,6 +65,11 @@ public struct HandheldRecording: Codable, Equatable, Sendable {
         case microphone, noAudio, button, connection, confirmation, pmConnection, editorCheck
     }
     public var deviceFault: DeviceFault?
+
+    public var requestsSkydiveOpen: Bool {
+        openSkydive == true && kind == .pmReply && pmKey == HandheldPanel.skydive.rawValue
+            && replyTo == nil && pageID == nil && option == nil
+    }
 
     public var canRefuseLiveInput: Bool {
         earlyBlock == true && kind == .dictation && live == true && ageMs <= 1_500

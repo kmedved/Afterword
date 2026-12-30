@@ -430,10 +430,15 @@ private final class HandheldPMDesk {
         func answer(_ state: String) -> HandheldReply { .pm(state: state, targets: []) }
         guard unlocked else { return answer("locked") }
         if request.kind == .pmReply, let key = request.pmKey, HandheldPanel.recognizes(key) {
-            // Only an explicit Last reply from the current picker may open a chat.
-            // Polls carry no page ID and must leave a desktop user's selection alone.
-            let open = request.pageID != nil && reading?.id == request.pageID &&
-                reading?.card(key, for: device)?.options == [HandheldGrok.hello]
+            // Only the initial tab selection can reveal Skydive. Polls and
+            // Refresh never open it. Other chats still require Last reply.
+            let open: Bool
+            if key == HandheldPanel.skydive.rawValue {
+                open = request.requestsSkydiveOpen
+            } else {
+                open = request.pageID != nil && reading?.id == request.pageID &&
+                    reading?.card(key, for: device)?.options == [HandheldGrok.hello]
+            }
             // With Dot dismissed, Refresh should keep the completed answer
             // on this device without reopening the Mac panel.
             let dotID = key == HandheldPanel.dot.rawValue ? request.replyTo : nil

@@ -3,13 +3,18 @@ import AfterwordCore
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
+import Security
 
 extension MacHandheldDesktop {
     private static let dotBundle = "com.openai.sky.app"
+    private static let skydiveBundle = "com.openai.sky.dive"
     private static let openAITeam = "2DC432GLL2"
 
     func readPanel(_ panel: HandheldPanel, replyTo id: UUID?, open: Bool) async -> HandheldPMCard {
-        if panel == .skydive { return skydive().state.card }
+        if panel == .skydive {
+            if open { return await openSkydive() }
+            return skydive().state.card
+        }
         guard unlocked, let app = signedApp(bundle: Self.dotBundle, team: Self.openAITeam) else {
             return panel.card("offline", "Open Dot on the Studio", "In ChatGPT, open Dot’s profile and enable Customize → Menu bar. Then tap Refresh.")
         }
@@ -216,13 +221,81 @@ extension MacHandheldDesktop {
         var field: AXUIElement?
         var send: AXUIElement?
         var launcherPID: pid_t?
+        var minimized: AXUIElement?
+        var missingLauncher = false
     }
 
-    /// Opening this app can turn on its microphone. Only inspect an already
-    /// running instance. The menu reports whether a task can be stopped even
-    /// when the composer itself is hidden.
+    private func restoreFocus(_ previous: NSRunningApplication?, from pid: pid_t?) {
+        guard let previous, let pid, previous.processIdentifier != pid,
+              !previous.isTerminated, !previous.isHidden, unlocked,
+              attribute(AXUIElementCreateApplication(pid), "AXFrontmost") as? Bool == true else { return }
+        let original = AXUIElementCreateApplication(previous.processIdentifier)
+        AXUIElementSetAttributeValue(original, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+    }
+
+    /// Opening the launcher can start voice. Only a deliberate tab selection
+    /// and an existing typing preference may reveal it. Never toggle a shortcut.
+    private func openSkydive() async -> HandheldPMCard {
+        let panel = skydive()
+        let bundle = Self.skydiveBundle
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
+        guard unlocked, AXIsProcessTrusted(), apps.count <= 1,
+              panel.state != .active, panel.state != .controls else { return panel.state.card }
+        let running = apps.first
+        if let running {
+            guard panel.state != .closed,
+                  running.isHidden || panel.minimized != nil || panel.missingLauncher else { return panel.state.card }
+        }
+        guard CFPreferencesCopyAppValue("skydive.launcherInput" as CFString, bundle as CFString) as? String == "text"
+        else {
+            return HandheldPanel.skydive.card("offline", "Use typing mode",
+                "Open Skydive on the Studio. Switch to typing with ⌘D, then tap Skydive again.")
+        }
+
+        let previous = NSWorkspace.shared.frontmostApplication
+        var launcherPID = running?.processIdentifier
+        defer { restoreFocus(previous, from: launcherPID) }
+        let hidden = running?.isHidden == true
+        if hidden { running?.unhide() }
+        if let window = panel.minimized {
+            AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        } else if running == nil || (!hidden && panel.missingLauncher) {
+            // Validate the installed app before launching, then verify the
+            // running process again when reading the controls below.
+            var code: SecStaticCode?
+            var requirement: SecRequirement?
+            let signature = "anchor apple generic and identifier \"\(bundle)\" and certificate leaf[subject.OU] = \"\(Self.openAITeam)\""
+            guard let url = running?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle),
+                  SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
+                  SecRequirementCreateWithString(signature as CFString, [], &requirement) == errSecSuccess,
+                  let requirement, SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess,
+                  unlocked else { return HandheldPanel.SkydiveState.closed.card }
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = false
+            config.addsToRecentItems = false
+            guard let opened = try? await NSWorkspace.shared.openApplication(at: url, configuration: config),
+                  running == nil || running?.processIdentifier == opened.processIdentifier else {
+                return HandheldPanel.SkydiveState.closed.card
+            }
+            launcherPID = opened.processIdentifier
+        }
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        repeat {
+            try? await Task.sleep(for: .milliseconds(125))
+            guard unlocked else { break }
+            let current = skydive()
+            if current.state == .ready || current.state == .draft || current.state == .active {
+                return current.state.card
+            }
+        } while ContinuousClock.now < deadline
+        return skydive().state.card
+    }
+
+    /// Read only. The menu reports whether a task can be stopped even when
+    /// the composer itself is hidden.
     private func skydive() -> SkydivePanel {
-        guard unlocked, let app = signedApp(bundle: "com.openai.sky.dive", team: Self.openAITeam)
+        guard unlocked, let app = signedApp(bundle: Self.skydiveBundle, team: Self.openAITeam)
         else { return .init(state: .closed) }
         guard let menu = attribute(app, "AXMenuBar"), CFGetTypeID(menu) == AXUIElementGetTypeID()
         else { return .init(state: .controls) }
@@ -259,8 +332,16 @@ extension MacHandheldDesktop {
         }
 
         var editor: SkydivePanel?
-        for window in attribute(app, "AXWindows") as? [AXUIElement] ?? [] {
-            if attribute(window, "AXMinimized") as? Bool == true { continue }
+        var minimized: AXUIElement?
+        var hasLauncher = false
+        guard let windows = attribute(app, "AXWindows") as? [AXUIElement] else { return .init(state: .controls) }
+        for window in windows {
+            let launcher = value(window, "AXTitle") == "Skydive Launcher"
+            if attribute(window, "AXMinimized") as? Bool == true {
+                if launcher { minimized = window }
+                continue
+            }
+            if launcher { hasLauncher = true }
             fields.removeAll()
             sends.removeAll()
             typing = false
@@ -270,12 +351,12 @@ extension MacHandheldDesktop {
                   let draft = value(fields[0], "AXValue") else { return .init(state: .typing) }
             editor = .init(state: draft.isEmpty ? .ready : .draft, field: fields[0], send: sends.first)
             var pid: pid_t = 0
-            if typing, value(window, "AXTitle") == "Skydive Launcher",
+            if typing, launcher,
                AXUIElementGetPid(app, &pid) == .success, pid > 0 {
                 editor?.launcherPID = pid
             }
         }
-        return editor ?? .init(state: .typing)
+        return editor ?? .init(state: .typing, minimized: minimized, missingLauncher: !hasLauncher && minimized == nil)
     }
 
     private func skydiveHasFocus(_ pid: pid_t, field: AXUIElement) -> Bool {
@@ -336,14 +417,7 @@ extension MacHandheldDesktop {
         // A floating launcher can keep receiving the next keystrokes even
         // after finishing. Return only the focus this hold borrowed.
         var previous: NSRunningApplication?
-        defer {
-            if let previous, let pid = current.launcherPID, previous.processIdentifier != pid,
-               !previous.isTerminated, !previous.isHidden, unlocked,
-               attribute(AXUIElementCreateApplication(pid), "AXFrontmost") as? Bool == true {
-                let original = AXUIElementCreateApplication(previous.processIdentifier)
-                AXUIElementSetAttributeValue(original, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-            }
-        }
+        defer { restoreFocus(previous, from: current.launcherPID) }
         var typed = false
         if let pid = current.launcherPID, current.send == nil, keyboardIdle(), CGPreflightPostEventAccess() {
             previous = NSWorkspace.shared.frontmostApplication
