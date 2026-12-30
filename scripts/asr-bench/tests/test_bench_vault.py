@@ -1863,5 +1863,309 @@ class CumulativeBudgetAndRecitationTests(VaultCase):
         self.assertIsNone(bench_vault.read_step1(self.labels, self.clips(train_id)[0]))
 
 
+class Step2T3ContextAndProxyTests(Step2Tests):
+    def make_t3_db(self, path, threads, messages):
+        """Create a minimal read-only-compatible T3 statev2.sqlite fixture."""
+        import sqlite3
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT)")
+            db.execute("""CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, updated_at TEXT,
+                archived_at TEXT, deleted_at TEXT, payload_json TEXT)""")
+            db.execute("""CREATE TABLE orchestration_v2_projection_messages (
+                message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, streaming INTEGER,
+                created_at TEXT, updated_at TEXT, payload_json TEXT)""")
+            seen_projects = set()
+            for tid, pid, ptitle, ttitle in threads:
+                if pid not in seen_projects:
+                    db.execute("INSERT INTO projection_projects VALUES (?, ?)", (pid, ptitle))
+                    seen_projects.add(pid)
+                db.execute(
+                    "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, NULL, NULL, ?)",
+                    (tid, pid, ttitle, "2026-12-23T23:59:59Z", json.dumps({"lineage": {}})),
+                )
+            for mid, tid, role, cat, uat, text, created_by, streaming in messages:
+                payload = {"text": text}
+                if created_by is not None:
+                    payload["createdBy"] = created_by
+                db.execute(
+                    "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (mid, tid, role, streaming, cat, uat, json.dumps(payload)),
+                )
+        return path
+
+    def test_causal_t3_context_on_eval_and_train_with_head_tail_and_zero_leakage(self):
+        # Held-out eval day (2026-12-23): verifies eval dictations also get strictly causal prior context.
+        day_base = HUB.day_start("2026-12-23") + 3600
+        clip_a_ts = day_base + 1000
+        clip_b_ts = day_base + 1300
+        self.dictation(1, clip_a_ts, outcome="edited", final="OWNER_EDITED_SECRET_A",
+                       listen="switch the greedy try to beam for try please")
+        self.dictation(2, clip_b_ts, outcome="edited", final="OWNER_EDITED_SECRET_B",
+                       listen="check our APM kit latency numbers next")
+        self.ingest_dictations(now=day_base + 86400)
+        clips = sorted(self.clips(), key=bench_vault.clip_time)
+        self.assertEqual([c["split"] for c in clips], ["eval", "eval"])
+
+        # Long assistant reply (>1,800 chars) whose key term "beam-4 trie" sits at the very tail,
+        # ensuring head+tail windowing preserves both opening and tail (no 1,200-char head truncation).
+        long_reply = ("HEAD_CONTEXT_START " + ("filler words " * 220)
+                      + "TAIL_TERM_MARKER beam-4 trie and greedy trie options ready.")
+        db_path = self.make_t3_db(
+            self.tmp / "t3" / "statev2.sqlite",
+            threads=[("t-aw", "p-aw", "Afterword", "Cohere Beam Biasing")],
+            messages=[
+                # 6 strictly prior messages before clip_a_ts - 2s:
+                ("m1", "t-aw", "user", bench_vault.utc(clip_a_ts - 600), bench_vault.utc(clip_a_ts - 600),
+                 "Compare greedy trie vs beam-4 trie [Product workstreams: SECRET_CHROME]", "user", 0),
+                ("m2", "t-aw", "assistant", bench_vault.utc(clip_a_ts - 500), bench_vault.utc(clip_a_ts - 495),
+                 long_reply, None, 0),
+                ("m3", "t-aw", "assistant", bench_vault.utc(clip_a_ts - 400), bench_vault.utc(clip_a_ts - 399),
+                 "Prior msg 3 about VocabTrie", None, 0),
+                ("m4", "t-aw", "user", bench_vault.utc(clip_a_ts - 300), bench_vault.utc(clip_a_ts - 300),
+                 "Prior msg 4 about Cohere 2B", "user", 0),
+                ("m5", "t-aw", "assistant", bench_vault.utc(clip_a_ts - 200), bench_vault.utc(clip_a_ts - 199),
+                 "Prior msg 5 about failure backoff", None, 0),
+                ("m6", "t-aw", "assistant", bench_vault.utc(clip_a_ts - 30), bench_vault.utc(clip_a_ts - 25),
+                 "Prior msg 6 right before dictation", None, 0),
+                # Non-causal traps that MUST be excluded from clip A:
+                # 1) Created < clip_a_ts - 2s, but updated_at >= clip_a_ts - 2s (still streaming / post-edited)
+                ("m-updated-late", "t-aw", "assistant", bench_vault.utc(clip_a_ts - 10), bench_vault.utc(clip_a_ts + 5),
+                 "LEAK_UPDATED_AFTER_CLIP_A", None, 0),
+                # 2) Streaming = 1
+                ("m-streaming", "t-aw", "assistant", bench_vault.utc(clip_a_ts - 15), bench_vault.utc(clip_a_ts - 15),
+                 "LEAK_STREAMING_MSG", None, 1),
+                # 3) Within the 2-second guard window (clip_a_ts - 1s)
+                ("m-margin", "t-aw", "assistant", bench_vault.utc(clip_a_ts - 1), bench_vault.utc(clip_a_ts - 1),
+                 "LEAK_WITHIN_2S_MARGIN", None, 0),
+                # 4) Clip A's own sent T3 message (clock-skewed -3s BEFORE clip_a_ts! Must STILL be excluded!)
+                ("m-self-a", "t-aw", "user", bench_vault.utc(clip_a_ts - 3), bench_vault.utc(clip_a_ts - 3),
+                 "Switch the greedy trie to beam-4 trie please SELF_MARKER_A", "user", 0),
+                # 5) Assistant reply between clip A and clip B (causal for B, MUST NOT appear in A's chunk!)
+                ("m-between", "t-aw", "assistant", bench_vault.utc(clip_a_ts + 60), bench_vault.utc(clip_a_ts + 62),
+                 "Updated RAPMKit latency benchmarks ready for clip B", None, 0),
+                # 6) Clip B's own sent T3 message (MUST NOT appear in B!)
+                ("m-self-b", "t-aw", "user", bench_vault.utc(clip_b_ts + 1), bench_vault.utc(clip_b_ts + 1),
+                 "Check RAPMKit latency numbers next SELF_MARKER_B", "user", 0),
+                # 7) Future reply after clip B
+                ("m-future", "t-aw", "assistant", bench_vault.utc(clip_b_ts + 30), bench_vault.utc(clip_b_ts + 31),
+                 "LEAK_FUTURE_AFTER_B", None, 0),
+            ],
+        )
+
+        claude = Claude()
+        self.assertEqual(self.step2(claude, now=day_base + 86400, t3_db=db_path), 0, self.out.getvalue())
+        # Chunk splitting guarantees clip A and clip B went in SEPARATE Step 2 calls because m-between came after clip A!
+        self.assertEqual(len(claude.messages), 2)
+        msg_a, msg_b = claude.messages
+        self.assertEqual([c["id"] for c in msg_a["clips"]], [clips[0]["id"]])
+        self.assertEqual([c["id"] for c in msg_b["clips"]], [clips[1]["id"]])
+
+        t3_a = msg_a["clips"][0]["t3_thread"]
+        self.assertEqual(t3_a["project"], "Afterword")
+        self.assertNotIn("title", t3_a, "mutable thread titles can be renamed after dictation")
+        self.assertEqual(len(t3_a["prior_messages"]), 6)
+        raw_a = json.dumps(msg_a)
+        self.assertIn("HEAD_CONTEXT_START", raw_a)
+        self.assertIn("TAIL_TERM_MARKER beam-4 trie", raw_a)
+        self.assertLessEqual(sum(len(m["text"]) for m in t3_a["prior_messages"]), bench_vault.T3_CONTEXT_MAX_CHARS)
+        for forbidden in ("SELF_MARKER_A", "SELF_MARKER_B", "LEAK_UPDATED_AFTER_CLIP_A", "LEAK_STREAMING_MSG",
+                          "LEAK_WITHIN_2S_MARGIN", "m-between", "RAPMKit latency benchmarks", "LEAK_FUTURE_AFTER_B",
+                          "OWNER_EDITED_SECRET", "SECRET_CHROME", "Cohere Beam Biasing"):
+            self.assertNotIn(forbidden, raw_a)
+
+        # Clip B gets m-between (causal for B), still NEVER gets clip A's or clip B's sent user message or future!
+        t3_b = msg_b["clips"][0]["t3_thread"]
+        raw_b = json.dumps(msg_b)
+        self.assertIn("Updated RAPMKit latency benchmarks ready for clip B", raw_b)
+        for forbidden in ("SELF_MARKER_A", "SELF_MARKER_B", "LEAK_FUTURE_AFTER_B", "OWNER_EDITED_SECRET"):
+            self.assertNotIn(forbidden, raw_b)
+        # Internal chunking metadata never leaks to Claude.
+        self.assertNotIn("thread_id", t3_a)
+        self.assertNotIn("latest_prior_ts", t3_a)
+        self.assertNotIn("cutoff_ts", t3_a)
+
+    def test_astra_anti_leakage_edge_cases(self):
+        # Covers: (1) unmatched short clip "Proceed" never leaks into next clip, (2) matched-message cutoff
+        # (A captured 100, sent 97 -> cutoff 95; B prior at 96) forces chunk split, (3) two-digit fractional
+        # updated_at (.12Z) and malformed updated_at both fail closed, (4) --t3-db "" overrides cached t3_threads.
+        day_base = HUB.day_start("2026-12-22") + 3600
+        self.dictation(1, day_base + 100, listen="proceed")  # 1 word -> unmatched
+        self.dictation(2, day_base + 100, listen="switch the greedy try to beam")  # matched at +97 -> cutoff 95
+        self.dictation(3, day_base + 120, listen="check our APM kit latency next")  # matched at +121, prior at +96
+        self.ingest_dictations(now=day_base + 86400)
+        clips = sorted(self.clips(), key=lambda c: (bench_vault.clip_time(c), c["id"]))
+        t_96 = bench_vault.utc(day_base + 96)
+        t_96_frac = t_96[:-1] + ".12Z"
+        t_130_frac = bench_vault.utc(day_base + 130)[:-1] + ".12Z"
+        db_path = self.make_t3_db(
+            self.tmp / "t3-edge" / "statev2.sqlite",
+            threads=[("t1", "p1", "Afterword", "FUTURE_RENAMED_TITLE")],
+            messages=[
+                ("m-old", "t1", "assistant", bench_vault.utc(day_base + 10), bench_vault.utc(day_base + 10),
+                 "Early causal message before all clips", None, 0),
+                # Post-edited with 2-digit fractional updated_at (.12Z): must NOT fail open on Python 3.9!
+                ("m-frac-edit", "t1", "assistant", bench_vault.utc(day_base + 20), t_130_frac,
+                 "LEAK_FRAC_UPDATED_LATE", None, 0),
+                # Malformed updated_at: must fail closed!
+                ("m-bad-uat", "t1", "assistant", bench_vault.utc(day_base + 25), "not-a-timestamp",
+                 "LEAK_MALFORMED_UPDATED_AT", None, 0),
+                # Prior message at +96.12Z: after clip 2's cutoff (95), before clip 3's cutoff (118).
+                ("m-96", "t1", "assistant", t_96_frac, t_96_frac, "PRIOR_AT_96_FOR_CLIP3", None, 0),
+                # Unmatched clip 1's sent message at +99 (within unmatched window): must be excluded from clip 3!
+                ("m-proceed", "t1", "user", bench_vault.utc(day_base + 99), bench_vault.utc(day_base + 99),
+                 "Proceed UNMATCHED_SELF_LEAK", "user", 0),
+                # Clip 2's own sent message clock-skewed at +97 (cutoff = 95)
+                ("m-clip2", "t1", "user", bench_vault.utc(day_base + 97), bench_vault.utc(day_base + 97),
+                 "Switch the greedy trie to beam CLIP2_SELF", "user", 0),
+                # Clip 3's own sent message at +121
+                ("m-clip3", "t1", "user", bench_vault.utc(day_base + 121), bench_vault.utc(day_base + 121),
+                 "Check RAPMKit latency next CLIP3_SELF", "user", 0),
+            ],
+        )
+        claude = Claude()
+        self.assertEqual(self.step2(claude, now=day_base + 86400, t3_db=db_path), 0, self.out.getvalue())
+        # Clip 3's prior at +96 >= clip 2's cutoff (95) -> clip 3 MUST be split into its own chunk!
+        self.assertEqual(len(claude.messages), 2)
+        chunk1_raw = json.dumps(claude.messages[0])
+        chunk2_raw = json.dumps(claude.messages[1])
+        self.assertNotIn("PRIOR_AT_96_FOR_CLIP3", chunk1_raw)
+        self.assertIn("PRIOR_AT_96_FOR_CLIP3", chunk2_raw)
+        for forbidden in ("UNMATCHED_SELF_LEAK", "LEAK_FRAC_UPDATED_LATE", "LEAK_MALFORMED_UPDATED_AT",
+                          "FUTURE_RENAMED_TITLE", "CLIP2_SELF", "CLIP3_SELF"):
+            self.assertNotIn(forbidden, chunk1_raw)
+            self.assertNotIn(forbidden, chunk2_raw)
+
+        # Passing t3_db=None (--t3-db "") must disable T3 context even when labels/context already cached t3_threads.
+        sess = bench_vault.session_of(clips[0])
+        heard = {c["id"]: bench_vault.read_step1(self.labels, c) for c in clips}
+        self.assertTrue(bench_vault.session_t3_threads(self.library, self.labels, sess, clips, heard, t3_db=db_path))
+        self.assertEqual(bench_vault.session_t3_threads(self.library, self.labels, sess, clips, heard, t3_db=None), {})
+
+    def test_private_isolation_and_step1_blind(self):
+        # A DB path inside library/Private is refused completely, and private-flagged clips get no T3 context.
+        day_base = HUB.day_start("2026-12-22") + 3600
+        self.dictation(1, day_base + 100, listen="check the private kalman notes")
+        self.ingest_dictations(now=day_base + 86400)
+        (clip,) = self.clips()
+        private_db = self.make_t3_db(
+            self.library / "Private" / "statev2.sqlite",
+            threads=[("t-p", "p-p", "Secret", "Secret")],
+            messages=[
+                ("mp1", "t-p", "assistant", bench_vault.utc(day_base), bench_vault.utc(day_base), "PRIVATE_PRIOR", None, 0),
+                ("mp2", "t-p", "user", bench_vault.utc(day_base + 101), bench_vault.utc(day_base + 101),
+                 "check the private kalman notes", "user", 0),
+            ],
+        )
+        heard = {clip["id"]: bench_vault.read_step1(self.labels, clip)}
+        self.assertEqual(bench_vault.build_t3_contexts(self.library, [clip], heard, private_db), {})
+        # Private-flagged clip also receives no T3 context even with a normal DB path.
+        normal_db = self.make_t3_db(
+            self.tmp / "ok.sqlite",
+            threads=[("t-p", "p-p", "Open", "Open")],
+            messages=[
+                ("mp1", "t-p", "assistant", bench_vault.utc(day_base), bench_vault.utc(day_base), "OPEN_PRIOR", None, 0),
+                ("mp2", "t-p", "user", bench_vault.utc(day_base + 101), bench_vault.utc(day_base + 101),
+                 "check the private kalman notes", "user", 0),
+            ],
+        )
+        self.assertEqual(bench_vault.build_t3_contexts(self.library, [dict(clip, is_private=True)], heard, normal_db), {})
+        # Step 1 prompt remains strictly blind (contains no mention of t3_thread).
+        self.assertNotIn("t3_thread", bench_vault.step1_prompt("gemini"))
+        self.assertNotIn("statev2", bench_vault.step1_prompt("codex"))
+
+    def test_claude_proxy_env_isolation_redaction_and_spend_state_unchanged(self):
+        # Write a proxy config referencing a chmod-600 token JSON file (same layout as Mac Studio CLIProxyAPI pool).
+        tok_file = self.tmp / "pool-auth.json"
+        secret_tok = "sk-test-proxy-secret-token-9999"
+        tok_file.write_text(json.dumps({"OPENAI_API_KEY": secret_tok}))
+        os.chmod(tok_file, 0o600)
+        proxy_cfg = Path(self.training.root) / "hub" / bench_vault.CLAUDE_PROXY_FILE
+        proxy_cfg.parent.mkdir(parents=True, exist_ok=True)
+        proxy_cfg.write_text(json.dumps({
+            "base_url": "https://mac-studio.taild8f5ba.ts.net:8317",
+            "token_file": str(tok_file),
+            "token_json_key": "OPENAI_API_KEY",
+        }))
+        os.chmod(proxy_cfg, 0o600)
+
+        old_env = {k: os.environ.get(k) for k in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")}
+        try:
+            os.environ.pop("ANTHROPIC_BASE_URL", None)
+            os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+            os.environ["ANTHROPIC_API_KEY"] = "sk-ant-should-be-cleared"
+            os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = "stale-oauth-should-be-removed"
+
+            proxy = bench_vault.claude_proxy_env(self.training)
+            self.assertEqual(proxy, {
+                "ANTHROPIC_BASE_URL": "https://mac-studio.taild8f5ba.ts.net:8317",
+                "ANTHROPIC_AUTH_TOKEN": secret_tok,
+                "ANTHROPIC_API_KEY": "",
+            })
+
+            # Seed Gemini spend-state.json at $44.82 and verify Step 2 leaves it completely untouched!
+            self.vault.mkdir(exist_ok=True)
+            bench_vault.write_gemini_spend(self.vault, 44.82)
+            self.recording(1, speech(4))
+            self.ingest()
+            (clip,) = self.clips()
+            self.heard(clip, "testing proxy auth")
+            claude = Claude()
+            budget = bench_vault.Budget(5.0, max_total_usd=45.0, prior_usd=44.82,
+                                        on_spend=lambda total: bench_vault.write_gemini_spend(self.vault, total))
+            reviewer = bench_vault.ClaudeReviewer("claude-opus-5-6", budget, "claude", run=claude, proxy_env=proxy)
+            self.assertEqual(self.quietly(bench_vault.step2, self.library, self.vault, reviewer, now=NOW), 0)
+            _, kwargs = claude.calls[0]
+            env = kwargs["env"]
+            self.assertEqual(env["ANTHROPIC_BASE_URL"], "https://mac-studio.taild8f5ba.ts.net:8317")
+            self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], secret_tok)
+            self.assertEqual(env["ANTHROPIC_API_KEY"], "")
+            self.assertEqual(env["CLAUDE_CONFIG_DIR"], kwargs["cwd"])
+            self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+            self.assertAlmostEqual(bench_vault.load_gemini_spend(self.vault), 44.82, places=6)
+
+            # Error path must scrub ANTHROPIC_AUTH_TOKEN from error messages.
+            def failing_run(cmd, **kw):
+                return subprocess.CompletedProcess(cmd, 1, "", f"proxy rejected {secret_tok}")
+            bad_rev = bench_vault.ClaudeReviewer("claude-opus-5-6", bench_vault.Budget(5.0), "claude",
+                                                 run=failing_run, proxy_env=proxy)
+            with self.assertRaises(HUB.CodexFailed) as ctx:
+                bad_rev.review("{}")
+            self.assertNotIn(secret_tok, str(ctx.exception))
+            self.assertIn("<redacted>", str(ctx.exception))
+
+            # Even WITHOUT proxy_env, ClaudeReviewer must still blank ambient ANTHROPIC_API_KEY (no paid API fallback).
+            direct_claude = Claude()
+            direct_rev = bench_vault.ClaudeReviewer("claude-opus-5-6", bench_vault.Budget(5.0), "claude",
+                                                    run=direct_claude, proxy_env=None)
+            direct_rev.review(json.dumps({"clips": [{"id": "c1", "transcript": "hi"}]}))
+            self.assertEqual(direct_claude.calls[0][1]["env"]["ANTHROPIC_API_KEY"], "")
+
+            # Plaintext non-localhost http:// AND localhost-prefix spoofs must be rejected.
+            for bad_url in ("http://example.com:8317", "http://localhost.evil.com:8317", "http://127.0.0.1.evil.com:8317"):
+                bad_cfg = self.tmp / "bad-proxy.json"
+                bad_cfg.write_text(json.dumps({"base_url": bad_url, "auth_token": "x"}))
+                os.chmod(bad_cfg, 0o600)
+                with self.assertRaises(SystemExit):
+                    bench_vault.claude_proxy_env(self.training, bad_cfg)
+
+            # Group/world-readable token files must be refused, not merely warned.
+            open_tok = self.tmp / "open-tok.txt"
+            open_tok.write_text("secret-token")
+            os.chmod(open_tok, 0o644)
+            open_cfg = self.tmp / "open-proxy.json"
+            open_cfg.write_text(json.dumps({"base_url": "https://mac-studio.taild8f5ba.ts.net:8317", "token_file": str(open_tok)}))
+            os.chmod(open_cfg, 0o600)
+            with self.assertRaises(SystemExit):
+                bench_vault.claude_proxy_env(self.training, open_cfg)
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
 if __name__ == "__main__":
     unittest.main()
