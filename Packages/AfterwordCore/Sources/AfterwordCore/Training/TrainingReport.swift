@@ -502,18 +502,20 @@ public enum TrainingReportBuilder {
             "  heard “\(miss.produced)”; the Studio heard “\(miss.expected)” (\(miss.evidence ?? "reference"))",
         ] })
 
-        section("Proposals", report.candidates.isEmpty ? ["None yet: proposals need edited dictations or undone autocorrections."] : [
-            "Scored against your edits, the dictations you kept as typed (must not change, unless probably misheard), the approved test cases, and the G2 bench's reference sentences (must not change). Nothing is applied.",
-            "",
-            "| Proposal | Seen | Fixes | Breaks | By suite |",
-            "| --- | ---: | ---: | ---: | --- |",
-        ] + report.candidates.map { candidate in
-            let suites = candidate.suites.sorted { $0.key < $1.key }
-                .filter { $0.value.fixes > 0 || $0.value.breaks > 0 }
-                .map { "\($0.key) +\($0.value.fixes)/−\($0.value.breaks) of \($0.value.cases)" }
-            let warning = candidate.commonWords ? " ⚠ ordinary words" : ""
-            return "| \(candidate.title.replacingOccurrences(of: "|", with: "\\|"))\(warning) | \(candidate.seen) | \(candidate.fixes) | \(candidate.breaks) | \(suites.isEmpty ? "no change" : suites.joined(separator: "; ")) |"
-        })
+        if !report.candidates.isEmpty {
+            section("Proposals", [
+                "Scored against your edits, the dictations you kept as typed (must not change, unless probably misheard), the approved test cases, and the G2 bench's reference sentences (must not change). Nothing is applied.",
+                "",
+                "| Proposal | Seen | Fixes | Breaks | By suite |",
+                "| --- | ---: | ---: | ---: | --- |",
+            ] + report.candidates.map { candidate in
+                let suites = candidate.suites.sorted { $0.key < $1.key }
+                    .filter { $0.value.fixes > 0 || $0.value.breaks > 0 }
+                    .map { "\($0.key) +\($0.value.fixes)/−\($0.value.breaks) of \($0.value.cases)" }
+                let warning = candidate.commonWords ? " ⚠ ordinary words" : ""
+                return "| \(candidate.title.replacingOccurrences(of: "|", with: "\\|"))\(warning) | \(candidate.seen) | \(candidate.fixes) | \(candidate.breaks) | \(suites.isEmpty ? "no change" : suites.joined(separator: "; ")) |"
+            })
+        }
         return lines.joined(separator: "\n")
     }
 

@@ -438,6 +438,8 @@ struct TrainingNightlyTests {
         )
         #expect(result.transcribed == 4 && result.failed == 0 && result.skipped == 0)
         #expect(result.attributed == 2)
+        // Nightly proposal generation is off by default (DEC-139); Hub autoDomainTerms handles vocabulary learning.
+        #expect(result.candidates == 0)
         #expect(await calls.list.count == 4)
         #expect(derived(edited) == ["\(edited.id).asr.json", "\(edited.id).attr.json"])
         #expect(derived(fresh) == ["\(fresh.id).asr.json", "\(fresh.id).attr.json"])
@@ -449,10 +451,20 @@ struct TrainingNightlyTests {
         let reports = vault.reports(now: now)
         #expect(Set(reports.map(\.kind)) == ["daily", "weekly"])
         let daily = try #require(reports.first { $0.kind == "daily" })
+        #expect(daily.candidates.isEmpty)
         #expect(daily.misses.first?.ref.id == edited.id)
         #expect(daily.expiresAt == edited.capturedAt + 21 * day)
         let markdown = try String(contentsOfFile: try #require(result.reports.first), encoding: .utf8)
         #expect(markdown.contains("should have been “cafe”"))
+        #expect(!markdown.contains("## Proposals"))
+        // Opting in explicitly still scores proposals.
+        let optedIn = await TrainingNightly.run(
+            vault: vault,
+            options: TrainingNightly.Options(retranscribe: false, daily: true, weekly: false, propose: true, benchReferences: ["Meet at the cafe."]),
+            clock: { now },
+            transcribe: nil
+        )
+        #expect(optedIn.candidates > 0)
         // Trends hold counts, never words.
         let trends = try String(contentsOf: root.appendingPathComponent("reports/trends.jsonl"), encoding: .utf8)
         #expect(!trends.contains("cafe") && !trends.contains("kafe"))
