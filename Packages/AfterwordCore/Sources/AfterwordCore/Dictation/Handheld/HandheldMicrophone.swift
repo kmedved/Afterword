@@ -26,9 +26,12 @@ public struct HandheldRecording: Codable, Equatable, Sendable {
         case checkT3
         /// Confirm one just-typed draft by recording ID. No audio and never replayed.
         case sendDraft
+        /// A local R1 fault. No command, audio, transcript or free-form error.
+        case incident
         /// Paired Wi-Fi only. Recording audio only prepares a review. A new connection
         /// naming that recording is required to confirm or look up its delivery.
         case pm, pmList, pmSend, pmStatus, pmBack, pmHidden, pmTimeout
+        case pmReply, pmHub, pmSpeak
         /// Clicked on and off: saved in the library with its audio.
         case note
     }
@@ -51,6 +54,15 @@ public struct HandheldRecording: Codable, Equatable, Sendable {
     public var earlyBlock: Bool?
     public var appBuild: Int?
     public var pmKey: String?
+    /// A specific earlier PM request, a displayed Hub option, or a chunk to read aloud.
+    public var replyTo: UUID?
+    public var pageID: UUID?
+    public var option: Int?
+    public var part: Int?
+    public enum DeviceFault: String, Codable, Sendable {
+        case microphone, noAudio, button, connection, confirmation, pmConnection, editorCheck
+    }
+    public var deviceFault: DeviceFault?
 
     public var canRefuseLiveInput: Bool {
         earlyBlock == true && kind == .dictation && live == true && ageMs <= 1_500
@@ -68,6 +80,16 @@ public struct HandheldEnd: Codable, Equatable, Sendable {
     /// Local durations only. Neither is used to decide if a recording is live.
     public var releaseToEndMs: Int?
     public var readyWaitMs: Int?
+
+    /// A quick physical hold can end while the initial ready reply is in flight.
+    /// Only a paired first-attempt T3 hold may finish during this brief overlap.
+    /// Forced stops use a large negative sentinel, not an actual release time.
+    public func acceptsRelease(of recording: HandheldRecording, paired: Bool, elapsed: TimeInterval) -> Bool {
+        if afterReadyMs >= 0 { return true }
+        return paired && recording.kind == .dictation && recording.sendToT3 == true &&
+            recording.live == true && recording.ageMs <= 1_500 && afterReadyMs >= -250 &&
+            elapsed <= HandheldDelivery.onTime && releaseToEndMs != nil && readyWaitMs != nil
+    }
 }
 
 /// What became of a recording. The device deletes its copy on every one but `failed`.
@@ -87,22 +109,90 @@ public enum HandheldOutcome: Equatable, Sendable {
     case failed(why: String)
 }
 
+/// A cluster of failed attempts gets one notification. Further failures keep
+/// the same cluster open until five quiet minutes have elapsed.
+public enum HandheldFailureNotice: String, Codable, Sendable {
+    case local, alert, grouped
+
+    public static func classify(
+        recording: UUID, at: Date, now: Date,
+        previous: [(recording: UUID, at: Date, notice: Self)]
+    ) -> Self? {
+        let start = now.addingTimeInterval(-300)
+        guard at > start, at <= now else { return nil }
+        var attempts: Set<UUID> = [recording]
+        for prior in previous where prior.at > start && prior.at <= now {
+            if prior.notice != .local { return .grouped }
+            attempts.insert(prior.recording)
+        }
+        return attempts.count >= 3 ? .alert : .local
+    }
+}
+
 public enum HandheldReply: Equatable, Sendable {
     /// Send from this byte on.
     case ready(received: Int)
     case t3Ready(Bool)
     case typedDraft(app: String?)
     case pm(state: String, targets: [HandheldPMTarget])
+    case pocket(state: String, cards: [HandheldPMCard], next: String?, partial: Bool)
+    case speech(bytes: Int, more: Bool)
     case result(HandheldOutcome)
     case busy
     case unauthorized
     case protocolError
+
+    /// Only these fixed descriptions can enter a report. Never forward error
+    /// details, app names, the PM draft, or any other text from a reply.
+    public func failureCode(hold: Bool) -> String? {
+        switch self {
+        case .result(.submitted(confirmed: true)), .result(.copied), .result(.saved),
+             .result(.pmDraft), .t3Ready(true): return nil
+        case .typedDraft, .result(.inserted): return hold ? "draftOnly" : nil
+        case .result(.submitted(confirmed: false)): return "unconfirmed"
+        case .result(.empty): return "noSpeech"
+        case .result(.blocked): return "secureInput"
+        case .result(.failed): return "processingFailed"
+        case .result(.kept(let why)):
+            let reason = why.components(separatedBy: " — ").first
+            switch reason {
+            case "Arrived late": return "late"
+            case "The Mac was locked": return "locked"
+            case "The Mac was in use": return "macInput"
+            case "Focus changed", "T3 left the foreground": return "focus"
+            case "Outside T3, tap, speak, tap": return "outsideT3"
+            case "Another control is open in T3": return "otherControl"
+            case "T3 editor unavailable": return "editor"
+            case "T3 chat changed": return "thread"
+            case "T3 draft or selection changed", "Check the T3 draft and cursor": return "draftChanged"
+            case "Draft only": return "draftOnly"
+            default: return "notInserted"
+            }
+        case .speech: return nil
+        case .pm(let state, _), .pocket(let state, _, _, _):
+            switch state {
+            case "offline", "unavailable", "unconfirmed", "locked", "expired", "refused", "changed", "stopped":
+                return "pm-" + state
+            default: return nil
+            }
+        case .t3Ready(false): return "editorCheck"
+        case .ready: return "streamInterrupted"
+        case .busy: return "busy"
+        case .unauthorized: return "unauthorized"
+        case .protocolError: return "protocol"
+        }
+    }
 
     public func encodeLine() -> Data {
         let fields: [String: Any] = switch self {
         case .ready(let received): ["ready": received]
         case .t3Ready(let ready): ["t3Ready": ready]
         case .typedDraft(let app): ["result": "inserted", "detail": app ?? "", "canSend": true]
+        case .pocket(let state, let cards, let next, let partial):
+            ["result": "pmReceipt", "state": state, "targets": [], "cards": cards.map(\.json),
+             "next": next ?? "", "partial": partial]
+        case .speech(let bytes, let more):
+            ["result": "speech", "bytes": bytes, "more": more]
         case .pm(let state, let targets):
             ["result": "pmReceipt", "state": state, "targets": targets.map {
                 ["key": $0.key, "title": $0.title, "mac": $0.mac, "state": $0.state]

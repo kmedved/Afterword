@@ -229,6 +229,9 @@ private final class MacDictationHUDPanel: NSPanel {
         )
         isFloatingPanel = true
         level = .statusBar
+        // The receiver can launch hidden or run while the library is hidden. Only
+        // this non-activating listening panel should appear on a microphone press.
+        canHide = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         hidesOnDeactivate = false
         ignoresMouseEvents = true
@@ -396,7 +399,9 @@ struct MacDictationHUDView: View {
                             .padding(.vertical, 2)
                             .background(Capsule().fill(Color.purple.opacity(0.18)))
                     }
-                    if controller.isLatched {
+                    if let hint = controller.djiListeningHint {
+                        secondary(hint)
+                    } else if controller.isLatched {
                         MacDictationHUDKeyHint(prefix: "Tap", key: hotkeySymbol, suffix: "to stop")
                     }
                 }

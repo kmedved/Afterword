@@ -95,6 +95,21 @@ struct HandheldMicrophoneTests {
         }
     }
 
+    #if os(macOS)
+    @Test func nativeChatOptsIntoSeparateRecordingAndRecognizesDraftOnly() throws {
+        func answer(_ fields: String) throws -> HandheldPMBridge.Answer {
+            let json = #"{"id":"\#(Self.id.uuidString)",\#(fields)}"#
+            return try JSONDecoder().decode(HandheldPMBridge.Answer.self, from: Data(json.utf8))
+        }
+        let old = try answer(#""state":"ready","before":"","after":"""#)
+        let current = try answer(#""state":"ready","before":"","after":"","separateSpeech":true"#)
+        let receipt = try answer(#""state":"inserted","reason":"recording""#)
+        #expect(old.separateSpeech == nil)
+        #expect(current.separateSpeech == true)
+        #expect(receipt.state == "inserted" && receipt.reason == "recording")
+    }
+    #endif
+
     @Test func earlyRefusalOnlyAppliesToCapableLiveCursorDictation() throws {
         var parser = HandheldStreamParser()
         let line = Data(#"{"v":1,"token":"paired","id":"\#(Self.id.uuidString)","kind":"dictation","startedAt":1,"ageMs":350,"live":true,"earlyBlock":true}"#.utf8)
@@ -127,6 +142,18 @@ struct HandheldMicrophoneTests {
             return
         }
         #expect(recording.sendToT3 == true)
+        var end = HandheldEnd(bytes: 12_160, sha256: "ab", afterReadyMs: -22, releaseToEndMs: 207, readyWaitMs: 22)
+        #expect(end.acceptsRelease(of: recording, paired: true, elapsed: 0.227))
+        #expect(!end.acceptsRelease(of: recording, paired: false, elapsed: 0.227))
+        #expect(!end.acceptsRelease(of: recording, paired: true, elapsed: 1.1))
+        var other = recording
+        other.live = false
+        #expect(!end.acceptsRelease(of: other, paired: true, elapsed: 0.227))
+        other.live = true
+        other.sendToT3 = false
+        #expect(!end.acceptsRelease(of: other, paired: true, elapsed: 0.227))
+        end.afterReadyMs = -3_600_000
+        #expect(!end.acceptsRelease(of: recording, paired: true, elapsed: 0.227))
         #expect(String(decoding: HandheldReply.result(.submitted(confirmed: true)).encodeLine(), as: UTF8.self)
             == "{\"result\":\"sent\"}\n")
         #expect(String(decoding: HandheldReply.result(.submitted(confirmed: false)).encodeLine(), as: UTF8.self)
@@ -142,6 +169,101 @@ struct HandheldMicrophoneTests {
             var parser = HandheldStreamParser()
             #expect(throws: HandheldStreamParser.Failure.self) { try parser.feed(wire) }
         }
+    }
+
+    @Test func failedReceiptsNeverReportContentOrSuccessfulDrafts() throws {
+        #expect(HandheldReply.typedDraft(app: "private").failureCode(hold: false) == nil)
+        #expect(HandheldReply.typedDraft(app: "private").failureCode(hold: true) == "draftOnly")
+        #expect(HandheldReply.result(.pmDraft("private")).failureCode(hold: true) == nil)
+        #expect(HandheldReply.result(.submitted(confirmed: true)).failureCode(hold: true) == nil)
+        #expect(HandheldReply.result(.submitted(confirmed: false)).failureCode(hold: true) == "unconfirmed")
+        #expect(HandheldReply.result(.failed(why: "private")).failureCode(hold: false) == "processingFailed")
+        #expect(HandheldReply.result(.kept(why: "private")).failureCode(hold: true) == "notInserted")
+        #expect(HandheldReply.result(.kept(why: "Another control is open in T3 — private")).failureCode(hold: true) == "otherControl")
+        var parser = HandheldStreamParser()
+        let wire = Data(#"{"v":1,"token":"paired","id":"\#(Self.id.uuidString)","kind":"incident","startedAt":1,"ageMs":0,"deviceFault":"connection"}"#.utf8)
+        guard case .begin(let report)? = try parser.feed(wire + [10]).first else {
+            Issue.record("no incident")
+            return
+        }
+        #expect(report.kind == .incident && report.deviceFault == .connection)
+    }
+
+    @Test func pocketReadsAndPicksReferToTheDisplayedCard() throws {
+        let wire = Data(#"{"v":1,"token":"paired","id":"\#(Self.id.uuidString)","kind":"pmSend","startedAt":1,"ageMs":0,"pmKey":"k","pageID":"\#(Self.id.uuidString)","option":0}"#.utf8)
+        var parser = HandheldStreamParser()
+        guard case .begin(let selection)? = try parser.feed(wire + [10]).first else {
+            Issue.record("No selection")
+            return
+        }
+        #expect(selection.option == 0 && selection.pageID == Self.id && selection.pmKey == "k")
+        let line = #"{"key":"k","title":"Desk","mac":"Studio","state":"ready","label":"DEC-4","text":"Which color?","options":["Red","Orange"],"pick":"Orange"}"#
+        let card = try JSONDecoder().decode(HandheldPMCard.self, from: Data(line.utf8))
+        let answer = HandheldReply.pocket(state: "ready", cards: [card], next: nil, partial: false)
+        let reply = try #require(JSONSerialization.jsonObject(with: answer.encodeLine()) as? [String: Any])
+        #expect(reply["result"] as? String == "pmReceipt")
+        #expect((reply["cards"] as? [[String: Any]])?.first?["options"] as? [String] == ["Red", "Orange"])
+        #expect(answer.failureCode(hold: false) == nil)
+        #expect(card.spokenParts.joined().contains("Recommended. Orange"))
+        #expect(HandheldReply.speech(bytes: 100, more: false).failureCode(hold: false) == nil)
+    }
+
+    @Test func grokReadsOnlyTheReplyToTheTaggedR1Question() {
+        let id = Self.id
+        let old = ["You", "Old question", "2:15 PM", "Grok Bot", "Earlier answer", "2:16 PM"]
+        let pending = old + ["You", HandheldGrok.tag(id) + " Same question?", "2:17 PM"]
+        #expect(HandheldGrok.main.reply(id, in: old).state == "checking")
+        #expect(HandheldGrok.main.reply(id, in: pending).state == "waiting")
+        #expect(!HandheldGrok.main.reply(id, in: pending + old).text.contains("Earlier answer"))
+        let answered = pending + ["Grok Bot", "Rabbit", "connected.", "2:18 PM"] + old
+        let card = HandheldGrok.main.reply(id, in: answered)
+        #expect(card.state == "ready" && card.text == "Rabbit connected.")
+        #expect(card.spokenParts == ["Rabbit connected."])
+    }
+
+    @Test func grokUsesTheChosenBotsNameForBothDeliveryAndReadBack() throws {
+        let bot = try #require(HandheldGrok(sidebarLabel: "Tutor, Unread activity"))
+        #expect(bot == HandheldGrok(sidebarLabel: "Tutor"))
+        #expect(bot != HandheldGrok.main)
+        #expect(HandheldGrok(sidebarLabel: "Grok Bot, Main Bot, Unread activity") == .main)
+        let turn = ["You", HandheldGrok.tag(Self.id) + " Question", "2:15 PM"]
+        let lines = turn + ["Tutor", "One answer.", "2:16 PM", "Tutor", "Another part.", "2:16 PM"]
+        let reply = bot.reply(Self.id, in: lines)
+        #expect(reply.key == bot.invitation.key && reply.title == "Tutor")
+        #expect(reply.text == "One answer.\n\nAnother part.")
+        #expect(HandheldGrok.main.reply(Self.id, in: lines).state == "waiting")
+        #expect(bot.reply(Self.id, in: turn + ["Grok Bot", "Other chat.", "2:16 PM"]).state == "waiting")
+    }
+
+    @Test func grokKeepsAdjacentPartsOfTheAnswerAndDropsALaterUpdate() {
+        let id = Self.id
+        let lines = ["You", HandheldGrok.tag(id) + " Question", "2:41 PM",
+                     "Grok Bot", "First.", "2:42 PM", "Grok Bot", "Second.", "2:42 PM",
+                     "Grok Bot", "Unrelated update", "4:10 PM"]
+        #expect(HandheldGrok.main.reply(id, in: lines).text == "First.\n\nSecond.")
+    }
+
+    @Test func oneNoticeForThreeDifferentFailedPressesUntilFiveQuietMinutes() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var prior: [(UUID, Date, HandheldFailureNotice)] = []
+        func add(_ seconds: Double, id: UUID = UUID(), age: Double = 0) -> HandheldFailureNotice? {
+            let now = start.addingTimeInterval(seconds)
+            let at = now.addingTimeInterval(-age)
+            let result = HandheldFailureNotice.classify(recording: id, at: at, now: now, previous: prior)
+            if let result { prior.append((id, at, result)) }
+            return result
+        }
+        let first = UUID()
+        #expect(add(0, id: first) == .local)
+        #expect(add(20, id: first) == .local)
+        #expect(add(30) == .local)
+        #expect(add(50, age: 360) == nil)
+        #expect(add(60) == .alert)
+        #expect(add(200) == .grouped)
+        #expect(add(400) == .grouped)
+        #expect(add(700) == .local)
+        #expect(add(800) == .local)
+        #expect(add(999) == .alert)
     }
 
     @Test func samplesAreTheMicrophonesOwn() {

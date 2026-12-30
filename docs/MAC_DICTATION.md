@@ -9,12 +9,22 @@ Hex, and Superwhisper; the iPhone half is `Afterword-Keyboard`
 
 ### DJI Mic Mini on USB (personal Mac build)
 
-With dictation enabled, tap the clip-on's link button once, wait for the indicator, speak,
-then tap once to stop. Once the words appear, double-tap to submit the visible T3 draft,
-or triple-tap for the focused text editor's Undo. Undo cannot recall a sent message.
-The send action checks the same chat, text and cursor as on the first tap. It never types Return.
-Afterword listens only to the Mic Mini receiver's button interface. It uses the usual dictation
-microphone selection and needs no separate button helper or key remapping.
+Tap the clip-on’s link button once, pause for a second and speak. Tap once to stop and
+leave a draft, or double-tap to stop and send to the same T3 chat. The first stop tap ends
+recording immediately. Space the presses about half a second apart. The receiver sometimes
+drops rapid clicks. After a pause, double-tap to send a visible T3 draft or triple-tap
+for the focused editor's Undo. Undo cannot recall a sent message.
+
+The first-generation Mic Mini reports clicks over USB. Holding its link button for two seconds
+starts pairing. For hold-to-send, select **Settings → Dictation → Shortcut → Hold Hotkey to
+Send in T3 with DJI Mic Mini**. This Mac-only option is off by default. With the DJI as the
+active input and Hold or Tap selected, hold the keyboard hotkey while speaking and release
+to send. A tap starts hands-free dictation and the next tap leaves a draft. Outside T3 the
+keyboard shortcut works as usual.
+
+A send after dictating requires the original T3 editor, chat, draft and caret, then the
+exact dictated insertion. Afterword never presses Return. The clip-on uses paste in other
+apps so one Undo can remove the phrase. No separate button helper or remapping is needed.
 
 ## Invariants (dictation-specific, on top of the five in AGENTS.md)
 

@@ -40,18 +40,20 @@ R1 Mic 1.10 remembers the last home address that passed the Studio's TLS checks.
 **Dictate** is the default. Tapping it checks the current editor and sends no audio or text. A hold of 300 ms or longer requests a single submission only
 on the initial live connection and only in T3 Tabs. You may paste first. Put the caret where you want to dictate and leave
 the selection collapsed. The same named composer, window, thread route, text and caret must remain in place through release.
-Afterword reads the editor text and caret together and uses that same snapshot to choose spaces and verify the insertion.
-When a paired live hold starts in the T3 conversation outside the editor, Afterword can ask the front T3 window
-to focus its only visible message editor. T3 restores its own cursor. Another text input, a dialog, a selection in
-the editor or multiple visible editors prevents automatic focus. The request expires after 400 ms and carries
-no prompt. Afterword verifies the window, editor and draft after focus and again before sending. Normal taps
-stay with the original cursor. When T3 cannot restore focus, Afterword can only reread the same field.
-It checks for input on the Mac and inserts the dictated words once. T3 can briefly show an intermediate value, so Afterword
-can reread the editor over 300 ms. An empty editor can show Stop or Resume in place of the submit button. Afterword never presses those controls. It activates Submit, Queue, Steer or the configured Compact and send action only when the whole draft matches the original with
-the exact insertion and the same chat still has focus. A failed verification leaves a draft and logs the reason without the text.
-The button is pressed at most once. If T3 does not clear the draft, the R1 says to check T3. It never presses Return.
+A paired live R1 uses the existing private connection to T3 Tabs 466 or later. The foreground desktop checks
+its chat editor at the press. Only a hold can restore the cursor in a single visible editor, and only when no
+dialog, conflicting input or selection is active. The editor keeps the original chat, document and caret.
+Afterword receives short snippets around that caret for spacing. It transcribes as usual, including the
+non-activating live preview even if the library is hidden. On delivery, T3 compares the reservation, inserts the
+plain text once and, for a hold, activates the ordinary submit control. It never activates Stop or Resume.
+A lost acknowledgement means check T3. All R1 holds and all R1 typing in T3 require this direct
+connection. If T3 cannot confirm the editor, Afterword keeps the words in dictation history when
+enabled. It never tries to paste or press a key in T3. **Copy** is still a separate, explicit action.
 
-If macOS Secure Input is already on, a paired R1 advertising `earlyBlock` gets a `blocked` reply to the Dictate check or a live cursor recording on an unlocked Mac. The recording gets this reply before `ready`, so no audio leaves the R1 and the owner gets the warning immediately. This leaves the release and insertion checks in place. Older clients keep the original behavior. The receiver logs device timing separately from its conservative release estimate. Timing reported by the R1 never relaxes any delivery check.
+The desktop-wide Secure Input signal can be stale. The signed foreground chat takes an app message and
+doesn't use system typing. Password fields and all system insertion paths retain their protection.
+Without a confirmed chat, a paired R1 advertising `earlyBlock` gets a `blocked` reply when Secure Input is
+already active on an unlocked Mac, before any audio leaves the handheld. Recording timing reported by the R1 never relaxes the delivery checks.
 
 With Training Capture enabled, eligible R1 insertions follow the [Mac push-to-talk capture policy](TRAINING_CAPTURE.md).
 The training record identifies the microphone with `micReason: "rabbit-r1"`. The record includes only the dictated addition
@@ -59,9 +61,45 @@ as inserted text. The original composer draft is used in memory to check the sen
 
 ### Changing a draft to a send
 
-On paired Wi-Fi with R1 Mic 1.9, click to start, then double-click at the end to submit the focused T3 draft. Start the extra click within 400 ms of releasing the stop click. The first stop click types immediately. Only a live draft whose original editor and caret were verified can offer an extra click. The separate `sendDraft` command names that recording and carries no text. The offer is consumed once, expires after four seconds and is omitted from replayed receipts. Before pressing the T3 button Afterword rechecks the unlocked session, chat, entire draft and caret. When T3 exposes the empty paragraph as one line break, the first paste can replace it. Afterword accepts this only if the entire result equals the dictated insertion and the cursor is at its end. Existing text and line breaks in a nonempty draft are verified exactly. It never retypes the words or retries a button press.
+R1 Mic 1.11 accepts either a double-click to finish a tap recording, or a fresh double-click within eight seconds
+of **Typed in T3**. Start the second click within 500 ms of releasing the first. The first stop click types
+immediately. A new press starts capture at once, but a subsequent double-click discards the tentative audio
+on the R1. Only an explicitly confirmed, unsent draft qualifies. The Mac allows one additional second for transit.
+The separate `sendDraft` command names that recording and carries no text. The offer is consumed once, never
+replayed, and requires the original unlocked session, device, chat, draft and caret. A hold that inserted text
+without clicking Send can also offer the button. An unconfirmed submission never does.
 
 For cable-free diagnosis, the Studio's `afterword.log` records `R1 Wi-Fi` and `R1 Tailscale` events with app build number, command, short recording identifier and PM state. A PM review can finish with a confirmation, Back, loss of focus or timeout. The log includes no PM transcript or pairing credential.
+
+### Background R1 diagnostics
+
+The Studio can flag repeated failures for one designated T3 lead. This is off until the owner places
+`report-to.json` in `Dictation/Handheld` under Afterword’s Application Support folder.
+It contains the lead’s `environmentId`, `projectId` and `threadId`. Only T3 Tabs reads the destination.
+Remove that file to stop forwarding. No other Mac needs it.
+
+Afterword records an incident for a failed paired R1 request, including a hold that left a draft.
+The record contains a time, operation, fixed reason, elapsed milliseconds, build and random identifiers.
+It contains no dictation, audio, clipboard contents, app or project names, or raw error strings.
+R1 Mic 1.12 also sends a separate `incident` for device faults, including connection failures when
+the network returns. It receives `saved` once that fault is on the Studio. This never replays a send.
+
+Afterword keeps individual failures in the Studio log without posting each one in the conversation.
+Three distinct failed attempts in five minutes produce one grouped alert. Duplicate recording IDs,
+old device reports, readiness checks, status lookups and closing a PM review do not count toward it.
+Device-only PM connection errors stay local because the R1 uses the same code for list lookups and sends.
+Further failures stay in the same group until five quiet minutes have elapsed.
+
+`r1-failures.json` retains the last 128 incidents and any pending grouped alerts. An incident with
+`notice` set to `alert` and `delivered` set to false is waiting for T3. Older entries without a
+`notice` never generate new posts. Afterword uses the same command ID across reconnects. The
+alert gives the time of the cluster, and the lead can inspect the local log without replaying speech.
+
+### Two microphones in T3 Tabs
+
+A live hold can start while another T3 chat is using Mac voice input. The signed T3 client must first reserve the foreground editor and return `separateSpeech: true`. Each recording has its own audio sink and recognition session. The shared model still decodes one request at a time. The Mac voice session keeps its lock. Older T3 clients and other cursor destinations keep their existing busy behavior.
+
+If the same chat is recording on the Mac, T3 leaves the handheld text in the draft and withholds Send. A hold with an existing text selection appends at the end of the draft without replacing the selection. A change to the draft, selection or chat during a hold still prevents delivery. A recovered recording can never trigger Send.
 
 ## T3 project managers
 
@@ -72,6 +110,22 @@ T3 Tabs connects to `shared-speech/r1-pm.sock` using the existing app identity c
 T3 reads the runs from the destination Mac for each queue check and status lookup. Afterword rechecks stopped turns because they can resume. If a lookup fails, the R1 labels saved progress as **Last known status**. An uncertain send is never retried. Check the PM conversation before sending a new instruction.
 
 For an eligible recording, Training Capture receives the dictated words after T3 acknowledges delivery. The training record uses `rabbit-r1` and delivery `t3-pm`. T3 adds its own project context separately.
+
+### Personal Grok Bot on the Studio
+
+Tap **Grok** on R1 Mic 1.15 and turn the wheel to choose a Bot. Hold the gray button to ask, release to check the words and the recipient, and confirm by touch. **Say hello** offers a fixed greeting to check the connection without recording. **Last reply** is separate for each Bot on each Studio. On an answer, scroll with the wheel, tap **Listen**, hold for a follow-up or tap **Bots** to choose again. Eligible Training Capture uses `rabbit-r1` and delivery `grok-bot`. The greeting creates no voice sample.
+
+The owner build uses the signed desktop Grok Bot app on the unlocked Studio. Leave the sidebar visible. The paired R1 requests `grok:list` over TLS. The Studio lists unique sidebar names, keeping `grok:main` for older handhelds. Wheel movements stay on the R1. Only a confirmed question or an explicit **Last reply** can switch Mac chats. Finish any Mac draft before switching.
+
+The Studio checks the sidebar entry, chat heading, personal Bot settings and empty prompt. It writes through the prompt’s own value, verifies the exact draft and presses the labeled Send control once. A visible R1 reference links the question to the chosen Bot’s reply. Refresh never sends or switches chats. A missing reference stays unconfirmed. Changes to desktop controls or Bot names may require reopening the picker. No clipboard, Return key, T3 socket or webhook is involved.
+
+### Reading replies, Pocket Hub and speech
+
+With R1 Mic 1.13 and the Pocket Hub build of T3 Tabs, **Latest reply** requests the selected PM’s completed reply. **Last request** follows the original message ID through a handoff into a running turn or a resumed turn. An ordinary PM follow-up still requires a fresh review and Send. Neither a read nor a playback command touches the current editor.
+
+**Pocket Hub** shows open PM and Chief of Staff decisions. Afterword keeps the last page available in memory for up to 15 minutes. A tap on a suggested answer selects its index on that page. A spoken answer uses the live PM transcription path. The owner must review and tap **Save answer** in either case. T3 checks the identity of the original question and rereads the board and its pending answers before recording a receipt. The receipt does not replace the last PM conversation.
+
+**Listen** names a card on that page. The Studio generates short WAV segments locally with the macOS system voice, passes the words on standard input and deletes the temporary output after reading it. Only the R1 plays sound. Speech does not feed the microphone, editor, dictation history or training.
 
 ## Rules
 
@@ -89,8 +143,10 @@ For an eligible recording, Training Capture receives the dictated words after T3
   Port 47611 accepts tailnet addresses and this Mac. Its tokens do not authorize PM access or TLS commands.
 - **Only the hotkey owner listens.** Each listener follows its pairing file within two seconds. Remove the Wi-Fi
   link or its token digest to stop Wi-Fi. Removing the link leaves the original pairing available to the old helper.
-- **Offline audio stays out of the current app.** Dictations explicitly sent from the outbox, opened more than 1.5 s
-  after the press, or released before the Mac was ready go to history. Live holds also require unchanged focus.
+- **Offline audio stays out of the current app.** Dictations explicitly sent from the outbox or opened more than
+  1.5 s after the press go to history. For a paired live T3 hold only, a physical release up to 250 ms before
+  the first ready reply can still count if it reaches the Mac within one second and the original editor, chat,
+  draft and caret still match. Forced stops, retries and other modes cannot use that allowance.
 - **Never typed into the wrong place because it was late.** The R1 counts the release from this Mac's own `ready`, so a
   bad connection makes it look earlier, never later. Up to one second counts as on time, like the hotkey. Up to ten seconds it is typed only if nobody has pressed a key, clicked or
   switched apps on this Mac since the release. After that, if the Mac is locked, or if Afterword has restarted since, never. What isn't typed waits under

@@ -29,7 +29,7 @@ import IOKit.hid
 final class MacHotkeyMonitor {
     enum Event: Equatable, Sendable {
         case hotkeyDown
-        case hotkeyUp
+        case hotkeyUp(physical: Bool)
         case otherKeyDown
         case spaceDown(isRepeat: Bool)
         case spaceUp
@@ -247,18 +247,19 @@ final class MacHotkeyMonitor {
             }
             checkHealthWhileHeld()
         case (.down, false), (.suppressed, false):
-            releaseHotkey(at: now)
+            releaseHotkey(at: now, physical: true)
         case (.down, true), (.suppressed, true), (.up, false):
             // Repeated down (or a release we never saw pressed): nothing new.
             break
         }
     }
 
-    private func releaseHotkey(at now: TimeInterval) {
+    // Recovered releases can finish a dictation, but can never authorize a send.
+    private func releaseHotkey(at now: TimeInterval, physical: Bool = false) {
         let wasReported = hotkeyState == .down
         hotkeyState = .up
         if wasReported {
-            _ = emit(.hotkeyUp, at: now)
+            _ = emit(.hotkeyUp(physical: physical), at: now)
         }
     }
 
@@ -599,10 +600,11 @@ final class MacDJIMicButton {
             return
         }
         guard down.remove(usage) != nil, down.isEmpty else { return }
-        // Give a third tap extra time to turn Send into Undo. Four or more do nothing.
+        // The Mic Mini delivered a steady triple tap 560 and 620 ms apart on the Studio.
+        // Wait a little longer before Send so a third tap can still select Undo.
         let taps = count
         pending = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(taps == 2 ? 480 : 360))
+            try? await Task.sleep(for: .milliseconds(taps == 2 ? 900 : 750))
             guard !Task.isCancelled, let self else { return }
             let perform = action
             action = nil

@@ -14,6 +14,9 @@ struct MacDictationSettingsView: View {
     /// For the "Show all models" switch shared with Transcription settings.
     @Bindable var settings: AfterwordSettings
 
+    #if AFTERWORD_OWNER_BUILD
+    @AppStorage(MacDictationController.djiHoldToSendKey) private var djiHoldToSend = false
+    #endif
     @State private var newTerm = ""
     @State private var newReplacementFrom = ""
     @State private var newReplacementTo = ""
@@ -216,6 +219,14 @@ struct MacDictationSettingsView: View {
                 }
             }
             .explained(preferences.activation.shortDescription)
+
+            #if AFTERWORD_OWNER_BUILD
+            if controller.usesDJIMic || djiHoldToSend {
+                Toggle("Hold Hotkey to Send in T3 with DJI Mic Mini", isOn: $djiHoldToSend)
+                    .disabled(preferences.activation == .toggleOnly && !djiHoldToSend)
+                    .explained("Hold the keyboard hotkey while speaking and release to send in the same T3 chat. A tap leaves a draft. The clip-on sends clicks only.")
+            }
+            #endif
 
             Toggle("Hold Space to Mute", isOn: $controller.preferences.holdSpaceToMute)
                 .explained("While dictating, hold Space to pause the microphone and release it to carry on. A quick tap still types a space.")
