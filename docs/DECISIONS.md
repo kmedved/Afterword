@@ -884,8 +884,6 @@ How they work: [PRIVATE.md](PRIVATE.md), [NOTES.md](NOTES.md).
 - **A note's versions are one small file beside it.** Whole texts, thinned by age, instead of a chain of differences: one damaged link would lose everything after it, and 1 MB of prose is a lot of prose. They travel with the note's own record, so there is no fifth zone and no new record to keep in step.
 - **Dropped:** a version per save (thousands, all alike); versions of topics and fields; recording calls into Private (two more plaintext paths to close for a case nobody has asked for).
 
----
-
 ## 49. A Voiceprint Says Who Is Me, Only When It Is Sure (CBT-199 / DEC-153, 2026-12-30)
 
 **Tag My Voice as Me** (Settings, Audio Enhancement & Speakers) is off until it is turned on, per device.
@@ -897,6 +895,29 @@ How they work: [PRIVATE.md](PRIVATE.md), [NOTES.md](NOTES.md).
 - **Learned on the device, from what is known to be the owner:** their channel of calls and speakers they named Me themselves (never one the voiceprint named), and in personal builds the dictations Training Capture keeps, as many from each device. Clips that sound like someone else are left out. Never from Private, though a recording in there can be tagged while the section is open.
 - **`OwnerVoiceprint.json` stays here:** out of backups, never synced, no audio in it. Turning the setting off deletes it.
 - **Dropped:** syncing the voiceprint (each device can learn it), a "read this aloud" screen (the voice is already there), and tagging older transcripts in bulk (Identify Speakers does one).
+
+---
+
+## 50. Cohere 2B Leans Towards the Owner's Words in Dictations, Not in Recordings (CBT-202 / DEC-156, 2026-12-30)
+
+- **A search over the text, not a prompt.** Cohere takes no vocabulary. `VocabularyBiasTrie` holds the personal dictionary's words and, in personal builds, the hub's learned ones as the tokens Cohere writes them with. Each token that goes on with a term earns β; a term that isn't finished gives it all back. It takes four hypotheses (`VocabularyBeamSearch`), because the first token of "Bibigon" is an unlikely one: by itself, greedy decoding never gets to the second.
+- **The plain text always stays in the race.** One of the four is what the greedy decoder would write, and another wins only with more of a term in it. Without that rule the search also reworded clips with no term in them: 5 of 121 clean dictations got worse, 2 with it. The beam that §14's shootout dropped had no terms.
+- **β is 2.5, never above 3.** Measured on an M5 Max with the installed Q8/Q4 weights and the owner's 60 words plus the hub's 80:
+
+| | Greedy | β 2.5 | β 3.0 |
+| --- | --- | --- | --- |
+| CBT-189's dictations with a missed term: recovered | 0/35 | **28/35** | 28/35 |
+| their word error rate | 16.47% | **13.72%** | 14.17% |
+| CBT-189's clean dictations made worse | – | 0/35 | 0/35 |
+| 121 other clean dictations made worse | – | 2 | 2 |
+| Decoding, p50 / p95, clean dictations | 28 / 44 ms | 55 / 92 ms | 55 / 90 ms |
+| the same, dictations with a missed term (longer) | 60 / 120 ms | 147 / 310 ms | 147 / 307 ms |
+
+  At 3.0 a spelled-out "B-I-B-I-G-O-N" became "Bibigon, Bibigon". The two made worse are "DGE" → "DJI" and "WNBA" → "W NBA".
+- **Ordinary dictations gain too.** 300 at random with checked transcripts: 34 terms recovered and none lost, 31 clips better and 3 worse, word errors 10.66% → 10.02%, decoding 42 / 107 → 75 / 208 ms (p50 / p95).
+- **Not in recordings.** In 160 minutes from 14 library recordings it recovered nothing and put in 7 terms nobody said ("host" → "Hogwarts", "we made" → "emails"). Other people's talk, further from the microphone, leaves the model unsure enough for the bonus to decide. The library queue, live transcripts and the nightly reference transcripts stay greedy, and so does Nano, which wasn't measured.
+- **Private hears nothing of the hub's.** A dictation into the Private section leans towards the personal dictionary only, also when the section comes up halfway.
+- **The rows share their caches.** Each hypothesis writes its keys into its own slot, and a table names the slot that holds each earlier position. When hypotheses fork or change places only the table changes, so nothing is copied or overwritten.
 
 ---
 

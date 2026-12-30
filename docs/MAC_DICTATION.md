@@ -111,7 +111,7 @@ logged as a one-line summary (never the text).
 | Controller | `App/Mac/Dictation/MacDictationController.swift` | Orchestration, ownership lock, permissions polling, Paste Last, history/latency persistence. |
 | Microphone | `App/Mac/Dictation/MacDictationAudioCapture.swift` | Start-on-press on one microphone opened by device (HAL unit, about 10 ms buffers); Keep Warm option; built-in mic when the default input is Bluetooth; DEBUG fixture source (`AFTERWORD_DICTATION_FIXTURE`). |
 | Handheld microphone | `App/Mac/Dictation/MacHandheldReceiver.swift` | Personal builds: a paired Rabbit R1's audio over local TLS or the tailnet, as a dictation or a library note ([HANDHELD_MICROPHONE.md](HANDHELD_MICROPHONE.md)). |
-| Engine | `App/Mac/Dictation/MacDictationTranscriber.swift` | Dedicated model stores for Parakeet and Cohere 2B / Nano. Both use complete windows for final text. Cohere runs on Metal 4 with a key-down GPU wake. Apple Speech streams through `SpeechAnalyzer`. |
+| Engine | `App/Mac/Dictation/MacDictationTranscriber.swift` | Dedicated model stores for Parakeet and Cohere 2B / Nano. Both use complete windows for final text. Cohere runs on Metal 4 with a key-down GPU wake, and 2B leans towards the owner's words (below). Apple Speech streams through `SpeechAnalyzer`. |
 | Hotkey | `App/Mac/Dictation/MacHotkeyMonitor.swift` | Active session `CGEventTap`; swallows only Space/Escape while dictating; re-enables on tap timeout. |
 | Insertion | `App/Mac/Dictation/MacTextInserter.swift` | Off-main AX with messaging timeouts; verified AX insert outside a deny list; transient/concealed pasteboard with full restore. |
 | Permissions | `App/Mac/Dictation/MacDictationPermissions.swift` | Accessibility (one prompt), Secure Event Input detection, Settings deep links. |
@@ -138,6 +138,10 @@ logged as a one-line summary (never the text).
   15-second windows. Adjacent windows overlap by two seconds. Each full window is decoded while
   the user speaks, leaving at most one incomplete window at release. Only the −60 dBFS peak
   check can discard a silent window.
+- **Cohere 2B leans towards the owner's words** (CBT-202, [DECISIONS.md §50](DECISIONS.md)). Its final text is decoded with
+  four hypotheses that earn a bonus for the personal dictionary's words and, in personal builds, what the hub has learned
+  (never in the Private section). With no usable words it is the plain greedy decoder. The HUD's preview, Nano and library
+  recordings always are.
 - **The preview never becomes the text.** While the user speaks, the audio is also decoded every 0.3
   s of speech (0.8 s on Parakeet) for the HUD, only when nothing else is decoding. Using the newest
   preview as the text (key release → paste p50 87.5 → 43.5 ms) was withdrawn before it reached any

@@ -221,7 +221,8 @@ actor CohereModelStore: LocalModelStore {
         )
     }
 
-    /// The words `transcribe` builds its segments from, with 10 ms alignment-head timings.
+    /// The words `transcribe` builds its segments from, with 10 ms alignment-head timings. Recordings lean towards no terms:
+    /// that only put wrong ones in (docs/DECISIONS.md §50).
     func transcribeWords(audioURL: URL, locale: Locale?, variant: String) async throws -> [TimedTextPiece] {
         try Task.checkCancellation()
         batch.active += 1
@@ -258,19 +259,24 @@ actor CohereModelStore: LocalModelStore {
         dictation.runner?.wakeGPUClocks()
     }
 
-    /// `verbatim` keeps the fillers ("um", "you know") Cohere's clean mode leaves out.
+    /// `verbatim` keeps the fillers ("um", "you know") Cohere's clean mode leaves out. `biasTerms` are words to lean towards,
+    /// at twice the decoding time (docs/DECISIONS.md §50); without any, the decoder is the plain greedy one.
     func transcribeDictationWindow(
         samples: [Float],
         locale: Locale?,
         variant: String = CohereModelCatalog.cohereNanoID,
         includeTiming: Bool = false,
-        verbatim: Bool = false
+        verbatim: Bool = false,
+        biasTerms: [String] = [],
+        biasWeight: Float = VocabularyBiasTrie.defaultWeight
     ) throws -> CohereWindowResult {
         try runner(for: variant, in: &dictation).transcribeGuarded(
             samples[...],
             langKey: CohereModelCatalog.languageKey(for: locale),
             modeKey: verbatim ? "verbatim" : "clean",
-            includeTiming: includeTiming
+            includeTiming: includeTiming,
+            biasTerms: biasTerms,
+            biasWeight: biasWeight
         )
     }
 
@@ -416,20 +422,24 @@ actor CohereModelStore: LocalModelStore {
 extension CohereMetalRunner {
     /// One window with repetition-loop recovery and silence gating (`CohereLoopGuard`): a silent window skips the
     /// model; a window that hits the token cap or loops on a phrase is split at its quietest point near the middle
-    /// and both halves are transcribed again, keeping word times absolute through `offsetMs`.
+    /// and both halves are transcribed again, keeping word times absolute through `offsetMs`. They lean towards no terms:
+    /// those may be what it looped on.
     fileprivate func transcribeGuarded(
         _ audio: ArraySlice<Float>,
         langKey: String,
         modeKey: String,
         offsetMs: Int = 0,
         includeTiming: Bool,
+        biasTerms: [String] = [],
+        biasWeight: Float = VocabularyBiasTrie.defaultWeight,
         depth: Int = 0
     ) throws -> CohereWindowResult {
         if CohereLoopGuard.isSilent(audio) {
             return CohereWindowResult(text: "", words: [], capped: false)
         }
         let result = try transcribeWindow(
-            audio: Array(audio), langKey: langKey, modeKey: modeKey, offsetMs: offsetMs, includeTiming: includeTiming
+            audio: Array(audio), langKey: langKey, modeKey: modeKey, offsetMs: offsetMs, includeTiming: includeTiming,
+            biasTerms: biasTerms, biasWeight: biasWeight
         )
         guard CohereLoopGuard.shouldSplit(text: result.text, capped: result.capped, sampleCount: audio.count, depth: depth) else {
             return result

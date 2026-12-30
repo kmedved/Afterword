@@ -175,6 +175,11 @@ public struct HubCleanupRequest: Codable, Equatable, Sendable {
 
     public init() {}
 
+    /// The words the hub's recognizer leans towards: the device's dictionary and what the hub has learned.
+    public var recognitionTerms: [String] {
+        vocabulary.recognitionHints + (hubContext?.ignoring(ignoredTerms).autoDomainTerms ?? [])
+    }
+
     /// Cleanup with these settings runs in the cloud, so the hub can do it.
     public static func usesCloud(tier: DictationCleanupTier, useCloudInAutomatic: Bool) -> Bool {
         tier == .anthropicCloud || (tier == .automatic && useCloudInAutomatic)

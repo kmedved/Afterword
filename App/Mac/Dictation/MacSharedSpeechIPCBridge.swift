@@ -162,13 +162,16 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
             }
         }
 
-        let context = MacDictationRecognitionContext(
+        var context = MacDictationRecognitionContext(
             locale: sessionPrefs.locale,
             contextualStrings: sessionPrefs.vocabulary.recognitionHints,
             boostingTerms: sessionPrefs.vocabulary.boostingTerms(projectSymbols: snapshot.projectSymbols),
             vocabularyBoostingEnabled: sessionPrefs.vocabularyBoostingEnabled,
             verbatim: sessionPrefs.resolvedProfile(forBundleID: effectiveBundleID).style == .verbatim
         )
+        #if AFTERWORD_OWNER_BUILD
+        context.learnedTerms = MacLearnedTerms()
+        #endif
 
         let session: any MacDictationRecognitionSession
         do {
@@ -583,6 +586,8 @@ private final class MacSharedSpeechIPCSessionHandle: SharedSpeechIPCSessionHandl
             // The hub remembers what it hears for the owner's other devices, unless it's told to keep nothing.
             var keepsNothing = HubCleanupRequest()
             keepsNothing.blocksCleanup = true
+            keepsNothing.vocabulary = context.preferences.vocabulary
+            keepsNothing.ignoredTerms = AutoDomainTermBlocklist.shared.terms
             return keepsNothing
         }
         guard request.runPipeline, var asked = HubCleanupRequest(context.preferences, bundleID: context.bundleID) else { return nil }

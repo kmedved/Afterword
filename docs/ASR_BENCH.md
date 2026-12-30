@@ -43,6 +43,9 @@ xcodebuild -project Afterword.xcodeproj -scheme Afterword-Mac -configuration Deb
 APP=~/Library/Caches/afterword-bench/build/dd/Build/Products/Debug/Afterword-Mac.app/Contents/MacOS/Afterword-Mac
 ```
 
+Sign the build. The app's push-to-talk starts with it and reads the cleanup keys, and macOS asks for the Keychain
+password on screen for a copy built with `CODE_SIGNING_ALLOWED=NO`, at every launch.
+
 The bench never downloads or changes models. It reads installed models from
 `~/Library/Application Support/Afterword/Models`; pass `--cohere-models-root DIR` to read Cohere models from a copy
 (for example an APFS clone made with `cp -cR`), so a Release app's background FP16-to-Q8 upgrade can't swap the
@@ -82,6 +85,11 @@ them, so a preset added to a catalog is benchable without bench changes.
   warm-up uses the first clip that loads (or generated audio), so a missing or corrupt clip is only its own error
   row. `--denoise` and `--diarize` need this path; anywhere else they are refused, and a run records a stage as on
   only when the app reports it ran.
+
+The app itself also takes `--bench-bias-terms FILE` (one term a line) and `--bench-bias-weight β` for Cohere, beside
+`--verify-asr-bench`: they lean the decoder towards the terms, as push-to-talk does
+([DECISIONS.md §50](DECISIONS.md)). `run.py` doesn't pass them, so its cached runs are all greedy, and
+clips over 30 s and `--bench-path recording` ignore them, like the library queue.
 
 `apple-speech` uses the en_US model only if it is already installed; the bench reports it as not installed rather
 than starting a download.

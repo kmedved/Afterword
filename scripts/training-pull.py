@@ -4078,9 +4078,17 @@ def warm_hub_socket(sock_path):
 
 def stream_socket_header(header, cleanup, hub_context):
     """`header` with the caller's `cleanup` and this hub's `hubContext` in it, as far as the app's header limit allows:
-    the hub's context goes first, then cleanup (the device cleans up the raw text itself)."""
-    for candidate in ({"cleanup": dict(cleanup, hubContext=hub_context)}, {"cleanup": cleanup}) if cleanup else ():
-        full = dict(header, **candidate)
+    the hub's context goes first, then cleanup (the device cleans up the raw text itself). Without `cleanup`, still
+    passes the hub's learned terms for recognition biasing."""
+    if cleanup:
+        for candidate in ({"cleanup": dict(cleanup, hubContext=hub_context)}, {"cleanup": cleanup}):
+            full = dict(header, **candidate)
+            if len(dump_line(full)) <= SOCKET_HEADER_MAX:
+                return full
+        return header
+    terms = (hub_context or {}).get("autoDomainTerms")
+    if isinstance(terms, list) and terms:
+        full = dict(header, learnedTerms=terms)
         if len(dump_line(full)) <= SOCKET_HEADER_MAX:
             return full
     return header
@@ -4697,8 +4705,7 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         header, cleanup = {"v": 1, "sampleRate": TRANSCRIBE_SAMPLE_RATE, "bytes": len(pcm)}, meta.get("cleanup")
         if meta.get("locale"):
             header["locale"] = meta["locale"]
-        if cleanup:
-            header = stream_socket_header(header, cleanup, self.server.context.answer())
+        header = stream_socket_header(header, cleanup, self.server.context.answer())
         return self.relay(dev, header, pcm, STREAM_FINISH_TIMEOUT, stream_id)
 
     def relay(self, dev, header, pcm, timeout, dictation=None):
@@ -6826,6 +6833,8 @@ class TrainingPullTests(unittest.TestCase):
         near = {"textBefore": "x" * (SOCKET_HEADER_MAX - 60)}
         self.assertEqual(stream_socket_header(header, near, context), dict(header, cleanup=near))
         self.assertEqual(stream_socket_header(header, {"textBefore": "x" * SOCKET_HEADER_MAX}, context), header)
+        self.assertEqual(stream_socket_header(header, None, {"autoDomainTerms": ["Kalshi"]}),
+                         dict(header, learnedTerms=["Kalshi"]))
 
     def test_stream_reaper_stops_with_the_server(self):
         server = HubServer(self.vault, ("127.0.0.1", 0), log=io.StringIO(), hub_socket=None,

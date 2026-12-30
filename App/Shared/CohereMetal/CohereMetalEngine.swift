@@ -322,7 +322,22 @@ final class CohereMetalRunner: @unchecked Sendable {
         let layers: [Layer]
         let head: Mat
         let embed, finalNorm: Int
-        let prep, selfAttn, selfAttnOne, crossAttn, next, embedRow: MTLComputePipelineState
+        let prep, selfAttn, selfAttnOne, selfAttnBeam, crossAttn, next, embedRow: MTLComputePipelineState
+    }
+
+    /// The self-attention caches, laid out by layer, head and position.
+    private struct SelfCache {
+        let k, v: MTLBuffer
+    }
+
+    /// What a beam search needs besides the greedy decoder's buffers.
+    private struct BeamBuffers {
+        /// One `SelfCache` a hypothesis, one after the other. The prompt is in the first.
+        let cache: SelfCache
+        let slotStride: Int
+        /// [hypothesis][position]: whose cache has that position's key and value.
+        let slots: MTLBuffer
+        let logits: MTLBuffer
     }
 
     private struct AlignmentBuffers {
@@ -360,8 +375,14 @@ final class CohereMetalRunner: @unchecked Sendable {
     private let encCos, encSin, decCos, decSin: MTLBuffer
 
     // Decoder buffers
-    private let crossKV, xd, dqkv, dah, dq, dh, logits, cacheK, cacheV, tokens, state: MTLBuffer
+    private let crossKV, xd, dqkv, dah, dq, dh, logits, tokens, state: MTLBuffer
+    private let selfCache: SelfCache
     private let dec: DecoderRefs
+
+    // Allocated by the first window with terms to lean towards.
+    private var beamBuffers: BeamBuffers?
+    /// The last trie, and the terms it was made of: the same ones come with every window.
+    private var bias: (terms: [String], trie: VocabularyBiasTrie)?
 
     // Lazily allocated alignment head scratch buffers (zero RAM cost for dictation-only instances).
     private var alignBuffers: AlignmentBuffers?
@@ -441,8 +462,8 @@ final class CohereMetalRunner: @unchecked Sendable {
         dq = try gpu.makeBuffer(R * DD * 2)
         dh = try gpu.makeBuffer(R * decoder.ffn * 2)
         logits = try gpu.makeBuffer(decoder.vocab * 4)
-        cacheK = try gpu.makeBuffer(L * decoder.kv_heads * maxLen * decoder.head_dim * 2)
-        cacheV = try gpu.makeBuffer(L * decoder.kv_heads * maxLen * decoder.head_dim * 2)
+        let cacheBytes = L * decoder.kv_heads * maxLen * decoder.head_dim * 2
+        selfCache = SelfCache(k: try gpu.makeBuffer(cacheBytes), v: try gpu.makeBuffer(cacheBytes))
         tokens = try gpu.makeBuffer(maxLen * 4)
         state = try gpu.makeBuffer(32)
         (encCos, encSin) = try Self.ropeTables(gpu, positions: maxT3 + 8, headDim: encHD, theta: cfg.encoder.rope_theta)
@@ -501,7 +522,9 @@ final class CohereMetalRunner: @unchecked Sendable {
         langKey: String,
         modeKey: String = "clean",
         offsetMs: Int = 0,
-        includeTiming: Bool = true
+        includeTiming: Bool = true,
+        biasTerms: [String] = [],
+        biasWeight: Float = VocabularyBiasTrie.defaultWeight
     ) throws -> CohereWindowResult {
         let clippedCount = min(audio.count, Int(Self.maxClipSeconds * 16_000))
         let T = clippedCount / cfg.mel.hop
@@ -510,6 +533,7 @@ final class CohereMetalRunner: @unchecked Sendable {
         }
         let T3 = Self.subsampled(Self.subsampled(Self.subsampled(T)))
         let timingBufs = includeTiming ? try ensureAlignmentBuffers() : nil
+        let trie = biasWeight > 0 ? biasTrie(for: biasTerms) : nil
 
         audio.withUnsafeBytes { raw in
             _ = memcpy(audioBuf.contents(), raw.baseAddress!, clippedCount * MemoryLayout<Float>.size)
@@ -533,39 +557,16 @@ final class CohereMetalRunner: @unchecked Sendable {
         // A decoder that lost the audio runs on to `max_length`; capping the text by the window's length stops it up to
         // about three times sooner, and the capped window goes through `CohereLoopGuard`'s split-and-retry as before.
         let maxSteps = min(maxLen - prompt.count, Self.tokenCap(encoderFrames: T3))
-        let estimate = min(1 + Int(Double(clippedCount) / 16_000.0 * 5.0) + 4, maxSteps)
-        var encodedSteps = 0
-        var inflight: [MTLCommandBuffer] = [encCB]
-        var firstGPUError: Error?
-        while encodedSteps < maxSteps && st[1] == 0 {
-            if encodedSteps >= estimate {
-                while inflight.count >= 2 {
-                    let completed = inflight.removeFirst()
-                    completed.waitUntilCompleted()
-                    if firstGPUError == nil, let err = completed.error {
-                        firstGPUError = err
-                    }
-                }
-                if firstGPUError != nil || st[1] != 0 { break }
-            }
-            let n = min(encodedSteps < estimate ? min(8, estimate - encodedSteps) : 4, maxSteps - encodedSteps)
-            inflight.append(try gpu.submit {
-                encodeSteps($0, count: n, S: T3, firstRows: encodedSteps == 0 ? prompt.count : 1)
-            })
-            encodedSteps += n
+        let ids: [Int], sawEos: Bool
+        if let trie {
+            (ids, sawEos) = try decodeBeams(
+                after: encCB, prompt: prompt.count, S: T3, maxSteps: maxSteps, trie: trie, weight: biasWeight
+            )
+        } else {
+            (ids, sawEos) = try decodeGreedily(
+                after: encCB, prompt: prompt.count, S: T3, maxSteps: maxSteps, audioSeconds: Double(clippedCount) / 16_000.0
+            )
         }
-        for cb in inflight {
-            cb.waitUntilCompleted()
-            if firstGPUError == nil, let err = cb.error {
-                firstGPUError = err
-            }
-        }
-        if let firstGPUError { throw firstGPUError }
-
-        let endPos = Int(st[0]) + 1
-        let sawEos = (endPos < maxLen) && (Int(tok[endPos]) == cfg.eos)
-        let tokenCount = min(endPos + 1, maxLen)
-        let ids: [Int] = prompt.count < tokenCount ? (prompt.count..<tokenCount).map { Int(tok[$0]) } : []
         let decodedText = detokenize(ids)
 
         var words: [TimedTextPiece] = []
@@ -593,6 +594,116 @@ final class CohereMetalRunner: @unchecked Sendable {
             words: words,
             capped: !sawEos
         )
+    }
+
+    /// The likeliest token at each step, picked on the GPU, with steps queued ahead of the CPU.
+    private func decodeGreedily(
+        after encoder: MTLCommandBuffer, prompt: Int, S: Int, maxSteps: Int, audioSeconds: Double
+    ) throws -> (ids: [Int], sawEos: Bool) {
+        let tok = tokens.contents().assumingMemoryBound(to: Int32.self)
+        let st = state.contents().assumingMemoryBound(to: Int32.self)
+        let estimate = min(1 + Int(audioSeconds * 5.0) + 4, maxSteps)
+        var encodedSteps = 0
+        var inflight: [MTLCommandBuffer] = [encoder]
+        var firstGPUError: Error?
+        while encodedSteps < maxSteps && st[1] == 0 {
+            if encodedSteps >= estimate {
+                while inflight.count >= 2 {
+                    let completed = inflight.removeFirst()
+                    completed.waitUntilCompleted()
+                    if firstGPUError == nil, let err = completed.error {
+                        firstGPUError = err
+                    }
+                }
+                if firstGPUError != nil || st[1] != 0 { break }
+            }
+            let n = min(encodedSteps < estimate ? min(8, estimate - encodedSteps) : 4, maxSteps - encodedSteps)
+            inflight.append(try gpu.submit {
+                encodeSteps($0, count: n, S: S, firstRows: encodedSteps == 0 ? prompt : 1)
+            })
+            encodedSteps += n
+        }
+        for cb in inflight {
+            cb.waitUntilCompleted()
+            if firstGPUError == nil, let err = cb.error {
+                firstGPUError = err
+            }
+        }
+        if let firstGPUError { throw firstGPUError }
+
+        let endPos = Int(st[0]) + 1
+        let sawEos = (endPos < maxLen) && (Int(tok[endPos]) == cfg.eos)
+        let tokenCount = min(endPos + 1, maxLen)
+        let ids: [Int] = prompt < tokenCount ? (prompt..<tokenCount).map { Int(tok[$0]) } : []
+        return (ids, sawEos)
+    }
+
+    /// `VocabularyBeamSearch` picks on the CPU, so each step waits for the one before it.
+    private func decodeBeams(
+        after encoder: MTLCommandBuffer, prompt: Int, S: Int, maxSteps: Int, trie: VocabularyBiasTrie, weight: Float
+    ) throws -> (ids: [Int], sawEos: Bool) {
+        func finish(_ commands: MTLCommandBuffer) throws {
+            commands.waitUntilCompleted()
+            if let error = commands.error { throw error }
+        }
+        let beams = try ensureBeamBuffers(), vocab = cfg.decoder.vocab
+        let tok = tokens.contents().assumingMemoryBound(to: Int32.self)
+        let st = state.contents().assumingMemoryBound(to: Int32.self)
+        let slots = beams.slots.contents().assumingMemoryBound(to: UInt8.self)
+        var search = VocabularyBeamSearch(trie: trie, weight: weight, vocabulary: vocab, end: cfg.eos, maximumTokens: maxSteps)
+
+        let promptStep = try gpu.submit { encodeSteps($0, count: 1, S: S, firstRows: prompt, cache: beams.cache) }
+        try finish(encoder)
+        try finish(promptStep)
+        search.advance(logits: UnsafeBufferPointer(start: logits.contents().assumingMemoryBound(to: Float.self), count: vocab))
+
+        // Whose cache each hypothesis reads, by position: at first the one the prompt is in.
+        var lineages = [[UInt8]](repeating: [UInt8](repeating: 0, count: maxLen), count: VocabularyBeamSearch.width)
+        var position = prompt
+        while !search.active.isEmpty {
+            let rows = search.active.count
+            lineages = search.active.enumerated().map { row, hypothesis in
+                var lineage = lineages[hypothesis.parent]
+                lineage[position] = UInt8(row)
+                return lineage
+            }
+            for (row, lineage) in lineages.enumerated() {
+                lineage.withUnsafeBufferPointer { (slots + row * maxLen).update(from: $0.baseAddress!, count: maxLen) }
+                // Where `dec_embed` reads the tokens of `rows` rows.
+                tok[position - (rows - 1) + row] = Int32(search.active[row].tokens.last!)
+            }
+            st[0] = Int32(position)
+            st[1] = 0 // the prompt step's greedy pick may have been the end
+            try finish(try gpu.submit { encodeBeamStep($0, rows: rows, S: S, beams: beams) })
+            search.advance(logits: UnsafeBufferPointer(
+                start: beams.logits.contents().assumingMemoryBound(to: Float.self), count: rows * vocab
+            ))
+            position += 1
+        }
+        let best = search.best
+        return (best.tokens, best.isFinished)
+    }
+
+    /// The trie of `terms`; nil when none of them is worth leaning towards.
+    private func biasTrie(for terms: [String]) -> VocabularyBiasTrie? {
+        guard !terms.isEmpty else { return nil }
+        if bias?.terms != terms {
+            bias = (terms, VocabularyBiasTrie(terms: terms, tokenizer: CoherePieceTokenizer(pieces: vocabPieces)))
+        }
+        return bias.flatMap { $0.trie.isEmpty ? nil : $0.trie }
+    }
+
+    private func ensureBeamBuffers() throws -> BeamBuffers {
+        if let beamBuffers { return beamBuffers }
+        let width = VocabularyBeamSearch.width
+        let buffers = BeamBuffers(
+            cache: SelfCache(k: try gpu.makeBuffer(width * selfCache.k.length), v: try gpu.makeBuffer(width * selfCache.v.length)),
+            slotStride: selfCache.k.length / 2,
+            slots: try gpu.makeBuffer(width * maxLen),
+            logits: try gpu.makeBuffer(width * cfg.decoder.vocab * 4)
+        )
+        beamBuffers = buffers
+        return buffers
     }
 
     /// The most tokens a window's text may have: 25 a second (two per 80 ms encoder frame) plus 16, several times
@@ -688,6 +799,7 @@ final class CohereMetalRunner: @unchecked Sendable {
             prep: try gpu.pipeline("dec_prep"),
             selfAttn: try gpu.pipeline("dec_self_attn"),
             selfAttnOne: try gpu.pipeline("dec_self_attn_one"),
+            selfAttnBeam: try gpu.pipeline("dec_self_attn_beam"),
             crossAttn: try gpu.pipeline("dec_cross_attn"),
             next: try gpu.pipeline("dec_next"),
             embedRow: try gpu.pipeline("dec_embed")
@@ -927,64 +1039,12 @@ final class CohereMetalRunner: @unchecked Sendable {
               grid: size(rows * cfg.decoder.dim), of: 256)
     }
 
-    private func encodeSteps(_ e: MTLComputeCommandEncoder, count: Int, S: Int, firstRows: Int) {
+    private func encodeSteps(_ e: MTLComputeCommandEncoder, count: Int, S: Int, firstRows: Int, cache: SelfCache? = nil) {
         let dc = cfg.decoder, DD = dc.dim
-        let qkvN = (dc.heads + 2 * dc.kv_heads) * dc.head_dim
-        var sBytes = Int32(S), eps = Float(dc.eps), vocab = Int32(dc.vocab)
-        let attnThreads = MTLSize(width: 1024, height: 1, depth: 1)
+        var vocab = Int32(dc.vocab)
         for step in 0..<count {
             let rows = step == 0 ? firstRows : 1
-            var M = Int32(rows)
-            let heads = MTLSize(width: dc.heads, height: rows, depth: 1)
-            for l in dec.layers {
-                gemv(e, l.qkv, x: xd, out: dqkv, N: qkvN, K: DD, rows: rows, norm: l.inputNorm)
-                if rows == 1 {
-                    e.setComputePipelineState(dec.selfAttnOne)
-                } else {
-                    e.setComputePipelineState(dec.prep)
-                }
-                e.setBuffer(dqkv, offset: 0, index: 0)
-                e.setBuffer(weights.buffer, offset: l.qNorm, index: 1)
-                e.setBuffer(weights.buffer, offset: l.kNorm, index: 2)
-                e.setBuffer(decCos, offset: 0, index: 3)
-                e.setBuffer(decSin, offset: 0, index: 4)
-                e.setBuffer(cacheK, offset: l.cache, index: 5)
-                e.setBuffer(cacheV, offset: l.cache, index: 6)
-                e.setBuffer(state, offset: 0, index: 7)
-                e.setBytes(&eps, length: 4, index: 8)
-                if rows == 1 {
-                    e.setBuffer(dah, offset: 0, index: 9)
-                    e.dispatchThreadgroups(heads, threadsPerThreadgroup: attnThreads)
-                } else {
-                    e.setBytes(&M, length: 4, index: 9)
-                    e.dispatchThreadgroups(
-                        MTLSize(width: dc.heads + dc.kv_heads, height: rows, depth: 1),
-                        threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
-                    )
-                    e.setComputePipelineState(dec.selfAttn)
-                    e.setBuffer(dqkv, offset: 0, index: 0)
-                    e.setBuffer(cacheK, offset: l.cache, index: 1)
-                    e.setBuffer(cacheV, offset: l.cache, index: 2)
-                    e.setBuffer(dah, offset: 0, index: 3)
-                    e.setBuffer(state, offset: 0, index: 4)
-                    e.setBytes(&M, length: 4, index: 5)
-                    e.dispatchThreadgroups(heads, threadsPerThreadgroup: attnThreads)
-                }
-                gemv(e, l.selfO, x: dah, out: xd, N: DD, K: DD, rows: rows)
-                gemv(e, l.crossQ, x: xd, out: dq, N: DD, K: DD, rows: rows, norm: l.crossNorm)
-                e.setComputePipelineState(dec.crossAttn)
-                e.setBuffer(dq, offset: 0, index: 0)
-                e.setBuffer(weights.buffer, offset: l.crossQNorm, index: 1)
-                e.setBuffer(crossKV, offset: l.crossKV, index: 2)
-                e.setBuffer(dah, offset: 0, index: 3)
-                e.setBuffer(state, offset: 0, index: 4)
-                e.setBytes(&sBytes, length: 4, index: 5)
-                e.setBytes(&eps, length: 4, index: 6)
-                e.dispatchThreadgroups(heads, threadsPerThreadgroup: attnThreads)
-                gemv(e, l.crossO, x: dah, out: xd, N: DD, K: DD, rows: rows)
-                gemv(e, l.gateUp, x: xd, out: dh, N: dc.ffn, K: DD, rows: rows, norm: l.mlpNorm)
-                gemv(e, l.down, x: dh, out: xd, N: DD, K: dc.ffn, rows: rows)
-            }
+            encodeLayers(e, rows: rows, S: S, cache: cache ?? selfCache)
             gemv(e, dec.head, x: xd, xOffset: (rows - 1) * DD * 4, out: logits, N: dc.vocab, K: DD, rows: 1, norm: dec.finalNorm)
             e.setComputePipelineState(dec.next)
             e.setBuffer(logits, offset: 0, index: 0)
@@ -994,6 +1054,75 @@ final class CohereMetalRunner: @unchecked Sendable {
             e.setBuffer(weights.buffer, offset: dec.embed, index: 4)
             e.setBuffer(xd, offset: 0, index: 5)
             e.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
+        }
+    }
+
+    /// One token for each of `rows` hypotheses, and the logits after it.
+    private func encodeBeamStep(_ e: MTLComputeCommandEncoder, rows: Int, S: Int, beams: BeamBuffers) {
+        let dc = cfg.decoder
+        encodeEmbedding(e, rows: rows)
+        encodeLayers(e, rows: rows, S: S, cache: beams.cache, beams: beams)
+        gemv(e, dec.head, x: xd, out: beams.logits, N: dc.vocab, K: dc.dim, rows: rows, norm: dec.finalNorm)
+    }
+
+    /// The decoder's layers for `rows` rows of `xd`: consecutive tokens of one text or, with `beams`, the next token of as
+    /// many hypotheses.
+    private func encodeLayers(_ e: MTLComputeCommandEncoder, rows: Int, S: Int, cache: SelfCache, beams: BeamBuffers? = nil) {
+        let dc = cfg.decoder, DD = dc.dim
+        let qkvN = (dc.heads + 2 * dc.kv_heads) * dc.head_dim
+        var sBytes = Int32(S), eps = Float(dc.eps), M = Int32(rows)
+        let attnThreads = MTLSize(width: 1024, height: 1, depth: 1)
+        let heads = MTLSize(width: dc.heads, height: rows, depth: 1)
+        let isOneKernel = beams != nil || rows == 1
+        for l in dec.layers {
+            gemv(e, l.qkv, x: xd, out: dqkv, N: qkvN, K: DD, rows: rows, norm: l.inputNorm)
+            e.setComputePipelineState(beams != nil ? dec.selfAttnBeam : rows == 1 ? dec.selfAttnOne : dec.prep)
+            e.setBuffer(dqkv, offset: 0, index: 0)
+            e.setBuffer(weights.buffer, offset: l.qNorm, index: 1)
+            e.setBuffer(weights.buffer, offset: l.kNorm, index: 2)
+            e.setBuffer(decCos, offset: 0, index: 3)
+            e.setBuffer(decSin, offset: 0, index: 4)
+            e.setBuffer(cache.k, offset: l.cache, index: 5)
+            e.setBuffer(cache.v, offset: l.cache, index: 6)
+            e.setBuffer(state, offset: 0, index: 7)
+            e.setBytes(&eps, length: 4, index: 8)
+            if isOneKernel {
+                e.setBuffer(dah, offset: 0, index: 9)
+                if let beams {
+                    var slotStride = Int32(beams.slotStride)
+                    e.setBuffer(beams.slots, offset: 0, index: 10)
+                    e.setBytes(&slotStride, length: 4, index: 11)
+                }
+                e.dispatchThreadgroups(heads, threadsPerThreadgroup: attnThreads)
+            } else {
+                e.setBytes(&M, length: 4, index: 9)
+                e.dispatchThreadgroups(
+                    MTLSize(width: dc.heads + dc.kv_heads, height: rows, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+                )
+                e.setComputePipelineState(dec.selfAttn)
+                e.setBuffer(dqkv, offset: 0, index: 0)
+                e.setBuffer(cache.k, offset: l.cache, index: 1)
+                e.setBuffer(cache.v, offset: l.cache, index: 2)
+                e.setBuffer(dah, offset: 0, index: 3)
+                e.setBuffer(state, offset: 0, index: 4)
+                e.setBytes(&M, length: 4, index: 5)
+                e.dispatchThreadgroups(heads, threadsPerThreadgroup: attnThreads)
+            }
+            gemv(e, l.selfO, x: dah, out: xd, N: DD, K: DD, rows: rows)
+            gemv(e, l.crossQ, x: xd, out: dq, N: DD, K: DD, rows: rows, norm: l.crossNorm)
+            e.setComputePipelineState(dec.crossAttn)
+            e.setBuffer(dq, offset: 0, index: 0)
+            e.setBuffer(weights.buffer, offset: l.crossQNorm, index: 1)
+            e.setBuffer(crossKV, offset: l.crossKV, index: 2)
+            e.setBuffer(dah, offset: 0, index: 3)
+            e.setBuffer(state, offset: 0, index: 4)
+            e.setBytes(&sBytes, length: 4, index: 5)
+            e.setBytes(&eps, length: 4, index: 6)
+            e.dispatchThreadgroups(heads, threadsPerThreadgroup: attnThreads)
+            gemv(e, l.crossO, x: dah, out: xd, N: DD, K: DD, rows: rows)
+            gemv(e, l.gateUp, x: xd, out: dh, N: dc.ffn, K: DD, rows: rows, norm: l.mlpNorm)
+            gemv(e, l.down, x: dh, out: xd, N: DD, K: dc.ffn, rows: rows)
         }
     }
 
