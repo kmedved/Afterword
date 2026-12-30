@@ -50,13 +50,15 @@ public final class WarmDictationRecovery {
         public internal(set) var text: String?
     }
 
-    /// Oldest first.
-    public private(set) var kept: [Kept] = []
+    /// Oldest first, with a private one only while the Private section is open.
+    public var kept: [Kept] { all.filter { mayShow($0.record) } }
+    private var all: [Kept] = []
 
     /// Where dictations are recorded and kept: unlike the temporary folder, iOS never clears it.
     public static let folder = URL.applicationSupportDirectory.appendingPathComponent("WarmDictations", isDirectory: true)
 
     private let bridge: KeyboardBridge?
+    private let isPrivateOpen: () -> Bool
     private let keyboardCanRetry: Bool
     private let directory: URL
     private let temporary: URL
@@ -72,6 +74,7 @@ public final class WarmDictationRecovery {
         directory: URL = WarmDictationRecovery.folder, temporary: URL = FileManager.default.temporaryDirectory
     ) {
         self.bridge = keyboardCanRetry ? bridge : nil
+        isPrivateOpen = { bridge?.isPrivateField() ?? false }
         self.keyboardCanRetry = keyboardCanRetry
         self.directory = directory
         self.temporary = temporary
@@ -82,14 +85,14 @@ public final class WarmDictationRecovery {
     /// keyboard is offered the others again, but for one being tried here or whose text is shown.
     public func resume() {
         if !isLoaded { load() }
-        for item in kept where !item.isRetrying {
+        for item in all where !item.isRetrying {
             if item.record.isExpired() {
                 finish(item.record, as: .cancelled)
             } else if item.text == nil {
                 if handOver(item.record) {
-                    kept.removeAll { $0.record.id == item.record.id }
-                } else if let index = kept.firstIndex(where: { $0.record.id == item.record.id }) {
-                    kept[index].isSaved = own(item.record)
+                    all.removeAll { $0.record.id == item.record.id }
+                } else if let index = all.firstIndex(where: { $0.record.id == item.record.id }) {
+                    all[index].isSaved = own(item.record)
                 }
             }
         }
@@ -134,9 +137,9 @@ public final class WarmDictationRecovery {
                 }
                 record.seconds = seconds
             }
-            kept.append(Kept(record: record, isSaved: true))
+            all.append(Kept(record: record, isSaved: true))
         }
-        kept.sort { $0.record.recordedAt < $1.record.recordedAt }
+        all.sort { $0.record.recordedAt < $1.record.recordedAt }
         guard isReadable else { return }
         isLoaded = true
         for name in names where !isKnown(name.replacingOccurrences(of: ".json", with: "")) {
@@ -144,8 +147,10 @@ public final class WarmDictationRecovery {
         }
     }
 
+    private func mayShow(_ record: KeyboardPendingRecording) -> Bool { !record.isPrivate || isPrivateOpen() }
+
     private func isKnown(_ fileName: String) -> Bool {
-        underWay.contains(fileName) || kept.contains { $0.record.fileName == fileName }
+        underWay.contains(fileName) || all.contains { $0.record.fileName == fileName }
     }
 
     private static func dictations(in folder: URL) -> [String] {
@@ -190,7 +195,7 @@ public final class WarmDictationRecovery {
 
     private func keepHere(_ record: KeyboardPendingRecording, problem: String = "", text: String? = nil) -> Ending {
         let isSaved = own(record)
-        kept.append(Kept(record: record, isSaved: isSaved, problem: problem, text: text))
+        all.append(Kept(record: record, isSaved: isSaved, problem: problem, text: mayShow(record) ? text : nil))
         return isSaved ? .keptHere : .notSaved
     }
 
@@ -201,24 +206,29 @@ public final class WarmDictationRecovery {
         try? FileManager.default.removeItem(at: audioURL(for: record))
         try? FileManager.default.removeItem(at: recordURL(for: record))
         bridge?.clearPendingRecording(id: record.id)
-        kept.removeAll { $0.record.id == record.id }
+        all.removeAll { $0.record.id == record.id }
+    }
+
+    /// The Private section closed: what was heard in it goes. Its audio stays until it's open again, or for its day.
+    public func forgetPrivateText() {
+        for index in all.indices where all[index].record.isPrivate { all[index].text = nil }
     }
 
     /// The notice's Try Again.
     public func retry(_ id: String, transcribe: @MainActor (URL, KeyboardPendingRecording) async -> Transcription) async {
-        guard let index = kept.firstIndex(where: { $0.record.id == id }), !kept[index].isRetrying else { return }
-        kept[index].isRetrying = true
-        let record = kept[index].record
+        guard let index = all.firstIndex(where: { $0.record.id == id }), !all[index].isRetrying else { return }
+        all[index].isRetrying = true
+        let record = all[index].record
         let transcription = await transcribe(audioURL(for: record), record)
         // Gone if it was discarded meanwhile.
-        guard let index = kept.firstIndex(where: { $0.record.id == id }) else { return }
-        kept[index].isRetrying = false
+        guard let index = all.firstIndex(where: { $0.record.id == id }) else { return }
+        all[index].isRetrying = false
         switch transcription {
-        case .success(let text) where !text.isEmpty: kept[index].text = text
-        case .success: kept[index].problem = "No speech heard"
-        case .failure(let problem): kept[index].problem = problem
+        case .success(let text) where !text.isEmpty: all[index].text = mayShow(record) ? text : nil
+        case .success: all[index].problem = "No speech heard"
+        case .failure(let problem): all[index].problem = problem
         }
-        if !kept[index].isSaved { kept[index].isSaved = own(record) }
+        if !all[index].isSaved { all[index].isSaved = own(record) }
     }
 
     /// Whether the keyboard has it now, and Afterword no longer does.

@@ -83,6 +83,7 @@ Use a single private CloudKit database via `CKSyncEngine` behind a small `CloudS
     - `Transcript` (`tx-<uuid>-<engineKey>`): same-zone parent reference to `rec-<uuid>` (`.deleteSelf`), `engine`, `model`, `localeIdentifier`, `completedAt`, and gzipped canonical transcript JSON stored as a `CKAsset`. One record per `(recording, engine)` eliminates multi-writer conflicts and lets re-transcriptions or future iPhone fast passes coexist with Mac results.
   - **`Audio` zone:**
     - `AudioFile` (`audio-<uuid>`): immutable original audio file stored as a `CKAsset` alongside `audioSHA256`.
+  - The Private section has two zones of its own, `Private` and `PrivateAssets` ([PRIVATE.md](docs/PRIVATE.md#sync)).
 - **Fetch & cache policy:**
   - **iPhone** scopes `nextFetchChangesOptions` to `Library` only, fetching individual `AudioFile` records on demand when playing into a local LRU cache.
   - **Mac** syncs both `Library` and `Audio` zones and maintains the complete local archive.

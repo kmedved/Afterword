@@ -213,9 +213,9 @@ final class TypingJournal {
     }
 
     /// Fields a journal may learn from: plain text or web search that allows autocorrect,
-    /// never addresses, codes, or anything credential-shaped.
+    /// never addresses, codes, or anything credential-shaped, nor (Afterword) in the Private section.
     static func allows(field: KeyboardFieldKind, target: KeyboardTextTarget) -> Bool {
-        guard field.takesWords, target.autocorrectionType != .no else { return false }
+        guard field.takesWords, target.autocorrectionType != .no, !KeyboardPrivateField.isOn else { return false }
         if let type = target.textContentType, blockedContentTypes.contains(type) { return false }
         return true
     }

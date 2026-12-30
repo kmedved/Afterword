@@ -34,7 +34,7 @@ struct AfterwordApp: App {
         #if os(macOS)
         // A single library window: "Open Afterword" brings it forward instead of opening duplicates.
         Window("Afterword", id: "library") {
-            MacRootView(store: store)
+            MacRootView(library: store)
                 .task { await store.performLaunchRecovery() }
         }
         .defaultSize(width: 1080, height: 700)
@@ -205,10 +205,13 @@ final class AfterwordAppDelegate: NSObject, NSApplicationDelegate {
         let isRecording = store.capture.isRecording || store.capture.isTransitioning
         let coordinator = store.transcription
         let hasTranscriptionWork = coordinator?.hasActiveWorkForTermination ?? false
-        guard isRecording || hasTranscriptionWork else {
+        let locking = store.privateSection.lock()
+        guard isRecording || hasTranscriptionWork || locking != nil else {
             return .terminateNow
         }
         Task { @MainActor in
+            await locking?.value
+            store.privateSection.deleteFilesOfMove()
             if store.capture.isRecording {
                 // Save the recording properly instead of leaving it to crash recovery on next launch.
                 await store.stopRecording()

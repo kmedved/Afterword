@@ -18,6 +18,8 @@ public final class KeyboardDictationDelivery {
         /// A held in-keyboard dictation (else a warm-session result).
         public let held: Bool
         public let style: DictationStyle?
+        /// Said in the Private section: offered only while it's open.
+        public private(set) var isPrivate = false
         #if !AFTERWORD_DISTRIBUTION
         public private(set) var pipelineDiagnostic: RecentDictationDiagnostic?
         #endif
@@ -31,6 +33,7 @@ public final class KeyboardDictationDelivery {
 
         init(_ result: KeyboardResult) {
             self.init(id: result.id, text: result.text, held: false, style: result.style)
+            isPrivate = result.isPrivate == true
             #if !AFTERWORD_DISTRIBUTION
             self.pipelineDiagnostic = result.recentDictationDiagnostic
             #endif
@@ -38,6 +41,7 @@ public final class KeyboardDictationDelivery {
 
         init(_ held: KeyboardHeldDictation) {
             self.init(id: held.id, text: held.text, held: true, style: held.style)
+            isPrivate = held.isPrivate == true
             #if !AFTERWORD_DISTRIBUTION
             self.pipelineDiagnostic = held.recentDictationDiagnostic
             #endif
@@ -221,12 +225,13 @@ public final class KeyboardDictationDelivery {
     }
 
     /// Paste dictation: the offer goes in once and is gone. False when there's nothing to paste
-    /// or another keyboard already took it.
+    /// or another keyboard already took it, or it's private and the Private section closed since the last poll.
     @discardableResult
     public func paste(bridge: KeyboardBridge, insert: (String, DictationStyle?) -> Void) -> Bool {
         guard let offer else { return false }
         self.offer = nil
         offeredResultIDs.remove(offer.id)
+        guard !offer.isPrivate || bridge.isPrivateField() else { return false }
         if offer.held {
             switch bridge.heldDictation?.id {
             case offer.id?:

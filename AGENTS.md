@@ -23,6 +23,7 @@ listening (`--all`) ([TRAINING_CAPTURE.md](docs/TRAINING_CAPTURE.md)).
 | `App/Mac`, `App/Mac/Dictation`, `App/Mac/Calls` | Mac app, push-to-talk, and call recording ([CALL_RECORDING.md](docs/CALL_RECORDING.md)) |
 | `App/iPhone`, `App/iPhoneWidgets`, `App/Keyboard`, `App/Watch`, `App/ShareExtension` | The other targets |
 | `AfterwordCore/Notes`, `App/{Shared,Mac,iPhone}/Notes` | Notes: Markdown files, their sync, screens and `afterword notes` ([NOTES.md](docs/NOTES.md)) |
+| `AfterwordCore/Private`, `App/{Shared,iPhone}/Private` | The Private section: sealed recordings and notes, their key, sync and screens ([PRIVATE.md](docs/PRIVATE.md)) |
 | `scripts/training-pull.py` | The hub: collects devices' captures, nightly analysis, HTTPS listener |
 | `scripts/asr-bench` | Speech-engine accuracy and latency bench |
 
@@ -36,6 +37,7 @@ without Cohere 2B, also stream each dictation to the hub as it's spoken and use 
 - In personal builds (`AFTERWORD_OWNER_BUILD`), optimize only for accuracy, latency and everyday use. Never gate,
   throttle or warn about data leaving the device, and don't propose it.
 - `AFTERWORD_DISTRIBUTION` stays clean: no Training Capture or hub code, strings included.
+- The Private section is the exception: nothing in it leaves the device but sealed, into the owner's own iCloud.
 - What protects the text stays: never into a password or secure field, never press Return, never change literal paths
   or CLI flags, never lose audio, never swap an engine asked for by name.
 
@@ -44,7 +46,8 @@ without Cohere 2B, also stream each dictation to the hub as it's spoken and use 
 1. Never record only into a file whose index is written on close (`.m4a`, AAC in `.caf`): a kill loses it all.
 2. The Watch deletes audio only after it has saved the iPhone's receipt; the iPhone sends one only after it has
    taken the file, checked its SHA-256 and saved the audio and the ledger entry.
-3. Syncing metadata to the iPhone never downloads audio (separate CloudKit `Library` and `Audio` zones).
+3. Syncing metadata to the iPhone never downloads audio or attachments (CloudKit zones `Audio` and `PrivateAssets`,
+   apart from `Library` and `Private`).
 4. Deleted recordings never come back: `trashedAt`, then a permanent `deletedAt` tombstone, conditional saves,
    and the iPhone's ingest ledger.
 5. An engine asked for by name is never silently replaced. Queue attempts are fenced by `attemptId`, with a
@@ -77,6 +80,6 @@ xcodebuild -project Afterword.xcodeproj -scheme Afterword-Mac -destination 'plat
 
 ## More
 
-[Mac dictation](docs/MAC_DICTATION.md) · [Handheld microphone](docs/HANDHELD_MICROPHONE.md) · [Call recording](docs/CALL_RECORDING.md) · [Notes](docs/NOTES.md) · [Training Capture and the hub](docs/TRAINING_CAPTURE.md) ·
+[Mac dictation](docs/MAC_DICTATION.md) · [Handheld microphone](docs/HANDHELD_MICROPHONE.md) · [Call recording](docs/CALL_RECORDING.md) · [Notes](docs/NOTES.md) · [Private](docs/PRIVATE.md) · [Training Capture and the hub](docs/TRAINING_CAPTURE.md) ·
 [Speech bench](docs/ASR_BENCH.md) · [Imported recordings](docs/IMPORT.md) ·
 [Personal and release builds](docs/RELEASE_PIPELINE.md) · [Architecture and hardware checks still open](SPEC.md)

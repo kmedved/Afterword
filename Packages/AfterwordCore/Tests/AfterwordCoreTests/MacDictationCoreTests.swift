@@ -258,6 +258,46 @@ struct MacDictationPreferencesTests {
         preferences.localeIdentifier = "es_ES"
         #expect(preferences.resolvedProfile(forBundleID: "com.apple.Terminal").options.language == "es_ES")
     }
+
+    @Test("A private dictation keeps its engine, style and dictionary, and every way to another machine gives way to this Mac")
+    func onThisDeviceOnly() {
+        let app = "com.example.afterword"
+        var preferences = customized()
+        preferences.perAppProfiles = true
+        preferences.editModeEnabled = true
+        preferences.historyEnabled = true
+        for choose: (inout MacDictationPreferences) -> Void in [
+            { $0.cleanupTier = .automatic },
+            { $0.cleanupTier = .anthropicCloud },
+            { $0.appProfiles.overrides[app] = DictationAppProfile(style: nil, cleanupTier: .anthropicCloud) },
+            { $0.cleanupTier = .localLLM; $0.cloudCleanup.localLLMEndpoint = "http://studio.local:11434/v1/chat/completions" },
+        ] {
+            var chosen = preferences
+            chosen.activeCustomModeID = nil
+            choose(&chosen)
+            let kept = chosen.onThisDeviceOnly
+            #expect(kept.resolvedCleanupTier(forBundleID: app, hasConfiguredCloudKey: true) == .foundationModels)
+            #expect(!kept.cloudCleanup.sendSurroundingContext && !kept.cloudCleanup.allowNonLoopbackLocalLLM)
+            #expect(!kept.editModeEnabled && !kept.historyEnabled && kept.restoreClipboard)
+            #expect(kept.engine == chosen.engine && kept.style == chosen.style && kept.vocabulary == chosen.vocabulary)
+        }
+
+        // A model on this Mac stays the choice.
+        preferences.activeCustomModeID = nil
+        preferences.cleanupTier = .localLLM
+        preferences.cloudCleanup.localLLMEndpoint = "http://127.0.0.1:11434/v1/chat/completions"
+        #expect(preferences.onThisDeviceOnly.cleanupTier == .localLLM)
+        #expect(!preferences.customModeNeedsNetwork)
+
+        // Only a custom mode that asks for a model elsewhere is refused.
+        let modes = [DictationCustomMode(name: "Cloud", systemPrompt: "", cleanupTier: .anthropicCloud), DictationCustomMode(name: "Mine", systemPrompt: "")]
+        preferences.customModes = modes
+        preferences.activeCustomModeID = modes[0].id
+        #expect(preferences.customModeNeedsNetwork)
+        #expect(preferences.onThisDeviceOnly.activeCustomMode?.cleanupTier == .automatic)
+        preferences.activeCustomModeID = modes[1].id
+        #expect(!preferences.customModeNeedsNetwork)
+    }
 }
 
 // MARK: - Pipeline

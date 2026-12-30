@@ -60,16 +60,21 @@ public struct NoteMergeOutcome: Sendable, Equatable {
 /// never undo each other's changes. A `note.md` changed by any other program counts as an edit made when the file was.
 public final class NoteRepository: Sendable {
     public let layout: NoteStoreLayout
+    private let files: StoreFiles
     private let cache = Mutex<[UUID: (stamp: [Int], note: StoredNote)]>([:])
 
-    public init(rootURL: URL) { layout = NoteStoreLayout(rootURL: rootURL) }
+    /// With `keys`, every file here is sealed: the Private section's store.
+    public init(rootURL: URL, keys: PrivateKeyRing? = nil) {
+        layout = NoteStoreLayout(rootURL: rootURL)
+        files = StoreFiles(root: rootURL, keys: keys)
+    }
 
     // MARK: - Reading
 
     public func loadNote(_ id: UUID) throws -> StoredNote? {
         let stamp = stamp(of: id)
         if let hit = cache.withLock({ $0[id] }), hit.stamp == stamp { return hit.note }
-        let note = try Self.read(id, layout)
+        let note = try read(id)
         cache.withLock { $0[id] = note.map { (stamp, $0) } }
         return note
     }
@@ -85,8 +90,9 @@ public final class NoteRepository: Sendable {
     }
 
     public func loadTopic(_ id: UUID) throws -> NoteTopic? {
-        guard let data = try Self.data(at: layout.topicURL(for: id)) else { return nil }
-        let topic = try? AfterwordJSONCoding.makeDecoder().decode(NoteTopic.self, from: data)
+        let url = layout.topicURL(for: id)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let topic = try? files.decode(NoteTopic.self, at: url, isTombstone: \.isTombstoned)
         guard let topic, topic.id == id, topic.schemaVersion <= NoteTopic.currentSchemaVersion else { throw NoteRepositoryError.unreadable(id) }
         return topic
     }
@@ -179,7 +185,7 @@ public final class NoteRepository: Sendable {
     @discardableResult
     public func purge(_ id: UUID, at date: Date = Date(), ifTrashedAt trashedAt: Date? = nil) throws -> StoredNote {
         try withLock(id) {
-            guard let note = try Self.read(id, layout) else { throw NoteRepositoryError.noteNotFound(id) }
+            guard let note = try read(id) else { throw NoteRepositoryError.noteNotFound(id) }
             if note.manifest.isTombstoned {
                 // Nothing, unless Afterword stopped halfway through this.
                 removeFiles(of: id)
@@ -190,23 +196,44 @@ public final class NoteRepository: Sendable {
         }
     }
 
+    /// The same, but only while the note still is what was copied elsewhere. False when it has changed since.
+    func purge(copied note: StoredNote) throws -> Bool {
+        try withLock(note.id) {
+            guard let current = try read(note.id), !current.manifest.isTombstoned else { return true }
+            guard current == note else { return false }
+            _ = try write(current.manifest.strippedTombstone(deletedAt: Date()), text: "")
+            return true
+        }
+    }
+
     // MARK: - Attachments
+
+    /// An attached file any app can read: the file itself, or, from a store that seals its files, an opened copy in
+    /// `folder`, which is the caller's to delete.
+    public func openAttachment(_ attachment: NoteAttachment, of noteID: UUID, in folder: URL) throws -> URL {
+        try files.open(layout.attachmentURL(attachment, of: noteID), in: folder)
+    }
 
     /// Copies a file onto a live note. Call off the main thread: it can be large.
     @discardableResult
     public func addAttachment(
         from source: URL, to noteID: UUID, filename: String, contentType: String, pixelSize: (width: Int, height: Int)? = nil
     ) throws -> StoredNote {
-        let staged = try stage(source, for: noteID)
+        let id = UUID()
+        func attachment(_ byteCount: Int64, _ sha256: String) -> NoteAttachment {
+            NoteAttachment(
+                id: id, filename: filename, contentType: contentType, byteCount: byteCount, sha256: sha256,
+                pixelWidth: pixelSize?.width, pixelHeight: pixelSize?.height
+            )
+        }
+        let destination = layout.attachmentURL(attachment(0, ""), of: noteID)
+        let staged = try stage(source, for: noteID, destination)
         defer { try? FileManager.default.removeItem(at: staged.url) }
-        let attachment = NoteAttachment(
-            filename: filename, contentType: contentType, byteCount: staged.byteCount, sha256: staged.sha256,
-            pixelWidth: pixelSize?.width, pixelHeight: pixelSize?.height
-        )
+        let attachment = attachment(staged.byteCount, staged.sha256)
         return try withLock(noteID) {
             let note = try undeleted(noteID)
             guard note.manifest.isLive else { throw NoteRepositoryError.noteNotLive(noteID) }
-            try Self.move(staged.url, to: layout.attachmentURL(attachment, of: noteID))
+            try Self.move(staged.url, to: destination)
             var manifest = note.manifest
             manifest.attachments.append(attachment)
             manifest.modifiedAt = Self.editDate(after: manifest)
@@ -217,32 +244,35 @@ public final class NoteRepository: Sendable {
     /// Puts in place the file of an attachment the note already lists: a download. Checked against its SHA-256.
     @discardableResult
     public func storeAttachment(_ attachmentID: UUID, of noteID: UUID, from source: URL) throws -> StoredNote {
-        let staged = try stage(source, for: noteID)
+        func listed() throws -> NoteAttachment {
+            guard let attachment = try undeleted(noteID).attachments.first(where: { $0.id == attachmentID }) else {
+                throw NoteRepositoryError.attachmentNotFound(attachmentID)
+            }
+            return attachment
+        }
+        let staged = try stage(source, for: noteID, layout.attachmentURL(listed(), of: noteID))
         defer { try? FileManager.default.removeItem(at: staged.url) }
         return try withLock(noteID) {
             let note = try undeleted(noteID)
-            guard let attachment = note.attachments.first(where: { $0.id == attachmentID }) else {
-                throw NoteRepositoryError.attachmentNotFound(attachmentID)
-            }
+            let attachment = try listed()
             guard staged.byteCount == attachment.byteCount, staged.sha256 == attachment.sha256 else {
                 throw NoteRepositoryError.attachmentMismatch(attachmentID)
             }
             try Self.move(staged.url, to: layout.attachmentURL(attachment, of: noteID))
-            return try Self.read(noteID, layout) ?? note
+            return try read(noteID) ?? note
         }
     }
 
     /// Copied next to where it goes, then renamed, so nothing ever reads part of a file.
-    private func stage(_ source: URL, for noteID: UUID) throws -> (url: URL, byteCount: Int64, sha256: String) {
+    private func stage(_ source: URL, for noteID: UUID, _ destination: URL) throws -> (url: URL, byteCount: Int64, sha256: String) {
         // Before a folder is made for a note that isn't there.
         _ = try undeleted(noteID)
         let folder = layout.attachmentsDirectoryURL(for: noteID)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let url = folder.appendingPathComponent(".\(UUID().uuidString).tmp")
         do {
-            try FileManager.default.copyItem(at: source, to: url)
-            let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            return (url, Int64(size), try AudioDigest.sha256Hex(fileURL: url))
+            try files.copy(source, to: url, for: destination)
+            return (url, try files.byteCount(at: url), try files.sha256(of: url, for: destination))
         } catch {
             try? FileManager.default.removeItem(at: url)
             throw error
@@ -267,7 +297,7 @@ public final class NoteRepository: Sendable {
                 saved.modifiedAt = Self.editDate(after: existing.modifiedAt)
                 if let base { saved = NoteMerge.merge(local: saved, remote: existing, base: base) }
             }
-            try writeJSON(saved, to: layout.topicURL(for: topic.id))
+            try write(saved)
             return saved
         }
     }
@@ -279,11 +309,22 @@ public final class NoteRepository: Sendable {
             var tombstone = NoteTopic(id: id, name: "", createdAt: topic.createdAt)
             tombstone.modifiedAt = Self.editDate(after: topic.modifiedAt)
             tombstone.deletedAt = AfterwordJSONCoding.millisecondRounded(date)
-            try writeJSON(tombstone, to: layout.topicURL(for: id))
+            try write(tombstone)
         }
     }
 
     // MARK: - iCloud
+
+    /// Puts a note that was moved away here back as another device left it, if that one wrote in it or attached something
+    /// before iCloud heard of its deletion. Nothing else undoes one. Nil when it stays deleted. `base` is as in `merge`.
+    public func bringBack(_ remote: NoteManifest, text: String, base: NoteManifest?) throws -> StoredNote? {
+        try withLock(remote.id) {
+            guard !remote.isTombstoned, let here = try read(remote.id)?.manifest, here.isTombstoned,
+                  remote.textSHA256 != base?.textSHA256 || remote.fields != base?.fields
+                  || remote.attachments.contains(where: { !here.removedAttachmentIDs.contains($0.id) }) else { return nil }
+            return try write(remote, text: text)
+        }
+    }
 
     /// Applies a note from iCloud. `base` is the last copy exchanged with it (`NoteMerge`). A note deleted on either side
     /// stays deleted, and its files go.
@@ -291,7 +332,7 @@ public final class NoteRepository: Sendable {
         var remote = remote
         remote.textSHA256 = NoteText.digest(text)
         return try withLock(remote.id) {
-            guard let local = try Self.read(remote.id, layout) else {
+            guard let local = try read(remote.id) else {
                 return NoteMergeOutcome(note: try write(remote, text: text), conflictCopy: nil, needsUpload: false)
             }
             let merged = NoteMerge.merge(local: (local.manifest, local.text), remote: (remote, text), base: base)
@@ -306,14 +347,15 @@ public final class NoteRepository: Sendable {
         try withLock(remote.id) {
             let local = try loadTopic(remote.id)
             let merged = local.map { NoteMerge.merge(local: $0, remote: remote, base: base) } ?? remote
-            if merged != local { try writeJSON(merged, to: layout.topicURL(for: remote.id)) }
+            if merged != local { try write(merged) }
             return (merged, merged != remote)
         }
     }
 
     /// Keeps a text that lost as a note beside the one that won. Nil when that was done before. Always before the winner
     /// is written, with that note's lock held: stopping in between leaves a copy too many, never a text too few.
-    private func keep(_ text: String, from note: NoteManifest, modifiedAt: Date) throws -> StoredNote? {
+    @discardableResult
+    func keep(_ text: String, from note: NoteManifest, modifiedAt: Date) throws -> StoredNote? {
         var manifest = NoteManifest(id: NoteMerge.conflictCopyID(of: note.id, text: text), createdAt: note.createdAt)
         manifest.modifiedAt = modifiedAt
         manifest.topicIDs = note.topicIDs
@@ -337,7 +379,7 @@ public final class NoteRepository: Sendable {
     // MARK: - Files
 
     private func undeleted(_ id: UUID) throws -> StoredNote {
-        guard let note = try Self.read(id, layout) else { throw NoteRepositoryError.noteNotFound(id) }
+        guard let note = try read(id) else { throw NoteRepositoryError.noteNotFound(id) }
         guard !note.manifest.isTombstoned else { throw NoteRepositoryError.noteNotLive(id) }
         return note
     }
@@ -347,12 +389,10 @@ public final class NoteRepository: Sendable {
     private func write(_ manifest: NoteManifest, text: String) throws -> StoredNote {
         var manifest = manifest
         manifest.textSHA256 = NoteText.digest(text)
-        let folder = layout.noteDirectoryURL(for: manifest.id)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        if !manifest.isTombstoned { try Data(text.utf8).write(to: layout.textURL(for: manifest.id), options: .atomic) }
-        try writeJSON(manifest, to: layout.manifestURL(for: manifest.id))
+        if !manifest.isTombstoned { try files.write(Data(text.utf8), to: layout.textURL(for: manifest.id)) }
+        try files.write(manifest, to: layout.manifestURL(for: manifest.id), inTheClear: manifest.isTombstoned)
         if manifest.isTombstoned { removeFiles(of: manifest.id) } else { removeUnlistedAttachments(manifest) }
-        return StoredNote(manifest: manifest, text: text, localAttachmentIDs: Self.localAttachments(manifest, layout))
+        return StoredNote(manifest: manifest, text: text, localAttachmentIDs: localAttachments(manifest))
     }
 
     private func removeFiles(of tombstone: UUID) {
@@ -370,9 +410,8 @@ public final class NoteRepository: Sendable {
         }
     }
 
-    private func writeJSON(_ value: some Encodable, to url: URL) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try AfterwordJSONCoding.makeEncoder().encode(value).write(to: url, options: .atomic)
+    private func write(_ topic: NoteTopic) throws {
+        try files.write(topic, to: layout.topicURL(for: topic.id), inTheClear: topic.isTombstoned)
     }
 
     private func withLock<T>(_ id: UUID, _ body: () throws -> T) throws -> T {
@@ -391,18 +430,15 @@ public final class NoteRepository: Sendable {
         AfterwordJSONCoding.millisecondRounded(max(Date(), date.addingTimeInterval(0.001)))
     }
 
-    private static func data(at url: URL) throws -> Data? {
-        FileManager.default.fileExists(atPath: url.path) ? try Data(contentsOf: url) : nil
-    }
-
-    private static func read(_ id: UUID, _ layout: NoteStoreLayout) throws -> StoredNote? {
-        guard let data = try data(at: layout.manifestURL(for: id)) else { return nil }
-        guard var manifest = try? AfterwordJSONCoding.makeDecoder().decode(NoteManifest.self, from: data), manifest.id == id,
+    private func read(_ id: UUID) throws -> StoredNote? {
+        let manifestURL = layout.manifestURL(for: id)
+        guard FileManager.default.fileExists(atPath: manifestURL.path) else { return nil }
+        guard var manifest = try? files.decode(NoteManifest.self, at: manifestURL, isTombstone: \.isTombstoned), manifest.id == id,
               manifest.schemaVersion <= NoteManifest.currentSchemaVersion else { throw NoteRepositoryError.unreadable(id) }
         guard !manifest.isTombstoned else { return StoredNote(manifest: manifest, text: "") }
         let textURL = layout.textURL(for: id)
         // A text that is missing or not UTF-8 is a problem with the file, never an edit that emptied the note.
-        guard let bytes = try? Data(contentsOf: textURL), let text = String(data: bytes, encoding: .utf8) else {
+        guard let bytes = try? files.data(at: textURL), let text = String(data: bytes, encoding: .utf8) else {
             throw NoteRepositoryError.unreadable(id)
         }
         let digest = NoteText.digest(text)
@@ -411,13 +447,12 @@ public final class NoteRepository: Sendable {
             manifest.textSHA256 = digest
             manifest.modifiedAt = max(manifest.modifiedAt, AfterwordJSONCoding.millisecondRounded(changed ?? Date()))
         }
-        return StoredNote(manifest: manifest, text: text, localAttachmentIDs: localAttachments(manifest, layout))
+        return StoredNote(manifest: manifest, text: text, localAttachmentIDs: localAttachments(manifest))
     }
 
-    private static func localAttachments(_ manifest: NoteManifest, _ layout: NoteStoreLayout) -> Set<UUID> {
-        Set(manifest.attachments.filter { attachment in
-            var info = stat()
-            return stat(layout.attachmentURL(attachment, of: manifest.id).path, &info) == 0 && info.st_size == attachment.byteCount
+    private func localAttachments(_ manifest: NoteManifest) -> Set<UUID> {
+        Set(manifest.attachments.filter {
+            (try? files.byteCount(at: layout.attachmentURL($0, of: manifest.id))) == $0.byteCount
         }.map(\.id))
     }
 

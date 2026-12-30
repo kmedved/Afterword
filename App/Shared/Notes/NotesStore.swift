@@ -118,6 +118,10 @@ final class NotesStore {
     private(set) var downloadingAttachments: Set<UUID> = []
     var alert: AlertMessage?
     let settings: NotesSettings
+    /// Where attached files of the Private section's notes are opened, which lasts until it locks. Nil for other notes.
+    @ObservationIgnored private let openedFiles: URL?
+    /// These are the Private section's notes.
+    var isPrivate: Bool { openedFiles != nil }
 
     /// Topics shown as a table, and notes whose sub-notes are listed under them, until Afterword quits.
     var tableTopics: Set<UUID> = []
@@ -135,21 +139,26 @@ final class NotesStore {
         throw NoteRepositoryError.attachmentNotFound(attachment)
     }
 
+    /// Offers to move these notes into the Private section, or out of it when they are in it.
+    @ObservationIgnored var askToMove: (Set<UUID>) -> Void = { _ in }
+
     /// Notes with typing that isn't on disk yet, and the text on disk it started from.
     @ObservationIgnored private var typing: [UUID: String] = [:]
     /// New notes with nothing in them. They are only written once they say something.
     @ObservationIgnored private var unwritten: Set<UUID> = []
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var thumbnails: [String: PlatformImage] = [:]
+    /// Attachments opened so far.
+    @ObservationIgnored private var opened: [UUID: URL] = [:]
     @ObservationIgnored private let log: AppLog
 
     static let saveDelay: Duration = .milliseconds(600)
     static let recentlyDeletedDays = NoteManifest.recentlyDeletedDays
 
-    init(rootURL: URL, defaults: UserDefaults, log: AppLog) {
-        repository = NoteRepository(rootURL: rootURL)
-        settings = NotesSettings(defaults: defaults)
-        self.log = log
+    init(repository: NoteRepository, settings: NotesSettings, openedFiles: URL? = nil, log: AppLog) {
+        (self.repository, self.settings, self.openedFiles, self.log) = (repository, settings, openedFiles, log)
+        // `PrivateSection` saves what was typed in it, and lets go of it when it locks.
+        guard openedFiles == nil else { return }
         #if os(iOS)
         let names = [UIApplication.willResignActiveNotification, UIApplication.willTerminateNotification]
         #else
@@ -167,7 +176,8 @@ final class NotesStore {
     func topic(_ id: UUID?) -> NoteTopic? { id.flatMap { binder.topics[$0] } }
 
     private func fail(_ title: String, _ error: any Error) {
-        log.error("Notes: \(title): \(error)")
+        // Either can name a file, and what a private one is called isn't written down in the clear.
+        log.error(isPrivate ? "Notes: something private failed: \((error as NSError).domain) \((error as NSError).code)" : "Notes: \(title): \(error)")
         alert = AlertMessage(title: title, message: Self.message(for: error))
     }
 
@@ -207,7 +217,7 @@ final class NotesStore {
             deletedNotes = all.filter { $0.manifest.isTrashed && !$0.manifest.isExpired }
                 .sorted { ($0.manifest.trashedAt ?? .distantPast) > ($1.manifest.trashedAt ?? .distantPast) }
         } catch {
-            log.error("Notes: couldn't be read: \(error)")
+            log.error("Notes: couldn't be read: \(isPrivate ? (error as NSError).domain : "\(error)")")
         }
         isLoaded = true
     }
@@ -291,6 +301,28 @@ final class NotesStore {
             }
         }
         if !changed.isEmpty { onChange(changed, []) }
+    }
+
+    /// Typing that couldn't be saved, on a full disk say.
+    struct Unsaved {
+        fileprivate var notes: [StoredNote]
+        fileprivate var typing: [UUID: String]
+        fileprivate var unwritten: Set<UUID>
+    }
+
+    /// For the store that shows these notes after this one.
+    var unsaved: Unsaved? {
+        let notes = typing.keys.compactMap { binder.notes[$0] }.filter { !unwritten.contains($0.id) || !NoteText.isEffectivelyEmpty($0.text) }
+        return notes.isEmpty ? nil : Unsaved(notes: notes, typing: typing, unwritten: unwritten)
+    }
+
+    func takeOver(_ unsaved: Unsaved) {
+        for note in unsaved.notes {
+            binder.update(note)
+            typing[note.id] = unsaved.typing[note.id]
+            if unsaved.unwritten.contains(note.id) { unwritten.insert(note.id) }
+        }
+        saveTyping()
     }
 
     /// The editor closed. A new note still without anything in it goes away. One that couldn't be saved stays.
@@ -481,7 +513,17 @@ final class NotesStore {
 
     // MARK: - Attachments
 
-    func fileURL(_ attachment: NoteAttachment, of noteID: UUID) -> URL { repository.layout.attachmentURL(attachment, of: noteID) }
+    /// An attached file that is on this device, as it can be read.
+    private func openedFile(_ attachment: NoteAttachment, of noteID: UUID) async throws -> URL {
+        guard let openedFiles else { return repository.layout.attachmentURL(attachment, of: noteID) }
+        if let known = opened[attachment.id] { return known }
+        let repository = repository
+        let file = try await Task.detached(priority: .userInitiated) {
+            try repository.openAttachment(attachment, of: noteID, in: openedFiles)
+        }.value
+        opened[attachment.id] = file
+        return file
+    }
 
     /// Copies files onto a note, one after another, off the main actor.
     func addAttachments(_ sources: [NoteAttachmentSource], to noteID: UUID) async {
@@ -494,8 +536,9 @@ final class NotesStore {
         for source in sources {
             do {
                 let repository = repository
+                let folder = openedFiles ?? FileManager.default.temporaryDirectory
                 _ = try await Task.detached(priority: .userInitiated) {
-                    try Self.add(source, to: noteID, in: repository)
+                    try Self.add(source, to: noteID, in: repository, temporaryFolder: folder)
                 }.value
                 refresh(noteID)
                 onChange([noteID], [])
@@ -513,13 +556,15 @@ final class NotesStore {
         binder.update(note)
     }
 
-    nonisolated private static func add(_ source: NoteAttachmentSource, to noteID: UUID, in repository: NoteRepository) throws -> StoredNote {
+    nonisolated private static func add(
+        _ source: NoteAttachmentSource, to noteID: UUID, in repository: NoteRepository, temporaryFolder: URL
+    ) throws -> StoredNote {
         switch source {
         case .data(let data, let declared):
             let image = CGImageSourceCreateWithData(data as CFData, nil).flatMap(CGImageSourceGetType).flatMap { UTType($0 as String) }
             let type = image ?? declared ?? .data
             let ext = type.preferredFilenameExtension.map { ".\($0)" } ?? ""
-            let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ext)
+            let file = temporaryFolder.appendingPathComponent(UUID().uuidString + ext)
             try data.write(to: file)
             defer { try? FileManager.default.removeItem(at: file) }
             let stamp = Date().formatted(.iso8601.year().month().day().dateTimeSeparator(.space).time(includingFractionalSeconds: false).timeSeparator(.omitted))
@@ -571,15 +616,15 @@ final class NotesStore {
     /// The attached file on this device, downloaded from iCloud first if it isn't here. Nil, with an alert, if it can't be.
     func localFile(_ attachment: NoteAttachment, of noteID: UUID) async -> URL? {
         guard let note = binder.notes[noteID] else { return nil }
-        if note.localAttachmentIDs.contains(attachment.id) { return fileURL(attachment, of: noteID) }
-        guard downloadingAttachments.insert(attachment.id).inserted else { return nil }
-        defer { downloadingAttachments.remove(attachment.id) }
         do {
+            if note.localAttachmentIDs.contains(attachment.id) { return try await openedFile(attachment, of: noteID) }
+            guard downloadingAttachments.insert(attachment.id).inserted else { return nil }
+            defer { downloadingAttachments.remove(attachment.id) }
             _ = try await download(attachment.id, noteID)
             refresh(noteID)
-            return fileURL(attachment, of: noteID)
+            return try await openedFile(attachment, of: noteID)
         } catch {
-            fail("Couldn’t Download “\(attachment.filename)”", error)
+            fail("Couldn’t \(isPrivate ? "Open" : "Download") “\(attachment.filename)”", error)
             return nil
         }
     }
@@ -590,7 +635,8 @@ final class NotesStore {
         guard let file = await localFile(attachment, of: noteID) else { return nil }
         var name = attachment.filename.components(separatedBy: CharacterSet(charactersIn: "/:")).joined(separator: "-")
         if (name as NSString).pathExtension.isEmpty, !file.pathExtension.isEmpty { name += "." + file.pathExtension }
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("note-files/\(UUID().uuidString)", isDirectory: true)
+        let folder = (openedFiles ?? FileManager.default.temporaryDirectory)
+            .appendingPathComponent("note-files/\(UUID().uuidString)", isDirectory: true)
         let copy = folder.appendingPathComponent(name)
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -607,8 +653,9 @@ final class NotesStore {
         guard binder.notes[noteID]?.localAttachmentIDs.contains(attachment.id) == true else { return nil }
         let key = "\(attachment.id)-\(Int(points))"
         if let known = thumbnails[key] { return known }
+        guard let file = try? await openedFile(attachment, of: noteID) else { return nil }
         let request = QLThumbnailGenerator.Request(
-            fileAt: fileURL(attachment, of: noteID), size: CGSize(width: points, height: points), scale: 2, representationTypes: .thumbnail
+            fileAt: file, size: CGSize(width: points, height: points), scale: 2, representationTypes: .thumbnail
         )
         request.contentType = UTType(attachment.contentType)
         guard let made = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request) else { return nil }

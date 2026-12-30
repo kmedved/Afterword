@@ -329,6 +329,45 @@ public struct MacDictationPreferences: Codable, Equatable, Sendable {
         return .foundationModels
     }
 
+    /// These for a dictation in Afterword's Private section: nothing said leaves this Mac or is kept. A cloud model, or
+    /// a local one at another machine's address, gives way to what runs here; the engine, style and dictionary stay.
+    public var onThisDeviceOnly: MacDictationPreferences {
+        var kept = self
+        func onDevice(_ tier: DictationCleanupTier) -> DictationCleanupTier { needsNetwork(tier) ? .automatic : tier }
+        kept.cleanupTier = onDevice(cleanupTier)
+        kept.appProfiles.overrides = appProfiles.overrides.mapValues { profile in
+            var profile = profile
+            profile.cleanupTier = profile.cleanupTier.map(onDevice)
+            return profile
+        }
+        kept.customModes = customModes.map { mode in
+            var mode = mode
+            mode.cleanupTier = mode.cleanupTier.map(onDevice)
+            return mode
+        }
+        kept.cloudCleanup.useCloudInAutomatic = false
+        kept.cloudCleanup.sendSurroundingContext = false
+        kept.cloudCleanup.allowNonLoopbackLocalLLM = false
+        kept.editModeEnabled = false
+        kept.historyEnabled = false
+        // Pasted into another app, it doesn't stay on the clipboard, which other devices share.
+        kept.restoreClipboard = true
+        return kept
+    }
+
+    /// Whether the custom mode in use asks for a model that isn't on this Mac.
+    public var customModeNeedsNetwork: Bool { activeCustomMode?.cleanupTier.map(needsNetwork) ?? false }
+
+    private func needsNetwork(_ tier: DictationCleanupTier) -> Bool {
+        switch tier {
+        case .anthropicCloud: true
+        case .localLLM:
+            !(URL(string: cloudCleanup.localLLMEndpoint.trimmingCharacters(in: .whitespacesAndNewlines))
+                .map(DictationCloudCleanupConfig.isLoopbackURL) ?? false)
+        case .rulesOnly, .localTagger, .automatic, .foundationModels: false
+        }
+    }
+
     /// `tailPaddingMs` clamped to 0...500. Settings no longer offers it (CBT-86): the tail is
     /// adaptive, ending once the input has been quiet, so only this cap is fixed.
     public var effectiveTailPaddingMs: Int { min(max(tailPaddingMs, 0), 500) }

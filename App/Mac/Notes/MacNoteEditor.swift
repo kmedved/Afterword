@@ -13,7 +13,15 @@ final class MacNoteTextView: NSTextView, MarkdownTextView {
         return view
     }
 
+    /// The page of the Private section with the caret, also behind the menu bar's panel, which starts dictations too.
+    static var focusedPrivate: MacNoteTextView? {
+        guard NSApp.isActive else { return nil }
+        return [NSApp.keyWindow, NSApp.mainWindow].lazy.compactMap { $0?.firstResponder as? MacNoteTextView }.first(where: \.isPrivate)
+    }
+
     let isTitle: Bool
+    /// On a page of the Private section: what is dictated here stays on this Mac.
+    let isPrivate: Bool
     var onOpenLink: (String) -> Void = { _ in }
     var onFormat: (NoteEditing.Format) -> Void = { _ in }
     /// Files or a picture dropped or pasted.
@@ -25,8 +33,8 @@ final class MacNoteTextView: NSTextView, MarkdownTextView {
     /// TextKit 1, which knows where a character is drawn. The view doesn't keep its storage alive itself.
     private let storage = NSTextStorage()
 
-    init(isTitle: Bool) {
-        self.isTitle = isTitle
+    init(isTitle: Bool, isPrivate: Bool) {
+        (self.isTitle, self.isPrivate) = (isTitle, isPrivate)
         let layout = NSLayoutManager()
         storage.addLayoutManager(layout)
         let container = NSTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
@@ -130,6 +138,16 @@ final class MacNoteTextView: NSTextView, MarkdownTextView {
     }
 
     var selectedText: String { (string as NSString).substring(with: selectedRange()) }
+
+    /// A copy from the Private section is no later dictation's background, and clipboard managers leave it alone.
+    override func writeSelection(to pboard: NSPasteboard, types: [NSPasteboard.PasteboardType]) -> Bool {
+        let wrote = super.writeSelection(to: pboard, types: types)
+        if wrote, isPrivate {
+            pboard.addTypes([PasteboardMarker.concealed], owner: nil)
+            pboard.setData(Data(), forType: PasteboardMarker.concealed)
+        }
+        return wrote
+    }
 
     // MARK: Checkboxes and links
 
@@ -253,6 +271,13 @@ struct MacNoteSelection {
         guard let view, view === MacNoteTextView.focused else { return false }
         return view.selection == range && view.selectedText == text
     }
+
+    /// The end of the text before the selection and the start of what follows it: enough to space and capitalize a
+    /// dictation put there.
+    var neighbors: (before: String, after: String)? {
+        guard let string = view?.string as NSString?, NSMaxRange(range) <= string.length else { return nil }
+        return (String(string.substring(to: range.location).suffix(80)), String(string.substring(from: NSMaxRange(range)).prefix(80)))
+    }
 }
 
 private struct MacNoteText: NSViewRepresentable {
@@ -268,7 +293,7 @@ private struct MacNoteText: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(editing: editing, isTitle: isTitle) }
 
     func makeNSView(context: Context) -> MacNoteTextView {
-        let view = MacNoteTextView(isTitle: isTitle)
+        let view = MacNoteTextView(isTitle: isTitle, isPrivate: editing.page.model.isPrivate)
         view.onOpenLink = { [editing] in editing.page.openLink($0) }
         view.onFormat = { [editing] in editing.format($0) }
         view.onAttach = { [page = editing.page] files in Task { await page.model.addAttachments(files, to: page.noteID) } }

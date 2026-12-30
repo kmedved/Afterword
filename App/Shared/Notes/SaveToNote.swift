@@ -68,7 +68,8 @@ extension AfterwordStore {
         notes.noteToShow = saved
         guard excerpt.includesAudio else { return }
         Task {
-            guard let recording = await ensureLocalAudioDownloaded(for: excerpt.recordingID), let audio = recording.audioURL else {
+            guard let recording = await ensureLocalAudioDownloaded(for: excerpt.recordingID),
+                  let audio = try? await readableAudio(of: recording) else {
                 notes.alert = AlertMessage(title: "The Audio Isn’t on the Note", message: "It couldn’t be downloaded from iCloud. The recording still has it.")
                 return
             }

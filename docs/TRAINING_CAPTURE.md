@@ -56,10 +56,11 @@ do not count as inserted dictations.
 **Typing is never filtered** (owner builds, DEC-22): the keyboard keeps everything typed with its
 keys in every field it types in, including literal, search and code fields, and passwords or API
 keys typed into ordinary fields. (iOS hands secure text entry to the system keyboard, so the keys
-never see those.) The opt-in diagnostics files keep their own check below.
+never see those.) The opt-in diagnostics files keep their own check below. The one exception is Afterword's own
+Private section (`KeyboardBridge.isPrivateField`), where nothing typed or dictated is captured, learned or sent.
 
 **Dictations are never kept** (checked before anything is written, and again when a record is
-finalized — `KeyboardCapturePolicy`): secure fields; every literal field (`KeyboardFieldPolicy`); every content
+finalized — `KeyboardCapturePolicy`): the Private section; secure fields; every literal field (`KeyboardFieldPolicy`); every content
 type `TypingJournal` refuses to learn from (passwords, codes, usernames, emails, URLs, phone
 numbers, postal addresses, every payment-card field); number and phone pads; unknown traits; a dictation
 typed into a field whose traits changed while it was spoken; one held while the keyboard shows one of

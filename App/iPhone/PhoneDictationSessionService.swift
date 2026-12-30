@@ -123,6 +123,8 @@ final class PhoneDictationSessionService {
     /// Starts listening for keyboard commands (Darwin notifications) and publishes the initial snapshot.
     func activate() {
         guard let bridge, commandObserver == nil else { return }
+        // The Private section starts locked: an Afterword that was ended with it open left this.
+        bridge.setPrivateField(until: nil)
         // Commands queued before this launch were for a previous app process.
         lastCommandID = bridge.latestCommand()?.id
         commandObserver = KeyboardBridgeSignalObserver(.command) { [weak self] in
@@ -143,6 +145,20 @@ final class PhoneDictationSessionService {
     /// The keyboard's preferences, with a running Mic Calibration round's mode on top (CBT-75).
     var preferences: KeyboardPreferences {
         MicCalibration.effective(bridge?.preferences ?? .default, session: MicCalibrationSession.current())
+    }
+
+    /// `preferences` for one dictation: a private one's leave nothing for another device to do.
+    private func preferences(isPrivate: Bool) -> KeyboardPreferences {
+        isPrivate ? preferences.onThisDeviceOnly : preferences
+    }
+
+    /// The Private section closed: nothing said in it can be typed, pasted or shown any more, here or by the keyboard. One
+    /// still being spoken stops. Audio whose text went nowhere stays on this iPhone, to try again once the section is
+    /// open, for a day at most (`WarmDictationRecovery`).
+    func forgetPrivateDictation() {
+        bridge?.setPrivateField(until: nil)
+        recovery.forgetPrivateText()
+        if activeJob?.record.isPrivate == true { finish() }
     }
 
     // MARK: - Launch requests
@@ -172,7 +188,8 @@ final class PhoneDictationSessionService {
             guard await self.startWarmSession(jobID: jobID) else { return }
             self.begin(
                 jobID: jobID, style: recordingStyle, document: intent.document, blocksCleanup: intent.blocksCleanup,
-                textBefore: intent.textBefore, textAfter: intent.textAfter, selectedText: intent.selectedText
+                textBefore: intent.textBefore, textAfter: intent.textAfter, selectedText: intent.selectedText,
+                isPrivate: intent.isPrivate == true
             )
             #if AFTERWORD_OWNER_BUILD
             self.noteTraining(intent.keepsForTraining, jobID: jobID)
@@ -650,7 +667,8 @@ final class PhoneDictationSessionService {
             }
             begin(
                 jobID: command.jobID, style: command.style, document: command.document, blocksCleanup: command.blocksCleanup,
-                textBefore: command.textBefore, textAfter: command.textAfter, selectedText: command.selectedText
+                textBefore: command.textBefore, textAfter: command.textAfter, selectedText: command.selectedText,
+                isPrivate: command.isPrivate == true
             )
             #if AFTERWORD_OWNER_BUILD
             noteTraining(command.keepsForTraining, jobID: command.jobID)
@@ -674,7 +692,8 @@ final class PhoneDictationSessionService {
     /// Whether the dictation under way may be kept for training, saved with its recording for a later
     /// keyboard's retry.
     private func noteTraining(_ keeps: Bool?, jobID: String) {
-        guard activeJob?.id == jobID, state == .recording, activeJob?.record.keepsForTraining != keeps else { return }
+        guard activeJob?.id == jobID, state == .recording, activeJob?.record.keepsForTraining != keeps,
+              activeJob?.record.isPrivate != true else { return }
         activeJob?.record.keepsForTraining = keeps
         if let record = activeJob?.record { recovery.begin(record) }
     }
@@ -682,7 +701,7 @@ final class PhoneDictationSessionService {
 
     private func begin(
         jobID: String, style: DictationStyle, document: UUID?, blocksCleanup: Bool, textBefore: String?, textAfter: String?,
-        selectedText: String? = nil
+        selectedText: String? = nil, isPrivate: Bool
     ) {
         switch WarmDictationPolicy.startDecision(activeJobID: activeJob?.id, requestedJobID: jobID, isTranscribing: state == .transcribing) {
         case .alreadyRunning:
@@ -702,6 +721,9 @@ final class PhoneDictationSessionService {
             fail(problem, jobID: jobID)
             return
         }
+        // Private for good from here: every later step reads `record.isPrivate`.
+        let isPrivate = isPrivate || bridge?.isPrivateField() == true
+        let preferences = preferences(isPrivate: isPrivate)
         let url = recovery.makeAudioURL()
         let session = AVAudioSession.sharedInstance()
         let input = session.currentRoute.inputs.first
@@ -721,29 +743,30 @@ final class PhoneDictationSessionService {
         let micName = AudioRouteDiagnostics.sanitize(input?.portName) ?? activeMicrophoneName
         activeMicrophoneName = micName
         // Saved as it starts: one iOS ends Afterword in the middle of is found at the next launch.
-        let editSelection = blocksCleanup ? nil : selectedText
+        let editSelection = blocksCleanup || isPrivate ? nil : selectedText
         let isEdit = editSelection?.contains(where: { !$0.isWhitespace }) == true
         let record = KeyboardPendingRecording(
             id: jobID, fileName: url.lastPathComponent, place: .appGroup, document: document,
-            style: style, blocksCleanup: blocksCleanup, isEdit: isEdit, seconds: 0, attempts: 0, reported: true
+            style: style, blocksCleanup: blocksCleanup, isEdit: isEdit, isPrivate: isPrivate, seconds: 0, attempts: 0,
+            reported: true
         )
         recovery.begin(record)
         activeJob = (
             jobID, style, document, blocksCleanup, micName, preferences.warmEngine, preferences.parakeetVariant, record,
-            textBefore, textAfter, editSelection
+            isPrivate ? nil : textBefore, isPrivate ? nil : textAfter, editSelection
         )
         recordingStartedAt = Date()
         let fromTapMs = startCommandAt.map { Int((Date().timeIntervalSince($0) * 1_000).rounded()) }
         startCommandAt = nil
         // The warm microphone is already running: recording starts as the command lands (CBT-78).
         log.info("start: warm fromTap=\(fromTapMs.map { "\($0)ms" } ?? "?") device=\(micName ?? "?") input=\(input?.portType.rawValue ?? "?") hq=\(self.lastHQBluetooth == true)")
-        calibrationJob = MicCalibrationSession.current().map { session in (jobID, session, fromTapMs) }
+        calibrationJob = isPrivate ? nil : MicCalibrationSession.current().map { session in (jobID, session, fromTapMs) }
         state = .recording
         // Fast Local loads while the user speaks (a no-op once loaded, or on another tier).
         if !blocksCleanup { PhoneDictationCleanup.prepareLocalTaggerIfSelected() }
         #if AFTERWORD_OWNER_BUILD
         if hubStream != nil { HubTranscriptionClient.shared.warmUp(endpoint: hub) }
-        HubContextClient.shared.refresh(endpoint: hub)
+        if !isPrivate { HubContextClient.shared.refresh(endpoint: hub) }
         #endif
         lastMessage = nil
         extendExpiry()
@@ -786,7 +809,7 @@ final class PhoneDictationSessionService {
         }
         recordingStartedAt = nil
         publishSnapshot(signal: true)
-        let preferences = preferences
+        let preferences = preferences(isPrivate: job.record.isPrivate)
         // Mic Calibration: measured before transcription, reported (with the text) once it's out.
         let calibration = calibrationJob?.jobID == job.id ? calibrationJob : nil
         calibrationJob = nil
@@ -840,7 +863,9 @@ final class PhoneDictationSessionService {
             let originalSelection = job.blocksCleanup ? nil : job.selectedText
             let isEditMode = originalSelection?.contains(where: { !$0.isWhitespace }) == true
             let background = Task.detached(priority: .userInitiated) {
-                var loaded = KeyboardCleanupBackground.load(textBefore: job.textBefore, textAfter: job.textAfter, bridge: bridge)
+                var loaded = KeyboardCleanupBackground.load(
+                    textBefore: job.textBefore, textAfter: job.textAfter, isPrivate: job.record.isPrivate, bridge: bridge
+                )
                 if isEditMode, let originalSelection {
                     loaded.selectedText = originalSelection
                 }
@@ -1026,7 +1051,7 @@ final class PhoneDictationSessionService {
                         defaults: KeyboardKitStorage.defaults
                     )
                 }
-                let baseResult = KeyboardResult(
+                var baseResult = KeyboardResult(
                     jobID: job.id,
                     text: text,
                     style: job.style,
@@ -1035,10 +1060,11 @@ final class PhoneDictationSessionService {
                     cleanupNoticeDetail: cleanupNotice?.detail,
                     replacedSelection: isEditMode ? originalSelection : nil
                 )
+                if record.isPrivate { baseResult.isPrivate = true }
                 #if AFTERWORD_OWNER_BUILD
                 var result = baseResult
                 result.hubDictation = hub.dictation
-                if let winner = RecentDictationDiagnostic.Winner(
+                if !record.isPrivate, let winner = RecentDictationDiagnostic.Winner(
                     engine: hub.won ? HubTranscriptionClient.hubCohere2BEngineID : job.engine.rawValue,
                     streamed: hub.won
                 ) {
@@ -1098,7 +1124,12 @@ final class PhoneDictationSessionService {
                         result: ending == .notSaved ? .failed : .kept,
                         captureIncomplete: captured.hadWriteErrors
                     )
-                    self.fail("Couldn't reach the keyboard. Copy the text in Afterword", jobID: job.id)
+                    self.fail(
+                        // The bridge takes no private text once the section is closed.
+                        record.isPrivate && self.bridge?.isPrivateField() != true
+                            ? "Private is locked. Kept to try again" : "Couldn't reach the keyboard. Copy the text in Afterword",
+                        jobID: job.id
+                    )
                     break
                 }
                 #if AFTERWORD_OWNER_BUILD
@@ -1180,7 +1211,7 @@ final class PhoneDictationSessionService {
     /// The kept dictation's Try Again (`WarmDictationRecovery.kept`): with the engine chosen now, in
     /// its own style, and without cleanup, like the keyboard's own retries.
     func tryAgain(_ kept: WarmDictationRecovery.Kept) {
-        let preferences = preferences
+        let preferences = preferences(isPrivate: kept.record.isPrivate)
         Task {
             await recovery.retry(kept.record.id) { url, record in
                 let heard = await self.transcribe(
@@ -1751,6 +1782,9 @@ enum PhoneDictationCleanup {
         if let skipped = cleanup.skipped { return Cleaned(result: skipped) }
         let isEditMode = background.selectedText != nil
         var config = cloudConfig
+        // As this dictation may: a private one's differ from the saved ones.
+        config.useCloudInAutomatic = preferences.hostUsesCloudInAutomatic
+        config.sendSurroundingContext = preferences.hostSendsSurroundingContext
         if isEditMode {
             config.timeoutMs = max(config.effectiveTimeoutMs, 4_000)
         }

@@ -89,7 +89,7 @@ public enum KeyboardPendingRecordingStore {
         guard saved.keepsForTraining == record.keepsForTraining else { return false }
         #endif
         return saved.disposition() == .retry && saved.blocksCleanup == record.blocksCleanup
-            && saved.isEdit == record.isEdit
+            && saved.isEdit == record.isEdit && saved.isPrivate == record.isPrivate
             && (field == nil || field == record.insertDocument())
     }
 
@@ -227,7 +227,8 @@ public enum KeyboardPendingRecordingStore {
             guard !(saved + unsaved.values).contains(where: { $0.fileName == fileName }) else { continue }
             let attributes = try? FileManager.default.attributesOfItem(atPath: directory.appendingPathComponent(name).path)
             let record = KeyboardPendingRecording(
-                fileName: fileName, document: nil, style: .clean, blocksCleanup: true, seconds: 0,
+                fileName: fileName, document: nil, style: .clean, blocksCleanup: true,
+                isPrivate: KeyboardCaptureFiles.isPrivate(fileName), seconds: 0,
                 recordedAt: (attributes?[.creationDate] as? Date ?? Date()).timeIntervalSince1970, reported: true
             )
             if !bridge.savePendingRecording(record) { unsaved[record.id] = record }
@@ -263,7 +264,7 @@ public enum KeyboardPendingRecordingStore {
         return KeyboardSavedRecording(id: record.id, seconds: record.seconds, isRetrying: false)
     }
 
-    /// Kept to try again, with its WAV here.
+    /// Kept to try again, with its WAV here. A private one waits for the Private section to be open.
     private static func isWaiting(
         _ record: KeyboardPendingRecording,
         bridge: KeyboardBridge,
@@ -272,6 +273,7 @@ public enum KeyboardPendingRecordingStore {
     ) -> Bool {
         let url = fileURL(for: record, in: directory, bridge: bridge)
         return !inFlight.contains(record.id) && mayRetry(record, at: url, now: now) && FileManager.default.fileExists(atPath: url.path)
+            && (!record.isPrivate || bridge.isPrivateField(now: Date(timeIntervalSince1970: now)))
     }
 
     /// The saved recording's ✕: deleted unheard, with its record. The others stay.
@@ -375,7 +377,8 @@ public enum KeyboardPendingRecordingStore {
             let finished = await transcribe(url, record)
             let settlement: Settlement
             if let text = finished?.text, !text.isEmpty {
-                let held = KeyboardHeldDictation(text: text, document: insertInto, style: finished?.style ?? record.style)
+                var held = KeyboardHeldDictation(text: text, document: insertInto, style: finished?.style ?? record.style)
+                if record.isPrivate { held.isPrivate = true }
                 settlement = settle(record, delivery: .hold(held), bridge: bridge, directory: directory, discard: discard)
             } else {
                 // No result at all (cancelled) keeps it: a retry is never thrown away unheard.

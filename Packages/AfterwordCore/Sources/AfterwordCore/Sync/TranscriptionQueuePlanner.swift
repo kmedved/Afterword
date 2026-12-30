@@ -375,7 +375,8 @@ public actor TranscriptionQueuePlanner {
     /// when `includeAutomatic` is `true`.
     ///
     /// `preferredModel` (the model the default engine would use now) lets automatic work upgrade a transcript
-    /// made by a lower-quality model of the same engine.
+    /// made by a lower-quality model of the same engine. With `onlyUntranscribed` it leaves a recording alone that has
+    /// a transcript from any engine.
     ///
     /// The new in-flight attempt is persisted before it is published; if the write fails nothing changes in
     /// memory either, so a transient disk error can't leave a phantom in-flight attempt that blocks the queue.
@@ -392,6 +393,7 @@ public actor TranscriptionQueuePlanner {
         defaultEngineID: String,
         includeAutomatic: Bool = true,
         preferredModel: String? = nil,
+        onlyUntranscribed: Bool = false,
         importBackfill: ImportBackfillPolicy = .disabled,
         now: Date = Date()
     ) throws -> TranscriptionAttempt? {
@@ -425,6 +427,7 @@ public actor TranscriptionQueuePlanner {
 
             let eligible = recordings.filter { recording in
                 recording.isReadyForTranscription(engineID: defaultEngineID, preferredModel: preferredModel)
+                    && (!onlyUntranscribed || recording.transcriptsByEngine.values.allSatisfy { $0.isLivePreview == true })
                     && failure(recording).map { $0.nextAutomaticRetryAt.map { $0 <= now } ?? false } ?? true
             }
             let native = eligible.filter { !$0.manifest.isBulkImport }

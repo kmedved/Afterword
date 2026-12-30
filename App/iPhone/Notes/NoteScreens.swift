@@ -9,6 +9,7 @@ struct BinderScreen: View {
     @Environment(NotesStore.self) private var notes
     @Environment(NotesNavigator.self) private var navigator
     let store: AfterwordStore
+    let close: (() -> Void)?
 
     @State private var query = ""
     @State private var collapsed: Set<UUID> = []
@@ -22,11 +23,15 @@ struct BinderScreen: View {
         }
         .binderList()
         .overlay(alignment: .bottomTrailing) { NewNoteButtons(topicID: nil) }
-        .notesSearch($query, prompt: "Search notes and recordings")
-        .navigationTitle("Notes")
+        .notesSearch($query, prompt: notes.isPrivate ? "Search private notes" : "Search notes and recordings")
+        .navigationTitle(notes.isPrivate ? "Private" : "Notes")
         .notesSubtitle(NotesStore.counted(notes.noteCount(.all)))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            if let close {
+                ToolbarItem(placement: .topBarLeading) { Button("Done", action: close) }
+                ToolbarItem(placement: .topBarTrailing) { PrivateLockButton(section: store.privateSection, close: close) }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Button("New Topic", systemImage: "folder.badge.plus") { editingTopic = .new(parent: nil) }
             }
@@ -86,6 +91,11 @@ struct BinderScreen: View {
         let deleted = notes.recentlyDeleted.count
         if deleted > 0 {
             listRow("Recently Deleted", color: .secondary.opacity(0.6), count: deleted, route: .recentlyDeleted)
+        }
+        if !notes.isPrivate {
+            PrivateRow(section: store.privateSection, page: .notes)
+                .frame(minHeight: 40)
+                .binderRow(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
         }
 
         let recent = notes.binder.notes.values.filter { !$0.isPinned }.sorted { $0.modifiedAt > $1.modifiedAt }.prefix(40)

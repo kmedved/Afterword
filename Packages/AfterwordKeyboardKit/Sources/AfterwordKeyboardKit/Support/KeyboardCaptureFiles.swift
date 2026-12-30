@@ -9,16 +9,20 @@ import Foundation
 /// never deletes an earlier controller's WAV before Apple Speech has read it.
 public enum KeyboardCaptureFiles {
     public static let prefix = "afterword-keyboard-"
+    /// A dictation in the Private section, so its WAV says so even without its record.
+    private static let privatePrefix = prefix + "private-"
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var protected: Set<String> = []
 
     /// A new capture file's URL (not yet created) in `directory`.
-    public static func makeURL(in directory: URL = FileManager.default.temporaryDirectory) -> URL {
+    public static func makeURL(isPrivate: Bool = false, in directory: URL = FileManager.default.temporaryDirectory) -> URL {
         directory
-            .appendingPathComponent("\(prefix)\(UUID().uuidString)")
+            .appendingPathComponent("\(isPrivate ? privatePrefix : prefix)\(UUID().uuidString)")
             .appendingPathExtension("wav")
     }
+
+    static func isPrivate(_ fileName: String) -> Bool { fileName.hasPrefix(privatePrefix) }
 
     /// Keeps `url` from every sweep until `unprotect(_:)` (or `discard(_:)`).
     public static func protect(_ url: URL) {

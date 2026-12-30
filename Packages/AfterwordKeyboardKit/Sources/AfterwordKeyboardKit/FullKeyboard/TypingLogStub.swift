@@ -376,12 +376,12 @@ extension TypingLogger {
     /// Points the logger at the field the keys type in now: the opt-in diagnostics files when
     /// they're on and the field passes `KeyboardCapturePolicy`, and in personal builds Training
     /// Capture's typing filter and keystroke recorder when typing capture is on, in every field
-    /// (DEC-22). `newField`: the keys moved to another field (or were just set up), so the
+    /// (DEC-22) outside the Private section. `newField`: the keys moved to another field (or were just set up), so the
     /// stretch under way ends. Returns the logger when anything wants this field, else nil.
     func configured(forAllowedField allowed: Bool, target: KeyboardTextTarget? = nil, field: KeyboardFieldKind? = nil, newField: Bool = true) -> TypingLogger? {
         writesDiagnostics = allowed && KeyboardDiagnosticCapture.shared.isActive
         #if !AFTERWORD_DISTRIBUTION
-        if KeyboardTrainingHooks.isTypingCaptureOn(), KeyboardTrainingHooks.keepTyping != nil,
+        if KeyboardTrainingHooks.isTypingCaptureOn(), !KeyboardPrivateField.isOn, KeyboardTrainingHooks.keepTyping != nil,
            KeyboardTrainingHooks.keepKeystrokes != nil {
             // The hooks are read as each record is kept, so a keyboard set up again keeps these.
             let filter = training ?? TypingTrainingFilter { KeyboardTrainingHooks.keepTyping?($0) }

@@ -4,7 +4,7 @@ import CloudKit
 import Foundation
 import zlib
 
-/// Two-zone Private CloudKit record schema:
+/// The record schema of the user's private CloudKit database (`CloudZone`):
 /// - `Library` zone: `Recording` (`rec-<uuid>`), per-engine `Transcript` (`tx-<uuid>-<engineKey>`), per-preset AI
 ///   `Summary` (`sum-<uuid>-<preset>`, text only),
 ///   and small per-entry dictation dictionary/profile records (`DictationTerm`, `DictationReplacement`,
@@ -13,6 +13,7 @@ import zlib
 ///   (`note-<uuid>`, with the text) and `NoteTopic` (`topic-<uuid>`).
 /// - `Audio` zone: immutable `AudioFile` (`audio-<uuid>`) carrying the audio `CKAsset`, and `NoteAttachment`
 ///   (`natt-<uuid>`), any file attached to a note
+/// - `Private` and `PrivateAssets` zones: the Private section, sealed (`PrivateCloudSync.swift`)
 extension CloudFieldUpdate {
     /// nil: leave the field alone; `.some(nil)`: clear it; `.some(value)`: write it.
     func resolved(_ encode: (Value) -> __CKRecordObjCValue?) -> __CKRecordObjCValue?? {
@@ -24,9 +25,18 @@ extension CloudFieldUpdate {
     }
 }
 
+extension CloudZone {
+    var id: CKRecordZone.ID { CKRecordZone.ID(zoneName: rawValue) }
+
+    init?(_ id: CKRecordZone.ID) {
+        guard id == CKRecordZone.ID(zoneName: id.zoneName) else { return nil }
+        self.init(rawValue: id.zoneName)
+    }
+}
+
 enum CloudKitSchema {
-    static let libraryZoneID = CKRecordZone.ID(zoneName: "Library")
-    static let audioZoneID = CKRecordZone.ID(zoneName: "Audio")
+    static let libraryZoneID = CloudZone.library.id
+    static let audioZoneID = CloudZone.audio.id
 
     enum NoteRecord: Hashable, Sendable {
         case note(UUID)
@@ -43,6 +53,8 @@ enum CloudKitSchema {
         case dictation(String)
         /// Notes, their topics and their attached files (`NotesCloudSync.swift`).
         case notes(NoteRecord)
+        /// Anything in the Private section.
+        case privateItem(PrivateItem)
 
         private static let dictationTypes = ["dterm-": "DictationTerm", "drep-": "DictationReplacement", "dprof-": "DictationProfile"]
 
@@ -56,6 +68,7 @@ enum CloudKitSchema {
             case .notes(.note): return "Note"
             case .notes(.topic): return "NoteTopic"
             case .notes(.attachment): return "NoteAttachment"
+            case .privateItem(let item): return item.isAsset ? "PrivateAsset" : "PrivateItem"
             }
         }
 
@@ -63,7 +76,7 @@ enum CloudKitSchema {
             switch self {
             case .recording(let id), .audio(let id), .transcript(let id, _), .summary(let id, _):
                 return id
-            case .dictation, .notes:
+            case .dictation, .notes, .privateItem:
                 return nil
             }
         }
@@ -87,11 +100,18 @@ enum CloudKitSchema {
                 return CKRecord.ID(recordName: "topic-\(id.uuidString.lowercased())", zoneID: libraryZoneID)
             case .notes(.attachment(let id)):
                 return CKRecord.ID(recordName: "natt-\(id.uuidString.lowercased())", zoneID: audioZoneID)
+            case .privateItem(let item):
+                return CKRecord.ID(recordName: item.name, zoneID: (item.isAsset ? CloudZone.privateAssets : .privateItems).id)
             }
         }
 
         init?(recordID: CKRecord.ID) {
             let name = recordID.recordName
+            if CloudZone(recordID.zoneID)?.isPrivate == true {
+                guard let item = PrivateItem(name: name), Self.privateItem(item).recordID == recordID else { return nil }
+                self = .privateItem(item)
+                return
+            }
             func id(after prefix: String) -> UUID? {
                 name.hasPrefix(prefix) ? UUID(uuidString: String(name.dropFirst(prefix.count).prefix(36))) : nil
             }

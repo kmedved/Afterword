@@ -27,6 +27,16 @@ struct KeyboardCapturePolicyTests {
         #expect(!KeyboardCapturePolicy.allowsCapture(nil))
     }
 
+    @Test("In the Private section nothing qualifies: no capture, Edit Mode, learning or typing model")
+    func privateSection() {
+        let field = TestField()
+        #expect(TypingJournal.allows(field: .text, target: field))
+        KeyboardPrivateField.override = true
+        defer { KeyboardPrivateField.override = nil }
+        #expect(!KeyboardCapturePolicy.allowsCapture(prose) && !KeyboardCapturePolicy.allowsEdit(prose))
+        #expect(!TypingJournal.allows(field: .text, target: field) && !AdaptiveTouch.allows(field: .text, target: field))
+    }
+
     @Test("Secure, credential, contact, address and every card field are refused", arguments: [
         UITextContentType.password, .newPassword, .oneTimeCode, .username, .emailAddress, .URL, .telephoneNumber,
         .fullStreetAddress, .streetAddressLine1, .addressCity, .postalCode, .location,

@@ -17,6 +17,13 @@ struct iPhoneTabsView: View {
             Tab("Notes", systemImage: "note.text", value: Page.notes) { NotesTab(store: store, notes: store.notes) }
         }
         .tint(libraryTint)
+        .privateSection(store.privateSection, isInside: false)
+        // From here, not from the row that opens it: a list makes its rows anew, and the screens over it with them.
+        .fullScreenCover(isPresented: Binding(
+            get: { store.privateSection.openPage != nil }, set: { if !$0 { store.privateSection.openPage = nil } }
+        )) {
+            PrivateTabs(section: store.privateSection, page: store.privateSection.openPage ?? .recordings)
+        }
         .onChange(of: store.keyboardSetupRequested || store.keyboardHandoffRequested, initial: true) { _, requested in
             // Its notices and its setup sheet are over the recordings.
             if requested { page = .recordings }
@@ -103,6 +110,8 @@ final class NotesNavigator {
 struct NotesTab: View {
     let store: AfterwordStore
     let notes: NotesStore
+    /// Leaves the Private section, whose notes these then are.
+    var close: (() -> Void)?
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var navigator = NotesNavigator()
@@ -150,7 +159,7 @@ struct NotesTab: View {
 
     private func stack(_ path: Binding<[NotesRoute]>) -> some View {
         NavigationStack(path: path) {
-            BinderScreen(store: store).navigationDestination(for: NotesRoute.self, destination: screen)
+            BinderScreen(store: store, close: close).navigationDestination(for: NotesRoute.self, destination: screen)
         }
     }
 

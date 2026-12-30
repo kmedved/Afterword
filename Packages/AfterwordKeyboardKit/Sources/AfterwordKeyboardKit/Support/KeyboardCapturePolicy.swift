@@ -1,4 +1,17 @@
+import AfterwordCore
 import UIKit
+
+/// Whether the keys type into Afterword's Private section now (`KeyboardBridge.isPrivateField`): nothing typed or
+/// dictated there is learned, kept or sent. Asked again before each write, since the section can close while the
+/// keyboard stays up.
+@MainActor
+public enum KeyboardPrivateField {
+    /// Tests set it without the App Group.
+    static var override: Bool?
+    private static let bridge = KeyboardKitStorage.bridge
+
+    public static var isOn: Bool { override ?? bridge?.isPrivateField() ?? false }
+}
 
 /// The one privacy check for anything the keyboard keeps about what was written: opt-in
 /// diagnostics, and personal-build training capture. It runs before anything is kept and
@@ -9,7 +22,7 @@ import UIKit
 /// heard (`blocksTextCleanup`: number and phone pads), and no content type the typing journal
 /// refuses (credentials, contact handles, every postal-address and payment-card field). Personal
 /// builds also take search boxes and terminal-like fields (`opensSearchAndTerminals`);
-/// distribution builds refuse those, and any search or Go return key.
+/// distribution builds refuse those, and any search or Go return key. Never in the Private section.
 @MainActor
 public enum KeyboardCapturePolicy {
     /// Return keys of search boxes and address bars.
@@ -20,7 +33,7 @@ public enum KeyboardCapturePolicy {
     public static func allowsCapture(
         _ traits: KeyboardFieldTraits?, opensSearchAndTerminals: Bool = KeyboardFieldPolicy.opensSearchAndTerminals
     ) -> Bool {
-        guard let traits else { return false }
+        guard let traits, !KeyboardPrivateField.isOn else { return false }
         if traits.isSecureTextEntry == true { return false }
         if KeyboardFieldPolicy.blocksTextCleanup(traits, opensSearchAndTerminals: opensSearchAndTerminals) { return false }
         if let content = traits.textContentType, TypingJournal.blockedContentTypes.contains(content) { return false }

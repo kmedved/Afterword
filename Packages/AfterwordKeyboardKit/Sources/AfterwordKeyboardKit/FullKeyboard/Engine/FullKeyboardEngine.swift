@@ -129,8 +129,10 @@ final class FullKeyboardEngine {
         }
     }
 
-    /// Adaptive touch where this field lets it learn (text or web search allowing autocorrect).
-    var adaptiveLearning: AdaptiveTouch?
+    /// Adaptive touch where this field lets it learn (text or web search allowing autocorrect), and
+    /// (Afterword) not in the Private section, which can open or close under the same field.
+    var adaptiveLearning: AdaptiveTouch? { KeyboardPrivateField.isOn ? nil : fieldAdaptiveTouch }
+    private var fieldAdaptiveTouch: AdaptiveTouch?
     /// Settings › Labs › Shift key targets: the keys themselves read a touch with Adaptive
     /// touch's personal centres, in a band along each border (`personalKey`). Off, only the
     /// decoder reads them.
@@ -142,7 +144,7 @@ final class FullKeyboardEngine {
     var hitOffsets: [Character: CGVector] = [:]
 
     private func syncAdaptiveField() {
-        adaptiveLearning = adaptiveTouch.flatMap { AdaptiveTouch.allows(field: field, target: target) ? $0 : nil }
+        fieldAdaptiveTouch = adaptiveTouch.flatMap { AdaptiveTouch.allows(field: field, target: target) ? $0 : nil }
     }
     var width: CGFloat = 375 { didSet { if width != oldValue { rebuildLayout() } } }
     var orientation: KeyboardOrientation = .portrait { didSet { if orientation != oldValue { rebuildLayout() } } }

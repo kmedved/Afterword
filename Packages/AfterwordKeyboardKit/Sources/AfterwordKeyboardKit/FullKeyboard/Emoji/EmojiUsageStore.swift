@@ -32,6 +32,8 @@ final class EmojiUsageStore {
 
     /// You picked `base` (the emoji without a skin tone).
     func record(_ base: String) {
+        // Afterword: nothing typed in the Private section is kept.
+        guard !KeyboardPrivateField.isOn else { return }
         let time = now().timeIntervalSince1970
         usage[base] = [score(of: base, at: time) + 1, time]
         if usage.count > Self.capacity {

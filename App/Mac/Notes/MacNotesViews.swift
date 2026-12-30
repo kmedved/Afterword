@@ -9,9 +9,87 @@ enum MacNotesPlace: Hashable {
 }
 
 /// A row of the sidebar.
-enum MacSidebarItem: Hashable {
-    case recordings(LibraryScope)
-    case notes(MacNotesPlace)
+struct MacSidebarItem: Hashable {
+    enum Place: Hashable {
+        case recordings(LibraryScope)
+        case notes(MacNotesPlace)
+    }
+
+    var place: Place
+    /// Of the Private section, not the library.
+    var isPrivate = false
+}
+
+/// The Private section at the bottom of the sidebar: one row, and its recordings and notes once it is unlocked.
+struct MacPrivateSidebarSection: View {
+    let section: PrivateSection
+    let show: () -> Void
+
+    var body: some View {
+        Section {
+            if let store = section.store {
+                row("Private Recordings", "waveform", count: store.liveRecordings.count, .recordings(.all))
+                row("Private Notes", "note.text", count: store.notes.noteCount(.all), .notes(.list(.all)))
+                MacTopicRows(notes: store.notes)
+                let recordings = store.trashedRecordings.count, notes = store.notes.recentlyDeleted.count
+                if recordings > 0 { row("Deleted Recordings", "trash", count: recordings, .recordings(.trash)) }
+                if notes > 0 { row("Deleted Notes", "trash", count: notes, .notes(.recentlyDeleted)) }
+            } else {
+                Button(action: show) {
+                    HStack {
+                        Label("Private", systemImage: "lock")
+                        Spacer(minLength: 0)
+                        if section.isUnlocking { ProgressView().controlSize(.small) }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(section.isUnlocking)
+                .selectionDisabled()
+                .accessibilityIdentifier("private")
+            }
+        } header: {
+            if section.store != nil {
+                HStack {
+                    Text("Private")
+                    Spacer()
+                    Button("Lock Private", systemImage: "lock.open") { section.lock() }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                        .help("Lock Private")
+                }
+            }
+        }
+    }
+
+    private func row(_ title: String, _ symbol: String, count: Int, _ place: MacSidebarItem.Place) -> some View {
+        Label(title, systemImage: symbol).badge(count).tag(MacSidebarItem(place: place, isPrivate: true))
+    }
+}
+
+/// A binder's topics, nested.
+struct MacTopicRows: View {
+    let notes: NotesStore
+
+    @State private var editingTopic: TopicEditorView.Target?
+    @State private var deletingTopic: UUID?
+
+    var body: some View {
+        OutlineGroup(notes.topicTree(), children: \.outline) { node in
+            Label { Text(node.topic.name) } icon: {
+                Image(systemName: TopicStyle.icon(node.topic.icon)).foregroundStyle(node.color)
+            }
+            .badge(node.count)
+            .tag(MacSidebarItem(place: .notes(.list(.topic(node.id))), isPrivate: notes.isPrivate))
+            .contextMenu {
+                Button("Edit Topic…", systemImage: "pencil") { editingTopic = .edit(node.id) }
+                Button("New Topic Inside…", systemImage: "plus") { editingTopic = .new(parent: node.id) }
+                Button("Delete Topic…", systemImage: "trash", role: .destructive) { deletingTopic = node.id }
+            }
+        }
+        .sheet(item: $editingTopic) { TopicEditorView(target: $0).environment(notes) }
+        .deleteTopicDialog($deletingTopic, model: notes)
+    }
 }
 
 /// The sidebar's Notes: every note, quick notes, the binder's topics, and what was deleted.
@@ -19,24 +97,12 @@ struct MacNotesSidebarSection: View {
     let notes: NotesStore
 
     @State private var editingTopic: TopicEditorView.Target?
-    @State private var deletingTopic: UUID?
 
     var body: some View {
         Section {
             row("All Notes", "note.text", count: notes.noteCount(.all), .list(.all))
             if !notes.binder.topics.isEmpty { row("Quick Notes", "bolt", count: notes.noteCount(.unfiled), .list(.unfiled)) }
-            OutlineGroup(notes.topicTree(), children: \.outline) { node in
-                Label { Text(node.topic.name) } icon: {
-                    Image(systemName: TopicStyle.icon(node.topic.icon)).foregroundStyle(node.color)
-                }
-                .badge(node.count)
-                .tag(MacSidebarItem.notes(.list(.topic(node.id))))
-                .contextMenu {
-                    Button("Edit Topic…", systemImage: "pencil") { editingTopic = .edit(node.id) }
-                    Button("New Topic Inside…", systemImage: "plus") { editingTopic = .new(parent: node.id) }
-                    Button("Delete Topic…", systemImage: "trash", role: .destructive) { deletingTopic = node.id }
-                }
-            }
+            MacTopicRows(notes: notes)
             let deleted = notes.recentlyDeleted.count
             if deleted > 0 { row("Recently Deleted", "trash", count: deleted, .recentlyDeleted) }
         } header: {
@@ -50,13 +116,12 @@ struct MacNotesSidebarSection: View {
             }
         }
         .sheet(item: $editingTopic) { TopicEditorView(target: $0).environment(notes) }
-        .deleteTopicDialog($deletingTopic, model: notes)
     }
 
     private func row(_ title: String, _ symbol: String, count: Int, _ place: MacNotesPlace) -> some View {
         Label(title, systemImage: symbol)
             .badge(count)
-            .tag(MacSidebarItem.notes(place))
+            .tag(MacSidebarItem(place: .notes(place)))
             .accessibilityLabel("\(title), \(NotesStore.counted(count))")
     }
 }
@@ -77,7 +142,7 @@ struct MacNotesList: View {
 
     private var title: String {
         switch filter {
-        case .all: "All Notes"
+        case .all: notes.isPrivate ? "Private Notes" : "All Notes"
         case .unfiled: "Quick Notes"
         case .topic(let id): notes.topic(id)?.name ?? "Topic"
         }

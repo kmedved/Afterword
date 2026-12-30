@@ -11,11 +11,12 @@ qualifies for cloud cleanup, the hub can return the cleaned text in the same res
 ## Documentation
 
 - [AGENTS.md](AGENTS.md) — Quick-start handoff for fresh coding sessions (where things are, non-negotiable invariants, how to check a change)
-- [SPEC.md](SPEC.md) — Recording and transcription architecture (capture, WatchConnectivity, two-zone CloudKit, local engines, files on disk) and the hardware checks still open
+- [SPEC.md](SPEC.md) — Recording and transcription architecture (capture, WatchConnectivity, CloudKit zones, local engines, files on disk) and the hardware checks still open
 - [docs/DECISIONS.md](docs/DECISIONS.md) — Architecture decision record, empirical crash-test & benchmark evidence, rejected alternatives, and hardware fallback gates
 - [docs/MAC_DICTATION.md](docs/MAC_DICTATION.md) — Mac push-to-talk architecture, invariants, phases, and Mac Studio verification results
 - [docs/CALL_RECORDING.md](docs/CALL_RECORDING.md) — Recording calls on a Mac: capture, detection, Me/Others transcription, and what is still to be checked in a live call
 - [docs/NOTES.md](docs/NOTES.md) — Notes: Markdown files beside the recordings, their sync, and the `afterword notes` commands
+- [docs/PRIVATE.md](docs/PRIVATE.md) — The Private section: sealed recordings and notes, their key, moving, and sync
 - [docs/TRAINING_CAPTURE.md](docs/TRAINING_CAPTURE.md) — Training Capture and the hub Mac (personal builds only)
 - [docs/ASR_BENCH.md](docs/ASR_BENCH.md), [docs/IMPORT.md](docs/IMPORT.md) — Speech-engine bench, imported recordings
 - [docs/RELEASE_PIPELINE.md](docs/RELEASE_PIPELINE.md) — Personal device builds, App Store (iOS + Watch) and notarized Developer ID (Mac) releases, and the CloudKit Production schema

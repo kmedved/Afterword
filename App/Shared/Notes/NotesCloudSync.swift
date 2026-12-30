@@ -223,7 +223,7 @@ extension AfterwordCloudSync {
             if saved.isTombstoned { purgeNote(id) }
             if let note = try? notes.loadNote(id), note.manifest != saved, !saved.isTombstoned { return }
             noteUploads.notes.remove(id)
-            try? FileManager.default.removeItem(at: outgoingTextURL(of: id))
+            removeOutgoingText(of: id)
             log.info("CloudKit saved Note \(id)")
         case .topic(let id):
             if let saved = try? CloudKitSchema.decodeTopic(from: record), (try? notes.loadTopic(id)) == saved {
@@ -243,9 +243,11 @@ extension AfterwordCloudSync {
         case .note(let id):
             let remote = try CloudKitSchema.decodeNoteManifest(from: record)
             let text = remote.isTombstoned ? "" : try CloudKitSchema.decodeNoteText(from: record)
-            let outcome = try notes.merge(
-                remote: remote, text: text, base: cachedServerContent(NoteManifest.self, of: .notes(kind))
-            )
+            let base = cachedServerContent(NoteManifest.self, of: .notes(kind))
+            if !movesAway(of: .notes(kind)).isEmpty, try notes.bringBack(remote, text: text, base: base) != nil {
+                log.info("Kept Note \(id), which was moved into Private: another device changed it before iCloud knew")
+            }
+            let outcome = try notes.merge(remote: remote, text: text, base: base)
             if outcome.needsUpload { noteUploads.notes.insert(id) } else { noteUploads.notes.remove(id) }
             if let copy = outcome.conflictCopy {
                 noteUploads.notes.insert(copy.id)
@@ -313,6 +315,7 @@ extension AfterwordCloudSync {
     private func purgeNote(_ id: UUID) {
         noteUploads.notes.remove(id)
         noteUploads.expired.remove(id)
+        removeOutgoingText(of: id)
         do {
             try notes.purge(id)
         } catch NoteRepositoryError.noteNotFound {
@@ -322,6 +325,8 @@ extension AfterwordCloudSync {
         }
         hasUnpublishedNoteChanges = true
     }
+
+    func removeOutgoingText(of id: UUID) { try? FileManager.default.removeItem(at: outgoingTextURL(of: id)) }
 
     private func outgoingTextURL(of id: UUID) -> URL {
         stagingDir.appendingPathComponent("upload-note-\(id.uuidString.lowercased()).md.gz")
