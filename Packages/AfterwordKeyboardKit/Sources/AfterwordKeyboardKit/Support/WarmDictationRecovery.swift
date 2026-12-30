@@ -74,7 +74,7 @@ public final class WarmDictationRecovery {
         directory: URL = WarmDictationRecovery.folder, temporary: URL = FileManager.default.temporaryDirectory
     ) {
         self.bridge = keyboardCanRetry ? bridge : nil
-        isPrivateOpen = { bridge?.isPrivateField() ?? false }
+        isPrivateOpen = { bridge?.isPrivateSectionOpen() ?? false }
         self.keyboardCanRetry = keyboardCanRetry
         self.directory = directory
         self.temporary = temporary

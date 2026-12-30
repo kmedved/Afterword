@@ -238,7 +238,8 @@ public struct PrivateMover: Sendable {
                 addedAt: $0.addedAt, pixelWidth: $0.pixelWidth, pixelHeight: $0.pixelHeight
             )
         }
-        _ = try destination.merge(remote: manifest, text: note.text, base: nil)
+        let versions = try source.versions(of: note.id)
+        _ = try destination.merge(remote: manifest, text: note.text, versions: versions, base: nil)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         for (old, new) in zip(note.attachments, manifest.attachments) {
             let original = source.layout.attachmentURL(old, of: note.id)
@@ -247,7 +248,8 @@ public struct PrivateMover: Sendable {
             // Checks the file's SHA-256, as it is on the disk.
             _ = try destination.storeAttachment(new.id, of: id, from: file)
         }
-        guard let copy = try destination.loadNote(id), copy.text == note.text, copy.localAttachmentIDs.count == note.attachments.count else {
+        guard let copy = try destination.loadNote(id), copy.text == note.text, copy.localAttachmentIDs.count == note.attachments.count,
+              try destination.versions(of: id).count >= versions.count else {
             throw PrivateMoveError.copyDoesNotMatch(note.id)
         }
     }

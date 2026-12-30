@@ -570,7 +570,7 @@ private struct PhoneRecordingRow: View {
     }
 }
 
-private struct PhoneRecordDock: View {
+struct PhoneRecordDock: View {
     let store: AfterwordStore
     let isBusy: Bool
     let toggleCapture: () -> Void
@@ -596,6 +596,8 @@ private struct PhoneRecordDock: View {
                         stopButton
                     }
                 }
+            } else if store.isPrivate {
+                recordButton
             } else {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 16) {
@@ -1046,7 +1048,7 @@ struct PhoneRecordingDetail: View {
                     .font(.headline)
 
                     if !recording.manifest.isTrashed {
-                        Text("Transcribe locally on this iPhone using built-in Parakeet, Whisper, or Apple Speech, or let your Mac hub sync one automatically.")
+                        Text("Transcribe locally on this iPhone using built-in Parakeet, Whisper, or Apple Speech\(store.isPrivate ? "." : ", or let your Mac hub sync one automatically.")")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)

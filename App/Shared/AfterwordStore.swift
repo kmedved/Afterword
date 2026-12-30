@@ -319,6 +319,9 @@ final class AfterwordStore {
             guard let self else { return }
             try await self.handleFinalizedCapture(clip)
         }
+        #if os(iOS) || os(macOS)
+        capture.onPrivateDraftFinished = { [weak self] in await self?.privateSection.takeIn() }
+        #endif
         #if os(iOS)
         capture.onRecordingStarted = { [weak self] in
             guard let self else { return }
@@ -1085,7 +1088,8 @@ final class AfterwordStore {
     }
     #endif
 
-    /// Records the microphone, or with `call` both sides of a call (`MacCallRecorder`).
+    /// Records the microphone, or with `call` both sides of a call (`MacCallRecorder`). The Private section's store records
+    /// straight into the section.
     @discardableResult
     func startRecording(continuationOf: UUID? = nil, call: CallCaptureRequest? = nil) async -> Bool {
         #if !os(watchOS)
@@ -1100,6 +1104,7 @@ final class AfterwordStore {
         capture.prefersHighQualityBluetoothRecording = settings.highQualityBluetoothRecording
         #endif
         #if os(macOS)
+        // The Private section's store has none.
         if settings.liveTranscriptionWhileRecording, let liveTranscriber = liveRecordingTranscriber {
             capture.livePCMObserver = liveTranscriber.startIfAvailable(
                 preferredEngineID: resolvedDefaultEngineID,
@@ -1111,7 +1116,11 @@ final class AfterwordStore {
             capture.livePCMObserver = nil
         }
         #endif
+        #if os(watchOS)
         let started = await capture.startRecording(continuationOf: continuationOf, call: call)
+        #else
+        let started = await capture.startRecording(continuationOf: continuationOf, call: call, into: privateSync?.stores)
+        #endif
         #if os(macOS)
         if !started {
             capture.livePCMObserver = nil
@@ -1123,7 +1132,7 @@ final class AfterwordStore {
 
     @discardableResult
     func stopRecording() async -> Bool {
-        await capture.stopRecording(reason: .userStopped) != nil
+        await capture.stopRecording(reason: .userStopped)
     }
 
     func startFollowUpAfterInterruption() async {
@@ -1905,7 +1914,7 @@ final class AfterwordStore {
         defer { activeImportCount -= 1 }
         if let recordingID, (try? await repository.loadRecording(id: recordingID)) != nil {
             // Already imported by an earlier attempt that didn't get to remove the staged copy.
-            log.info("Skipped duplicate import of \(recordingID); already in the library")
+            if !isPrivate { log.info("Skipped duplicate import of \(recordingID); already in the library") }
             return recordingID
         }
         let prepared = try await AudioImportService.prepareImport(
@@ -1913,16 +1922,43 @@ final class AfterwordStore {
             device: device,
             titleOverride: titleOverride,
             recordingID: recordingID,
-            createdAt: createdAt
+            createdAt: createdAt,
+            in: temporaryFolder
         )
         defer { try? FileManager.default.removeItem(at: prepared.tempDirectoryURL) }
 
         _ = try await repository.saveRecording(manifest: prepared.manifest, audioSourceURL: prepared.audioURL)
+        if isPrivate {
+            await addedToPrivate([prepared.manifest.id])
+            return prepared.manifest.id
+        }
         await cloudSync?.recordLocalUploadIntent(id: prepared.manifest.id)
         await showNewRecording()
         log.info("Imported audio file '\(sourceURL.lastPathComponent)' as \(prepared.manifest.id)")
         return prepared.manifest.id
     }
+
+    /// These recordings are new in the Private section: they go to iCloud, and are transcribed here.
+    func addedToPrivate(_ ids: [UUID]) async {
+        await privateSync?.cloud?.markPrivateChanged(ids.flatMap { [.recording($0), .audio($0)] })
+        await refreshLibrary()
+        transcription?.scheduleDrain()
+    }
+
+    #if os(iOS)
+    /// Makes the recording or note that was shared from another app (`ShareInbox`). Doing it again adds nothing twice.
+    /// `open` finds its files.
+    func takeIn(_ item: SharedItem, opening open: @escaping @Sendable (SharedItem.File) throws -> URL) async throws {
+        switch item.kind {
+        case .note:
+            try await notes.takeIn(item, opening: open)
+        case .recording:
+            guard let file = item.files.first else { return }
+            let url = try await Task.detached(priority: .userInitiated) { try open(file) }.value
+            _ = try await importAudioFileOrThrow(from: url, titleOverride: item.title, recordingID: item.id, createdAt: item.stagedAt)
+        }
+    }
+    #endif
 
     /// Runs local on-device transcription on Mac or iPhone (automatically downloading audio from iCloud first if needed).
     func requestRetranscription(
@@ -2492,12 +2528,12 @@ final class AfterwordStore {
     }
 
     #if os(iOS)
-    /// Imports files staged by the Share Extension in the App Group inbox. A staged item is removed only
+    /// Takes in what the share sheet left for the library in the App Group's inbox. A staged item is removed only
     /// after a successful import, or when the file itself is unreadable (it would fail forever).
     /// Transient failures (disk full, I/O) keep the item for the next launch/activation.
     func ingestSharedInboxIfNeeded() async {
         // The shared inbox lives in the production App Group; demo runs must never import (and remove) it.
-        guard !Self.isDemoMode else { return }
+        guard !Self.isDemoMode, let inbox = ShareInbox.shared else { return }
         guard !isIngestingSharedInbox else {
             // Items shared while a pass runs are picked up by one more pass instead of waiting for next launch.
             needsAnotherSharedInboxPass = true
@@ -2509,28 +2545,24 @@ final class AfterwordStore {
         var imported = 0
         repeat {
             needsAnotherSharedInboxPass = false
-            let pending = SharedInboxService.pendingImports()
+            let pending = await Task.detached(priority: .userInitiated) { inbox.pending() }.value
             guard !pending.isEmpty else { break }
             log.info("Importing \(pending.count) item(s) from the shared inbox")
             for item in pending {
                 do {
-                    // The staged item's UUID becomes the recording ID, so a re-import after a crash can't
+                    // The staged item's UUID becomes the recording's or note's, so taking it in again after a crash can't
                     // create a duplicate. The staged copy is removed as soon as the local commit is durable.
-                    _ = try await importAudioFileOrThrow(
-                        from: item.fileURL,
-                        titleOverride: item.item.suggestedTitle,
-                        recordingID: item.item.id
-                    )
-                    SharedInboxService.removeStagedItem(item)
+                    try await takeIn(item) { inbox.url(of: $0, in: item) }
+                    inbox.remove(item.id)
                     imported += 1
                 } catch let error as AudioImportService.ImportError {
                     // Permanently unreadable: drop it once, with a single message, instead of failing every launch.
-                    SharedInboxService.removeStagedItem(item)
-                    bannerMessage = "Couldn't import shared file \"\(item.item.filename)\": \(error.localizedDescription)"
-                    log.error("Discarded unreadable shared inbox item \(item.item.id): \(error)")
+                    inbox.remove(item.id)
+                    bannerMessage = "Couldn't import shared file \"\(item.files.first?.name ?? "")\": \(error.localizedDescription)"
+                    log.error("Discarded unreadable shared inbox item \(item.id): \(error)")
                 } catch {
                     bannerMessage = "Import failed: \(error.localizedDescription)"
-                    log.error("Keeping shared inbox item \(item.item.id) for retry after error: \(error)")
+                    log.error("Keeping shared inbox item \(item.id) for retry after error: \(error)")
                 }
             }
         } while needsAnotherSharedInboxPass

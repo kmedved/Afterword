@@ -19,6 +19,7 @@ final class NotePage {
     var isAddingField = false
     var isPickingTopics = false
     var isAddingSubNote = false
+    var isShowingVersions = false
     /// This page, or a sub-note listed on it.
     var deleting: UUID?
     var picker: AttachmentPicker?
@@ -266,6 +267,7 @@ struct NotePageMenu: View {
         let words = note.text.split(whereSeparator: \.isWhitespace).count
         Section("Edited \(note.modifiedAt.compactRelative) · \(NotesStore.counted(words, "word"))") {
             NoteActionButtons(note: note, deleting: Binding(get: { page.deleting }, set: { page.deleting = $0 }))
+            Button("Versions…", systemImage: "clock.arrow.circlepath") { page.isShowingVersions = true }
             ShareLink("Share Text…", item: note.text)
         }
         Section {
@@ -307,6 +309,7 @@ private struct NotePageSheets: ViewModifier {
             .sheet(isPresented: $page.isAddingSubNote) {
                 if let note = page.note { QuickEntrySheet(parent: note).environment(model) }
             }
+            .sheet(isPresented: $page.isShowingVersions) { NoteHistorySheet(noteID: page.noteID).environment(model) }
             .deleteNoteDialog($page.deleting, model: model) { if $0 == page.noteID { onDeleted() } }
             .noteAttachments(of: page.noteID, action: $page.attachmentAction, store: store)
             .photosPicker(

@@ -54,6 +54,8 @@ final class PrivateSection {
     @ObservationIgnored private var locking: Task<Void, Never>?
     /// Typing that couldn't be saved before it locked: shown again, and saved, when it is unlocked.
     @ObservationIgnored private var unsaved: NotesStore.Unsaved?
+    /// The last look for new recordings and shared things, until it is over (`takeIn`).
+    @ObservationIgnored private var takingIn: Task<Void, Never>?
     /// Opened files from before it locked, which a move that is still under way reads.
     @ObservationIgnored private var filesOfMove: [URL] = []
     #if os(iOS)
@@ -195,6 +197,10 @@ final class PrivateSection {
 
         Task {
             await library.cloudSync?.setPrivateStores(stores)
+            #if os(iOS)
+            do { try inbox?.publish(keys.sealing.inboxKey) } catch { library.log.error("Private: the share sheet didn't get its key: \(error)") }
+            #endif
+            await takeIn()
             await countUnreadable()
             await finishMoves()
             await store.transcription?.startup()
@@ -232,6 +238,10 @@ final class PrivateSection {
             let notes = (try? session.stores.notes.listNotes(includeTrashed: true).count) ?? 0
             return max(0, there - recordings - notes)
         }.value
+        #if os(iOS)
+        // What couldn't be taken in for want of its key.
+        if let inbox { unreadableCount += inbox.pendingPrivate().count { (try? inbox.privateItem($0, with: session.stores.keys)) == nil } }
+        #endif
     }
 
     /// Sends the section to iCloud again after its data there was deleted.
@@ -275,6 +285,13 @@ final class PrivateSection {
             await store.transcription?.prepareForGracefulTermination()
             if !isMoving { try? FileManager.default.removeItem(at: session.openedFiles) }
         }
+        // What was being taken in may have opened one more file since.
+        if !isMoving, let takingIn {
+            Task {
+                await takingIn.value
+                try? FileManager.default.removeItem(at: session.openedFiles)
+            }
+        }
         locking = task
         return task
     }
@@ -289,7 +306,7 @@ final class PrivateSection {
         #if os(macOS)
         if library.dictation?.hasPrivateDictation == true { return true }
         #endif
-        return store.isPlayingPrivate || store.transcription?.hasActiveWorkForTermination == true
+        return library.capture.privateRecordingID != nil || store.isPlayingPrivate || store.transcription?.hasActiveWorkForTermination == true
     }
 
     private func scheduleLock() {
@@ -331,6 +348,9 @@ final class PrivateSection {
             tellKeyboard()
             #else
             if isShowing { library.dictation?.privateSectionAppeared() }
+            #endif
+            #if os(iOS)
+            Task { await takeIn() }
             #endif
         }
     }
@@ -387,6 +407,76 @@ final class PrivateSection {
         window.rootViewController = UIHostingController(rootView: PrivateCover())
         window.isHidden = false
         cover = window
+    }
+    #endif
+
+    // MARK: - New things
+
+    /// Puts what was recorded straight into the section, and what was shared to it, among the rest. Both can come while it is
+    /// locked, or be cut off, and then wait sealed until it is unlocked.
+    func takeIn() async {
+        let previous = takingIn
+        let task = Task {
+            await previous?.value
+            #if os(iOS)
+            await UIApplication.shared.withBackgroundTask("Afterword Private") {
+                await takeInRecordings()
+                await takeInShared()
+            }
+            #else
+            await takeInRecordings()
+            #endif
+        }
+        takingIn = task
+        await task.value
+    }
+
+    private func takeInRecordings() async {
+        guard let store, let session else { return }
+        let ids = session.stores.draftIDs().filter { $0 != library.capture.privateRecordingID }
+        guard !ids.isEmpty else { return }
+        let (saved, problems) = await session.stores.takeInDrafts(ids)
+        if !saved.isEmpty {
+            library.log.info("Private: took in \(saved.count) recording(s)")
+            await store.addedToPrivate(saved)
+        }
+        guard let problem = problems.first else { return }
+        library.log.error("Private: \(problems.count) recording(s) couldn't be taken in: \(problem)")
+        alert = AlertMessage(
+            title: "Couldn’t Save a Private Recording",
+            message: "It’s still on this device, and Afterword tries again the next time Private is unlocked."
+        )
+    }
+
+    #if os(iOS)
+    /// The demo stays away from it: it is Afterword's own, not the demo's.
+    private var inbox: ShareInbox? { AfterwordStore.isDemoMode ? nil : .shared }
+
+    private func takeInShared() async {
+        guard let inbox, let store, let session else { return }
+        let keys = session.stores.keys
+        for id in inbox.pendingPrivate() {
+            // Locked meanwhile, its opened files are gone. The rest waits for the next time.
+            guard self.session?.openedFiles == session.openedFiles else { return }
+            let opened = session.openedFiles.appendingPathComponent("Shared-\(id.uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: opened) }
+            do {
+                try FileManager.default.createDirectory(at: opened, withIntermediateDirectories: false)
+                try await store.takeIn(inbox.privateItem(id, with: keys)) { try inbox.open($0, of: id, in: opened, with: keys) }
+                inbox.remove(id)
+                library.log.info("Private: took in something that was shared")
+            } catch {
+                library.log.error("Private: something shared couldn't be taken in: \((error as NSError).domain) \((error as NSError).code)")
+                guard self.session?.openedFiles == session.openedFiles else { return }
+                switch error {
+                case SealedFileError.damaged, SealedFileError.unreadableFormat, is AudioImportService.ImportError:
+                    // It would fail every time.
+                    inbox.remove(id)
+                    alert = AlertMessage(title: "Couldn’t Add What Was Shared to Private", message: (error as? AudioImportService.ImportError)?.localizedDescription ?? "It arrived damaged.")
+                default: break
+                }
+            }
+        }
     }
     #endif
 

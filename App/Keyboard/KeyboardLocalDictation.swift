@@ -1030,7 +1030,9 @@ final class KeyboardLocalDictation {
                 self.trainingDelivery = trainingDelivery
                 #endif
                 // The Private section closed meanwhile: its text goes nowhere, and its audio waits for it to open again.
-                if !record.isPrivate || KeyboardPrivateField.isOn { typed = self.onOutcome?(outcome) ?? false }
+                if !record.isPrivate || bridge?.mayPass(isPrivate: true, recordedAt: record.recordedAt) == true {
+                    typed = self.onOutcome?(outcome) ?? false
+                }
                 #if AFTERWORD_OWNER_BUILD
                 if typed, var diagnostic = pipelineDiagnostic {
                     diagnostic.stopToInsertMs = stoppedAt.duration(to: .now).milliseconds
@@ -1069,7 +1071,7 @@ final class KeyboardLocalDictation {
             switch outcome {
             case .text(let text, let style):
                 var held = KeyboardHeldDictation(text: text, document: document, style: style)
-                if record.isPrivate { held.isPrivate = true }
+                if record.isPrivate { (held.isPrivate, held.recordedAt) = (true, record.recordedAt) }
                 #if AFTERWORD_OWNER_BUILD
                 var measured = held
                 measured.recentDictationDiagnostic = pipelineDiagnostic

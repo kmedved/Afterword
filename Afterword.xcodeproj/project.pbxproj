@@ -29,6 +29,7 @@
 		AF0000000000000000000E08 /* THIRD_PARTY_NOTICES.md in Resources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000E07 /* THIRD_PARTY_NOTICES.md */; };
 		AF000000000000000000010D /* Afterword-Keyboard.appex in Embed Foundation Extensions */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000030 /* Afterword-Keyboard.appex */; settings = { ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		AF000000000000000000010E /* AfterwordCore in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000404 /* AfterwordCore */; };
+		AF0000000000000000000111 /* AfterwordCore in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000405 /* AfterwordCore */; };
 		AF000000000000000000010F /* AfterwordKeyboardKit in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000431 /* AfterwordKeyboardKit */; };
 		AF0000000000000000000110 /* AfterwordKeyboardKit in Frameworks */ = { isa = PBXBuildFile; productRef = AF0000000000000000000432 /* AfterwordKeyboardKit */; };
 
@@ -58,7 +59,6 @@
 		AF0000000000000000000211 /* ParakeetTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000016 /* ParakeetTranscriptionEngine.swift */; };
 		AF0000000000000000000212 /* AudioDenoiseService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000017 /* AudioDenoiseService.swift */; };
 		AF0000000000000000000213 /* SpeakerDiarizationService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000018 /* SpeakerDiarizationService.swift */; };
-		AF0000000000000000000214 /* SharedInboxService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000019 /* SharedInboxService.swift */; };
 		AF0000000000000000000215 /* PhoneDictationSessionService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000031 /* PhoneDictationSessionService.swift */; };
 		AF0000000000000000000216 /* iPhoneKeyboardSettingsView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000032 /* iPhoneKeyboardSettingsView.swift */; };
 		AF00000000000000000007B4 /* iPhoneTrainingCaptureView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000007A3 /* iPhoneTrainingCaptureView.swift */; };
@@ -179,6 +179,7 @@
 		AF000000000000000B822006 /* NoteForms.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820006 /* NoteForms.swift */; };
 		AF000000000000000B822007 /* NoteAttachmentViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820007 /* NoteAttachmentViews.swift */; };
 		AF000000000000000B822008 /* NotePage.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820008 /* NotePage.swift */; };
+		AF000000000000000B822020 /* NoteHistoryView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820020 /* NoteHistoryView.swift */; };
 		AF000000000000000B822009 /* NoteEditing.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820009 /* NoteEditing.swift */; };
 		AF000000000000000B82200A /* SaveToNote.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B82000A /* SaveToNote.swift */; };
 		AF000000000000000B82200B /* NotesTab.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B82000B /* NotesTab.swift */; };
@@ -193,6 +194,7 @@
 		AF000000000000000B821006 /* NoteForms.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820006 /* NoteForms.swift */; };
 		AF000000000000000B821007 /* NoteAttachmentViews.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820007 /* NoteAttachmentViews.swift */; };
 		AF000000000000000B821008 /* NotePage.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820008 /* NotePage.swift */; };
+		AF000000000000000B821020 /* NoteHistoryView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820020 /* NoteHistoryView.swift */; };
 		AF000000000000000B821009 /* NoteEditing.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B820009 /* NoteEditing.swift */; };
 		AF000000000000000B82100A /* SaveToNote.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B82000A /* SaveToNote.swift */; };
 		AF000000000000000B82100F /* MacNoteEditor.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000B82000F /* MacNoteEditor.swift */; };
@@ -331,7 +333,6 @@
 		AF000000000000000000004F /* CohereMetalKernels.metal */ = { isa = PBXFileReference; explicitFileType = text; path = "CohereMetalKernels.metal"; sourceTree = "<group>"; };
 		AF0000000000000000000017 /* AudioDenoiseService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AudioDenoiseService.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000018 /* SpeakerDiarizationService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SpeakerDiarizationService.swift"; sourceTree = "<group>"; };
-		AF0000000000000000000019 /* SharedInboxService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SharedInboxService.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000020 /* ShareViewController.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ShareViewController.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000028 /* KeyboardViewController.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardViewController.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000029 /* KeyboardInputView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardInputView.swift"; sourceTree = "<group>"; };
@@ -394,6 +395,7 @@
 		AF000000000000000B820006 /* NoteForms.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NoteForms.swift"; sourceTree = "<group>"; };
 		AF000000000000000B820007 /* NoteAttachmentViews.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NoteAttachmentViews.swift"; sourceTree = "<group>"; };
 		AF000000000000000B820008 /* NotePage.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NotePage.swift"; sourceTree = "<group>"; };
+		AF000000000000000B820020 /* NoteHistoryView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NoteHistoryView.swift"; sourceTree = "<group>"; };
 		AF000000000000000B820009 /* NoteEditing.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NoteEditing.swift"; sourceTree = "<group>"; };
 		AF000000000000000B82000A /* SaveToNote.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SaveToNote.swift"; sourceTree = "<group>"; };
 		AF000000000000000B82000B /* NotesTab.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NotesTab.swift"; sourceTree = "<group>"; };
@@ -435,7 +437,7 @@
 		AF0000000000000000000704 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
-			files = ();
+			files = (AF0000000000000000000111 /* AfterwordCore in Frameworks */,);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		AF0000000000000000000705 /* Frameworks */ = {
@@ -531,7 +533,6 @@
 				AF000000000000000B820F01 /* Notes */,
 				AF0000000000000000000017 /* AudioDenoiseService.swift */,
 				AF0000000000000000000018 /* SpeakerDiarizationService.swift */,
-				AF0000000000000000000019 /* SharedInboxService.swift */,
 			);
 			path = Shared;
 			sourceTree = "<group>";
@@ -558,6 +559,7 @@
 				AF000000000000000B820006 /* NoteForms.swift */,
 				AF000000000000000B820007 /* NoteAttachmentViews.swift */,
 				AF000000000000000B820008 /* NotePage.swift */,
+				AF000000000000000B820020 /* NoteHistoryView.swift */,
 				AF000000000000000B820009 /* NoteEditing.swift */,
 				AF000000000000000B82000A /* SaveToNote.swift */,
 			);
@@ -858,7 +860,7 @@
 			buildRules = ();
 			dependencies = ();
 			name = "Afterword-Share";
-			packageProductDependencies = ();
+			packageProductDependencies = (AF0000000000000000000405 /* AfterwordCore */,);
 			productName = "Afterword-Share";
 			productReference = AF0000000000000000000024 /* Afterword-Share.appex */;
 			productType = "com.apple.product-type.app-extension";
@@ -1116,7 +1118,6 @@
 				AF0000000000000000000211 /* ParakeetTranscriptionEngine.swift in Sources */,
 				AF0000000000000000000212 /* AudioDenoiseService.swift in Sources */,
 				AF0000000000000000000213 /* SpeakerDiarizationService.swift in Sources */,
-				AF0000000000000000000214 /* SharedInboxService.swift in Sources */,
 				AF0000000000000000000215 /* PhoneDictationSessionService.swift in Sources */,
 				AF0000000000000000000216 /* iPhoneKeyboardSettingsView.swift in Sources */,
 				AF00000000000000000C1015 /* PhoneRecordingIntents.swift in Sources */,
@@ -1136,6 +1137,7 @@
 				AF000000000000000B822006 /* NoteForms.swift in Sources */,
 				AF000000000000000B822007 /* NoteAttachmentViews.swift in Sources */,
 				AF000000000000000B822008 /* NotePage.swift in Sources */,
+				AF000000000000000B822020 /* NoteHistoryView.swift in Sources */,
 				AF000000000000000B822009 /* NoteEditing.swift in Sources */,
 				AF000000000000000B82200A /* SaveToNote.swift in Sources */,
 				AF000000000000000B82200B /* NotesTab.swift in Sources */,
@@ -1230,6 +1232,7 @@
 				AF000000000000000B821006 /* NoteForms.swift in Sources */,
 				AF000000000000000B821007 /* NoteAttachmentViews.swift in Sources */,
 				AF000000000000000B821008 /* NotePage.swift in Sources */,
+				AF000000000000000B821020 /* NoteHistoryView.swift in Sources */,
 				AF000000000000000B821009 /* NoteEditing.swift in Sources */,
 				AF000000000000000B82100A /* SaveToNote.swift in Sources */,
 				AF000000000000000B82100F /* MacNoteEditor.swift in Sources */,
@@ -1684,6 +1687,11 @@
 			productName = AfterwordCore;
 		};
 		AF0000000000000000000404 /* AfterwordCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AF0000000000000000000400 /* AfterwordCore */;
+			productName = AfterwordCore;
+		};
+		AF0000000000000000000405 /* AfterwordCore */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = AF0000000000000000000400 /* AfterwordCore */;
 			productName = AfterwordCore;

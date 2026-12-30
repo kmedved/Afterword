@@ -71,12 +71,15 @@ public struct PrivateContent: Sendable, Equatable {
     public var main: Data
     /// A note's text. Its `main` is everything else about it.
     public var text: Data?
+    /// A note's earlier versions. `main` changes whenever they do.
+    public var history: Data?
     /// What tells one state of the item from another. Sealing the same thing twice gives two states.
     public let digest: String
 
-    public init(main: Data, text: Data? = nil) {
+    public init(main: Data, text: Data? = nil, history: Data? = nil) {
         self.main = main
         self.text = text
+        self.history = history
         var hasher = SHA256()
         hasher.update(data: main)
         if let text { hasher.update(data: SHA256.hash(data: text).withUnsafeBytes { Data($0) }) }
@@ -136,7 +139,11 @@ public struct PrivateReplica: Sendable {
     private func noteContent(_ id: UUID) throws -> PrivateContent? {
         guard exists(notes.manifestURL(for: id)) else { return nil }
         let main = try Data(contentsOf: notes.manifestURL(for: id))
-        return PrivateContent(main: main, text: SealedFile.isSealed(main) ? try Data(contentsOf: notes.textURL(for: id)) : nil)
+        guard SealedFile.isSealed(main) else { return PrivateContent(main: main) }
+        let history = notes.historyURL(for: id)
+        return PrivateContent(
+            main: main, text: try Data(contentsOf: notes.textURL(for: id)), history: exists(history) ? try Data(contentsOf: history) : nil
+        )
     }
 
     /// The file an item is in, when it is here. A note's is its manifest.
@@ -193,7 +200,12 @@ public struct PrivateReplica: Sendable {
                     }
                 }
             } else if let local, !isTombstone {
-                if local.digest == remote.digest { return .unchanged }
+                if local.digest == remote.digest {
+                    guard case .note(let id) = item, local.history == nil, let history = remote.history else { return .unchanged }
+                    // An Afterword that didn't know of versions left them out.
+                    try place(history, at: notes.historyURL(for: id))
+                    return .stored
+                }
                 guard local.digest == lastExchanged else { return .conflict }
             }
             try write(remote, as: item)
@@ -268,6 +280,7 @@ public struct PrivateReplica: Sendable {
     private func checked(_ content: PrivateContent, _ item: PrivateItem) throws -> Bool {
         if SealedFile.isSealed(content.main) {
             if case .note = item, !(content.text.map(SealedFile.isSealed) ?? false) { throw SealedFileError.unreadableFormat }
+            if let history = content.history, !SealedFile.isSealed(history) { throw SealedFileError.unreadableFormat }
             return false
         }
         let isTombstone = switch item {
@@ -289,6 +302,7 @@ public struct PrivateReplica: Sendable {
         case .topic(let id): url = notes.topicURL(for: id)
         case .note(let id):
             url = notes.manifestURL(for: id)
+            if let history = content.history { try place(history, at: notes.historyURL(for: id)) }
             if let text = content.text { try place(text, at: notes.textURL(for: id)) }
         case .audio, .attachment: throw SealedFileError.unreadableFormat
         }

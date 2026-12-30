@@ -236,23 +236,29 @@ extension AfterwordStore {
         "Nothing has been heard from the other side of this call yet. If someone is talking, turn on System Audio Recording for Afterword."
     #endif
 
+    /// Why the last recording didn't start, or ended by itself. Dismissing clears it on the service itself, so the same
+    /// error shows again next time.
+    var captureNotice: AppNotice? {
+        #if os(macOS)
+        let (symbol, tint) = ("exclamationmark.triangle.fill", Color.red)
+        #else
+        let (symbol, tint) = ("exclamationmark.circle", Color.orange)
+        #endif
+        return capture.lastError.map { AppNotice(id: "capture", symbol: symbol, tint: tint, message: $0, dismiss: capture.clearLastError) }
+    }
+
     /// `followUp` starts a recording that continues the interrupted one.
     func notices(resumeSync: @escaping () -> Void, followUp: @escaping () -> Void) -> [AppNotice] {
         #if os(macOS)
         let infoTint = Color.accentColor, infoSymbol = "info.circle.fill"
-        let errorTint = Color.red, errorSymbol = "exclamationmark.triangle.fill"
         #else
         let infoTint = libraryTint, infoSymbol = "info.circle"
-        let errorTint = Color.orange, errorSymbol = "exclamationmark.circle"
         #endif
         var notices: [AppNotice] = []
         if let message = bannerMessage {
             notices.append(AppNotice(id: "banner", symbol: infoSymbol, tint: infoTint, message: message, dismiss: dismissBanner))
         }
-        // Dismissing clears an error on the service itself, so the same error shows again next time.
-        if let error = capture.lastError {
-            notices.append(AppNotice(id: "capture", symbol: errorSymbol, tint: errorTint, message: error, dismiss: capture.clearLastError))
-        }
+        if let captureNotice { notices.append(captureNotice) }
         #if os(macOS)
         if calls?.othersAreSilent == true {
             notices.append(AppNotice(

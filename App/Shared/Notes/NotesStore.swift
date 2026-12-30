@@ -188,6 +188,7 @@ final class NotesStore {
         case .unreadable: "The note’s files are damaged, or from a newer Afterword."
         case .attachmentNotFound: "This file isn’t on the note anymore."
         case .attachmentMismatch: "The file arrived damaged. Try again."
+        case .versionsNotHere: "They haven’t arrived from iCloud yet. Try again in a moment."
         case nil: error.localizedDescription
         }
     }
@@ -323,6 +324,25 @@ final class NotesStore {
             if unsaved.unwritten.contains(note.id) { unwritten.insert(note.id) }
         }
         saveTyping()
+    }
+
+    // MARK: Earlier versions
+
+    /// The earlier texts of a note, the latest first.
+    func versions(of id: UUID) -> [NoteVersion] {
+        guard !unwritten.contains(id) else { return [] }
+        saveTyping()
+        do { return try repository.versions(of: id).reversed() } catch {
+            fail("Couldn’t Read Earlier Versions", error)
+            return []
+        }
+    }
+
+    /// Puts an earlier text back. The one it replaces stays as a version.
+    func restore(_ version: NoteVersion, of id: UUID) {
+        // Not over typing that couldn't be saved.
+        guard write(id), typing[id] == nil else { return }
+        save("Couldn’t Restore") { try repository.restoreVersion(version, of: id) }
     }
 
     /// The editor closed. A new note still without anything in it goes away. One that couldn't be saved stays.
@@ -548,6 +568,28 @@ final class NotesStore {
         }
     }
 
+    #if os(iOS)
+    /// Makes the note that was shared from another app (`ShareInbox`). Doing it again adds only what is still missing. That
+    /// fails, and waits, while the note is in Recently Deleted.
+    func takeIn(_ item: SharedItem, opening open: @escaping @Sendable (SharedItem.File) throws -> URL) async throws {
+        do {
+            try repository.create(StoredNote(manifest: NoteManifest(id: item.id, createdAt: item.stagedAt), text: item.text ?? ""))
+        } catch NoteRepositoryError.alreadyExists {}
+        guard let note = try repository.loadNote(item.id), !note.manifest.isTombstoned else { return }
+        defer {
+            refresh(item.id)
+            onChange([item.id], [])
+        }
+        let known = Set(note.attachments.map(\.id) + note.manifest.removedAttachmentIDs)
+        for file in item.files where !known.contains(file.id) {
+            let (repository, folder) = (repository, openedFiles ?? FileManager.default.temporaryDirectory)
+            _ = try await Task.detached(priority: .userInitiated) {
+                try Self.add(.file(open(file), name: file.name), id: file.id, to: item.id, in: repository, temporaryFolder: folder)
+            }.value
+        }
+    }
+    #endif
+
     /// Shows a note another thread wrote, as it is by now: it may have been edited or deleted since. Typing not on disk
     /// yet stays on screen, over it.
     private func refresh(_ id: UUID) {
@@ -557,7 +599,7 @@ final class NotesStore {
     }
 
     nonisolated private static func add(
-        _ source: NoteAttachmentSource, to noteID: UUID, in repository: NoteRepository, temporaryFolder: URL
+        _ source: NoteAttachmentSource, id: UUID = UUID(), to noteID: UUID, in repository: NoteRepository, temporaryFolder: URL
     ) throws -> StoredNote {
         switch source {
         case .data(let data, let declared):
@@ -570,7 +612,7 @@ final class NotesStore {
             let stamp = Date().formatted(.iso8601.year().month().day().dateTimeSeparator(.space).time(includingFractionalSeconds: false).timeSeparator(.omitted))
             let kind = type.conforms(to: .image) ? "Photo" : "File"
             return try repository.addAttachment(
-                from: file, to: noteID, filename: "\(kind) \(stamp)\(ext)", contentType: type.identifier, pixelSize: pixelSize(of: file)
+                from: file, to: noteID, id: id, filename: "\(kind) \(stamp)\(ext)", contentType: type.identifier, pixelSize: pixelSize(of: file)
             )
         case .file(let url, let name):
             let accessing = url.startAccessingSecurityScopedResource()
@@ -582,7 +624,7 @@ final class NotesStore {
             NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &problem) { file in
                 result = Result {
                     try repository.addAttachment(
-                        from: file, to: noteID, filename: name ?? url.lastPathComponent, contentType: type.identifier,
+                        from: file, to: noteID, id: id, filename: name ?? url.lastPathComponent, contentType: type.identifier,
                         pixelSize: type.conforms(to: .image) ? pixelSize(of: file) : nil
                     )
                 }

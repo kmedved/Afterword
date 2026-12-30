@@ -1,4 +1,5 @@
 @testable import AfterwordCore
+import AVFAudio
 import Foundation
 import Testing
 
@@ -73,6 +74,189 @@ struct PrivateSectionTests {
         #expect(PrivateKey(keychainData: bytes(39)) == nil)
     }
 
+    // MARK: Recording straight into it
+
+    /// Half a second of a tone.
+    private func tone(_ format: AVAudioFormat) -> AVAudioPCMBuffer {
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 12_000)!
+        buffer.frameLength = buffer.frameCapacity
+        for frame in 0..<Int(buffer.frameLength) { buffer.floatChannelData![0][frame] = sin(Float(frame) * 0.1) * 0.5 }
+        return buffer
+    }
+
+    private func draft(seconds: Int, _ id: UUID = UUID()) throws -> (id: UUID, writer: PrivateDraftWriter, file: URL) {
+        let details = PrivateDraftDetails(createdAt: Date(timeIntervalSince1970: 1_796_060_000), sourceDevice: .iPhone, localeIdentifier: "en_US")
+        let writer = try stores.makeDraft(id, details: details)
+        for _ in 0..<(seconds * 2) { try writer.write(from: tone(writer.processingFormat)) }
+        return (id, writer, stores.draftFolder(for: id).appendingPathComponent("recording.sealed"))
+    }
+
+    @Test func aFinishedDraftBecomesARecordingThatPlays() async throws {
+        let (id, writer, _) = try draft(seconds: 3)
+        #expect(stores.draftIDs() == [id])
+        writer.close()
+        try writer.finish(.userStopped)
+        // Nothing on the disk is AAC, or says anything.
+        #expect(contents(of: replica.rootURL).range(of: Data([0xFF, 0xF1, 0x58, 0x40])) == nil)
+        #expect(contents(of: replica.rootURL).range(of: Data("en_US".utf8)) == nil)
+
+        #expect(await stores.takeInDrafts(stores.draftIDs()).saved == [id])
+        #expect(!FileManager.default.fileExists(atPath: stores.draftFolder(for: id).path))
+        let recording = try #require(try await stores.recordings.loadRecording(id: id))
+        #expect(recording.manifest.endReason == .userStopped)
+        #expect(recording.manifest.localeIdentifier == "en_US")
+        #expect(SealedFile.isSealed(try Data(contentsOf: #require(recording.audioURL))))
+
+        let played = try AVAudioFile(forReading: stores.recordings.openAudio(of: recording, in: folder.url))
+        #expect(recording.manifest.durationMs == Int((Double(played.length) / played.processingFormat.sampleRate * 1_000).rounded()))
+        #expect((3_000...3_300).contains(recording.manifest.durationMs))
+        let heard = try #require(AVAudioPCMBuffer(pcmFormat: played.processingFormat, frameCapacity: 48_000))
+        try played.read(into: heard, frameCount: 48_000)
+        #expect((0..<48_000).map { abs(heard.floatChannelData![0][$0]) }.max()! > 0.3)
+    }
+
+    /// What a kill leaves is a file that ends anywhere. Everything written before that is there.
+    @Test func aDraftCutOffAnywhereKeepsWhatWasWritten() async throws {
+        let (id, writer, file) = try draft(seconds: 4)
+        let bytes = try Data(contentsOf: file)
+        var last = 0
+        for length in [bytes.count / 4, bytes.count / 2, bytes.count - 1, bytes.count] {
+            try bytes.prefix(length).write(to: file)
+            let draft = try #require(try PrivateDraft(id, at: file, with: keys))
+            #expect(draft.endReason == .recovered)
+            // Only the last ends with a whole chunk. The others are kept beside the recording: a size that was changed looks the same.
+            #expect(draft.isDamaged == (length < bytes.count))
+            #expect(draft.durationMs > last)
+            last = draft.durationMs
+        }
+        withExtendedLifetime(writer) {}
+        #expect(last > 3_800)
+        // Killed before there was any sound: nothing to keep.
+        let (empty, _, _) = try draft(seconds: 0)
+        #expect(await stores.takeInDrafts(stores.draftIDs()).problems.isEmpty)
+        #expect(try await stores.recordings.manifestState(id: empty) == nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: stores.draftFolder(for: empty).deletingLastPathComponent().path).isEmpty)
+    }
+
+    @Test func aDraftOpensOnlyWithItsKeyUnderItsIDAndUpToWhereItWasChanged() async throws {
+        let (id, writer, file) = try draft(seconds: 30)
+        writer.close()
+        try writer.finish(.userStopped)
+        #expect(throws: SealedFileError.missingKey(keys.sealing.name)) { try PrivateDraft(id, at: file, with: PrivateKeyRing([PrivateKey()])!) }
+        #expect(throws: SealedFileError.damaged) { try PrivateDraft(UUID(), at: file, with: keys) }
+        var bytes = try Data(contentsOf: file)
+        bytes[bytes.count / 3] ^= 1
+        try bytes.write(to: file)
+        let changed = try #require(try PrivateDraft(id, at: file, with: keys))
+        #expect(changed.isDamaged)
+        // The sound of all chunks before the changed one, and each holds about half a second.
+        #expect((bytes.count / 3 - 6_000...bytes.count / 3).contains(Int(changed.byteCount)))
+        // What was before that is a recording. The rest isn't thrown away.
+        #expect(await stores.takeInDrafts(stores.draftIDs()).saved == [id])
+        let folder = stores.draftFolder(for: id), kept = URL(fileURLWithPath: folder.path + ".damaged")
+        #expect(FileManager.default.fileExists(atPath: kept.path))
+        #expect(await stores.takeInDrafts(stores.draftIDs()).saved.isEmpty)
+        // Nor when Afterword stopped between the two.
+        try FileManager.default.moveItem(at: kept, to: folder)
+        #expect(await stores.takeInDrafts([id]).saved.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: kept.path))
+    }
+
+    /// The first chunk, or the first sound, or the size of a late one: nothing after it can be read, and all of it is kept.
+    @Test func aDraftDamagedAtItsStartIsNotTakenForAnEmptyOne() async throws {
+        for place in [60, 260] {
+            let (id, writer, file) = try draft(seconds: 2)
+            writer.close()
+            try writer.finish(.userStopped)
+            var bytes = try Data(contentsOf: file)
+            bytes[place] ^= 1
+            try bytes.write(to: file)
+            let (saved, problems) = await stores.takeInDrafts([id])
+            #expect(saved.isEmpty)
+            #expect(problems.count == 1)
+            #expect(FileManager.default.fileExists(atPath: stores.draftFolder(for: id).path + ".damaged"))
+        }
+        let (id, _, file) = try draft(seconds: 2)
+        let bytes = try Data(contentsOf: file)
+        try (bytes + [0xFF, 0, 0, 0]).write(to: file)
+        #expect(try #require(try PrivateDraft(id, at: file, with: keys)).isDamaged)
+        // A size that is possible, and longer than what is left.
+        try (bytes.prefix(48) + [0, 0, 0x80, 0] + bytes.dropFirst(52)).write(to: file)
+        #expect(throws: SealedFileError.damaged) { try PrivateDraft(id, at: file, with: keys) }
+    }
+
+    @Test func aDraftNeverBringsBackADeletedRecording() async throws {
+        let (id, writer, file) = try draft(seconds: 1)
+        writer.close()
+        try writer.finish(.userStopped)
+        let copy = try Data(contentsOf: file)
+        _ = await stores.takeInDrafts(stores.draftIDs())
+        try await stores.recordings.purgeToTombstone(id: id)
+        // As if Afterword had stopped before the draft was gone.
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try copy.write(to: file)
+        #expect(await stores.takeInDrafts(stores.draftIDs()).saved.isEmpty)
+        #expect(try await stores.recordings.manifestState(id: id)?.isTombstoned == true)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
+    // MARK: Sharing into it
+
+    @Test func whatIsSharedIntoItOpensOnlyWithTheKey() throws {
+        let inbox = ShareInbox(appGroup: folder.url)
+        #expect(inbox.privateKey == nil)
+        try inbox.publish(keys.sealing.inboxKey)
+        let key = try #require(inbox.privateKey)
+        let letter = SharedItem.File(name: "../../Severance.pdf", contentType: "com.adobe.pdf")
+        let item = SharedItem(kind: .note, text: "Severance letter", files: [letter], stagedAt: Date(timeIntervalSince1970: 1_796_060_000))
+        let source = try file(bytes(SealedFile.pieceSize + 7), "source")
+        try inbox.addFile(source, letter, of: item.id, sealedWith: key)
+        #expect(inbox.pendingPrivate().isEmpty)
+        try inbox.add(item, sealedWith: key)
+
+        #expect(contents(of: inbox.folder).range(of: Data("everance".utf8)) == nil)
+        #expect(inbox.pending().isEmpty)
+        #expect(inbox.pendingPrivate() == [item.id])
+        #expect(try inbox.privateItem(item.id, with: keys) == item)
+        // Locked meanwhile: the folder for opened files is gone, and stays gone.
+        let openedFiles = folder.url.appendingPathComponent("opened")
+        #expect(throws: (any Error).self) { try inbox.open(letter, of: item.id, in: openedFiles, with: keys) }
+        #expect(!FileManager.default.fileExists(atPath: openedFiles.path))
+        try FileManager.default.createDirectory(at: openedFiles, withIntermediateDirectories: false)
+        let opened = try inbox.open(letter, of: item.id, in: openedFiles, with: keys)
+        #expect(opened.lastPathComponent == "Severance.pdf")
+        #expect(try Data(contentsOf: opened) == bytes(SealedFile.pieceSize + 7))
+        #expect(throws: SealedFileError.missingKey(keys.sealing.name)) { try inbox.privateItem(item.id, with: PrivateKeyRing([PrivateKey()])!) }
+        // Sealed by someone who has only the public half, it is never taken for one of the section's own files.
+        let forged = try SealedFile.seal(Data("{}".utf8), path: "p", with: key)
+        #expect(throws: SealedFileError.unreadableFormat) { try SealedFile.open(forged, path: "p", with: keys) }
+
+        inbox.remove(item.id)
+        #expect(inbox.pendingPrivate().isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: inbox.folder.path) == ["private-inbox.pub"])
+    }
+
+    @Test func theOpenInboxKeepsWhatIsWholeAndStillReadsOlderShares() throws {
+        let inbox = ShareInbox(appGroup: folder.url)
+        let clip = SharedItem.File(name: "Memo.m4a", contentType: "public.mpeg-4-audio")
+        let item = SharedItem(kind: .recording, title: "Memo", files: [clip], stagedAt: Date(timeIntervalSince1970: 1_796_060_100))
+        try inbox.addFile(file(Data("sound".utf8)), clip, of: item.id, sealedWith: nil)
+        try inbox.add(item, sealedWith: nil)
+        // As the last version of the share sheet left one.
+        let old = UUID()
+        try FileManager.default.createDirectory(at: inbox.folder.appendingPathComponent(old.uuidString), withIntermediateDirectories: true)
+        try Data("video".utf8).write(to: inbox.folder.appendingPathComponent("\(old.uuidString)/Clip.mov"))
+        try Data(#"{"id":"\#(old.uuidString)","filename":"Clip.mov","suggestedTitle":"Clip","stagedAt":"2026-12-01T10:00:00Z"}"#.utf8)
+            .write(to: inbox.folder.appendingPathComponent("\(old.uuidString).ready.json"))
+        // One whose file is missing would fail every time.
+        try inbox.add(SharedItem(kind: .note, files: [clip]), sealedWith: nil)
+
+        let pending = inbox.pending()
+        #expect(pending.map(\.id) == [old, item.id] || pending.map(\.id) == [item.id, old])
+        #expect(pending.first { $0.id == old }?.kind == .recording)
+        for item in pending { #expect(try Data(contentsOf: inbox.url(of: item.files[0], in: item)).count == 5) }
+    }
+
     // MARK: Moving
 
     /// Two captures of one event with a transcript and a summary, and a note with a file, in a nested topic.
@@ -100,7 +284,8 @@ struct PrivateSectionTests {
         var manifest = NoteManifest()
         manifest.topicIDs = [pay.id]
         manifest.recordingID = ids[0]
-        let note = try notes.create(StoredNote(manifest: manifest, text: "Severance notes"))
+        let note = try notes.create(StoredNote(manifest: manifest, text: "Severance, first draft"))
+        try notes.restoreVersion(NoteVersion(date: Date(), keptAt: Date(), text: "Severance notes"), of: note.id)
         try notes.addAttachment(from: file(Data("severance letter".utf8)), to: note.id, filename: "letter.txt", contentType: "public.plain-text")
         return (ids, note.id)
     }
@@ -136,6 +321,7 @@ struct PrivateSectionTests {
 
         let moved = try #require(try stores.notes.listNotes().first)
         #expect(moved.text == "Severance notes")
+        #expect(try stores.notes.versions(of: moved.id).map(\.text) == ["Severance, first draft"])
         #expect(moved.manifest.recordingID == live.id)
         #expect(try stores.notes.binder().topicPath(moved.topicIDs[0]) == "Work › Pay")
         let letter = try stores.notes.openAttachment(moved.attachments[0], of: moved.id, in: folder.url)
@@ -260,7 +446,9 @@ struct PrivateSectionTests {
         #expect(Set(other.replica.items()) == Set(replica.items()))
         let live = try #require(try await other.stores.recordings.listRecordings().first)
         #expect(try other.stores.recordings.audioData(of: live) == bytes(SealedFile.pieceSize + 300))
-        #expect(try other.stores.notes.listNotes().first?.localAttachmentIDs.count == 1)
+        let theirNote = try #require(try other.stores.notes.listNotes().first)
+        #expect(theirNote.localAttachmentIDs.count == 1)
+        #expect(try other.stores.notes.versions(of: theirNote.id).count == 1)
 
         // A newer state replaces the one iCloud had last, and nothing else.
         let item = PrivateItem.recording(live.id)
@@ -317,6 +505,45 @@ struct PrivateSectionTests {
         #expect(try other.stores.notes.listNotes().count == 1)
     }
 
+    /// Its Afterword was from before there were versions, and is newer now.
+    @Test func versionsLeftOutBeforeAnUpdateAreNotLost() async throws {
+        let first = "Version one, as it was first written down"
+        let note = try stores.notes.create(StoredNote(manifest: NoteManifest(), text: first))
+        try stores.notes.saveText("Two", of: note.id)
+        let item = PrivateItem.note(note.id), other = Device(keys)
+        let sent = try #require(try replica.content(of: item))
+        #expect(sent.history != nil)
+        let without = PrivateContent(main: sent.main, text: sent.text)
+        #expect(try other.replica.store(without, as: item, lastExchanged: nil) == .stored)
+        #expect(throws: NoteRepositoryError.versionsNotHere(note.id)) { try other.stores.notes.versions(of: note.id) }
+        // Fetched once more, they are there.
+        #expect(try other.replica.store(sent, as: item, lastExchanged: sent.digest) == .stored)
+        #expect(try other.stores.notes.versions(of: note.id).map(\.text) == [first])
+        #expect(try other.replica.store(sent, as: item, lastExchanged: sent.digest) == .unchanged)
+
+        // Also after something was written here first.
+        let third = Device(keys)
+        #expect(try third.replica.store(without, as: item, lastExchanged: nil) == .stored)
+        try third.stores.notes.saveText("Two and a half, which is longer than the forty bytes", of: note.id)
+        try third.stores.notes.saveText("Three", of: note.id)
+        #expect(try third.replica.store(sent, as: item, lastExchanged: sent.digest) == .conflict)
+        try await third.stores.merge(sent, as: item, base: sent.main)
+        #expect(try third.stores.notes.loadNote(note.id)?.text == "Three")
+        #expect(try third.stores.notes.versions(of: note.id).map(\.text) == [first])
+
+        // Or when the older one had written in it, which left out that there were any, and the newer one has put one aside since.
+        let fourth = Device(keys)
+        var older = try #require(try stores.notes.loadNote(note.id)).manifest
+        older.history = nil
+        let own = "Two and a half, which is longer than the forty bytes"
+        _ = try fourth.stores.notes.merge(remote: older, text: own, base: nil)
+        try fourth.stores.notes.saveText("Four", of: note.id)
+        #expect(try fourth.stores.notes.versions(of: note.id).map(\.text) == [own])
+        #expect(try fourth.replica.store(sent, as: item, lastExchanged: sent.digest) == .conflict)
+        try await fourth.stores.merge(sent, as: item, base: sent.main, keptVersions: false)
+        #expect(try fourth.stores.notes.versions(of: note.id).map(\.text) == [first, own])
+    }
+
     @Test func whatAnotherDeviceWroteIsNeverDropped() async throws {
         let note = try stores.notes.create(StoredNote(manifest: NoteManifest(), text: "One"))
         let item = PrivateItem.note(note.id), other = Device(keys)
@@ -350,6 +577,11 @@ struct PrivateSectionTests {
         // A picture that was attached on another device, with nothing written.
         theirs.attachments = [NoteAttachment(filename: "Bill.jpg", contentType: "public.jpeg", byteCount: 3, sha256: "abc")]
         #expect(try notes.bringBack(theirs, text: "One", base: note.manifest)?.attachments == theirs.attachments)
+        // Written there and put back: what it said in between is only there.
+        try notes.purge(note.id)
+        let between = NoteVersion(date: Date(), keptAt: Date(), text: "Two")
+        #expect(try notes.bringBack(note.manifest, text: "One", versions: [between], base: note.manifest) != nil)
+        #expect(try notes.versions(of: note.id).map(\.text) == ["Two"])
         // Deleted there too: it stays deleted.
         try notes.purge(note.id)
         #expect(try notes.bringBack(theirs.strippedTombstone(deletedAt: Date()), text: "", base: note.manifest) == nil)

@@ -12,6 +12,8 @@ import Foundation
 struct ExchangedPrivateItem: Codable {
     let digest: String
     let main: Data?
+    /// Nil from an Afterword that didn't know of a note's earlier versions, and so didn't keep them.
+    let hasVersions: Bool?
 }
 
 /// Something that has been in the Private section's Recently Deleted for 30 days. It is deleted here once iCloud has its
@@ -30,7 +32,7 @@ enum PrivateSyncError: Error {
 
 extension CloudKitSchema {
     /// The fields that hold files.
-    static let assetKeys = ["file", "mainFile", "textFile"]
+    static let assetKeys = ["file", "history", "mainFile", "textFile", "historyFile"]
 
     /// Deletes the copies `fetchRecords(copyingAssets:)` made.
     static func removeFiles(of record: CKRecord) {
@@ -40,7 +42,7 @@ extension CloudKitSchema {
     }
 
     /// A record holds 1 MB in its fields. Longer parts travel as files.
-    private static let inlineLimit = 400_000
+    private static let inlineLimit = 300_000
 
     static func makePrivateRecord(
         _ content: PrivateContent, isDeleted: Bool, of item: PrivateItem, existing: CKRecord?, staging: (String) -> URL
@@ -50,7 +52,9 @@ extension CloudKitSchema {
         record["digest"] = content.digest
         record["isDeleted"] = isDeleted ? 1 : 0
         // Both forms of a part are always written, so none is left over from before.
-        for (key, part) in [("main", content.main), ("text", content.text ?? Data())] {
+        for (key, part) in [("main", content.main), ("text", content.text ?? Data()), ("history", content.history ?? Data())] {
+            // They are never taken away from a note. This device doesn't have them yet.
+            if key == "history", content.history == nil, !isDeleted { continue }
             let isInline = part.count <= inlineLimit
             record[key] = isInline ? part : Data()
             if isInline {
@@ -70,7 +74,7 @@ extension CloudKitSchema {
             return try Data(contentsOf: file)
         }
         guard let main = try part("main") else { throw SchemaError.invalidRecord(record.recordID.recordName) }
-        let content = PrivateContent(main: main, text: try part("text"))
+        let content = PrivateContent(main: main, text: try part("text"), history: try part("history"))
         guard content.digest == record["digest"] as? String else { throw SchemaError.invalidRecord(record.recordID.recordName) }
         return content
     }
@@ -81,7 +85,7 @@ extension CloudKitSchema {
         case .note, .topic: true
         default: false
         }
-        return ExchangedPrivateItem(digest: digest, main: isMergedFromBase ? record["main"] as? Data : nil)
+        return ExchangedPrivateItem(digest: digest, main: isMergedFromBase ? record["main"] as? Data : nil, hasVersions: true)
     }
 }
 
@@ -208,9 +212,9 @@ extension AfterwordCloudSync {
         for item in replica.items() {
             let kind = CloudKitSchema.RecordKind.privateItem(item)
             guard !item.isAsset || !isAwaitingUnlock(item) else { continue }
-            let isInCloud = item.isAsset
-                ? hasCachedServerRecord(kind)
-                : (try? replica.content(of: item))?.digest == cachedServerContent(ExchangedPrivateItem.self, of: kind)?.digest
+            let last = item.isAsset ? nil : cachedServerContent(ExchangedPrivateItem.self, of: kind)
+            if case .note = item, let last, last.hasVersions == nil { requeueFetch(of: item) }
+            let isInCloud = item.isAsset ? hasCachedServerRecord(kind) : (try? replica.content(of: item))?.digest == last?.digest
             if !isInCloud { privateUploads.insert(item) }
         }
     }
@@ -255,7 +259,7 @@ extension AfterwordCloudSync {
             deleteIfOrphaned(item)
             return
         }
-        for key in ["main", "text"] { try? FileManager.default.removeItem(at: outgoingFile(key, of: item)) }
+        for key in ["main", "text", "history"] { try? FileManager.default.removeItem(at: outgoingFile(key, of: item)) }
         let digest = record["digest"] as? String
         if let expired = expiredPrivateItems[item], expired.tombstone.digest == digest {
             expiredPrivateItems[item] = nil
@@ -302,7 +306,9 @@ extension AfterwordCloudSync {
             }
         case .conflict:
             guard let privateStores else { throw PrivateSyncError.locked }
-            if let copy = try await privateStores.merge(remote, as: item, base: last?.main) { privateUploads.insert(copy) }
+            if let copy = try await privateStores.merge(
+                remote, as: item, base: last?.main, keptVersions: last?.hasVersions == true
+            ) { privateUploads.insert(copy) }
             log.info("Merged a private item that was changed on two devices")
         }
         if let here = try replica.content(of: item), here.digest != remote.digest {
