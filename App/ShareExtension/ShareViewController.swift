@@ -34,7 +34,12 @@ private final class ShareModel {
         let type: UTType
         var isMedia: Bool { ShareModel.mediaTypes.contains { type.conforms(to: $0) } }
         /// As far as it is known before the file is there.
-        var name: String { provider.suggestedName ?? type.localizedDescription ?? "File" }
+        var name: String
+
+        init(provider: NSItemProvider, type: UTType) {
+            (self.provider, self.type) = (provider, type)
+            name = provider.suggestedName ?? type.localizedDescription ?? "File"
+        }
     }
 
     enum Phase: Equatable {
@@ -47,7 +52,7 @@ private final class ShareModel {
     /// What the note says.
     var text = ""
     private(set) var phase = Phase.composing
-    let files: [Attachment]
+    private(set) var files: [Attachment]
     /// Nil until the Private section was opened on this iPhone.
     let privateKey: PrivateInboxKey?
 
@@ -62,7 +67,8 @@ private final class ShareModel {
 
     init(items: [NSExtensionItem], close: @escaping () -> Void) {
         (self.items, self.close) = (items, close)
-        files = items.flatMap { $0.attachments ?? [] }.compactMap { provider in Self.fileType(of: provider).map { Attachment(provider: provider, type: $0) } }
+        let files = items.flatMap { $0.attachments ?? [] }.compactMap { provider in Self.fileType(of: provider).map { Attachment(provider: provider, type: $0) } }
+        self.files = files
         kind = !files.isEmpty && files.allSatisfy(\.isMedia) ? .recording : .note
         privateKey = inbox?.privateKey
     }
@@ -74,8 +80,18 @@ private final class ShareModel {
 
     // MARK: - What was shared
 
+    func read() async {
+        // The Files app says what a file is called in its URL only.
+        for index in files.indices where files[index].provider.suggestedName == nil {
+            guard files[index].provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+                  let url = await Self.words(of: files[index].provider).flatMap(URL.init(string:)), url.isFileURL else { continue }
+            files[index].name = url.lastPathComponent
+        }
+        await readText()
+    }
+
     /// The words and links among it, as a note would say them.
-    func readText() async {
+    private func readText() async {
         var parts: [String] = []
         func add(_ part: String?) {
             guard let part = part?.trimmingCharacters(in: .whitespacesAndNewlines), !part.isEmpty, !parts.contains(where: { $0.contains(part) }) else { return }
@@ -244,7 +260,7 @@ private struct ShareSheet: View {
                 }
             }
         }
-        .task { await model.readText() }
+        .task { await model.read() }
     }
 
     private var form: some View {

@@ -1048,7 +1048,7 @@ struct PhoneRecordingDetail: View {
                     .font(.headline)
 
                     if !recording.manifest.isTrashed {
-                        Text("Transcribe locally on this iPhone using built-in Parakeet, Whisper, or Apple Speech, or let your Mac hub sync one automatically.")
+                        Text("Transcribe locally on this iPhone using built-in Parakeet, Whisper, or Apple Speech\(store.isPrivate ? "." : ", or let your Mac hub sync one automatically.")")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
