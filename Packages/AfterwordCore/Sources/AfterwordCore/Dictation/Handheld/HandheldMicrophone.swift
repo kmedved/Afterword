@@ -96,6 +96,8 @@ public struct HandheldEnd: Codable, Equatable, Sendable {
 public enum HandheldOutcome: Equatable, Sendable {
     /// Typed at the cursor, in this app.
     case inserted(app: String?)
+    /// A hold in a regular Mac app completed by typing. No submission was requested there.
+    case cursorInserted(app: String?)
     /// T3 accepted the submit action and cleared this exact draft, or the action was issued but not confirmed.
     case submitted(confirmed: Bool)
     case copied
@@ -147,7 +149,7 @@ public enum HandheldReply: Equatable, Sendable {
     public func failureCode(hold: Bool) -> String? {
         switch self {
         case .result(.submitted(confirmed: true)), .result(.copied), .result(.saved),
-             .result(.pmDraft), .t3Ready(true): return nil
+             .result(.pmDraft), .result(.cursorInserted), .t3Ready(true): return nil
         case .typedDraft, .result(.inserted): return hold ? "draftOnly" : nil
         case .result(.submitted(confirmed: false)): return "unconfirmed"
         case .result(.empty): return "noSpeech"
@@ -203,6 +205,7 @@ public enum HandheldReply: Equatable, Sendable {
         case .result(let outcome):
             switch outcome {
             case .inserted(let app): ["result": "inserted", "detail": app ?? ""]
+            case .cursorInserted(let app): ["result": "inserted", "detail": app ?? "", "cursorOnly": true]
             case .submitted(let confirmed): ["result": confirmed ? "sent" : "unconfirmed"]
             case .copied: ["result": "copied"]
             case .pmDraft(let text): ["result": "pmDraft", "detail": text]

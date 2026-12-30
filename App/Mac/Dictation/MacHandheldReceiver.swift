@@ -50,6 +50,8 @@ final class MacHandheldDictation {
     /// The press got here as it happened, so what had the cursor then is where it was going.
     var isLive = true
     var sendToT3 = false
+    /// A hold outside T3 types into this app only. Never fall back to it after a failed T3 reservation.
+    var cursorHoldPID: pid_t?
     var sendDraft: (@MainActor () async -> HandheldOutcome?)?
     var copyOnly = false
     var reviewDelivery: String?
@@ -852,7 +854,11 @@ final class MacHandheldReceiver {
         dictation.sendToT3 = recording.kind == .dictation && dictation.isLive && recording.live == true && recording.sendToT3 == true
         let offerSend = recording.kind == .dictation && dictation.isLive && recording.live == true
             && recording.offerSend == true && !dictation.sendToT3
-        if route.usesTLS, dictation.sendToT3 || offerSend {
+        if route.usesTLS, dictation.sendToT3, pmDesk.unlocked,
+           let app = NSWorkspace.shared.frontmostApplication, let bundle = app.bundleIdentifier,
+           bundle != "local.t3tabs.desktop" {
+            dictation.cursorHoldPID = app.processIdentifier
+        } else if route.usesTLS, dictation.sendToT3 || offerSend {
             dictation.chat = await pmDesk.reserveChat(recording.id, hold: dictation.sendToT3, connection: connection)
         }
         // Secure Input is desktop-wide. Only an editor verified by the foreground T3

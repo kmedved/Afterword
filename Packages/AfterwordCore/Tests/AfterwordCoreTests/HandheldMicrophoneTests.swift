@@ -174,6 +174,11 @@ struct HandheldMicrophoneTests {
     @Test func failedReceiptsNeverReportContentOrSuccessfulDrafts() throws {
         #expect(HandheldReply.typedDraft(app: "private").failureCode(hold: false) == nil)
         #expect(HandheldReply.typedDraft(app: "private").failureCode(hold: true) == "draftOnly")
+        #expect(HandheldReply.result(.inserted(app: "T3 Tabs")).failureCode(hold: true) == "draftOnly")
+        let atCursor = HandheldReply.result(.cursorInserted(app: "TextEdit"))
+        #expect(atCursor.failureCode(hold: true) == nil)
+        #expect(String(decoding: atCursor.encodeLine(), as: UTF8.self)
+            == #"{"cursorOnly":true,"detail":"TextEdit","result":"inserted"}"# + "\n")
         #expect(HandheldReply.result(.pmDraft("private")).failureCode(hold: true) == nil)
         #expect(HandheldReply.result(.submitted(confirmed: true)).failureCode(hold: true) == nil)
         #expect(HandheldReply.result(.submitted(confirmed: false)).failureCode(hold: true) == "unconfirmed")

@@ -2161,7 +2161,14 @@ final class MacDictationController: ObservableObject {
                 || NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "local.t3tabs.desktop" {
                 keptFor = "T3 editor unavailable"
             } else if handheld.sendToT3 {
-                keptFor = "Outside T3, tap, speak, tap"
+                // Only a hold that began outside T3 can use normal cursor insertion.
+                // The same-field check above and the inserter also check focus through delivery.
+                let pid = handheld.cursorHoldPID
+                if pid == nil || keyDownTarget.processID != pid
+                    || NSWorkspace.shared.frontmostApplication?.processIdentifier != pid
+                    || lastAppSwitch > (dictation.timings.keyDown ?? 0) {
+                    keptFor = "Focus changed"
+                }
             }
         }
         if keptFor == nil, isHotkeyNative, let hotkeyChat {
@@ -2465,7 +2472,8 @@ final class MacDictationController: ObservableObject {
             } else if let submission {
                 handheld.settle(submission)
             } else if insertion != .notInserted {
-                handheld.settle(.inserted(app: releaseTarget.appName))
+                handheld.settle(handheld.cursorHoldPID != nil
+                    ? .cursorInserted(app: releaseTarget.appName) : .inserted(app: releaseTarget.appName))
             } else if case .notInserted(let why) = resultPhase {
                 // Its own copy goes once it hears this, so not before the text is on disk (with the history on).
                 let isSaved = await historySaveTask?.value ?? true
