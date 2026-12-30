@@ -542,6 +542,14 @@ struct ImportQueueAndUploadTests {
     func iPhoneFetchScope() {
         #expect(CloudZone.fetched(byPhone: true).map(\.rawValue) == ["Library", "Private"])
         #expect(CloudZone.fetched(byPhone: false).map(\.rawValue) == ["Library", "Audio", "Private", "PrivateAssets"])
+
+        let allCreated = Set(CloudZone.allCases.map(\.rawValue))
+        #expect(CloudZone.excludedFromFetch(byPhone: true, createdZones: allCreated, privatePaused: false).map(\.rawValue) == ["Audio", "PrivateAssets"])
+        #expect(CloudZone.excludedFromFetch(byPhone: true, createdZones: ["Library"], privatePaused: false).map(\.rawValue) == ["Audio", "Private", "PrivateAssets"])
+        #expect(CloudZone.excludedFromFetch(byPhone: true, createdZones: allCreated, privatePaused: true).map(\.rawValue) == ["Audio", "Private", "PrivateAssets"])
+        #expect(CloudZone.excludedFromFetch(byPhone: false, createdZones: allCreated, privatePaused: false).isEmpty)
+        #expect(CloudZone.excludedFromFetch(byPhone: false, createdZones: ["Library", "Audio"], privatePaused: false).map(\.rawValue) == ["Private", "PrivateAssets"])
+        #expect(CloudZone.excludedFromFetch(byPhone: false, createdZones: allCreated, privatePaused: true).map(\.rawValue) == ["Private", "PrivateAssets"])
     }
 
     @Test("A library change posted by another copy of the app reaches the running one, once")

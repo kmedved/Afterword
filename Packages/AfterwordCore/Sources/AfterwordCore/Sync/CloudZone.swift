@@ -18,4 +18,18 @@ public enum CloudZone: String, CaseIterable, Sendable {
 
     /// What a device fetches by itself. An iPhone downloads a large file only when it is opened.
     public static func fetched(byPhone isPhone: Bool) -> [CloudZone] { allCases.filter { !isPhone || !$0.holdsLargeFiles } }
+
+    /// Zones this device fetches automatically, omitting Private zones until created and whenever paused for a user purge.
+    public static func fetched(byPhone isPhone: Bool, createdZones: Set<String>, privatePaused: Bool) -> [CloudZone] {
+        fetched(byPhone: isPhone).filter {
+            !$0.isPrivate || (!privatePaused && createdZones.contains($0.rawValue))
+        }
+    }
+
+    /// Zones excluded from `CKSyncEngine` fetches (`allExcluding`): always excludes `Audio` and `PrivateAssets` on iPhone
+    /// (Invariant 3), plus any Private zone not yet created or paused for a user purge.
+    public static func excludedFromFetch(byPhone isPhone: Bool, createdZones: Set<String>, privatePaused: Bool) -> [CloudZone] {
+        let allowed = Set(fetched(byPhone: isPhone, createdZones: createdZones, privatePaused: privatePaused))
+        return allCases.filter { !allowed.contains($0) }
+    }
 }

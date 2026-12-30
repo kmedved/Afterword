@@ -568,7 +568,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
         let lost = state.lostZones
         guard !lost.isEmpty else { return }
         do {
-            try await engine.fetchChanges(.init(scope: .zoneIDs(fetchZones)))
+            try await engine.fetchChanges(.init(scope: .allExcluding(excludedFetchZones)))
         } catch let error as CKError where Self.isZoneMissing(error)
             || (error.code == .partialFailure && error.partialErrorsByItemID?.values.allSatisfy { ($0 as? CKError).map(Self.isZoneMissing) ?? false } == true) {
             // The lost zone's own changes. Its deletion, if there was one, came before them.
@@ -596,9 +596,25 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
     private var stateURL: URL { rootURL.appendingPathComponent("SyncState.json") }
     private var fetchZones: [CKRecordZone.ID] {
-        CloudZone.fetched(byPhone: role == .phone).filter {
-            !$0.isPrivate || (!state.isPrivatePausedForUserPurge && state.createdZones.contains($0.rawValue))
-        }.map(\.id)
+        CloudZone.fetched(
+            byPhone: role == .phone,
+            createdZones: state.createdZones,
+            privatePaused: state.isPrivatePausedForUserPurge
+        ).map(\.id)
+    }
+
+    /// Zones excluded from `CKSyncEngine` `.allExcluding` fetches: always excludes `Audio` and `PrivateAssets` on iPhone
+    /// (Invariant 3), any Private zone not yet created or paused for a user purge, and CloudKit's default zone.
+    /// Using `.allExcluding` rather than `.zoneIDs` ensures manual `Sync Now` and launch fetches run
+    /// `CKFetchDatabaseChangesOperation` so changes missed during a dropped APNs push are still discovered.
+    private var excludedFetchZones: [CKRecordZone.ID] {
+        var excluded = CloudZone.excludedFromFetch(
+            byPhone: role == .phone,
+            createdZones: state.createdZones,
+            privatePaused: state.isPrivatePausedForUserPurge
+        ).map(\.id)
+        excluded.append(CKRecordZone.default().zoneID)
+        return excluded
     }
 
     // MARK: - Public Coordination API
@@ -1076,7 +1092,7 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
                 }
 
                 if !paused {
-                    try await engine.fetchChanges(.init(scope: .zoneIDs(fetchZones)))
+                    try await engine.fetchChanges(.init(scope: .allExcluding(excludedFetchZones)))
                     requeueQuarantinedOnce()
                     try await findSkippedRecords()
                     await retryPendingRefetches(on: engine)
@@ -1497,7 +1513,23 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
 
     func nextFetchChangesOptions(_ context: CKSyncEngine.FetchChangesContext, syncEngine: CKSyncEngine) async -> CKSyncEngine.FetchChangesOptions {
         var options = context.options
-        options.scope = .zoneIDs(paused ? [] : fetchZones.filter { context.options.scope.contains($0) })
+        if paused {
+            options.scope = .zoneIDs([])
+        } else {
+            switch context.options.scope {
+            case .all:
+                options.scope = .allExcluding(excludedFetchZones)
+            case .allExcluding(let callerExcluded):
+                var excluded = Set(callerExcluded)
+                excluded.formUnion(excludedFetchZones)
+                options.scope = .allExcluding(Array(excluded))
+            case .zoneIDs(let requested):
+                let allowed = Set(fetchZones)
+                options.scope = .zoneIDs(requested.filter { allowed.contains($0) })
+            @unknown default:
+                options.scope = .allExcluding(excludedFetchZones)
+            }
+        }
         options.prioritizedZoneIDs = [CloudZone.library.id, CloudZone.privateItems.id]
         return options
     }
@@ -2984,8 +3016,12 @@ actor AfterwordCloudSync: CKSyncEngineDelegate {
     /// out of the section or into it. Without an answer from iCloud it moves as it is here.
     func fetchLatest(inPrivate: Bool) async {
         guard let engine, !paused else { return }
+        let target = (inPrivate ? CloudZone.privateItems : .library).id
+        guard fetchZones.contains(target) else { return }
+        var excluded = Set(excludedFetchZones)
+        for zone in CloudZone.allCases where zone.id != target { excluded.insert(zone.id) }
         do {
-            try await engine.fetchChanges(.init(scope: .zoneIDs([(inPrivate ? CloudZone.privateItems : .library).id])))
+            try await engine.fetchChanges(.init(scope: .allExcluding(Array(excluded))))
         } catch {
             log.warning("Couldn't fetch the latest changes before a move: \(error)")
         }
