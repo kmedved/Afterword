@@ -184,7 +184,15 @@ ALERTS, ALERTS_LOCK = "alerts.jsonl", ".alerts.lock"
 ALERT_LOOKBACK = 2 * DAY  # a phone that was away hands its clips in late; they still count
 ALERT_WINDOW = 3600.0
 ALERT_COOLDOWN = 6 * 3600.0  # at most one alert per device and kind per 6 hours of captures
-ALERT_MIN = {"fallback": 2, "rejected": 3, "gap": 1}  # dictations within ALERT_WINDOW that raise each kind
+ALERT_MIN = {"fallback": 2, "rejected": 3, "gap": 1, "truncation": 1}  # dictations within ALERT_WINDOW that raise each kind
+# Live-vs-hub truncation (DEC-141): live ASR kept under half of what hub 2B or blind listening heard, and missed at
+# least this many words. Compares `rawText` (pre-cleanup ASR) so spoken self-corrections cleaned down never alert.
+TRUNCATION_MAX_RATIO = 0.50
+TRUNCATION_MIN_MISSING = 20
+# Dead pull channel (DEC-141): this many consecutive failed pulls spanning at least PULL_ALERT_SPAN on one channel
+# since its last successful pull raise one alert; a pull that works again ends the outage and re-arms the alert.
+PULL_ALERT_MIN = 12
+PULL_ALERT_SPAN = DAY
 # Cloud cleanup refused (credits out, a revoked or wrong key): the text still goes in, without cleanup, so it's silent
 # on the phone. Kind "cleanup": this many refusals since the last cleanup that worked raise one alert; one that works
 # again ends the run, and the next run alerts again.
@@ -1557,6 +1565,11 @@ def nightly(vault, devices, group, app=None, weekly=None, retranscribe=True, max
     rec["durationSec"] = round(clock() - started, 3) if now is None else 0.0
     if is_dir(vault.root):
         append_lines(vault.p("nightly.jsonl"), [dump_line(rec)])
+    if rec["ok"]:
+        try:
+            check_alerts(vault, now=clock() if now is None else now)
+        except Exception as e:  # never fails nightly
+            print(f"[check_alerts] {type(e).__name__}: {e}", file=sys.stderr)
     return rec
 
 
@@ -1883,6 +1896,32 @@ def count_by(values):
     return out
 
 
+def truncation_info(vault, dev, o):
+    """When live ASR kept under TRUNCATION_MAX_RATIO of hub 2B or blind listening words and missed at least
+    TRUNCATION_MIN_MISSING words: `(live_words, ref_words, missing, source)` for the worst reference, else None."""
+    live_text = o.get("rawText") if isinstance(o.get("rawText"), str) else produced(o)
+    live_words = len(calibration_words(live_text))
+    derived = vault.p("devices", dev, utc_day(o["capturedAt"]), "derived")
+    refs = []
+    asr = read_json(os.path.join(derived, f"{o['id']}.asr.json")) or {}
+    for tr in asr.get("transcripts") or []:
+        if isinstance(tr, dict) and tr.get("engine") == "cohere-2b" and isinstance(tr.get("text"), str):
+            refs.append(("hub 2B", tr["text"]))
+            break
+    heard = read_json(os.path.join(derived, f"{o['id']}.{LISTEN_SUFFIX}")) or {}
+    if isinstance(heard.get("transcript"), str):
+        refs.append(("blind listening", heard["transcript"]))
+    worst = None
+    for source, text in refs:
+        ref_words = len(calibration_words(text))
+        missing = ref_words - live_words
+        if ref_words > 0 and live_words < TRUNCATION_MAX_RATIO * ref_words and missing >= TRUNCATION_MIN_MISSING:
+            cand = (live_words, ref_words, missing, source)
+            if worst is None or cand[2] > worst[2]:
+                worst = cand
+    return worst
+
+
 def find_alerts(vault, now, notified_up_to):
     """The alerts the vault's last ALERT_LOOKBACK of dictations raise now. `notified_up_to[(deviceID, kind)]` is the
     newest capture the last delivered alert of that kind covered: anything up to it is never counted again, and a new
@@ -1897,7 +1936,7 @@ def find_alerts(vault, now, notified_up_to):
         items.sort(key=lambda t: t[0]["capturedAt"])
         name = (read_json(vault.p("devices", dev, "device.json")) or {}).get("name") or "A device"
         for kind, need in ALERT_MIN.items():
-            gaps = {}
+            gaps, truncs = {}, {}
             if kind == "fallback":
                 hits = [o for o, _ in items if fallback_reason(o)]
             elif kind == "gap":
@@ -1906,6 +1945,12 @@ def find_alerts(vault, now, notified_up_to):
                     if lost:
                         gaps[o["id"]] = lost
                 hits = [o for o, _ in items if o["id"] in gaps]
+            elif kind == "truncation":
+                for o, _ in items:
+                    info = truncation_info(vault, dev, o)
+                    if info:
+                        truncs[o["id"]] = info
+                hits = [o for o, _ in items if o["id"] in truncs]
             else:
                 hits = [o for o, oc in items if (oc or {}).get("outcome") in ("undone", "redictated")]
             up_to = notified_up_to.get((dev, kind))
@@ -1942,6 +1987,11 @@ def find_alerts(vault, now, notified_up_to):
                 where = "mid-clip" if silent or missing else "at the end"
                 message = (f"{name}: {count} of {total} dictations since {since} lost audio {where} "
                            f"({'; '.join(lost)}; {dropped} reported dropped chunks; {used}).")
+            elif kind == "truncation":
+                reasons = count_by(truncs[o["id"]][3] for o in covered)
+                worst = max((truncs[o["id"]] for o in covered), key=lambda t: t[2])
+                message = (f"{name}: {count} of {total} dictations since {since} kept under half the spoken words "
+                           f"(worst: {worst[0]} of {worst[1]} words vs {worst[3]}, {worst[2]} missing; {used}).")
             else:
                 reasons = {}
                 message = f"{name}: {count} of {total} dictations since {since} were undone or re-dictated ({used})."
@@ -2061,11 +2111,64 @@ def find_cleanup_alerts(vault, now, notified_up_to):
     return alerts
 
 
+def find_pull_alerts(vault, now, notified_up_to):
+    """Kind "pull": a pull channel (`pulls.jsonl` `device` field) with PULL_ALERT_MIN or more consecutive failures
+    spanning at least PULL_ALERT_SPAN since its last successful pull, still failing within ALERT_LOOKBACK, unless that
+    outage was already announced (`notified_up_to`: no pull on that channel has succeeded since)."""
+    path = vault.p("pulls.jsonl")
+    if not is_file(path):
+        return []
+    by_channel, channel_to_dev, last_ok_by_dev = {}, {}, {}
+    for _, o, term in jsonl(read_bytes(path)):
+        if not (term and o and is_num(o.get("at")) and o["at"] <= now and isinstance(o.get("device"), str) and o["device"]):
+            continue
+        ch = o["device"]
+        by_channel.setdefault(ch, []).append(o)
+        dev_id = o.get("deviceID")
+        if o.get("ok") is True and is_uuid(dev_id):
+            channel_to_dev[ch] = dev_id
+            last_ok_by_dev[dev_id] = max(last_ok_by_dev.get(dev_id, -math.inf), o["at"])
+    alerts = []
+    for ch, rows in sorted(by_channel.items()):
+        rows.sort(key=lambda r: r["at"])
+        worked = max((r["at"] for r in rows if r.get("ok") is True), default=-math.inf)
+        failed = [r for r in rows if r["at"] > worked and r.get("ok") is not True]
+        if len(failed) < PULL_ALERT_MIN:
+            continue
+        first, last = failed[0]["at"], failed[-1]["at"]
+        if last - first < PULL_ALERT_SPAN or now - last > ALERT_LOOKBACK:
+            continue
+        up_to = notified_up_to.get((ch, "pull"))
+        if up_to is not None and worked <= up_to:
+            continue
+        dev_id = channel_to_dev.get(ch)
+        if not dev_id and ":" in ch:
+            tail = ch.split(":", 1)[1]
+            if is_uuid(tail):
+                dev_id = tail
+        dev_name = (read_json(vault.p("devices", dev_id, "device.json")) or {}).get("name") if dev_id else None
+        label = f"{dev_name} ({ch})" if dev_name else ch
+        other_ok = bool(dev_id and last_ok_by_dev.get(dev_id, -math.inf) > first)
+        sync_note = "another channel for this device is still syncing" if other_ok else "no other channel has synced since"
+        errs = [r["error"].splitlines()[0].strip()[:120] for r in failed
+                if isinstance(r.get("error"), str) and r["error"].strip()]
+        reasons = count_by(errs) if errs else {"pull_failed": len(failed)}
+        top_err = max(reasons, key=lambda k: (reasons[k], k))
+        hours = round((last - first) / 3600.0)
+        message = (f"{label}: {len(failed)} consecutive pulls failed over {hours} h since {local_time(first, now)} "
+                   f"({sync_note}; last error: {top_err}).")
+        alerts.append({"deviceID": ch, "device": dev_name or ch, "kind": "pull", "count": len(failed),
+                       "of": len(failed), "firstCapturedAt": first, "upTo": last, "engines": {},
+                       "selected": {}, "reasons": reasons, "message": message})
+    return alerts
+
+
 def check_alerts(vault, now=None, dry_run=False):
     """Raises clip-health alerts now: a Mac notification and a line in alerts.jsonl each (counts and the captures' own
-    reasons, never what was said). Runs after every pull and handoff; `dry_run` only returns them."""
+    reasons, never what was said). Runs after every pull, handoff, nightly, and blind listening; `dry_run` only returns
+    them."""
     now = time.time() if now is None else now
-    if not is_dir(vault.p("devices")):
+    if not is_dir(vault.p("devices")) and not is_file(vault.p("pulls.jsonl")):
         return []
 
     def run():
@@ -2074,7 +2177,8 @@ def check_alerts(vault, now=None, dry_run=False):
             if term and o and (o.get("notified") or o.get("t3") is True) and is_num(o.get("upTo")):
                 key = (o.get("deviceID"), o.get("kind"))
                 notified[key] = max(notified.get(key, -math.inf), o["upTo"])
-        alerts = find_alerts(vault, now, notified) + find_cleanup_alerts(vault, now, notified)
+        alerts = (find_alerts(vault, now, notified) + find_cleanup_alerts(vault, now, notified)
+                  + find_pull_alerts(vault, now, notified))
         if dry_run:
             return alerts
         for alert in alerts:
@@ -2455,6 +2559,11 @@ def listen_auto(vault, codex=None, days=LISTEN_DAYS, max_clips=LISTEN_MAX, dry_r
                 "tries": {k: v for k, v in tries.items() if k in live}})
     finally:
         os.close(fd)
+    if not dry_run and rec["heard"] > 0:
+        try:
+            check_alerts(vault, now=now + (clock() - started))
+        except Exception as e:  # never fails listening
+            print(f"[check_alerts] {type(e).__name__}: {e}", file=sys.stderr)
     print(json.dumps(rec, sort_keys=True), file=out, flush=True)
     return rec
 
@@ -7511,6 +7620,86 @@ class TrainingPullTests(unittest.TestCase):
             f.write(line(NOW - 100, "failed", "http_402"))
         alerts = check_alerts(self.vault, now=NOW, dry_run=True)
         self.assertEqual([(a["kind"], a["count"], a["of"]) for a in alerts], [("cleanup", 3, 3)])
+
+    # dead pull channel & live-vs-hub truncation (DEC-141)
+    def test_pull_failures_alert_once_per_outage_and_rearm_after_success(self):
+        ch = "00008160-000221483A980036"
+        # Works even before devices/ exists: 9 failures over 8 h (normal away streak) don't alert.
+        os.makedirs(self.vault.root, exist_ok=True)
+        def write_pulls(rows):
+            append_lines(self.vault.p("pulls.jsonl"), [dump_line(r) for r in rows])
+        fail = lambda at, err="devicectl copy from failed: device locked": {
+            "at": at, "ok": False, "device": ch, "deviceID": None, "error": err}
+        ok = lambda at, device=ch: {
+            "at": at, "ok": True, "device": device, "deviceID": DEV, "error": None}
+        write_pulls([fail(NOW - (30 - i) * 3600) for i in range(9)])
+        self.assertEqual(check_alerts(self.vault, now=NOW, dry_run=True), [])
+        # Reach 12+ consecutive failures spanning >= 24 h: alerts once.
+        write_pulls([fail(NOW - (21 - i) * 3600) for i in range(18)])
+        alerts = check_alerts(self.vault, now=NOW)
+        self.assertEqual([(a["kind"], a["deviceID"], a["count"]) for a in alerts], [("pull", ch, 27)])
+        self.assertIn("27 consecutive pulls failed over 26 h", alerts[0]["message"])
+        self.assertIn("no other channel has synced since", alerts[0]["message"])
+        # Additional failures in the same outage do not re-alert.
+        write_pulls([fail(NOW + 3600)])
+        self.assertEqual(check_alerts(self.vault, now=NOW + 3600), [])
+        # A successful pull ends the outage and teaches the friendly name + re-arms for a future outage.
+        with open(os.path.join(self.train, "device.json"), "w") as f:
+            json.dump({"schema": "afterword.training.device", "v": 1, "deviceID": DEV, "platform": "ios",
+                       "name": "Konstantin's iPhone", "generation": 1, "retentionDays": 21}, f)
+        self.dictation(1, NOW + 7200)
+        self.pull(now=NOW + 7200)
+        write_pulls([ok(NOW + 7200)])
+        # New outage while tailnet HTTPS still syncs for the same deviceID.
+        t0 = NOW + 10800
+        write_pulls([fail(t0 + i * 3600) for i in range(25)] + [ok(t0 + 10 * 3600, device=f"tailnet:{DEV}")])
+        alerts2 = check_alerts(self.vault, now=t0 + 25 * 3600)
+        self.assertEqual([(a["kind"], a["deviceID"], a["count"]) for a in alerts2], [("pull", ch, 25)])
+        self.assertIn("Konstantin's iPhone", alerts2[0]["message"])
+        self.assertIn("another channel for this device is still syncing", alerts2[0]["message"])
+        # Abandoned channel whose last failure is > ALERT_LOOKBACK old stays quiet.
+        self.assertEqual(check_alerts(self.vault, now=t0 + 25 * 3600 + ALERT_LOOKBACK + 60, dry_run=True), [])
+
+    def test_truncation_alerts_on_hub_2b_or_blind_listening_without_words(self):
+        t0 = time.time() - ALERT_COOLDOWN - 600
+        t1 = time.time()
+        secret_50 = " ".join(f"secretword{i}" for i in range(50))
+        secret_20 = " ".join(f"secretword{i}" for i in range(20))
+        secret_30 = " ".join(f"secretword{i}" for i in range(30))
+        # Clip 1: 20 of 50 words (<50% and 30 missing) against hub 2B -> alerts without leaking words.
+        id1 = self.dictation(1, t0 - 600, extra={"rawText": secret_20, "insertedText": secret_20})
+        # Clip 2: 30 of 50 words (60% >= 50%) -> no alert.
+        id2 = self.dictation(2, t0 - 500, extra={"rawText": secret_30, "insertedText": secret_30})
+        # Clip 3: 8 of 20 words (<50% but only 12 missing < 20) -> no alert.
+        id3 = self.dictation(3, t0 - 400, extra={"rawText": " ".join(f"w{i}" for i in range(8)),
+                                                 "insertedText": " ".join(f"w{i}" for i in range(8))})
+        # Clip 4: rawText matches hub 2B (50 words), cleanup shortened insertedText (8 words) -> no alert.
+        id4 = self.dictation(4, t0 - 300, extra={"rawText": secret_50, "insertedText": "short cleaned text"})
+        # Clip 5: calibration clip with <50% & >=20 missing -> never alerts (wav=None avoids live app call in test).
+        id5 = self.dictation(5, t0 - 200, wav=None, extra={
+            "rawText": secret_20, "insertedText": secret_20,
+            "calibration": {"run": "r1", "round": 1, "mode": "iphone-mic", "sentence": 1, "reference": secret_50}})
+        self.pull(now=t0)
+        for rid, at, text in ((id1, t0 - 600, secret_50), (id2, t0 - 500, secret_50), (id3, t0 - 400, secret_20),
+                              (id4, t0 - 300, secret_50), (id5, t0 - 200, secret_50)):
+            day = self.vault.p("devices", DEV, utc_day(at), "derived")
+            os.makedirs(day, exist_ok=True)
+            write_json(os.path.join(day, f"{rid}.asr.json"), {
+                "schema": "afterword.training.asr", "v": 1, "id": rid,
+                "transcripts": [{"engine": "cohere-2b", "text": text}]})
+        alerts = check_alerts(self.vault, now=t0)
+        self.assertEqual([(a["kind"], a["count"], a["of"]) for a in alerts], [("truncation", 1, 4)])
+        self.assertIn("kept under half the spoken words (worst: 20 of 50 words vs hub 2B, 30 missing", alerts[0]["message"])
+        self.assertNotIn(b"secretword", read_bytes(self.vault.p(ALERTS)))
+        # Blind listening alone triggers too (after cooldown).
+        id6 = self.dictation(6, t1 - 60, extra={"rawText": secret_20, "insertedText": secret_20})
+        self.pull(now=t1)
+        listen_record(self.vault, id6, "codex:gpt-6.3-astra",
+                      json.dumps({"transcript": secret_50, "defects": []}), now=t1)
+        alerts2 = check_alerts(self.vault, now=t1)
+        self.assertEqual([(a["kind"], a["count"]) for a in alerts2], [("truncation", 1)])
+        self.assertIn("20 of 50 words vs blind listening, 30 missing", alerts2[0]["message"])
+        self.assertNotIn(b"secretword", read_bytes(self.vault.p(ALERTS)))
 
     def test_install_listener(self):
         home, ts, calls = self.home, "/fake/tailscale", []
