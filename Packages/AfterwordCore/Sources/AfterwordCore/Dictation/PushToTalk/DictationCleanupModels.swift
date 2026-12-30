@@ -588,6 +588,9 @@ public enum DictationCleanupGuard {
         // their spelling, names and wording.
         let settled = hasSelfCorrection ? settledTextForWordingChecks(original, candidate: trimmed) : original
         if !keepsSpelledLetters(settled, in: trimmed) { return .reject("spelling_changed") }
+        if !hasSelfCorrection, swapsSingleName(original, trimmed, heard: origWords, reply: candWords) {
+            return .reject("name_dropped")
+        }
         if !droppedNames(settled, candWords: candWords, terms: glossaryTerms).isEmpty { return .reject("name_dropped") }
         if !keepsBluntWords(settled, candWords: candWords) { return .reject("wording_softened") }
         if origContent.count >= 6, addsUnspokenWord(origWords: origWords, candWords: candWords, knownEmailLocals: knownEmailLocals) { return .reject("not_said") }
@@ -902,6 +905,23 @@ public enum DictationCleanupGuard {
             return matches(rawKept, spellings: spellings, longest: longest)
                 || matches(listKept, spellings: spellings, longest: longest)
         }
+    }
+
+    /// A single name swap can keep every other word in a short question. Let
+    /// spelling repairs through, but don't accept an unrelated name in its place.
+    private static func swapsSingleName(_ original: String, _ candidate: String, heard: [String], reply: [String]) -> Bool {
+        guard heard.count == reply.count, let i = heard.indices.first(where: { heard[$0] != reply[$0] }),
+              i > 0, heard[(i + 1)...] == reply[(i + 1)...] else { return false }
+        let old = heard[i], new = reply[i]
+        guard old.count >= 3, new.count >= 3, !isFunctionWord(old), !isFunctionWord(new),
+              !interjections.contains(old), !interjections.contains(new) else { return false }
+        func names(_ text: String, _ word: String) -> Bool {
+            text.split { !$0.isLetter && !$0.isNumber && $0 != "'" && $0 != "’" }.contains {
+                $0.first?.isUppercase == true && nameStem($0) == nameStem(word)
+            }
+        }
+        return names(original, old) && names(candidate, new)
+            && !tokenMatches(old, in: [new]) && !soundsLike([old], [new])
     }
 
     /// The names said more than once ("the Fable review … the Fable review") that aren't there even once, nor a word that
