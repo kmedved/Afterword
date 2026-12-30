@@ -121,6 +121,7 @@ private final class HandheldPMDesk {
         let cards: [HandheldPMCard]
         let hub: Bool
         let expires: ContinuousClock.Instant
+        var dotReplyID: UUID? = nil
 
         func card(_ key: String, for device: String) -> HandheldPMCard? {
             guard self.device == device, .now < expires else { return nil }
@@ -401,9 +402,18 @@ private final class HandheldPMDesk {
             // Polls carry no page ID and must leave a desktop user's selection alone.
             let open = request.pageID != nil && reading?.id == request.pageID &&
                 reading?.card(key, for: device)?.options == [HandheldGrok.hello]
-            let cards = await desktop.read(key: key, replyTo: request.replyTo, open: open)
+            // With Dot dismissed, Refresh should keep the completed answer
+            // on this device without reopening the Mac panel.
+            let dotID = key == HandheldPanel.dot.rawValue ? request.replyTo : nil
+            let cards: [HandheldPMCard]
+            if let dotID, reading?.dotReplyID == dotID, let card = reading?.card(key, for: device), card.state == "ready" {
+                cards = [card]
+            } else {
+                cards = await desktop.read(key: key, replyTo: request.replyTo, open: open)
+            }
             guard unlocked else { return answer("locked") }
-            reading = Reading(id: request.id, device: device, cards: cards, hub: false, expires: .now + .seconds(900))
+            reading = Reading(id: request.id, device: device, cards: cards, hub: false,
+                              expires: .now + .seconds(900), dotReplyID: dotID)
             let service = HandheldPanel(rawValue: key)?.title ?? "Grok"
             log.info("R1 \(service): \(cards.first?.state ?? "unavailable"), \(cards.count) cards")
             return .pocket(state: cards.isEmpty ? "unavailable" : "ready", cards: cards, next: nil, partial: false)

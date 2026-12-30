@@ -79,7 +79,7 @@ public struct HandheldGrok: Equatable, Sendable {
     }
 
     public var invitation: HandheldPMCard {
-        card("ready", "Ready to talk", "Hold the gray button and speak. Release to review.", greeting: true)
+        card("ready", "Ready to talk", "Hold the gray button to ask this Bot.", greeting: true)
     }
     public static let hello = "Reply with just “Hello, Rabbit!” No tools or other actions."
 

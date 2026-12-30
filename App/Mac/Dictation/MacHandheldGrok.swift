@@ -5,11 +5,14 @@ import ApplicationServices
 import Security
 
 /// The signed-in desktop app. Browsing the R1 picker only reads the sidebar.
-/// Only a reviewed send or an explicit Last reply may change the desktop chat.
+/// Only a send or an explicit Last reply may change the desktop chat.
 /// Accessibility calls run serially off the dictation and UI threads.
 actor MacHandheldDesktop {
     private let bundle = "com.anysphere.sand"
     let log: AppLog
+    // Dot is a floating panel. It can own the keyboard while T3 still appears
+    // frontmost to NSWorkspace. Only return a panel the handset opened.
+    var openedDot: (id: UUID, window: AXUIElement)?
 
     init(log: AppLog) { self.log = log }
 
@@ -79,7 +82,7 @@ actor MacHandheldDesktop {
     }
 
     /// An AX press can time out after taking effect. The handset checks for the
-    /// tagged echo in either case. Only a new, reviewed question may press again.
+    /// tagged echo in either case. Only a new question may press again.
     func send(key: String, id: UUID, text: String) async -> String {
         if let panel = HandheldPanel(rawValue: key) {
             return await sendPanel(panel, id: id, text: text)

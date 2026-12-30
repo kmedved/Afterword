@@ -2,6 +2,7 @@
 import AfterwordCore
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 
 extension MacHandheldDesktop {
     private static let dotBundle = "com.openai.sky.app"
@@ -13,9 +14,9 @@ extension MacHandheldDesktop {
             return panel.card("offline", "Open Dot on the Studio", "In ChatGPT, open Dot’s profile and enable Customize → Menu bar. Then tap Refresh.")
         }
         guard let id else {
-            return panel.card("ready", "Ready", "Hold the gray button and speak. Release to review.", options: [HandheldGrok.hello])
+            return panel.card("ready", "Ready", "Hold the gray button to ask your Dot.", options: [HandheldGrok.hello])
         }
-        guard let current = await dotWindow(app, open: open) else {
+        guard let current = await dotWindow(app, id: id, open: open) else {
             return panel.card("offline", "Dot panel closed", "Go back and tap Last reply to reopen Dot on the Studio.")
         }
         if open, let expand = current.expand, unlocked {
@@ -25,7 +26,11 @@ extension MacHandheldDesktop {
         guard unlocked, let reading = dotContents(app, transcript: true) else {
             return panel.card("checking", "Checking delivery", "Waiting for the Dot panel…")
         }
-        return HandheldPanel.dotReply(id, in: reading.turns)
+        let card = HandheldPanel.dotReply(id, in: reading.turns)
+        if card.state == "ready", openedDot?.id == id {
+            await returnDotPanel(app)
+        }
+        return card
     }
 
     /// Each destination has a separate signed process. Neither uses the
@@ -33,7 +38,7 @@ extension MacHandheldDesktop {
     func sendPanel(_ panel: HandheldPanel, id: UUID, text: String) async -> String {
         if panel == .skydive { return await startSkydive(text) }
         guard unlocked, let app = signedApp(bundle: Self.dotBundle, team: Self.openAITeam),
-              let current = await dotWindow(app, open: true) else { return "unavailable" }
+              let current = await dotWindow(app, id: id, open: true) else { return "unavailable" }
         guard !current.busy, attribute(current.send, "AXEnabled") as? Bool == false,
               value(current.field, "AXValue") == "" else {
             log.info("R1 Dot: panel busy or no empty field")
@@ -75,8 +80,9 @@ extension MacHandheldDesktop {
 
     /// The menu bar helper is a separate, signed native application. Reopening
     /// its existing instance reveals the panel without activating the main app.
-    private func dotWindow(_ app: AXUIElement, open: Bool) async -> DotWindow? {
+    private func dotWindow(_ app: AXUIElement, id: UUID, open: Bool) async -> DotWindow? {
         if let current = dotContents(app) { return current }
+        openedDot = nil
         var pid: pid_t = 0
         guard open, unlocked, AXUIElementGetPid(app, &pid) == .success,
               let url = NSRunningApplication(processIdentifier: pid)?.bundleURL else { return nil }
@@ -88,9 +94,35 @@ extension MacHandheldDesktop {
         for _ in 0..<30 {
             try? await Task.sleep(for: .milliseconds(80))
             guard unlocked else { return nil }
-            if let current = dotContents(app) { return current }
+            if let current = dotContents(app) {
+                openedDot = (id, current.window)
+                return current
+            }
         }
         return dotContents(app, diagnose: true)
+    }
+
+    /// Dot's menu panel has no close button or AXCancel. One Escape folds an
+    /// expanded transcript and another dismisses it. Never send a global key
+    /// or activate a different app. The owner may already have moved on.
+    private func returnDotPanel(_ app: AXUIElement) async {
+        guard let opened = openedDot else { return }
+        openedDot = nil
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(app, &pid) == .success else { return }
+        for _ in 0..<2 {
+            guard unlocked, openedDot == nil,
+                  let current = dotContents(app), CFEqual(opened.window, current.window),
+                  !current.busy, value(current.field, "AXValue") == "",
+                  attribute(current.send, "AXEnabled") as? Bool == false else { return }
+            for down in [true, false] {
+                let escape = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Escape), keyDown: down)
+                escape?.flags = []
+                escape?.postToPid(pid)
+            }
+            try? await Task.sleep(for: .milliseconds(180))
+        }
+        if dotContents(app) != nil { log.info("R1 Dot: panel remained open after reply") }
     }
 
     private func dotContents(_ app: AXUIElement, transcript: Bool = false, diagnose: Bool = false) -> DotWindow? {
