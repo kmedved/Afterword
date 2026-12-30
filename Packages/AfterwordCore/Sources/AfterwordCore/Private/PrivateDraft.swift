@@ -122,8 +122,8 @@ public final class PrivateDraftWriter: @unchecked Sendable {
         do {
             try file.write(contentsOf: unwritten)
         } catch {
-            // Part of it may be there. Nothing after that could be read.
-            isTorn = true
+            // Part of it may be there. Nothing after that could be read. It goes now if it can: this may be the last write.
+            isTorn = (try? file.truncate(atOffset: UInt64(end))) == nil
             throw error
         }
         end += unwritten.count
@@ -139,7 +139,8 @@ public struct PrivateDraft: Sendable {
     let byteCount: Int64
     let sha256: String
     let durationMs: Int
-    /// Something in the middle of it doesn't open, and there is more after that.
+    /// There is more after the last chunk that opens: one that was being written when Afterword was killed, or sound that
+    /// can't be read. Nothing tells the two apart for certain.
     let isDamaged: Bool
     private let url: URL
     private let keys: PrivateKeyRing
@@ -206,16 +207,14 @@ public struct PrivateDraft: Sendable {
         private var number: UInt64 = 0
         /// How much is left after the last whole chunk.
         private var rest: Int
-        /// A whole chunk didn't open, or can't have had the size it says.
-        private var isBroken = false
 
-        /// Asked once there is no next one: whether that is more than where it was cut off. A chunk that was being written when
-        /// Afterword was killed isn't whole, and is shorter than this.
-        var isDamaged: Bool { isBroken || rest > PrivateDraftFormat.maximumChunkSize + 4 + PrivateDraftFormat.tagSize }
+        /// Asked once there is no next one.
+        var isDamaged: Bool { rest > 0 }
 
         init(_ id: UUID, at url: URL, _ keys: PrivateKeyRing) throws {
-            rest = Int(try StoreFiles.plainByteCount(at: url)) - PrivateDraftFormat.headerSize
             file = try FileHandle(forReadingFrom: url)
+            rest = Int(try file.seekToEnd()) - PrivateDraftFormat.headerSize
+            try file.seek(toOffset: 0)
             let header = Data(try file.read(upToCount: PrivateDraftFormat.headerSize) ?? Data())
             guard header.count == PrivateDraftFormat.headerSize, header.starts(with: PrivateDraftFormat.magic),
                   header[4] == PrivateDraftFormat.version else { throw SealedFileError.unreadableFormat }
@@ -229,15 +228,9 @@ public struct PrivateDraft: Sendable {
             try autoreleasepool {
                 guard let start = try file.read(upToCount: 4), start.count == 4 else { return nil }
                 let size = Int(start.bigEndian(UInt32.self, at: 0)) + PrivateDraftFormat.tagSize
-                guard size <= PrivateDraftFormat.maximumChunkSize + PrivateDraftFormat.tagSize else {
-                    isBroken = true
-                    return nil
-                }
-                guard let sealed = try file.read(upToCount: size), sealed.count == size else { return nil }
-                guard let plain = try? PrivateDraftFormat.open(sealed, number: number, key, context), let kind = plain.first else {
-                    isBroken = true
-                    return nil
-                }
+                guard size <= PrivateDraftFormat.maximumChunkSize + PrivateDraftFormat.tagSize,
+                      let sealed = try file.read(upToCount: size), sealed.count == size,
+                      let plain = try? PrivateDraftFormat.open(sealed, number: number, key, context), let kind = plain.first else { return nil }
                 guard let chunk = PrivateDraftFormat.Chunk(rawValue: kind) else { throw SealedFileError.unreadableFormat }
                 number += 1
                 rest -= 4 + size

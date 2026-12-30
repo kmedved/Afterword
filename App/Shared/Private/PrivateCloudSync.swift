@@ -306,7 +306,9 @@ extension AfterwordCloudSync {
             }
         case .conflict:
             guard let privateStores else { throw PrivateSyncError.locked }
-            if let copy = try await privateStores.merge(remote, as: item, base: last?.main) { privateUploads.insert(copy) }
+            if let copy = try await privateStores.merge(
+                remote, as: item, base: last?.main, keptVersions: last?.hasVersions == true
+            ) { privateUploads.insert(copy) }
             log.info("Merged a private item that was changed on two devices")
         }
         if let here = try replica.content(of: item), here.digest != remote.digest {

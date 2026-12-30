@@ -20,7 +20,8 @@ enum RecordingIntentRunner {
         switch outcome {
         case .started: return "Recording started."
         case .alreadyRecording: return "Already recording."
-        case .stopped: return "Recording saved."
+        // What is there is saved, and what went wrong with it, if anything did, is said.
+        case .stopped: return store.capture.lastError.map { "\($0)" } ?? "Recording saved."
         case .alreadyStopped: return "Not recording."
         case .busy: throw AfterwordIntentError(message: "Afterword is busy. Try again in a moment.")
         case .failed, .openedOutbox:

@@ -165,6 +165,8 @@ public struct KeyboardResult: Codable, Equatable, Sendable, Identifiable {
     public let replacedSelection: String?
     /// As in `KeyboardCommand`.
     public var isPrivate: Bool?
+    /// When a private one was said: the share sheet is given no earlier ones (`KeyboardBridge.mayPass`).
+    public var recordedAt: TimeInterval?
     #if !AFTERWORD_DISTRIBUTION
     public var recentDictationDiagnostic: RecentDictationDiagnostic?
     public var hubDictation: HubHeardDictation?
@@ -212,6 +214,8 @@ public struct KeyboardHeldDictation: Codable, Equatable, Sendable {
     public let style: DictationStyle?
     /// As in `KeyboardCommand`.
     public var isPrivate: Bool?
+    /// When a private one was said: the share sheet is given no earlier ones (`KeyboardBridge.mayPass`).
+    public var recordedAt: TimeInterval?
     #if !AFTERWORD_DISTRIBUTION
     public var recentDictationDiagnostic: RecentDictationDiagnostic?
     #endif

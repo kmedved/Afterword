@@ -20,6 +20,7 @@ public final class KeyboardDictationDelivery {
         public let style: DictationStyle?
         /// Said in the Private section: offered only while it's open.
         public private(set) var isPrivate = false
+        private(set) var recordedAt: TimeInterval?
         #if !AFTERWORD_DISTRIBUTION
         public private(set) var pipelineDiagnostic: RecentDictationDiagnostic?
         #endif
@@ -33,7 +34,7 @@ public final class KeyboardDictationDelivery {
 
         init(_ result: KeyboardResult) {
             self.init(id: result.id, text: result.text, held: false, style: result.style)
-            isPrivate = result.isPrivate == true
+            (isPrivate, recordedAt) = (result.isPrivate == true, result.recordedAt)
             #if !AFTERWORD_DISTRIBUTION
             self.pipelineDiagnostic = result.recentDictationDiagnostic
             #endif
@@ -41,7 +42,7 @@ public final class KeyboardDictationDelivery {
 
         init(_ held: KeyboardHeldDictation) {
             self.init(id: held.id, text: held.text, held: true, style: held.style)
-            isPrivate = held.isPrivate == true
+            (isPrivate, recordedAt) = (held.isPrivate == true, held.recordedAt)
             #if !AFTERWORD_DISTRIBUTION
             self.pipelineDiagnostic = held.recentDictationDiagnostic
             #endif
@@ -231,7 +232,7 @@ public final class KeyboardDictationDelivery {
         guard let offer else { return false }
         self.offer = nil
         offeredResultIDs.remove(offer.id)
-        guard !offer.isPrivate || bridge.isPrivateField() else { return false }
+        guard bridge.mayPass(isPrivate: offer.isPrivate, recordedAt: offer.recordedAt) else { return false }
         if offer.held {
             switch bridge.heldDictation?.id {
             case offer.id?:

@@ -1060,7 +1060,7 @@ final class PhoneDictationSessionService {
                     cleanupNoticeDetail: cleanupNotice?.detail,
                     replacedSelection: isEditMode ? originalSelection : nil
                 )
-                if record.isPrivate { baseResult.isPrivate = true }
+                if record.isPrivate { (baseResult.isPrivate, baseResult.recordedAt) = (true, record.recordedAt) }
                 #if AFTERWORD_OWNER_BUILD
                 var result = baseResult
                 result.hubDictation = hub.dictation
@@ -1126,7 +1126,7 @@ final class PhoneDictationSessionService {
                     )
                     self.fail(
                         // The bridge takes no private text once the section is closed.
-                        record.isPrivate && self.bridge?.isPrivateField() != true
+                        self.bridge?.mayPass(isPrivate: record.isPrivate, recordedAt: record.recordedAt) == false
                             ? "Private is locked. Kept to try again" : "Couldn't reach the keyboard. Copy the text in Afterword",
                         jobID: job.id
                     )

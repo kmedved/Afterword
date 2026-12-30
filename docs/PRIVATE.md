@@ -51,8 +51,8 @@ on the disk in the clear, and no index is written at the end, so a kill costs at
 - **The writer needs only that file's key,** so recording goes on while the section is locked.
 - **Taking it in** (`PrivateStores.takeInDrafts`) happens right after Stop, or at the next unlock when it was stopped behind
   the lock or cut off. Everything up to the last whole chunk becomes a recording, sealed like the others, and only then the
-  draft goes. If a chunk in the middle doesn't open, what was before it becomes the recording and the draft is kept as
-  `<uuid>.damaged`.
+  draft goes. If anything is left after that chunk, the draft is kept too, as `<uuid>.damaged`: a piece that was being written
+  at a kill looks the same as a damaged one.
 - **Nothing takes the engine's place if it can't start:** the other ways to record write files in the clear.
 - **To transcribe or export it, it is opened into `Private/Open/`,** like any private recording: speech engines and other
   apps read files. Those copies are the only times its sound is on the disk in the clear. A transcription's goes when the job
@@ -126,3 +126,6 @@ On the Mac, [MAC_DICTATION.md](MAC_DICTATION.md). On the iPhone the app tells th
 (`KeyboardBridge.setPrivateField`), renewed every ten seconds and good for thirty. Meanwhile the keyboard learns nothing, keeps
 nothing, and sends nothing. A dictation that is waiting to be typed survives a short look at another app, where it can't be
 had, and goes when the section locks. Edit Mode and translation say "Not available in Private".
+
+A private note in the share sheet says the same for itself (`setPrivateShare`), so the section may lock meanwhile. The share
+sheet asks for no Face ID: it is given only what was dictated in it, never what still waits for the section to open.

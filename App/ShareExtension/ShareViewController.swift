@@ -117,16 +117,18 @@ private final class ShareModel {
         return parts.joined(separator: "\n")
     }
 
-    /// The type to load a file as. Nil for words and links, which go into the note's text. Types are listed by fidelity, so a
-    /// concrete one (`com.apple.quicktime-movie`) wins over `public.movie`, which has no filename extension.
+    /// The type to load a file as. Nil for words and links, which go into the note's text. Sound and video go before a picture
+    /// of them, and both before a caption. Types are listed by fidelity, so a concrete one (`com.apple.quicktime-movie`) wins
+    /// over `public.movie`, which has no filename extension.
     private static func fileType(of provider: NSItemProvider) -> UTType? {
         let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }
         let isFile = types.contains { $0.conforms(to: .fileURL) }
         let data = types.filter { $0.conforms(to: .data) && !$0.conforms(to: .url) }
-        // Whatever else it is offered as: a video can come with its link or a caption.
-        let media = data.filter { type in (mediaTypes + [.image]).contains { type.conforms(to: $0) } }
-        if media.isEmpty, !isFile, types.contains(where: { $0.conforms(to: .url) || $0.conforms(to: .text) }) { return nil }
-        return (media + data).first { $0.preferredFilenameExtension != nil } ?? media.first ?? data.first ?? (isFile ? .data : nil)
+        func best(of types: [UTType]) -> UTType? { types.first { $0.preferredFilenameExtension != nil } ?? types.first }
+        if let media = best(of: data.filter { type in mediaTypes.contains { type.conforms(to: $0) } })
+            ?? best(of: data.filter { $0.conforms(to: .image) }) { return media }
+        if !isFile, types.contains(where: { $0.conforms(to: .url) || $0.conforms(to: .text) }) { return nil }
+        return best(of: data) ?? (isFile ? .data : nil)
     }
 
     private static func words(of provider: NSItemProvider) async -> String? {
@@ -276,8 +278,9 @@ private struct ShareSheet: View {
         // What is typed or dictated for Private stays on this iPhone, as in the section itself (`PrivateSection.tellKeyboard`).
         .task(id: model.isTypingForPrivate) {
             guard model.isTypingForPrivate, let bridge = KeyboardBridge.shared() else { return }
-            repeat { bridge.setPrivateField(until: .now + 30) } while (try? await Task.sleep(for: .seconds(10))) != nil
-            bridge.setPrivateField(until: nil)
+            let start = Date()
+            repeat { bridge.setPrivateShare(from: start, until: .now + 30) } while (try? await Task.sleep(for: .seconds(10))) != nil
+            bridge.setPrivateShare(from: start, until: nil)
         }
     }
 

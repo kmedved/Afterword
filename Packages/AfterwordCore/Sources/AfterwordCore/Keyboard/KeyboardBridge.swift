@@ -28,6 +28,7 @@ public final class KeyboardBridge: @unchecked Sendable {
         case fullAccess = "full-access.json"
         case consumedHandoffs = "consumed-handoffs.json"
         case privateField = "private-field.json"
+        case privateShare = "private-share.json"
     }
 
     /// One file per pending handoff (`<id>.json`), so claiming one never touches another.
@@ -241,7 +242,7 @@ public final class KeyboardBridge: @unchecked Sendable {
     /// once. Returns whether the keyboard will read it that way.
     @discardableResult
     public func setPrivateField(until: Date?, keepingTextUntil: Date? = nil) -> Bool {
-        let wasOn = isPrivateField()
+        let wasOn = isPrivateSectionOpen()
         if until != nil || keepingTextUntil != nil {
             if !keepsPrivateText() { forgetPrivateText() }
             write(
@@ -251,18 +252,49 @@ public final class KeyboardBridge: @unchecked Sendable {
             try? FileManager.default.removeItem(at: url(for: .privateField))
             forgetPrivateText()
         }
-        let isOn = isPrivateField()
+        let isOn = isPrivateSectionOpen()
         #if os(iOS) || os(macOS)
         if isOn != wasOn { KeyboardBridgeSignal.privateField.post() }
         #endif
         return isOn == (until.map { $0 > Date() } ?? false)
     }
 
-    /// Whether what's typed or dictated now is in the Private section: nothing of it is learned, kept or sent. A
-    /// dictation that starts then is private for good (`isPrivate`). One small file, usually missing: cheap enough
+    private struct PrivateShare: Codable {
+        var from: TimeInterval
+        var until: TimeInterval
+    }
+
+    /// The same for a note that is written for the Private section in the share sheet, since `start`, or nil once it isn't. The
+    /// section can lock meanwhile, so neither changes what the other said. The section is not open then: of private text the
+    /// share sheet gets only what was said since `start`.
+    public func setPrivateShare(from start: Date, until: Date?) {
+        let wasOn = privateShareStart() != nil
+        if let until {
+            write(PrivateShare(from: start.timeIntervalSince1970, until: until.timeIntervalSince1970), to: .privateShare)
+        } else {
+            try? FileManager.default.removeItem(at: url(for: .privateShare))
+            if !keepsPrivateText() { forgetPrivateText() }
+        }
+        #if os(iOS) || os(macOS)
+        if wasOn != (privateShareStart() != nil) { KeyboardBridgeSignal.privateField.post() }
+        #endif
+    }
+
+    /// Whether what's typed or dictated now is for the Private section: nothing of it is learned, kept or sent. A
+    /// dictation that starts then is private for good (`isPrivate`). Two small files, usually missing: cheap enough
     /// to ask before every write.
     public func isPrivateField(now: Date = Date()) -> Bool {
+        isPrivateSectionOpen(now: now) || privateShareStart(now: now) != nil
+    }
+
+    /// Whether the section itself is on screen, unlocked.
+    public func isPrivateSectionOpen(now: Date = Date()) -> Bool {
         (privateField?.until ?? 0) > now.timeIntervalSince1970
+    }
+
+    private func privateShareStart(now: Date = Date()) -> TimeInterval? {
+        guard access(url(for: .privateShare).path, F_OK) == 0, let share: PrivateShare = read(.privateShare) else { return nil }
+        return share.until > now.timeIntervalSince1970 ? share.from : nil
     }
 
     /// Whether private text still waiting here may be asked for yet: the section is on screen, or was a moment ago.
@@ -274,25 +306,33 @@ public final class KeyboardBridge: @unchecked Sendable {
         access(url(for: .privateField).path, F_OK) == 0 ? read(.privateField) : nil
     }
 
-    /// Drops the private text still waiting here to be typed or pasted.
+    /// Drops the private text still waiting here to be typed or pasted, but for what was said in the share sheet that is open.
     public func forgetPrivateText() {
+        let start = privateShareStart()
+        func isOfShare(_ recordedAt: TimeInterval?) -> Bool { start.map { (recordedAt ?? 0) >= $0 } ?? false }
         withExclusiveAccess(onLockFailure: { () }) {
-            try? FileManager.default.removeItem(at: url(for: .privateResult))
-            if let held: KeyboardHeldDictation = unlockedRead(.heldDictation), held.isPrivate == true {
+            let result: KeyboardResult? = unlockedRead(.privateResult)
+            if !isOfShare(result?.recordedAt) { try? FileManager.default.removeItem(at: url(for: .privateResult)) }
+            if let held: KeyboardHeldDictation = unlockedRead(.heldDictation), held.isPrivate == true, !isOfShare(held.recordedAt) {
                 try? FileManager.default.removeItem(at: url(for: .heldDictation))
             }
         }
     }
 
-    /// Private text is neither taken nor given out here while the Private section is closed.
-    private func mayPass(isPrivate: Bool?) -> Bool { isPrivate != true || isPrivateField() }
+    /// Whether what was said at `recordedAt` may be typed, offered or tried again now. If it is private, only in the open
+    /// section, or in the share sheet it was said in.
+    public func mayPass(isPrivate: Bool?, recordedAt: TimeInterval?, now: Date = Date()) -> Bool {
+        if isPrivate != true || isPrivateSectionOpen(now: now) { return true }
+        guard let start = privateShareStart(now: now), let recordedAt else { return false }
+        return recordedAt >= start
+    }
 
     // MARK: Results (app -> keyboard)
 
     /// Returns whether the result reads back, so a keyboard finds it.
     @discardableResult
     public func publishResult(_ result: KeyboardResult) -> Bool {
-        guard mayPass(isPrivate: result.isPrivate) else { return false }
+        guard mayPass(isPrivate: result.isPrivate, recordedAt: result.recordedAt) else { return false }
         let file: File = result.isPrivate == true ? .privateResult : .result
         return lock.withLock {
             unlockedWrite(result, to: file)
@@ -302,10 +342,9 @@ public final class KeyboardBridge: @unchecked Sendable {
 
     /// The newest result no keyboard has claimed yet, if still offerable.
     public func pendingResult(at now: TimeInterval = Date().timeIntervalSince1970) -> KeyboardResult? {
-        // Private text isn't given out while the Private section is closed.
-        let files: [File] = isPrivateField(now: Date(timeIntervalSince1970: now)) ? [.privateResult, .result] : [.result]
-        return files.lazy.compactMap { file -> KeyboardResult? in
+        [File.privateResult, .result].lazy.compactMap { file -> KeyboardResult? in
             guard let result: KeyboardResult = self.read(file), result.isOfferable(at: now),
+                  self.mayPass(isPrivate: result.isPrivate, recordedAt: result.recordedAt, now: Date(timeIntervalSince1970: now)),
                   let claim = self.claimURL(for: result.id), !FileManager.default.fileExists(atPath: claim.path) else { return nil }
             return result
         }.first
@@ -342,7 +381,8 @@ public final class KeyboardBridge: @unchecked Sendable {
     // MARK: Held dictation (keyboard -> next keyboard)
 
     public var heldDictation: KeyboardHeldDictation? {
-        guard let held: KeyboardHeldDictation = read(.heldDictation), mayPass(isPrivate: held.isPrivate) else { return nil }
+        guard let held: KeyboardHeldDictation = read(.heldDictation),
+              mayPass(isPrivate: held.isPrivate, recordedAt: held.recordedAt) else { return nil }
         return held
     }
 
@@ -350,7 +390,7 @@ public final class KeyboardBridge: @unchecked Sendable {
     /// or dismissed: there's room for one, and an earlier one's audio is already gone. Checked and
     /// written under the cross-process file lock, then read back. Returns whether it's on disk.
     public func holdDictation(_ held: KeyboardHeldDictation, at now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
-        guard mayPass(isPrivate: held.isPrivate) else { return false }
+        guard mayPass(isPrivate: held.isPrivate, recordedAt: held.recordedAt) else { return false }
         return withExclusiveAccess(onLockFailure: { false }) {
             if let waiting: KeyboardHeldDictation = unlockedRead(.heldDictation), waiting.id != held.id, !waiting.isExpired(at: now) {
                 return false
@@ -521,7 +561,7 @@ public enum KeyboardBridgeSignal: String, CaseIterable, Sendable {
     case snapshot = "afterword.keyboard.snapshot"
     /// Either side changed preferences.
     case preferences = "afterword.keyboard.preferences"
-    /// Afterword's Private section opened or closed (`KeyboardBridge.setPrivateField`).
+    /// Afterword's Private section opened or closed (`KeyboardBridge.setPrivateField`), or a private note in the share sheet.
     case privateField = "afterword.keyboard.private-field"
 
     #if os(iOS) || os(macOS)

@@ -979,6 +979,38 @@ struct KeyboardBridgeHardeningTests {
         #expect(keyboard.holdDictation(KeyboardHeldDictation(text: "Ordinary words.", document: nil)))
     }
 
+    @Test("A private note in the share sheet is private whatever the section does, and is given only what was said in it")
+    func privateShare() {
+        let start = Date(), before = start.timeIntervalSince1970 - 5, after = start.timeIntervalSince1970 + 1
+        func result(_ recordedAt: TimeInterval) -> KeyboardResult {
+            var result = KeyboardResult(jobID: "J", text: "Private words.", style: .clean, document: nil)
+            (result.isPrivate, result.recordedAt) = (true, recordedAt)
+            return result
+        }
+        let keyboard = KeyboardBridge(directory: directory)
+        bridge.setPrivateField(until: Date(timeIntervalSinceNow: 30))
+        #expect(bridge.publishResult(result(before)))
+        bridge.setPrivateField(until: nil, keepingTextUntil: Date(timeIntervalSinceNow: 60))
+
+        bridge.setPrivateShare(from: start, until: Date(timeIntervalSinceNow: 30))
+        #expect(keyboard.isPrivateField() && !keyboard.isPrivateSectionOpen())
+        #expect(keyboard.pendingResult() == nil && !keyboard.publishResult(result(before)))
+        #expect(!keyboard.mayPass(isPrivate: true, recordedAt: before) && !keyboard.mayPass(isPrivate: true, recordedAt: nil))
+        let said = result(after)
+        #expect(bridge.publishResult(said) && keyboard.pendingResult() == said)
+
+        // The section locks while the note is written.
+        bridge.setPrivateField(until: nil)
+        #expect(keyboard.isPrivateField() && keyboard.pendingResult() == said)
+
+        bridge.setPrivateShare(from: start, until: nil)
+        #expect(!keyboard.isPrivateField() && keyboard.pendingResult() == nil)
+        #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("private-result.json").path))
+        // It lapses by itself too.
+        bridge.setPrivateShare(from: start, until: Date(timeIntervalSinceNow: -1))
+        #expect(!keyboard.isPrivateField())
+    }
+
     @Test("A private dictation stays private wherever it is saved, and an older file is not private")
     func privateMark() throws {
         let command = bridge.send(.start, jobID: "J") { $0.isPrivate = true }

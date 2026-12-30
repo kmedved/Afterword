@@ -273,7 +273,7 @@ public enum KeyboardPendingRecordingStore {
     ) -> Bool {
         let url = fileURL(for: record, in: directory, bridge: bridge)
         return !inFlight.contains(record.id) && mayRetry(record, at: url, now: now) && FileManager.default.fileExists(atPath: url.path)
-            && (!record.isPrivate || bridge.isPrivateField(now: Date(timeIntervalSince1970: now)))
+            && bridge.mayPass(isPrivate: record.isPrivate, recordedAt: record.recordedAt, now: Date(timeIntervalSince1970: now))
     }
 
     /// The saved recording's ✕: deleted unheard, with its record. The others stay.
@@ -378,7 +378,7 @@ public enum KeyboardPendingRecordingStore {
             let settlement: Settlement
             if let text = finished?.text, !text.isEmpty {
                 var held = KeyboardHeldDictation(text: text, document: insertInto, style: finished?.style ?? record.style)
-                if record.isPrivate { held.isPrivate = true }
+                if record.isPrivate { (held.isPrivate, held.recordedAt) = (true, record.recordedAt) }
                 settlement = settle(record, delivery: .hold(held), bridge: bridge, directory: directory, discard: discard)
             } else {
                 // No result at all (cancelled) keeps it: a retry is never thrown away unheard.

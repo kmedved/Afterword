@@ -22,17 +22,18 @@ public struct PrivateStores: Sendable {
     /// it goes back to iCloud, where the other device takes it as it is. `base` is a note's or topic's sealed file as
     /// iCloud last had it. Returns the note that keeps the text that lost, when both devices wrote.
     @discardableResult
-    public func merge(_ remote: PrivateContent, as item: PrivateItem, base: Data?) async throws -> PrivateItem? {
+    public func merge(_ remote: PrivateContent, as item: PrivateItem, base: Data?, keptVersions: Bool = true) async throws -> PrivateItem? {
         switch item {
         case .recording: _ = try await recordings.mergeRemoteManifest(open(remote.main, item))
         case .transcript: _ = try await recordings.mergeRemoteTranscript(open(remote.main, item))
         case .summary: _ = try await recordings.mergeRemoteSummary(open(remote.main, item))
         case .topic: _ = try notes.merge(remote: open(remote.main, item), base: base.flatMap { try? open($0, item) })
         case .note(let id):
-            return try notes.merge(
-                remote: open(remote.main, item), text: text(of: remote, id), versions: versions(of: remote, id),
-                base: base.flatMap { try? open($0, item) }
-            ).conflictCopy.map { .note($0.id) }
+            var base: NoteManifest? = base.flatMap { try? open($0, item) }
+            // This device didn't have the versions `base` tells of.
+            if !keptVersions { base?.history = nil }
+            return try notes.merge(remote: open(remote.main, item), text: text(of: remote, id), versions: versions(of: remote, id), base: base)
+                .conflictCopy.map { .note($0.id) }
         case .audio, .attachment: throw SealedFileError.unreadableFormat
         }
         return nil

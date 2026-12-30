@@ -124,7 +124,8 @@ struct PrivateSectionTests {
             try bytes.prefix(length).write(to: file)
             let draft = try #require(try PrivateDraft(id, at: file, with: keys))
             #expect(draft.endReason == .recovered)
-            #expect(!draft.isDamaged)
+            // Only the last ends with a whole chunk. The others are kept beside the recording: a size that was changed looks the same.
+            #expect(draft.isDamaged == (length < bytes.count))
             #expect(draft.durationMs > last)
             last = draft.durationMs
         }
@@ -179,6 +180,9 @@ struct PrivateSectionTests {
         let bytes = try Data(contentsOf: file)
         try (bytes + [0xFF, 0, 0, 0]).write(to: file)
         #expect(try #require(try PrivateDraft(id, at: file, with: keys)).isDamaged)
+        // A size that is possible, and longer than what is left.
+        try (bytes.prefix(48) + [0, 0, 0x80, 0] + bytes.dropFirst(52)).write(to: file)
+        #expect(throws: SealedFileError.damaged) { try PrivateDraft(id, at: file, with: keys) }
     }
 
     @Test func aDraftNeverBringsBackADeletedRecording() async throws {
@@ -526,6 +530,18 @@ struct PrivateSectionTests {
         try await third.stores.merge(sent, as: item, base: sent.main)
         #expect(try third.stores.notes.loadNote(note.id)?.text == "Three")
         #expect(try third.stores.notes.versions(of: note.id).map(\.text) == [first])
+
+        // Or when the older one had written in it, which left out that there were any, and the newer one has put one aside since.
+        let fourth = Device(keys)
+        var older = try #require(try stores.notes.loadNote(note.id)).manifest
+        older.history = nil
+        let own = "Two and a half, which is longer than the forty bytes"
+        _ = try fourth.stores.notes.merge(remote: older, text: own, base: nil)
+        try fourth.stores.notes.saveText("Four", of: note.id)
+        #expect(try fourth.stores.notes.versions(of: note.id).map(\.text) == [own])
+        #expect(try fourth.replica.store(sent, as: item, lastExchanged: sent.digest) == .conflict)
+        try await fourth.stores.merge(sent, as: item, base: sent.main, keptVersions: false)
+        #expect(try fourth.stores.notes.versions(of: note.id).map(\.text) == [first, own])
     }
 
     @Test func whatAnotherDeviceWroteIsNeverDropped() async throws {
