@@ -25,6 +25,10 @@ public final class HubTranscribeSocketServer: Sendable {
     }
 
     public typealias TranscribeHandler = @Sendable (_ samples: [Float], _ locale: Locale?) async -> Response
+    /// The same with the words to lean towards: nil from a device that sent none of its own.
+    public typealias BiasedTranscribeHandler = @Sendable (
+        _ samples: [Float], _ locale: Locale?, _ biasTerms: [String]?
+    ) async -> Response
     public typealias CleanupHandler = @Sendable (_ text: String, _ request: HubCleanupRequest) async -> HubPipelinedCleanup?
     public typealias WarmHandler = @Sendable () async -> Void
 
@@ -57,15 +61,28 @@ public final class HubTranscribeSocketServer: Sendable {
 
     private let socketURL: URL
     private let onWarm: WarmHandler
-    private let onTranscribe: TranscribeHandler
+    private let onTranscribe: BiasedTranscribeHandler
     private let onCleanup: CleanupHandler?
     private let log: @Sendable (String) -> Void
     private let socket = Mutex<PrivateUnixSocket?>(nil)
 
-    public init(
+    public convenience init(
         socketURL: URL,
         onWarm: @escaping WarmHandler = {},
         onTranscribe: @escaping TranscribeHandler,
+        onCleanup: CleanupHandler? = nil,
+        log: @escaping @Sendable (String) -> Void = { _ in }
+    ) {
+        self.init(
+            socketURL: socketURL, onWarm: onWarm, onBiasedTranscribe: { samples, locale, _ in await onTranscribe(samples, locale) },
+            onCleanup: onCleanup, log: log
+        )
+    }
+
+    public init(
+        socketURL: URL,
+        onWarm: @escaping WarmHandler = {},
+        onBiasedTranscribe onTranscribe: @escaping BiasedTranscribeHandler,
         onCleanup: CleanupHandler? = nil,
         log: @escaping @Sendable (String) -> Void = { _ in }
     ) {
@@ -148,7 +165,9 @@ public final class HubTranscribeSocketServer: Sendable {
         guard pcm.count == byteCount else { return failure("invalid", "truncated PCM body") }
 
         let locale = header.locale?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        switch await onTranscribe(Self.decodeInt16LEToFloat(pcm), locale.isEmpty ? nil : Locale(identifier: locale)) {
+        switch await onTranscribe(
+            Self.decodeInt16LEToFloat(pcm), locale.isEmpty ? nil : Locale(identifier: locale), header.cleanup?.recognitionTerms
+        ) {
         case .ok(let text, let engine, let asrMs, let audioMs):
             var reply: [String: Any] = ["ok": true, "text": text, "engine": engine, "asrMs": asrMs, "audioMs": audioMs]
             if let cleanup = header.cleanup, let onCleanup,

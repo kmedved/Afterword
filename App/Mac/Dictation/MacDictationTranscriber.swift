@@ -74,14 +74,43 @@ enum MacDictationModel: Hashable, Sendable {
 /// What one recognition session is primed with. `contextualStrings` are the personal dictionary's
 /// terms (Apple Speech contextual strings); `boostingTerms` includes pinned project symbols
 /// under their own separate budget for FluidAudio CTC `VocabularyBoostingSession`.
-struct MacDictationRecognitionContext: Sendable, Equatable {
+struct MacDictationRecognitionContext: Sendable {
     var locale: Locale?
     var contextualStrings: [String]
     var boostingTerms: [String] = []
     var vocabularyBoostingEnabled: Bool = false
     /// The Verbatim style: Cohere keeps fillers its clean mode leaves out.
     var verbatim: Bool = false
+    #if AFTERWORD_OWNER_BUILD
+    /// What the hub has learned, for Cohere 2B's final text.
+    var learnedTerms: MacLearnedTerms?
+    #endif
+
+    /// What Cohere 2B leans towards, asked for as each window is decoded.
+    var biasTerms: [String] {
+        #if AFTERWORD_OWNER_BUILD
+        contextualStrings + (learnedTerms?.current ?? [])
+        #else
+        contextualStrings
+        #endif
+    }
 }
+
+#if AFTERWORD_OWNER_BUILD
+/// The hub's learned terms for one dictation, which may turn out to be private after it has begun.
+final class MacLearnedTerms: Sendable {
+    private let isWithheld = OSAllocatedUnfairLock(initialState: false)
+
+    /// What the hub last said, without the terms the owner ignores. From memory, never the network.
+    var current: [String] {
+        guard !isWithheld.withLock({ $0 }) else { return [] }
+        return HubContextClient.shared.snapshot()?.ignoring(AutoDomainTermBlocklist.shared.terms).autoDomainTerms ?? []
+    }
+
+    /// The Private section hears nothing of the hub's from here on.
+    func withhold() { isWithheld.withLock { $0 = true } }
+}
+#endif
 
 struct MacDictationTranscription: Sendable, Equatable {
     var rawText: String
@@ -444,16 +473,19 @@ actor MacDictationTranscriber {
         ))
     }
 
-    /// Decodes one window as `model` hears it, with its words' times when asked.
+    /// Decodes one window as `model` hears it, with its words' times when asked. `leaning`: towards the context's terms,
+    /// which only Cohere 2B was measured with.
     private func decoder(
-        for model: MacDictationModel, context: MacDictationRecognitionContext
+        for model: MacDictationModel, context: MacDictationRecognitionContext, leaning: Bool = false
     ) -> LiveTranscriptionSession.Decoder {
         let locale = context.locale
         guard case .parakeet(let variant) = model else {
             let (store, variant, verbatim) = (cohereStore, model.variant ?? "", context.verbatim)
+            let leans = leaning && variant == CohereModelCatalog.cohere2BID
             return { samples, includeTiming in
                 let decoded = try await store.transcribeDictationWindow(
-                    samples: samples, locale: locale, variant: variant, includeTiming: includeTiming, verbatim: verbatim
+                    samples: samples, locale: locale, variant: variant, includeTiming: includeTiming, verbatim: verbatim,
+                    biasTerms: leans ? context.biasTerms : []
                 )
                 return LiveTranscriptionDecodeResult(text: decoded.text, words: decoded.words)
             }
@@ -467,13 +499,14 @@ actor MacDictationTranscriber {
         }
     }
 
-    /// Decodes one window for the text: like `decoder`, with Parakeet's vocabulary boosting.
+    /// Decodes one window for the text: like `decoder`, with Cohere 2B's leaning or Parakeet's vocabulary boosting. The
+    /// HUD's preview has neither.
     private func windowDecoder(
         for model: MacDictationModel, context: MacDictationRecognitionContext
     ) -> WhisperUtteranceDecoder.WindowDecoder {
         guard case .parakeet(let variant) = model, context.vocabularyBoostingEnabled, !context.boostingTerms.isEmpty,
               let booster = vocabularyBooster, booster.isInstalled() else {
-            let decode = decoder(for: model, context: context)
+            let decode = decoder(for: model, context: context, leaning: true)
             return { try await decode($0, false).text }
         }
         let (store, compute) = (parakeetStore, compute)
@@ -580,7 +613,9 @@ actor MacDictationTranscriber {
     /// Stateless Cohere 2.0 (2B) decode for a paired iPhone or Mac over Tailscale (`POST /v1/transcribe`).
     /// Acquires `decodeGate` non-blockingly BEFORE loading so a busy decode returns `busy` immediately
     /// without stalling or replacing another warm model.
-    func transcribeForHub(samples: [Float], locale: Locale?) async -> HubTranscribeSocketServer.Response {
+    func transcribeForHub(
+        samples: [Float], locale: Locale?, biasTerms: [String] = []
+    ) async -> HubTranscribeSocketServer.Response {
         let model = Self.hubModel
         guard model.supports(locale) else { return .error(code: "invalid", message: "locale not supported") }
         liftFenceIfSettled(model)
@@ -588,7 +623,7 @@ actor MacDictationTranscriber {
             return .error(code: "unavailable", message: "Cohere 2.0 (2B) is being removed")
         }
         defer { ledger.release(model) }
-        let decode = windowDecoder(for: model, context: MacDictationRecognitionContext(locale: locale, contextualStrings: []))
+        let decode = windowDecoder(for: model, context: MacDictationRecognitionContext(locale: locale, contextualStrings: biasTerms))
         let response = await decodeGate.tryRunDecodeWaitingOnlyOnWarm { [weak self] () async -> HubTranscribeSocketServer.Response in
             guard let self else { return .error(code: "unavailable", message: "transcriber unavailable") }
             if let problem = await self.loadHubModel() { return .error(code: "unavailable", message: problem) }

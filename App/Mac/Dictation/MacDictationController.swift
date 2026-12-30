@@ -558,8 +558,10 @@ final class MacDictationController: ObservableObject {
                     if let model = await self?.preferences.cloudCleanup.model { cleanup.prewarm(primary: model, isAutomatic: true) }
                     await transcriber.warmCohere2BForHub()
                 },
-                onTranscribe: { samples, locale in
-                    await transcriber.transcribeForHub(samples: samples, locale: locale)
+                onBiasedTranscribe: { [weak self] samples, locale, terms in
+                    // The dictionary is the same on every device, for one that sent nothing with its audio.
+                    let mine = terms == nil ? await self?.preferences.vocabulary.recognitionHints : nil
+                    return await transcriber.transcribeForHub(samples: samples, locale: locale, biasTerms: terms ?? mine ?? [])
                 },
                 onCleanup: { text, request in await cleanup.run(text, for: request) },
                 log: { message in log.info(message) }
@@ -1360,14 +1362,20 @@ final class MacDictationController: ObservableObject {
         let engine = dictation.preferences.engine
         let variant = dictation.preferences.parakeetVariant
         let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        let context = MacDictationRecognitionContext(
+        var context = MacDictationRecognitionContext(
             locale: dictation.preferences.locale,
             contextualStrings: dictation.preferences.vocabulary.recognitionHints,
             boostingTerms: dictation.preferences.vocabulary.boostingTerms(projectSymbols: projectSymbols),
             vocabularyBoostingEnabled: dictation.preferences.vocabularyBoostingEnabled,
             verbatim: dictation.preferences.resolvedProfile(forBundleID: frontBundle).style == .verbatim
         )
-        dictation.session = Task { @MainActor [weak self] in
+        #if AFTERWORD_OWNER_BUILD
+        if !isPrivate {
+            dictation.learnedTerms = MacLearnedTerms()
+            context.learnedTerms = dictation.learnedTerms
+        }
+        #endif
+        dictation.session = Task { @MainActor [weak self, context] in
             do {
                 let session = try await transcriber.beginSession(engine: engine, parakeetVariant: variant, context: context)
                 if dictation.isDiscarded {
@@ -1712,6 +1720,7 @@ final class MacDictationController: ObservableObject {
             // Started elsewhere, and spoken or let go in the Private section: private from here on.
             dictation.isPrivate = true
             #if AFTERWORD_OWNER_BUILD
+            dictation.learnedTerms?.withhold()
             Task { await dictation.hubStream?.value?.abort() }
             #endif
         }
@@ -2621,6 +2630,7 @@ final class MacDictationController: ObservableObject {
         guard let dictation = capturing, dictation.usesCursor else { return }
         dictation.wasInPrivate = true
         #if AFTERWORD_OWNER_BUILD
+        dictation.learnedTerms?.withhold()
         guard dictation.mayRaceHub else { return }
         dictation.mayRaceHub = false
         Task { await dictation.hubStream?.value?.abort() }
@@ -3291,6 +3301,8 @@ private final class Dictation {
     var mayRaceHub = false
     /// The audio on its way to the hub, once its address and the target are known; nil when the hub may not hear it.
     var hubStream: Task<HubStreamingSession?, Never>?
+    /// Nil from the start in the Private section.
+    var learnedTerms: MacLearnedTerms?
     #endif
 
     init(

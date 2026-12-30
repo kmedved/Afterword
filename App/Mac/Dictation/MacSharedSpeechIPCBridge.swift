@@ -162,13 +162,16 @@ final class MacSharedSpeechIPCBridge: SharedSpeechIPCBackend, @unchecked Sendabl
             }
         }
 
-        let context = MacDictationRecognitionContext(
+        var context = MacDictationRecognitionContext(
             locale: sessionPrefs.locale,
             contextualStrings: sessionPrefs.vocabulary.recognitionHints,
             boostingTerms: sessionPrefs.vocabulary.boostingTerms(projectSymbols: snapshot.projectSymbols),
             vocabularyBoostingEnabled: sessionPrefs.vocabularyBoostingEnabled,
             verbatim: sessionPrefs.resolvedProfile(forBundleID: effectiveBundleID).style == .verbatim
         )
+        #if AFTERWORD_OWNER_BUILD
+        context.learnedTerms = MacLearnedTerms()
+        #endif
 
         let session: any MacDictationRecognitionSession
         do {

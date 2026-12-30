@@ -749,7 +749,21 @@ kernel void dec_prep(device half *qkv [[buffer(0)]],
 
 constant int DA_SG = 32;
 
-inline float attend_dec(threadgroup const float *q, device const half *K, device const half *V, int stride, int nkeys,
+// Where key j starts: rows of one stride...
+struct KeyRows {
+    int stride;
+    int operator()(int j) const { return j * stride; }
+};
+
+// ...or, for a hypothesis of a beam search, in the cache slot that `slots` names for position j.
+struct BeamKeyRows {
+    device const uchar *slots;
+    int slotStride;
+    int operator()(int j) const { return slots[j] * slotStride + j * 128; }
+};
+
+template <typename Rows>
+inline float attend_dec(threadgroup const float *q, device const half *K, device const half *V, Rows rows, int nkeys,
                         uint tid, uint lane, uint sg, threadgroup float *red)
 {
     const float4 qv = *(threadgroup const float4 *)(q + lane * 4);
@@ -760,9 +774,9 @@ inline float attend_dec(threadgroup const float *q, device const half *K, device
         half4 v[4];
         _Pragma("unroll")
         for (int u = 0; u < 4; ++u) {
-            const int j = min(j0 + u, nkeys - 1);
-            s[u] = dot(float4(*(device const half4 *)(K + j * stride + lane * 4)), qv);
-            v[u] = *(device const half4 *)(V + j * stride + lane * 4);
+            const int row = rows(min(j0 + u, nkeys - 1));
+            s[u] = dot(float4(*(device const half4 *)(K + row + lane * 4)), qv);
+            v[u] = *(device const half4 *)(V + row + lane * 4);
         }
         _Pragma("unroll")
         for (int u = 0; u < 4; ++u) s[u] = j0 + u < nkeys ? simd_sum(s[u]) : -1e30f;
@@ -816,7 +830,7 @@ kernel void dec_self_attn(device const half *qkv [[buffer(0)]],
     if (tid < HD) q[tid] = float(qkv[row * 2048 + h * HD + tid]) * rsqrt(float(HD));
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int kvh = h / 2;
-    const float o = attend_dec(q, cacheK + kvh * st->maxLen * HD, cacheV + kvh * st->maxLen * HD, HD, pos + 1, tid, lane, sg, red);
+    const float o = attend_dec(q, cacheK + kvh * st->maxLen * HD, cacheV + kvh * st->maxLen * HD, KeyRows{HD}, pos + 1, tid, lane, sg, red);
     if (tid < HD) out[row * 1024 + h * HD + tid] = half(o);
 }
 
@@ -855,8 +869,53 @@ kernel void dec_self_attn_one(device const half *qkv [[buffer(0)]],
         for (int i = 0; i < PER; ++i) cv[pos * HD + lane + 32 * i] = qkv[1536 + kvh * HD + lane + 32 * i];
     }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-    const float o = attend_dec(q, ck, cv, HD, pos + 1, tid, lane, sg, red);
+    const float o = attend_dec(q, ck, cv, KeyRows{HD}, pos + 1, tid, lane, sg, red);
     if (tid < HD) out[h * HD + tid] = half(o);
+}
+
+// dec_self_attn_one for the M hypotheses of a beam search, all at position `pos`. Row r writes its key and value into cache
+// slot r, `slotStride` values apart, and reads each earlier position in the slot `slots` ([M][maxLen]) names for it. So
+// when hypotheses change places or fork, only `slots` changes: no key is moved or written twice. Grid (8 heads, M rows) x
+// DA_SG simdgroups.
+kernel void dec_self_attn_beam(device const half *qkv [[buffer(0)]],
+                               device const float *qw [[buffer(1)]],
+                               device const float *kw [[buffer(2)]],
+                               device const float *cosT [[buffer(3)]],
+                               device const float *sinT [[buffer(4)]],
+                               device half *cacheK [[buffer(5)]],
+                               device half *cacheV [[buffer(6)]],
+                               device const DecState *st [[buffer(7)]],
+                               constant float &eps [[buffer(8)]],
+                               device half *out [[buffer(9)]],
+                               device const uchar *slots [[buffer(10)]],
+                               constant int &slotStride [[buffer(11)]],
+                               uint2 tg [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]])
+{
+    constexpr int HD = 128, PER = 4;
+    threadgroup float q[HD], tq[HD], tk[HD];
+    threadgroup float red[DA_SG * (HD + 2)];
+    const int h = tg.x, row = tg.y, kvh = h / 2, pos = st->pos;
+    device const half *in = qkv + row * 2048;
+    cacheK += kvh * st->maxLen * HD;
+    cacheV += kvh * st->maxLen * HD;
+    const int own = row * slotStride + pos * HD;
+    float x[PER];
+    if (sg == 0) {
+        norm_rope128(in + h * HD, qw, cosT, sinT, pos, eps, lane, tq, x);
+        for (int i = 0; i < PER; ++i) q[lane + 32 * i] = x[i] * rsqrt(float(HD));
+    } else if (sg == 1) {
+        norm_rope128(in + 1024 + kvh * HD, kw, cosT, sinT, pos, eps, lane, tk, x);
+        for (int i = 0; i < PER; ++i) cacheK[own + lane + 32 * i] = half(x[i]);
+    } else if (sg == 2) {
+        for (int i = 0; i < PER; ++i) cacheV[own + lane + 32 * i] = in[1536 + kvh * HD + lane + 32 * i];
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    const BeamKeyRows rows = {slots + row * st->maxLen, slotStride};
+    const float o = attend_dec(q, cacheK, cacheV, rows, pos + 1, tid, lane, sg, red);
+    if (tid < HD) out[row * 1024 + h * HD + tid] = half(o);
 }
 
 // Cross-attention for each row: q-norm, then attention over the encoder's keys and values.
@@ -886,7 +945,7 @@ kernel void dec_cross_attn(device const half *qin [[buffer(0)]],
         for (int i = 0; i < PER; ++i) { const int d = lane + 32 * i; q[d] = x[i] * r * qw[d]; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float o = attend_dec(q, kv + h * HD, kv + 1024 + h * HD, 2048, S, tid, lane, sg, red);
+    const float o = attend_dec(q, kv + h * HD, kv + 1024 + h * HD, KeyRows{2048}, S, tid, lane, sg, red);
     if (tid < HD) out[row * 1024 + h * HD + tid] = half(o);
 }
 

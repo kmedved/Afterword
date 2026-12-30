@@ -565,6 +565,33 @@ struct HubStreamingTests {
         #expect(try await ask("7")["text"] as? String == "fix the shock walk")
     }
 
+    @Test("The recognizer leans towards the device's words and what the hub learned, less what was ignored")
+    func socketTerms() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hub-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let socket = dir.appendingPathComponent("hub.sock")
+        let heard = Mutex<[[String]?]>([])
+        let server = HubTranscribeSocketServer(socketURL: socket, onBiasedTranscribe: { _, _, terms in
+            heard.withLock { $0.append(terms) }
+            return .ok(text: "ask Kalshi", engine: "cohere-2.0", asrMs: 12, audioMs: 100)
+        })
+        try server.start()
+        defer { server.stop() }
+
+        var asked = HubCleanupRequest()
+        asked.vocabulary = DictationVocabulary(terms: ["shot clock"])
+        asked.ignoredTerms = ["pressed twice"]
+        asked.hubContext = HubContextSnapshot(autoDomainTerms: ["Kalshi", "Pressed Twice"])
+        let cleanup = String(decoding: try JSONEncoder().encode(asked), as: UTF8.self)
+        for field in [#","cleanup":\#(cleanup)"#, ""] {
+            let header = #"{"v":1,"sampleRate":16000,"bytes":3200\#(field)}"#
+            _ = try await Task.detached {
+                try TrainingHubUploadTests.sendUnixRequest(to: socket, header: header, payload: Data(count: 3_200))
+            }.value
+        }
+        #expect(heard.withLock { $0 } == [["shot clock", "Kalshi"], nil])
+    }
+
     @Test("A disconnected relay cancels an in-flight hub cleanup")
     func disconnectCancelsCleanup() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hub-\(UUID().uuidString.prefix(8))")

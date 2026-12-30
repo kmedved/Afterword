@@ -785,6 +785,8 @@ extension MacEngineVerifier {
 /// - `--bench-denoise` and `--bench-diarize` (recording path): the library queue's
 ///   LocalVQE and speaker stages before/around recognition; rows then carry `segments` and `turns` with speakers.
 /// - `--bench-repeats N`: each clip N times back to back; `distinct_hyps` counts the different texts (1 = deterministic).
+/// - `--bench-bias-terms FILE` (Cohere, one term a line) and `--bench-bias-weight β`: leans the decoder towards the terms.
+///   Not for clips over 30 s or on the recording path, which never do.
 /// - `--bench-timing` (Cohere): rows carry `words` from the 10 ms alignment heads. It changes what is measured.
 /// - `--cohere-models-root DIR`: `Cohere/` and `CohereMetal/` from another folder.
 /// - `--bench-describe`: writes the resolved engine and its model folder to `--json-out` and exits (no load).
@@ -1056,6 +1058,10 @@ extension MacEngineVerifier {
     ) throws -> BenchTarget {
         let store = try cohereStore()
         let root = try cohereModelsRoot()
+        let biasTerms = try value("--bench-bias-terms").map {
+            try String(contentsOfFile: $0, encoding: .utf8).split(separator: "\n").map(String.init)
+        } ?? []
+        let biasWeight = try value("--bench-bias-weight").flatMap(Float.init) ?? VocabularyBiasTrie.defaultWeight
         let installed = store.isInstalled(variant: variant)
         return BenchTarget(description: describe(
             installed, installed ? CohereModelCatalog.backendName : nil, store.metalModelDirectory(for: variant)
@@ -1067,6 +1073,9 @@ extension MacEngineVerifier {
             if let index = try? JSONDecoder().decode(CohereMetalIndex.self, from: Data(contentsOf: indexURL)) {
                 meta["metal_weight_layout"] = CohereMetalModelConverter.weightLayout(index).rawValue
             }
+            if !biasTerms.isEmpty, path != .recording {
+                meta["bias"] = ["terms": biasTerms.count, "weight": VocabularyBiasTrie.clampedWeight(biasWeight)] as [String: Any]
+            }
             guard path != .recording else {
                 return .file(CohereTranscriptionEngine(modelVariant: variant, modelStore: store))
             }
@@ -1074,7 +1083,8 @@ extension MacEngineVerifier {
             return .samples { samples, url in
                 if samples.count <= 30 * 16_000 {
                     let out = try await store.transcribeDictationWindow(
-                        samples: samples, locale: english, variant: variant, includeTiming: timing
+                        samples: samples, locale: english, variant: variant, includeTiming: timing,
+                        biasTerms: biasTerms, biasWeight: biasWeight
                     )
                     return (out.text.trimmingCharacters(in: .whitespacesAndNewlines), "dictation", timing ? out.words : nil)
                 }
