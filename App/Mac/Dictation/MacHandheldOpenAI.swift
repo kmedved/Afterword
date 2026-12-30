@@ -278,20 +278,51 @@ extension MacHandheldDesktop {
         return editor ?? .init(state: .typing)
     }
 
+    private func skydiveHasFocus(_ pid: pid_t, field: AXUIElement) -> Bool {
+        let app = AXUIElementCreateApplication(pid)
+        return attribute(app, "AXFrontmost") as? Bool == true
+            && attribute(field, "AXFocused") as? Bool == true
+    }
+
     /// A launcher can show a caret with the keyboard still in another app.
     /// Reactivate just Skydive on an intentional hold, never on Refresh.
     private func focusSkydive(_ pid: pid_t, field: AXUIElement) async {
-        guard attribute(field, "AXFocused") as? Bool != true,
+        guard !skydiveHasFocus(pid, field: field),
               let app = NSRunningApplication(processIdentifier: pid), unlocked else { return }
         // Activating an already visible floating panel alone leaves it unfocused.
         app.hide()
         try? await Task.sleep(for: .milliseconds(170))
         app.activate(options: [])
-        if app.isHidden { app.unhide() }
+        // Activation is asynchronous. An immediate unhide can bring the
+        // window back without routing keyboard input to the editor.
         for _ in 0..<15 {
             try? await Task.sleep(for: .milliseconds(80))
-            if attribute(field, "AXFocused") as? Bool == true || !unlocked { return }
+            if skydiveHasFocus(pid, field: field) || !unlocked { return }
         }
+        if app.isHidden { app.unhide() }
+    }
+
+    // The launcher can report an AXValue while it still displays an empty
+    // editor. Send text to its native editor and confirm the entire result.
+    private func typeSkydive(_ text: String, field: AXUIElement, pid: pid_t) async -> Bool {
+        let units = Array(text.utf16)
+        var start = 0
+        while start < units.count {
+            var end = min(units.count, start + 16)
+            if (0xD800...0xDBFF).contains(units[end - 1]) { end -= 1 }
+            let chunk = Array(units[start..<end])
+            guard unlocked, skydiveHasFocus(pid, field: field),
+                  let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else { return false }
+            down.flags = []
+            up.flags = []
+            down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+            down.postToPid(pid)
+            up.postToPid(pid)
+            start = end
+            if start < units.count { try? await Task.sleep(for: .milliseconds(20)) }
+        }
+        return true
     }
 
     /// The handset requests this once on an intentional release. The launcher
@@ -306,22 +337,26 @@ extension MacHandheldDesktop {
             CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
                 > ProcessInfo.processInfo.systemUptime - start + 0.5
         }
-        if let pid = current.launcherPID, current.send == nil, keyboardIdle() {
+        var typed = false
+        if let pid = current.launcherPID, current.send == nil, keyboardIdle(), CGPreflightPostEventAccess() {
             await focusSkydive(pid, field: field)
             let focused = skydive()
             guard focused.state == .ready, focused.launcherPID == pid, let same = focused.field,
                   CFEqual(same, field), unlocked, value(field, "AXValue") == "" else { return "changed" }
+            if skydiveHasFocus(pid, field: field), keyboardIdle() {
+                guard await typeSkydive(text, field: field, pid: pid) else { return "changed" }
+                typed = true
+            }
         }
-        var writable = DarwinBoolean(false)
-        let key = kAXValueAttribute as CFString
-        let canSet = AXUIElementIsAttributeSettable(field, key, &writable) == .success && writable.boolValue
-        let write = canSet ? key : kAXSelectedTextAttribute as CFString
-        guard AXUIElementSetAttributeValue(field, write, text as CFString) == .success else { return "refused" }
+        if !typed {
+            guard writeSkydiveDraft(text, field: field) else { return "refused" }
+        }
 
         let deadline = ContinuousClock.now + .milliseconds(1400)
         repeat {
             try? await Task.sleep(for: .milliseconds(90))
             let next = skydive()
+            if next.state == .active, typed, value(field, "AXValue") == text { continue }
             guard let same = next.field, CFEqual(field, same), unlocked else { return "changed" }
             guard next.state == .draft, value(same, "AXValue") == text else { continue }
             if let button = next.send {
@@ -336,13 +371,16 @@ extension MacHandheldDesktop {
                 } else {
                     // Only this signed, focused Skydive launcher's dedicated
                     // hold may send Return. Never post a system-wide key.
-                    guard let pid = next.launcherPID, pid == current.launcherPID,
-                          attribute(same, "AXFocused") as? Bool == true, CGPreflightPostEventAccess(),
+                    guard typed, let pid = next.launcherPID, pid == current.launcherPID,
+                          skydiveHasFocus(pid, field: same), CGPreflightPostEventAccess(),
                           let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Return), keyDown: true),
                           let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Return), keyDown: false)
                     else { continue }
                     guard unlocked, value(same, "AXValue") == text else { return "changed" }
-                    guard keyboardIdle() else { return "drafted" }
+                    guard keyboardIdle() else {
+                        log.info("R1 Skydive: kept draft after Mac keyboard input")
+                        return "drafted"
+                    }
                     down.flags = []
                     up.flags = []
                     down.postToPid(pid)
@@ -352,7 +390,17 @@ extension MacHandheldDesktop {
             if await observeSkydive(active: true, editor: same) { return "started" }
             return unlocked && value(same, "AXValue") == text ? "drafted" : "unconfirmed"
         } while ContinuousClock.now < deadline
+        log.info("R1 Skydive: no submit control or focused launcher before timeout")
         return unlocked && value(field, "AXValue") == text ? "drafted" : "changed"
+    }
+
+    private func writeSkydiveDraft(_ text: String, field: AXUIElement) -> Bool {
+        var writable = DarwinBoolean(false)
+        let key = kAXValueAttribute as CFString
+        let canSet = AXUIElementIsAttributeSettable(field, key, &writable) == .success && writable.boolValue
+        let write = canSet ? key : kAXSelectedTextAttribute as CFString
+        return unlocked && value(field, "AXValue") == ""
+            && AXUIElementSetAttributeValue(field, write, text as CFString) == .success
     }
 
     func stopSkydive() async -> String {
