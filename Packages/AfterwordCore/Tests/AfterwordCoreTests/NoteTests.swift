@@ -274,6 +274,73 @@ struct NoteTests {
         #expect(binder.topicAndDescendants(top[0].id) == [first.id, second.id])
     }
 
+    // MARK: Earlier versions
+
+    @Test func aTextThatStoodIsKeptOnceAndComesBack() throws {
+        // Written long ago: the first change puts it aside, the typing that follows adds nothing.
+        let note = try make("Eggs, flour, milk and a pinch of salt for the pancakes")
+        for text in ["Eggs, flour, milk and a pinch of salt for the pancakes.", "Eggs, flour, milk and a pinch of salt for the pancakes. Whisk"] {
+            try notes.saveText(text, of: note.id)
+        }
+        #expect(try notes.versions(of: note.id).map(\.text) == [note.text])
+        // Half of it gone at once is kept, however fresh.
+        try notes.saveText("Eggs", of: note.id)
+        let versions = try notes.versions(of: note.id)
+        #expect(versions.map(\.text) == [note.text, "Eggs, flour, milk and a pinch of salt for the pancakes. Whisk"])
+
+        let restored = try notes.restoreVersion(versions[1], of: note.id)
+        #expect(restored.text == versions[1].text)
+        #expect(try notes.versions(of: note.id).last?.text == "Eggs")
+        #expect(try notes.loadNote(note.id) == restored)
+
+        try notes.purge(note.id)
+        #expect(try notes.versions(of: note.id).isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: notes.layout.noteDirectoryURL(for: note.id).path) == ["manifest.json"])
+    }
+
+    @Test func twoDevicesHistoriesBecomeOne() throws {
+        let elsewhere = TemporaryFolder()
+        let theirs = NoteRepository(rootURL: elsewhere.url)
+        let note = try make("Version one, as it was first written down")
+        try theirs.create(note)
+        // Each puts a text aside. Only what both know now is on both.
+        try notes.saveText("Mine", of: note.id)
+        try theirs.saveText("Version one, as it was first written down, and more", of: note.id)
+        try theirs.saveText("Theirs", of: note.id)
+        func exchange(_ from: NoteRepository, _ to: NoteRepository, base: NoteManifest?) throws -> NoteMergeOutcome {
+            let sent = try #require(try from.loadNote(note.id))
+            return try to.merge(remote: sent.manifest, text: sent.text, versions: from.versions(of: note.id), base: base)
+        }
+        #expect(try exchange(theirs, notes, base: note.manifest).needsUpload)
+        let merged = try #require(try notes.loadNote(note.id)).manifest
+        #expect(try !exchange(notes, theirs, base: theirs.loadNote(note.id)?.manifest).needsUpload)
+        #expect(try notes.versions(of: note.id) == theirs.versions(of: note.id))
+        #expect(try notes.versions(of: note.id).count == 2)
+        #expect(try theirs.loadNote(note.id)?.manifest == merged)
+
+        // An Afterword from before there were versions says nothing of them. They stay, and go back up.
+        var old = merged
+        old.history = nil
+        old.isPinned = true
+        let outcome = try notes.merge(remote: old, text: "Theirs", base: merged)
+        #expect(outcome.needsUpload)
+        #expect(outcome.note.isPinned)
+        #expect(outcome.note.manifest.history == merged.history)
+    }
+
+    @Test func aLongHistoryThinsOutButReachesBack() {
+        let start = Date(timeIntervalSince1970: 1_796_060_000)
+        let versions = (0..<200).map { index in
+            let date = start.addingTimeInterval(Double(index * index))
+            return NoteVersion(date: date, keptAt: date, text: "Version \(index)")
+        }
+        let kept = NoteHistory.merge(Array(versions[..<120]), Array(versions[80...]))
+        #expect(kept.count == NoteHistory.maximumCount)
+        #expect(kept.last == versions.last)
+        #expect(kept.first == versions.first)
+        #expect(NoteHistory.merge(kept, kept) == kept)
+    }
+
     // MARK: Search and links
 
     @Test func searchReadsWordsFieldsTopicsAndPins() throws {

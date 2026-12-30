@@ -10,7 +10,7 @@ import zlib
 ///   and small per-entry dictation dictionary/profile records (`DictationTerm`, `DictationReplacement`,
 ///   `DictationProfile` — never carrying audio assets, preserving Invariant #3). `CloudSyncEngine.swift` holds the
 ///   zone's two others, `DictationProjectSymbols` and `DictationCloudSettings`; `NotesCloudSync.swift` its `Note`
-///   (`note-<uuid>`, with the text) and `NoteTopic` (`topic-<uuid>`).
+///   (`note-<uuid>`, with the text and its earlier versions) and `NoteTopic` (`topic-<uuid>`).
 /// - `Audio` zone: immutable `AudioFile` (`audio-<uuid>`) carrying the audio `CKAsset`, and `NoteAttachment`
 ///   (`natt-<uuid>`), any file attached to a note
 /// - `Private` and `PrivateAssets` zones: the Private section, sealed (`PrivateCloudSync.swift`)

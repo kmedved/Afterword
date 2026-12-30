@@ -30,7 +30,7 @@ enum PrivateSyncError: Error {
 
 extension CloudKitSchema {
     /// The fields that hold files.
-    static let assetKeys = ["file", "mainFile", "textFile"]
+    static let assetKeys = ["file", "mainFile", "textFile", "historyFile"]
 
     /// Deletes the copies `fetchRecords(copyingAssets:)` made.
     static func removeFiles(of record: CKRecord) {
@@ -40,7 +40,7 @@ extension CloudKitSchema {
     }
 
     /// A record holds 1 MB in its fields. Longer parts travel as files.
-    private static let inlineLimit = 400_000
+    private static let inlineLimit = 300_000
 
     static func makePrivateRecord(
         _ content: PrivateContent, isDeleted: Bool, of item: PrivateItem, existing: CKRecord?, staging: (String) -> URL
@@ -50,7 +50,7 @@ extension CloudKitSchema {
         record["digest"] = content.digest
         record["isDeleted"] = isDeleted ? 1 : 0
         // Both forms of a part are always written, so none is left over from before.
-        for (key, part) in [("main", content.main), ("text", content.text ?? Data())] {
+        for (key, part) in [("main", content.main), ("text", content.text ?? Data()), ("history", content.history ?? Data())] {
             let isInline = part.count <= inlineLimit
             record[key] = isInline ? part : Data()
             if isInline {
@@ -70,7 +70,7 @@ extension CloudKitSchema {
             return try Data(contentsOf: file)
         }
         guard let main = try part("main") else { throw SchemaError.invalidRecord(record.recordID.recordName) }
-        let content = PrivateContent(main: main, text: try part("text"))
+        let content = PrivateContent(main: main, text: try part("text"), history: try part("history"))
         guard content.digest == record["digest"] as? String else { throw SchemaError.invalidRecord(record.recordID.recordName) }
         return content
     }
@@ -255,7 +255,7 @@ extension AfterwordCloudSync {
             deleteIfOrphaned(item)
             return
         }
-        for key in ["main", "text"] { try? FileManager.default.removeItem(at: outgoingFile(key, of: item)) }
+        for key in ["main", "text", "history"] { try? FileManager.default.removeItem(at: outgoingFile(key, of: item)) }
         let digest = record["digest"] as? String
         if let expired = expiredPrivateItems[item], expired.tombstone.digest == digest {
             expiredPrivateItems[item] = nil

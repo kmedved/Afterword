@@ -73,7 +73,7 @@ private struct PrivateRecordingsScreen: View {
 
     var body: some View {
         let recordings = showsTrash ? store.filteredTrashedRecordings : store.filteredLiveRecordings
-        let notices = section.notices
+        let notices = [store.captureNotice].compactMap(\.self) + section.notices
         NavigationStack(path: $path) {
             List {
                 if !store.trashedRecordings.isEmpty || showsTrash {
@@ -109,7 +109,7 @@ private struct PrivateRecordingsScreen: View {
                     } else {
                         ContentUnavailableView(
                             "No Private Recordings", systemImage: "lock",
-                            description: Text("Touch and hold a recording in your library, then choose Move to Private.")
+                            description: Text("Record one here. To move one from your library, touch and hold it there.")
                         )
                     }
                 }
@@ -120,6 +120,13 @@ private struct PrivateRecordingsScreen: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { Button("Done", action: close) }
                 ToolbarItem(placement: .topBarTrailing) { PrivateLockButton(section: section, close: close) }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                PhoneRecordDock(store: store, isBusy: store.capture.isTransitioning) {
+                    Task {
+                        if store.capture.isRecording { await store.stopRecording() } else { await store.startRecording() }
+                    }
+                }
             }
             .navigationDestination(for: UUID.self) { PhoneRecordingDetail(store: store, id: $0) }
             .onChange(of: store.recordingToShow, initial: true) { _, id in

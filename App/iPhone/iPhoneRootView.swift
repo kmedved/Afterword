@@ -570,7 +570,7 @@ private struct PhoneRecordingRow: View {
     }
 }
 
-private struct PhoneRecordDock: View {
+struct PhoneRecordDock: View {
     let store: AfterwordStore
     let isBusy: Bool
     let toggleCapture: () -> Void
@@ -596,6 +596,8 @@ private struct PhoneRecordDock: View {
                         stopButton
                     }
                 }
+            } else if store.isPrivate {
+                recordButton
             } else {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 16) {

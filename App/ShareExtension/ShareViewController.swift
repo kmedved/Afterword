@@ -1,327 +1,296 @@
-import Combine
-import Foundation
+import AfterwordCore
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-private struct StagedShareManifest: Codable, Sendable {
-    let id: UUID
-    let filename: String
-    let suggestedTitle: String?
-    let stagedAt: Date
-}
-
-/// What the sheet says: saving, saved, or why not.
-private struct ShareStatus {
-    /// nil while saving.
-    var symbol: String?
-    var tint = Color.orange
-    let title: String
-    let details: [String]
-    var button = "Close"
-
-    static let saving = ShareStatus(
-        title: "Saving to Afterword…",
-        details: ["Copying audio or video so Afterword can transcribe it privately on your device."]
-    )
-
-    static func failed(_ message: String) -> ShareStatus {
-        ShareStatus(symbol: "exclamationmark.triangle.fill", title: "Could Not Import", details: [message])
-    }
-
-    /// `failure` explains the first of the clips that couldn't be saved.
-    static func saved(_ count: Int, failedCount: Int, failure: String?) -> ShareStatus {
-        let title = failedCount > 0 ? "Saved \(count) of \(count + failedCount) Clips to Afterword"
-            : count == 1 ? "Saved to Afterword" : "Saved \(count) Clips to Afterword"
-        return ShareStatus(
-            symbol: failedCount == 0 ? "checkmark.circle.fill" : "exclamationmark.circle.fill",
-            tint: failedCount == 0 ? .green : .orange,
-            title: title,
-            details: [
-                failure.map { "\(failedCount) could not be saved: \($0)" },
-                "Afterword imports it the next time you open the app. You can then transcribe, clean background noise, or identify speakers.",
-            ].compactMap { $0 },
-            button: "Done"
-        )
-    }
-}
-
-@MainActor
-private final class ShareExtensionModel: ObservableObject {
-    @Published var status = ShareStatus.saving
-}
-
-private struct ShareExtensionSheet: View {
-    @ObservedObject var model: ShareExtensionModel
-    let onDone: () -> Void
-
-    var body: some View {
-        let status = model.status
-        NavigationStack {
-            VStack(spacing: 18) {
-                Spacer(minLength: 12)
-                if let symbol = status.symbol {
-                    Image(systemName: symbol)
-                        .font(.system(size: 52))
-                        .foregroundStyle(status.tint)
-                } else {
-                    ProgressView()
-                        .controlSize(.large)
-                }
-                Text(status.title)
-                    .font(.headline)
-                    .multilineTextAlignment(.center)
-                ForEach(status.details, id: \.self) { detail in
-                    Text(detail)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal)
-                }
-                if status.symbol != nil {
-                    Button(action: onDone) {
-                        Text(status.button)
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .padding(.top, 8)
-                    .padding(.horizontal, 24)
-                }
-                Spacer(minLength: 12)
-            }
-            .padding()
-            .navigationTitle("Afterword")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close", action: onDone)
-                }
-            }
-        }
-    }
-}
-
-/// Lightweight iOS Share Extension that stages shared audio and video files (Voice Memos, WhatsApp,
-/// Photos, Files, Screen Recordings) into the shared App Group inbox for `Afterword-iPhone`.
+/// The share sheet: audio and video become recordings, and anything becomes a note, in the library or in the Private
+/// section. It only leaves them in the App Group's inbox (`ShareInbox`), and Afterword takes them in when it is next open.
+/// What is for Private is sealed here with a key that can't open anything; this extension never has the other one.
 ///
 /// No `@objc(...)` rename: `NSExtensionPrincipalClass` is `$(PRODUCT_MODULE_NAME).ShareViewController`,
 /// which only resolves while the class keeps its module-qualified Objective-C name.
 final class ShareViewController: UIViewController {
-    private let model = ShareExtensionModel()
-    private var didStartStaging = false
-    private var stagingTask: Task<Void, Never>?
-    /// Every file being loaded. Cancelling it also cancels the ones added later.
-    private let loading = Progress(totalUnitCount: 1)
+    private lazy var model = ShareModel(items: (extensionContext?.inputItems as? [NSExtensionItem]) ?? []) { [weak self] in
+        self?.extensionContext?.completeRequest(returningItems: nil)
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
-
-        let rootView = ShareExtensionSheet(
-            model: model,
-            onDone: { [weak self] in
-                self?.finishExtension()
-            }
-        )
-        let hosting = UIHostingController(rootView: rootView)
+        let hosting = UIHostingController(rootView: ShareSheet(model: model))
         addChild(hosting)
-        hosting.view.translatesAutoresizingMaskIntoConstraints = false
+        hosting.view.frame = view.bounds
+        hosting.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(hosting.view)
-        NSLayoutConstraint.activate([
-            hosting.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            hosting.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            hosting.view.topAnchor.constraint(equalTo: view.topAnchor),
-            hosting.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-        ])
         hosting.didMove(toParent: self)
     }
+}
 
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        guard !didStartStaging else { return }
-        didStartStaging = true
-        stagingTask = Task { [weak self] in
-            await self?.stageIncomingAttachments()
-        }
+/// What another app handed over, and what is to become of it.
+@MainActor @Observable
+private final class ShareModel {
+    struct Attachment: Identifiable {
+        let id = UUID()
+        let provider: NSItemProvider
+        let type: UTType
+        var isMedia: Bool { ShareModel.mediaTypes.contains { type.conforms(to: $0) } }
+        /// As far as it is known before the file is there.
+        var name: String { provider.suggestedName ?? type.localizedDescription ?? "File" }
     }
 
-    private func stageIncomingAttachments() async {
-        guard let inboxDir = Self.sharedInboxDirectoryURL() else {
-            model.status = .failed("Shared App Group container is unavailable. Open Afterword once and try again.")
-            return
+    enum Phase: Equatable {
+        case composing, saving, saved
+        case failed(String)
+    }
+
+    var kind: SharedItem.Kind
+    var isPrivate = false
+    /// What the note says.
+    var text = ""
+    private(set) var phase = Phase.composing
+    let files: [Attachment]
+    /// Nil until the Private section was opened on this iPhone.
+    let privateKey: PrivateInboxKey?
+
+    @ObservationIgnored private let items: [NSExtensionItem]
+    @ObservationIgnored private let inbox = ShareInbox.shared
+    @ObservationIgnored private let close: () -> Void
+    @ObservationIgnored private var saving: Task<Void, Never>?
+    /// Every file being loaded. Cancelling it also cancels the ones added later.
+    @ObservationIgnored private let loading = Progress(totalUnitCount: 1)
+
+    nonisolated static let mediaTypes: [UTType] = [.audio, .movie, .audiovisualContent]
+
+    init(items: [NSExtensionItem], close: @escaping () -> Void) {
+        (self.items, self.close) = (items, close)
+        files = items.flatMap { $0.attachments ?? [] }.compactMap { provider in Self.fileType(of: provider).map { Attachment(provider: provider, type: $0) } }
+        kind = !files.isEmpty && files.allSatisfy(\.isMedia) ? .recording : .note
+        privateKey = inbox?.privateKey
+    }
+
+    var hasMedia: Bool { files.contains(where: \.isMedia) }
+    /// The files that are saved: a recording is made of audio and video only.
+    var chosenFiles: [Attachment] { kind == .recording ? files.filter(\.isMedia) : files }
+    var canSave: Bool { phase == .composing && (!chosenFiles.isEmpty || (kind == .note && !NoteText.isEffectivelyEmpty(text))) }
+
+    // MARK: - What was shared
+
+    /// The words and links among it, as a note would say them.
+    func readText() async {
+        var parts: [String] = []
+        func add(_ part: String?) {
+            guard let part = part?.trimmingCharacters(in: .whitespacesAndNewlines), !part.isEmpty, !parts.contains(where: { $0.contains(part) }) else { return }
+            parts.append(part)
         }
-
-        let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
-        let providers = items.flatMap { $0.attachments ?? [] }
-        guard !providers.isEmpty else {
-            model.status = .failed("No audio or video attachment was shared.")
-            return
-        }
-
-        loading.totalUnitCount = Int64(providers.count)
-        var stagedCount = 0
-        var failedCount = 0
-        var firstError: String?
-
-        for provider in providers {
-            if Task.isCancelled || loading.isCancelled { return }
-            guard let typeID = Self.preferredMediaTypeIdentifier(for: provider) else { continue }
-            do {
-                try await Self.copyAttachment(provider: provider, typeIdentifier: typeID, into: inboxDir, loading: loading)
-                stagedCount += 1
-            } catch {
-                if Task.isCancelled || loading.isCancelled { return }
-                failedCount += 1
-                firstError = firstError ?? error.localizedDescription
+        for item in items {
+            add(item.attributedTitle?.string)
+            add(item.attributedContentText?.string)
+            for provider in item.attachments ?? [] where Self.fileType(of: provider) == nil {
+                add(await Self.words(of: provider))
             }
         }
+        if parts.isEmpty, let file = files.first { add((file.name as NSString).deletingPathExtension) }
+        // Not over what was typed meanwhile.
+        if text.isEmpty { text = parts.joined(separator: "\n") }
+    }
 
-        if stagedCount > 0 {
-            model.status = .saved(stagedCount, failedCount: failedCount, failure: firstError)
-        } else {
-            model.status = .failed(firstError ?? "No supported audio or video file was found.")
+    /// The type to load a file as. Nil for words and links, which go into the note's text. Types are listed by fidelity, so a
+    /// concrete one (`com.apple.quicktime-movie`) wins over `public.movie`, which has no filename extension.
+    private static func fileType(of provider: NSItemProvider) -> UTType? {
+        let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }
+        let isFile = types.contains { $0.conforms(to: .fileURL) }
+        if !isFile, types.contains(where: { $0.conforms(to: .url) || $0.conforms(to: .text) }) { return nil }
+        let data = types.filter { $0.conforms(to: .data) && !$0.conforms(to: .url) }
+        let media = data.filter { type in mediaTypes.contains { type.conforms(to: $0) } }
+        return (media + data).first { $0.preferredFilenameExtension != nil } ?? media.first ?? data.first ?? (isFile ? .data : nil)
+    }
+
+    private static func words(of provider: NSItemProvider) async -> String? {
+        if provider.canLoadObject(ofClass: URL.self) {
+            return await withCheckedContinuation { continuation in
+                _ = provider.loadObject(ofClass: URL.self) { url, _ in continuation.resume(returning: url?.absoluteString) }
+            }
+        }
+        guard provider.canLoadObject(ofClass: String.self) else { return nil }
+        return await withCheckedContinuation { continuation in
+            _ = provider.loadObject(ofClass: String.self) { text, _ in continuation.resume(returning: text) }
         }
     }
 
-    private static func sharedInboxDirectoryURL() -> URL? {
-        let groupID: String
-        if let configured = Bundle.main.object(forInfoDictionaryKey: "AfterwordAppGroup") as? String,
-           !configured.isEmpty,
-           !configured.contains("$(") {
-            groupID = configured
-        } else {
-            groupID = "group.com.kmedved.afterword"
+    // MARK: - Saving
+
+    func save() {
+        guard canSave else { return }
+        phase = .saving
+        saving = Task {
+            phase = await write()
+            guard phase == .saved else { return }
+            try? await Task.sleep(for: .seconds(1.4))
+            close()
         }
-        guard let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) else {
-            return nil
-        }
-        let inbox = container.appendingPathComponent("SharedInbox", isDirectory: true)
-        try? FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
-        return inbox
     }
 
-    /// Picks the most specific media type the provider offers. `registeredTypeIdentifiers` is ordered by
-    /// fidelity, so a concrete type (e.g. `com.apple.quicktime-movie`) wins over abstract `public.movie`,
-    /// whose missing filename extension would otherwise mislabel a video as `.m4a`.
-    private static func preferredMediaTypeIdentifier(for provider: NSItemProvider) -> String? {
-        let mediaRoots: [UTType] = [.audio, .movie, .audiovisualContent]
-        let registered = provider.registeredTypeIdentifiers.compactMap { identifier -> UTType? in
-            guard let type = UTType(identifier), mediaRoots.contains(where: { type.conforms(to: $0) }) else {
+    func cancel() {
+        loading.cancel()
+        // What was being added goes first.
+        Task {
+            await saving?.value
+            close()
+        }
+    }
+
+    private func write() async -> Phase {
+        guard let inbox else { return .failed("Open Afterword once, then try again.") }
+        let key = isPrivate ? privateKey : nil
+        guard !isPrivate || key != nil else { return .failed("Open Private in Afterword once, then try again.") }
+        let files = chosenFiles
+        loading.totalUnitCount = Int64(max(1, files.count))
+        var (savedCount, failure): (Int, String?) = (0, nil)
+
+        /// Nil when it couldn't be read, or when Cancel was tapped.
+        func add(_ file: Attachment, to id: UUID) async -> SharedItem.File? {
+            guard !loading.isCancelled else { return nil }
+            do {
+                return try await Self.copy(file, to: inbox, item: id, sealedWith: key, loading: loading)
+            } catch {
+                failure = failure ?? "“\(file.name)” couldn’t be read. \(error.localizedDescription)"
                 return nil
             }
-            return type
         }
-        if let concrete = registered.first(where: { $0.preferredFilenameExtension != nil }) {
-            return concrete.identifier
+        func commit(_ item: SharedItem) {
+            do {
+                if loading.isCancelled { throw CancellationError() }
+                try inbox.add(item, sealedWith: key)
+                savedCount += 1
+            } catch {
+                inbox.remove(item.id)
+                failure = failure ?? error.localizedDescription
+            }
         }
-        if let anyMedia = registered.first {
-            return anyMedia.identifier
-        }
-        for abstract in [UTType.movie, .audiovisualContent, .audio]
-        where provider.hasItemConformingToTypeIdentifier(abstract.identifier) {
-            return abstract.identifier
-        }
-        return nil
-    }
 
-    /// Filename extension for an extensionless shared file. Videos must keep a video extension so the app
-    /// extracts their audio track instead of treating the container as audio.
-    private static func fallbackFilenameExtension(for typeIdentifier: String) -> String {
-        guard let type = UTType(typeIdentifier) else { return "mov" }
-        if let preferred = type.preferredFilenameExtension {
-            return preferred
-        }
-        if type.conforms(to: .movie) || (type.conforms(to: .audiovisualContent) && !type.conforms(to: .audio)) {
-            return "mov"
-        }
-        return type.conforms(to: .audio) ? "m4a" : "mov"
-    }
-
-    /// Synchronously copies the ephemeral file provided by iOS inside `loadFileRepresentation`
-    /// BEFORE the callback returns, then writes `<UUID>.ready.json` atomically.
-    private static func copyAttachment(
-        provider: NSItemProvider,
-        typeIdentifier: String,
-        into inboxDir: URL,
-        loading: Progress
-    ) async throws {
-        let suggestedName = provider.suggestedName
-        let fallbackExt = fallbackFilenameExtension(for: typeIdentifier)
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let progress = provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { ephemeralURL, error in
-                if loading.isCancelled {
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
-                if let error {
-                    continuation.resume(throwing: error)
-                    return
-                }
-                guard let ephemeralURL else {
-                    continuation.resume(throwing: NSError(
-                        domain: "AfterwordShare",
-                        code: 1,
-                        userInfo: [NSLocalizedDescriptionKey: "iOS did not provide a readable media file."]
-                    ))
-                    return
-                }
-
-                let fm = FileManager.default
+        if kind == .recording {
+            for file in files {
                 let id = UUID()
-                let payloadDir = inboxDir.appendingPathComponent(id.uuidString, isDirectory: true)
-                do {
-                    try fm.createDirectory(at: payloadDir, withIntermediateDirectories: true)
+                guard let copy = await add(file, to: id) else { inbox.remove(id); continue }
+                let name = file.provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                commit(SharedItem(id: id, kind: .recording, title: name.isEmpty ? (copy.name as NSString).deletingPathExtension : name, files: [copy]))
+            }
+        } else {
+            let id = UUID()
+            var copies: [SharedItem.File] = []
+            for file in files { if let copy = await add(file, to: id) { copies.append(copy) } }
+            if copies.isEmpty, NoteText.isEffectivelyEmpty(text) {
+                inbox.remove(id)
+            } else {
+                commit(SharedItem(id: id, kind: .note, text: text, files: copies))
+            }
+        }
+        guard let failure else { return .saved }
+        return .failed(savedCount == 0 ? failure : "Everything else was saved. \(failure)")
+    }
 
-                    let rawFilename = ephemeralURL.lastPathComponent
-                    let safeName: String
-                    if rawFilename.isEmpty || rawFilename == "/" {
-                        safeName = "SharedMedia.\(fallbackExt)"
-                    } else if ephemeralURL.pathExtension.isEmpty {
-                        safeName = "\(rawFilename).\(fallbackExt)"
-                    } else {
-                        safeName = rawFilename
+    /// iOS deletes the file as soon as the callback returns, so it is copied, or sealed, in there.
+    private static func copy(
+        _ file: Attachment, to inbox: ShareInbox, item id: UUID, sealedWith key: PrivateInboxKey?, loading: Progress
+    ) async throws -> SharedItem.File {
+        try await withCheckedThrowingContinuation { continuation in
+            let type = file.type
+            let progress = file.provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, error in
+                continuation.resume(with: Result {
+                    if loading.isCancelled { throw CancellationError() }
+                    guard let url else { throw error ?? CocoaError(.fileReadUnknown) }
+                    var name = url.lastPathComponent
+                    // A video has to stay one by name too: its sound is taken out of it, not read as if it were all of it.
+                    if url.pathExtension.isEmpty {
+                        let isVideo = type.conforms(to: .audiovisualContent) && !type.conforms(to: .audio)
+                        name += (type.preferredFilenameExtension ?? (isVideo ? "mov" : type.conforms(to: .audio) ? "m4a" : nil)).map { ".\($0)" } ?? ""
                     }
-
-                    let destinationURL = payloadDir.appendingPathComponent(safeName)
-                    try fm.copyItem(at: ephemeralURL, to: destinationURL)
-                    if loading.isCancelled {
-                        throw CancellationError()
-                    }
-
-                    let cleanedSuggested = suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let baseTitle = destinationURL.deletingPathExtension().lastPathComponent
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    let title = (cleanedSuggested?.isEmpty == false) ? cleanedSuggested : (baseTitle.isEmpty ? nil : baseTitle)
-
-                    let manifest = StagedShareManifest(
-                        id: id,
-                        filename: safeName,
-                        suggestedTitle: title,
-                        stagedAt: Date()
-                    )
-                    let encoder = JSONEncoder()
-                    encoder.dateEncodingStrategy = .iso8601
-                    let manifestData = try encoder.encode(manifest)
-                    let markerURL = inboxDir.appendingPathComponent("\(id.uuidString).ready.json")
-                    try manifestData.write(to: markerURL, options: .atomic)
-
-                    continuation.resume(returning: ())
-                } catch {
-                    // Never leave a half-copied payload behind without its `.ready.json` marker.
-                    try? fm.removeItem(at: payloadDir)
-                    continuation.resume(throwing: error)
-                }
+                    let copy = SharedItem.File(name: name, contentType: type.identifier)
+                    try inbox.addFile(url, copy, of: id, sealedWith: key)
+                    return copy
+                })
             }
             loading.addChild(progress, withPendingUnitCount: 1)
         }
     }
+}
 
-    private func finishExtension() {
-        loading.cancel()
-        stagingTask?.cancel()
-        stagingTask = nil
-        extensionContext?.completeRequest(returningItems: nil, completionHandler: nil)
+private struct ShareSheet: View {
+    @Bindable var model: ShareModel
+    @FocusState private var isTyping: Bool
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                switch model.phase {
+                case .composing: form
+                case .saving: ProgressView(model.isPrivate ? "Sealing…" : "Saving…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                case .saved:
+                    ContentUnavailableView(
+                        model.isPrivate ? "Saved for Private" : "Saved", systemImage: model.isPrivate ? "lock.fill" : "checkmark.circle.fill",
+                        description: Text(model.isPrivate ? "It’s there the next time you unlock Private." : "It’s there the next time you open Afterword.")
+                    )
+                case .failed(let reason):
+                    ContentUnavailableView("Couldn’t Save Everything", systemImage: "exclamationmark.triangle", description: Text(reason))
+                }
+            }
+            .navigationTitle("Afterword")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    if case .failed = model.phase { Button("Close", action: model.cancel) } else if model.phase != .saved { Button("Cancel", action: model.cancel) }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if model.phase == .composing { Button("Save", action: model.save).disabled(!model.canSave) }
+                }
+            }
+        }
+        .task { await model.readText() }
+    }
+
+    private var form: some View {
+        Form {
+            if model.hasMedia {
+                Picker("Save As", selection: $model.kind) {
+                    Text("Recording").tag(SharedItem.Kind.recording)
+                    Text("Note").tag(SharedItem.Kind.note)
+                }
+                .pickerStyle(.segmented)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets())
+            }
+            if model.kind == .note {
+                Section("Note") {
+                    TextField("Text", text: $model.text, axis: .vertical)
+                        .lineLimit(3...12)
+                        .focused($isTyping)
+                        .accessibilityIdentifier("share-text")
+                }
+            }
+            if !model.chosenFiles.isEmpty {
+                Section(model.kind == .recording ? "To Transcribe" : "Attachments") {
+                    ForEach(model.chosenFiles) { file in
+                        Label(file.name, systemImage: Self.symbol(for: file.type)).lineLimit(1)
+                    }
+                }
+            }
+            Section {
+                Toggle(isOn: $model.isPrivate) { Label("Private", systemImage: "lock") }
+                    .disabled(model.privateKey == nil)
+                    .accessibilityIdentifier("share-private")
+            } footer: {
+                Text(
+                    model.privateKey == nil ? "Open Private in Afterword once to share into it."
+                        : "It’s sealed right away, and opens only in Private."
+                )
+            }
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private static func symbol(for type: UTType) -> String {
+        if type.conforms(to: .image) { return "photo" }
+        if type.conforms(to: .audio) { return "waveform" }
+        if type.conforms(to: .audiovisualContent) { return "video" }
+        return "doc"
     }
 }

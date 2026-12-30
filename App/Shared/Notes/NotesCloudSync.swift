@@ -20,8 +20,9 @@ struct NoteUploads {
 // MARK: - Records
 
 extension CloudKitSchema {
-    /// A note's text travels as a file, like a transcript's: a long one doesn't fit in a record's fields.
-    static func makeNoteRecord(_ note: StoredNote, textFile: URL, existing: CKRecord?) throws -> CKRecord {
+    /// A note's text travels as a file, like a transcript's: a long one doesn't fit in a record's fields. So do its earlier
+    /// versions (`NoteRepository.history`).
+    static func makeNoteRecord(_ note: StoredNote, history: Data?, textFile: URL, historyFile: URL, existing: CKRecord?) throws -> CKRecord {
         let kind = RecordKind.notes(.note(note.id))
         let record = existing ?? CKRecord(recordType: kind.recordType, recordID: kind.recordID)
         record["manifestJSON"] = try json(note.manifest)
@@ -29,9 +30,14 @@ extension CloudKitSchema {
         record["deletedAt"] = note.manifest.deletedAt
         if note.manifest.isTombstoned {
             record["file"] = nil
+            record["history"] = nil
         } else {
             try gzip(Data(note.text.utf8)).write(to: textFile, options: .atomic)
             record["file"] = CKAsset(fileURL: textFile)
+            if let history {
+                try gzip(history).write(to: historyFile, options: .atomic)
+                record["history"] = CKAsset(fileURL: historyFile)
+            }
         }
         return record
     }
@@ -51,6 +57,12 @@ extension CloudKitSchema {
             throw SchemaError.invalidRecord(record.recordID.recordName)
         }
         return text
+    }
+
+    /// Its earlier versions. A record from an Afterword that knew of none has none.
+    static func decodeNoteVersions(from record: CKRecord) throws -> [NoteVersion] {
+        guard let file = (record["history"] as? CKAsset)?.fileURL else { return [] }
+        return try NoteRepository.versions(in: gunzip(Data(contentsOf: file)))
     }
 
     static func makeTopicRecord(_ topic: NoteTopic, existing: CKRecord?) throws -> CKRecord {
@@ -197,7 +209,10 @@ extension AfterwordCloudSync {
                     noteUploads.expired.remove(id)
                 }
             }
-            return try CloudKitSchema.makeNoteRecord(note, textFile: outgoingTextURL(of: id), existing: existing())
+            return try CloudKitSchema.makeNoteRecord(
+                note, history: notes.history(of: id), textFile: outgoingTextURL(of: id), historyFile: outgoingHistoryURL(of: id),
+                existing: existing()
+            )
         case .topic(let id):
             guard noteUploads.topics.contains(id), let topic = try notes.loadTopic(id) else {
                 noteUploads.topics.remove(id)
@@ -243,11 +258,12 @@ extension AfterwordCloudSync {
         case .note(let id):
             let remote = try CloudKitSchema.decodeNoteManifest(from: record)
             let text = remote.isTombstoned ? "" : try CloudKitSchema.decodeNoteText(from: record)
+            let versions = remote.isTombstoned ? [] : try CloudKitSchema.decodeNoteVersions(from: record)
             let base = cachedServerContent(NoteManifest.self, of: .notes(kind))
-            if !movesAway(of: .notes(kind)).isEmpty, try notes.bringBack(remote, text: text, base: base) != nil {
+            if !movesAway(of: .notes(kind)).isEmpty, try notes.bringBack(remote, text: text, versions: versions, base: base) != nil {
                 log.info("Kept Note \(id), which was moved into Private: another device changed it before iCloud knew")
             }
-            let outcome = try notes.merge(remote: remote, text: text, base: base)
+            let outcome = try notes.merge(remote: remote, text: text, versions: versions, base: base)
             if outcome.needsUpload { noteUploads.notes.insert(id) } else { noteUploads.notes.remove(id) }
             if let copy = outcome.conflictCopy {
                 noteUploads.notes.insert(copy.id)
@@ -326,10 +342,16 @@ extension AfterwordCloudSync {
         hasUnpublishedNoteChanges = true
     }
 
-    func removeOutgoingText(of id: UUID) { try? FileManager.default.removeItem(at: outgoingTextURL(of: id)) }
+    func removeOutgoingText(of id: UUID) {
+        for file in [outgoingTextURL(of: id), outgoingHistoryURL(of: id)] { try? FileManager.default.removeItem(at: file) }
+    }
 
     private func outgoingTextURL(of id: UUID) -> URL {
         stagingDir.appendingPathComponent("upload-note-\(id.uuidString.lowercased()).md.gz")
+    }
+
+    private func outgoingHistoryURL(of id: UUID) -> URL {
+        stagingDir.appendingPathComponent("upload-note-\(id.uuidString.lowercased())-history.json.gz")
     }
 }
 #endif

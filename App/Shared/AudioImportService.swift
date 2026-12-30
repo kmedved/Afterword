@@ -42,13 +42,14 @@ enum AudioImportService {
     /// an allowed audio container (`.aac`, `.m4a`, `.caf`), or extracts/transcodes cleanly into 24 kHz mono ADTS `.aac`.
     /// `recordingID` lets a retried import (e.g. a Share Sheet item re-imported after a crash) reuse the same
     /// identity instead of creating a duplicate recording. `createdAt`: when it was recorded, when that is known and
-    /// the file doesn't say.
+    /// the file doesn't say. `folder` is where the copy it returns goes.
     static func prepareImport(
         from sourceURL: URL,
         device: SourceDevice,
         titleOverride: String? = nil,
         recordingID: UUID? = nil,
-        createdAt: Date? = nil
+        createdAt: Date? = nil,
+        in folder: URL = FileManager.default.temporaryDirectory
     ) async throws -> PreparedImport {
         let didAccess = sourceURL.startAccessingSecurityScopedResource()
         defer {
@@ -56,7 +57,7 @@ enum AudioImportService {
         }
 
         let fm = FileManager.default
-        let tempDir = fm.temporaryDirectory.appendingPathComponent("AfterwordImport-\(UUID().uuidString)", isDirectory: true)
+        let tempDir = folder.appendingPathComponent("AfterwordImport-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
 
         do {

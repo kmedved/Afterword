@@ -23,6 +23,11 @@ public struct PrivateKey: Sendable, Equatable, Identifiable {
     public var id: Data { Data(SHA256.hash(data: Data("Afterword private key ID".utf8) + bytes).prefix(8)) }
     public var name: String { id.map { String(format: "%02x", $0) }.joined() }
 
+    /// A key for one file, made from this one and the random `salt` that lies in the file. `purpose` keeps the formats apart.
+    func fileKey(_ purpose: String, salt: Data) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: bytes), salt: salt, info: Data(purpose.utf8), outputByteCount: 32)
+    }
+
     /// An ID no one without the key can tell from any other. The same input always gives the same one.
     public func derivedID(_ purpose: String, _ id: UUID) -> UUID {
         let code = HMAC<SHA256>.authenticationCode(for: Data("\(purpose) \(id.uuidString)".utf8), using: SymmetricKey(data: bytes))
@@ -45,7 +50,13 @@ public struct PrivateKeyRing: Sendable, Equatable {
     }
 
     public var sealing: PrivateKey { keys[0] }
-    func key(_ id: Data) -> PrivateKey? { keys.first { $0.id == id } }
+
+    func find(_ id: Data) throws -> PrivateKey {
+        guard let key = keys.first(where: { $0.id == id }) else {
+            throw SealedFileError.missingKey(id.map { String(format: "%02x", $0) }.joined())
+        }
+        return key
+    }
 }
 
 public enum SealedFileError: Error, Sendable, Equatable {
@@ -60,11 +71,14 @@ public enum SealedFileError: Error, Sendable, Equatable {
 /// A file of the Private section: AES-GCM over 1 MiB pieces, so audio of any length is sealed and opened without holding
 /// it in memory.
 ///
-///     magic "AWPS" · version · 3 zero bytes · key ID (8) · salt (32) · size (8) · piece size (4) · pieces, each with its tag
+///     magic "AWPS" · version · kind · 2 zero bytes · key ID (8) · salt (32) · size (8) · piece size (4) · pieces, each with its tag
 ///
 /// Every file has a key of its own, derived from the Private key and the salt, so a piece's number can be its nonce. Each
 /// piece is bound to the header, its number and the file's place under `Private/`: pieces can't be reordered or cut off,
 /// and one file can't be passed off as another.
+///
+/// A file of the other kind was sealed by the share sheet, which has only a `PrivateInboxKey`. Its salt is the public key it
+/// used for this one file (HPKE), and it opens as nothing but that.
 public enum SealedFile {
     static let magic = Data("AWPS".utf8)
     static let version: UInt8 = 1
@@ -76,17 +90,16 @@ public enum SealedFile {
 
     // MARK: Whole
 
-    public static func seal(_ plain: Data, path: String, with key: PrivateKey) throws -> Data {
-        let header = Header(key: key, size: UInt64(plain.count))
-        let box = PieceBox(header: header, key: key, path: path)
+    public static func seal(_ plain: Data, path: String, with key: some SealingKey) throws -> Data {
+        let (header, box) = try PieceBox.sealing(size: UInt64(plain.count), path: path, key)
         var sealed = header.encoded
         sealed.reserveCapacity(Int(header.sealedSize))
         for index in 0..<header.pieceCount { sealed.append(try box.seal(plain.piece(index, of: header.pieceSize), index)) }
         return sealed
     }
 
-    public static func open(_ sealed: Data, path: String, with keys: PrivateKeyRing) throws -> Data {
-        let (header, box) = try PieceBox.reading(sealed.prefix(headerSize), path: path, keys)
+    public static func open(_ sealed: Data, path: String, with keys: PrivateKeyRing, _ kind: SealedFileKind = .own) throws -> Data {
+        let (header, box) = try PieceBox.reading(sealed.prefix(headerSize), path: path, keys, kind)
         guard sealed.count == header.sealedSize else { throw SealedFileError.damaged }
         var plain = Data(capacity: Int(header.size))
         let body = sealed.dropFirst(headerSize)
@@ -97,19 +110,23 @@ public enum SealedFile {
     // MARK: Piece by piece
 
     /// Seals `source` into a new file at `destination`. `path` is where it will end up.
-    public static func seal(_ source: URL, to destination: URL, path: String, with key: PrivateKey) throws {
+    public static func seal(_ source: URL, to destination: URL, path: String, with key: some SealingKey) throws {
         let input = try FileHandle(forReadingFrom: source)
         defer { try? input.close() }
         let size = try input.seekToEnd()
         try input.seek(toOffset: 0)
-        let header = Header(key: key, size: size)
-        let box = PieceBox(header: header, key: key, path: path)
+        try seal(size: size, to: destination, path: path, with: key) { try input.read(upToCount: $0) ?? Data() }
+    }
+
+    /// Seals `size` bytes, which `next` hands over as many at a time as it is asked for.
+    static func seal(size: UInt64, to destination: URL, path: String, with key: some SealingKey, next: (Int) throws -> Data) throws {
+        let (header, box) = try PieceBox.sealing(size: size, path: path, key)
         let output = try newFile(destination)
         defer { try? output.close() }
         try output.write(contentsOf: header.encoded)
         for index in 0..<header.pieceCount {
             try autoreleasepool {
-                let piece = try input.read(upToCount: header.pieceSize) ?? Data()
+                let piece = try next(header.plainSize(of: index))
                 guard piece.count == header.plainSize(of: index) else { throw CocoaError(.fileReadUnknown) }
                 try output.write(contentsOf: box.seal(piece, index))
             }
@@ -118,17 +135,21 @@ public enum SealedFile {
     }
 
     /// Writes what is in a sealed file to a new file, readable by its owner only.
-    public static func open(_ sealed: URL, to destination: URL, path: String, with keys: PrivateKeyRing) throws {
+    public static func open(
+        _ sealed: URL, to destination: URL, path: String, with keys: PrivateKeyRing, _ kind: SealedFileKind = .own
+    ) throws {
         let output = try newFile(destination)
         defer { try? output.close() }
-        try read(sealed, path: path, with: keys) { try output.write(contentsOf: $0) }
+        try read(sealed, path: path, with: keys, kind) { try output.write(contentsOf: $0) }
     }
 
     /// Hands over what is in a sealed file, piece by piece, each checked before it is.
-    public static func read(_ sealed: URL, path: String, with keys: PrivateKeyRing, _ take: (Data) throws -> Void) throws {
+    public static func read(
+        _ sealed: URL, path: String, with keys: PrivateKeyRing, _ kind: SealedFileKind = .own, _ take: (Data) throws -> Void
+    ) throws {
         let input = try FileHandle(forReadingFrom: sealed)
         defer { try? input.close() }
-        let (header, box) = try PieceBox.reading(try input.read(upToCount: headerSize) ?? Data(), path: path, keys)
+        let (header, box) = try PieceBox.reading(try input.read(upToCount: headerSize) ?? Data(), path: path, keys, kind)
         for index in 0..<header.pieceCount {
             try autoreleasepool {
                 try take(box.open(try input.read(upToCount: header.plainSize(of: index) + tagSize) ?? Data(), index))
@@ -146,7 +167,7 @@ public enum SealedFile {
         return Int64(header.size)
     }
 
-    private static func newFile(_ url: URL) throws -> FileHandle {
+    static func newFile(_ url: URL) throws -> FileHandle {
         guard FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path])
         }
@@ -154,24 +175,96 @@ public enum SealedFile {
     }
 }
 
+/// What sealed a file.
+public enum SealedFileKind: UInt8, Sendable {
+    /// Afterword itself, with the Private key.
+    case own = 0
+    /// The share sheet, with a `PrivateInboxKey`.
+    case inbox = 1
+}
+
+/// Something a file can be sealed with.
+public protocol SealingKey: Sendable {
+    var id: Data { get }
+    var kind: SealedFileKind { get }
+    /// A new key for one file, and the 32 bytes that lie in the file, from which its reader makes the same one.
+    func newFileKey() throws -> (key: SymmetricKey, salt: Data)
+}
+
+extension PrivateKey: SealingKey {
+    public var kind: SealedFileKind { .own }
+
+    public func newFileKey() throws -> (key: SymmetricKey, salt: Data) {
+        let salt = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        return (fileKey(Self.filePurpose, salt: salt), salt)
+    }
+
+    fileprivate static let filePurpose = "Afterword private file"
+    fileprivate static let (inboxPurpose, inboxSuite) = (Data("Afterword private inbox".utf8), HPKE.Ciphersuite.Curve25519_SHA256_ChachaPoly)
+
+    private var inboxPrivateKey: Curve25519.KeyAgreement.PrivateKey {
+        get throws {
+            try Curve25519.KeyAgreement.PrivateKey(
+                rawRepresentation: fileKey("Afterword private inbox key", salt: Data()).withUnsafeBytes { Data($0) }
+            )
+        }
+    }
+
+    /// Its public half for the share sheet. The same on every device.
+    public var inboxKey: PrivateInboxKey {
+        get throws { PrivateInboxKey(id: id, publicKey: try inboxPrivateKey.publicKey.rawRepresentation) }
+    }
+
+    fileprivate func inboxFileKey(_ salt: Data) throws -> SymmetricKey {
+        try HPKE.Recipient(privateKey: inboxPrivateKey, ciphersuite: Self.inboxSuite, info: Self.inboxPurpose, encapsulatedKey: salt)
+            .exportSecret(context: Self.inboxPurpose, outputByteCount: 32)
+    }
+}
+
+/// Seals something for the Private section and opens nothing, not even what it sealed: all the share sheet has of the key.
+public struct PrivateInboxKey: SealingKey, Equatable {
+    public let id: Data
+    let publicKey: Data
+
+    init(id: Data, publicKey: Data) { (self.id, self.publicKey) = (id, publicKey) }
+
+    /// As it lies in the App Group.
+    public init?(_ data: Data) {
+        guard data.count == 40 else { return nil }
+        self.init(id: Data(data.prefix(8)), publicKey: Data(data.suffix(32)))
+    }
+
+    public var data: Data { id + publicKey }
+    public var kind: SealedFileKind { .inbox }
+
+    public func newFileKey() throws -> (key: SymmetricKey, salt: Data) {
+        let sender = try HPKE.Sender(
+            recipientKey: Curve25519.KeyAgreement.PublicKey(rawRepresentation: publicKey), ciphersuite: PrivateKey.inboxSuite,
+            info: PrivateKey.inboxPurpose
+        )
+        return (try sender.exportSecret(context: PrivateKey.inboxPurpose, outputByteCount: 32), sender.encapsulatedKey)
+    }
+}
+
 private struct Header {
+    let kind: SealedFileKind
     let keyID: Data
     let salt: Data
     let size: UInt64
     let pieceSize: Int
 
-    init(key: PrivateKey, size: UInt64) {
-        keyID = key.id
-        salt = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
-        self.size = size
+    init(kind: SealedFileKind, keyID: Data, salt: Data, size: UInt64) {
+        (self.kind, self.keyID, self.salt, self.size) = (kind, keyID, salt, size)
         pieceSize = SealedFile.pieceSize
     }
 
     init(_ data: Data) throws {
         let data = Data(data)
-        guard data.count == SealedFile.headerSize, data.starts(with: SealedFile.magic), data[4] == SealedFile.version else {
+        guard data.count == SealedFile.headerSize, data.starts(with: SealedFile.magic), data[4] == SealedFile.version,
+              let kind = SealedFileKind(rawValue: data[5]) else {
             throw SealedFileError.unreadableFormat
         }
+        self.kind = kind
         keyID = data[8..<16]
         salt = data[16..<48]
         size = data.bigEndian(UInt64.self, at: 48)
@@ -180,7 +273,7 @@ private struct Header {
     }
 
     var encoded: Data {
-        SealedFile.magic + [SealedFile.version, 0, 0, 0] + keyID + salt + Data(bigEndian: size) + Data(bigEndian: UInt32(pieceSize))
+        SealedFile.magic + [SealedFile.version, kind.rawValue, 0, 0] + keyID + salt + Data(bigEndian: size) + Data(bigEndian: UInt32(pieceSize))
     }
 
     /// At least one, so an empty file is checked as well.
@@ -193,19 +286,26 @@ private struct PieceBox {
     private let key: SymmetricKey
     private let context: Data
 
-    init(header: Header, key: PrivateKey, path: String) {
-        self.key = HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: SymmetricKey(data: key.bytes), salt: header.salt, info: Data("Afterword private file".utf8), outputByteCount: 32
-        )
+    private init(header: Header, key: SymmetricKey, path: String) {
+        self.key = key
         context = header.encoded + Data(path.utf8)
     }
 
-    static func reading(_ data: Data, path: String, _ keys: PrivateKeyRing) throws -> (Header, PieceBox) {
+    static func sealing(size: UInt64, path: String, _ key: some SealingKey) throws -> (Header, PieceBox) {
+        let (fileKey, salt) = try key.newFileKey()
+        let header = Header(kind: key.kind, keyID: key.id, salt: salt, size: size)
+        return (header, PieceBox(header: header, key: fileKey, path: path))
+    }
+
+    static func reading(_ data: Data, path: String, _ keys: PrivateKeyRing, _ kind: SealedFileKind) throws -> (Header, PieceBox) {
         let header = try Header(data)
-        guard let key = keys.key(header.keyID) else {
-            throw SealedFileError.missingKey(header.keyID.map { String(format: "%02x", $0) }.joined())
+        guard header.kind == kind else { throw SealedFileError.unreadableFormat }
+        let key = try keys.find(header.keyID)
+        let fileKey = switch kind {
+        case .own: key.fileKey(PrivateKey.filePurpose, salt: header.salt)
+        case .inbox: try key.inboxFileKey(header.salt)
         }
-        return (header, PieceBox(header: header, key: key, path: path))
+        return (header, PieceBox(header: header, key: fileKey, path: path))
     }
 
     private func nonce(_ index: Int) throws -> AES.GCM.Nonce { try AES.GCM.Nonce(data: Data(count: 4) + Data(bigEndian: UInt64(index))) }
@@ -226,7 +326,7 @@ private struct PieceBox {
     }
 }
 
-private extension Data {
+extension Data {
     init(bigEndian value: some FixedWidthInteger) { self = Swift.withUnsafeBytes(of: value.bigEndian) { Data($0) } }
 
     func bigEndian<T: FixedWidthInteger>(_: T.Type, at offset: Int) -> T {
@@ -234,5 +334,5 @@ private extension Data {
     }
 
     /// The piece at `index` when split into pieces of `size` bytes, the last of them shorter.
-    func piece(_ index: Int, of size: Int) -> Data { dropFirst(index * size).prefix(size) }
+    fileprivate func piece(_ index: Int, of size: Int) -> Data { dropFirst(index * size).prefix(size) }
 }

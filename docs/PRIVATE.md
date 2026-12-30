@@ -2,10 +2,13 @@
 
 Recordings and notes that open only with Face ID, Touch ID or the passcode. On the iPhone, **Private** is the last row of the
 recordings and of the notes. On the Mac it is the last row of the sidebar, and unfolds into its recordings and its notes.
-One unlock opens both. Why it is built this way: [DECISIONS.md §47](DECISIONS.md).
+One unlock opens both. Why it is built this way: [DECISIONS.md §47 and §48](DECISIONS.md).
 
 ## What it does
 
+- **Record** there makes a recording straight into it, on the iPhone and the Mac. It goes on when the section locks. Calls
+  are recorded into the library only.
+- **Sharing into it** from another iPhone app is a switch on the share sheet, once the section was opened on that iPhone.
 - **Move to Private** is in the menu of a recording and of a note, **Move Out of Private** in the same place inside. A
   recording takes along every other capture of the same event, a note its sub-notes, and a recording's notes if wanted.
 - **It locks by itself** a minute after Afterword is left, and after five minutes without anything being done in it.
@@ -13,8 +16,7 @@ One unlock opens both. Why it is built this way: [DECISIONS.md §47](DECISIONS.m
   its screen locks or sleeps. The app switcher shows a lock. A move that is under way finishes behind the lock, and typing
   that couldn't be saved (a full disk) is kept in memory for the next unlock.
 - **It stays on the device while it is open:** transcription with an installed model or Apple Speech, summaries, titles
-  and questions with Apple Intelligence, dictation with this device's own engine and cleanup. A new recording made in
-  Private, version history and sharing into it come later (Phase 3).
+  and questions with Apple Intelligence, dictation with this device's own engine and cleanup.
 - **Nothing outside can see it:** the open library's search, `afterword`, Shortcuts, Training Capture, the hub's scripts
   and the speech bench read `Recordings/` and `Notes/`, never `Private/`.
 
@@ -22,10 +24,11 @@ One unlock opens both. Why it is built this way: [DECISIONS.md §47](DECISIONS.m
 
 ```
 Private/Recordings/<uuid>/     manifest.json, audio.<ext>, transcripts/, summaries, as in Recordings/, each sealed
-Private/Notes/<uuid>/          note.md, manifest.json, attachments/, the same
+Private/Notes/<uuid>/          note.md, history.json, manifest.json, attachments/, the same
 Private/NoteTopics/<uuid>.json
 Private/Moves/<uuid>.json      moves in progress: IDs and nothing else
-Private/Open/<uuid>/           files that had to be opened (denoising, Quick Look, sharing), deleted as it locks and at launch
+Private/InProgress/<uuid>/     recording.sealed: a recording being made, or waiting for the next unlock
+Private/Open/<uuid>/           files that had to be opened (transcribing, Quick Look, sharing), deleted as it locks and at launch
 ```
 
 `SealedFile` is AES-GCM over 1 MiB pieces, so length doesn't matter. Each file has a key of its own, derived from the
@@ -35,6 +38,33 @@ doesn't open. What was deleted for good leaves a tombstone, which lies in the cl
 `FileRecordingRepository` and `NoteRepository` do the reading and writing, as for the open library. They only take their
 files through `StoreFiles`, which seals them. Unlocked, `PrivateSection` has a second `AfterwordStore` over them. Locking
 lets go of it, and with it of the key, the search index and everything that was read.
+
+## Recording into it
+
+`AudioCaptureService` records from the `AVAudioEngine` tap into a `PrivateDraftWriter` in place of an audio file. The sound is
+encoded in memory, and each piece (a fraction of a second) is sealed and added to the end of `recording.sealed`. No sound is
+on the disk in the clear, and no index is written at the end, so a kill costs at most the piece being written (invariant 1).
+
+- **A chunk** is its size, its ciphertext and its tag, AES-GCM. The file has a key of its own, derived from the Private key
+  and a random salt, and a chunk's number is its nonce, so none is used twice. It is bound to the file's header, the
+  recording's ID and its number: chunks can't be reordered, dropped from the middle or put into another recording.
+- **The writer needs only that file's key,** so recording goes on while the section is locked.
+- **Taking it in** (`PrivateStores.takeInDrafts`) happens right after Stop, or at the next unlock when it was stopped behind
+  the lock or cut off. Everything up to the last whole chunk becomes a recording, sealed like the others, and only then the
+  draft goes. If a chunk in the middle doesn't open, what was before it becomes the recording and the draft is kept as
+  `<uuid>.damaged`.
+- **Nothing takes the engine's place if it can't start:** the other ways to record write files in the clear.
+- **To transcribe or export it, it is opened into `Private/Open/`,** like any private recording: speech engines and other
+  apps read files. Those copies are the only times its sound is on the disk in the clear. A transcription's goes when the job
+  is done, and everything there as the section locks and at launch. Playing it reads from memory.
+
+## Sharing into it
+
+The share sheet has no key that opens anything, and isn't in the key's access group. At each unlock the app leaves the public
+half of an HPKE key pair (`PrivateInboxKey`, derived from the Private key) in the App Group. With it the share sheet seals a
+file while iOS hands it over, and what it says about it, so nothing for Private waits there in the clear. The app opens it with
+the private half at the next unlock (`ShareInbox`). A file sealed this way says so and is accepted from the inbox only, never
+as one of the section's own.
 
 ## The key
 
@@ -77,7 +107,7 @@ The hub drops what it made from a recording that left the library with its next 
 
 | Record | Zone | Holds |
 | --- | --- | --- |
-| `PrivateItem` | `Private` | a manifest, transcript, summary, note or topic, sealed |
+| `PrivateItem` | `Private` | a manifest, transcript, summary, note (with its earlier versions) or topic, sealed |
 | `PrivateAsset` | `PrivateAssets` | an audio file or attachment, sealed, never changed |
 
 - An iPhone fetches `Library` and `Private` by itself, never `Audio` or `PrivateAssets` (invariant 3). Private audio arrives

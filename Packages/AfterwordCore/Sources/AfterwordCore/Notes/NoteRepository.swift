@@ -5,6 +5,7 @@ import Synchronization
 ///
 ///     Notes/<id>/note.md                     the text, as Markdown
 ///     Notes/<id>/manifest.json               everything else about the note
+///     Notes/<id>/history.json                earlier texts of it (`NoteHistory`)
 ///     Notes/<id>/attachments/<id>.<ext>      its files that are on this device
 ///     NoteTopics/<id>.json
 public struct NoteStoreLayout: Sendable, Equatable {
@@ -17,6 +18,7 @@ public struct NoteStoreLayout: Sendable, Equatable {
 
     public func noteDirectoryURL(for id: UUID) -> URL { notesDirectoryURL.appendingPathComponent(id.uuidString, isDirectory: true) }
     public func textURL(for id: UUID) -> URL { noteDirectoryURL(for: id).appendingPathComponent("note.md", isDirectory: false) }
+    public func historyURL(for id: UUID) -> URL { noteDirectoryURL(for: id).appendingPathComponent("history.json", isDirectory: false) }
     public func manifestURL(for id: UUID) -> URL {
         noteDirectoryURL(for: id).appendingPathComponent("manifest.json", isDirectory: false)
     }
@@ -145,13 +147,14 @@ public final class NoteRepository: Sendable {
             guard text != stored.text, text != base else { return (stored, nil) }
             var manifest = stored.manifest
             manifest.modifiedAt = Self.editDate(after: manifest)
-            guard let base, stored.text != base else { return (try write(manifest, text: text), nil) }
+            guard let base, stored.text != base else { return (try write(manifest, text: text, replacing: stored), nil) }
             let added = stored.text.dropFirst(base.count)
             if !base.isEmpty, stored.text.hasPrefix(base), base.hasSuffix("\n") || added.hasPrefix("\n") {
-                return (try write(manifest, text: text + (text.hasSuffix("\n") || added.hasPrefix("\n") ? "" : "\n") + added), nil)
+                let both = text + (text.hasSuffix("\n") || added.hasPrefix("\n") ? "" : "\n") + added
+                return (try write(manifest, text: both, replacing: stored), nil)
             }
             let copy = NoteMerge.isContained(stored.text, in: text) ? nil : try keep(stored.text, from: stored.manifest, modifiedAt: stored.modifiedAt)
-            return (try write(manifest, text: text), copy)
+            return (try write(manifest, text: text, replacing: stored), copy)
         }
     }
 
@@ -163,7 +166,7 @@ public final class NoteRepository: Sendable {
             guard note.manifest.isLive else { throw NoteRepositoryError.noteNotLive(id) }
             var manifest = note.manifest
             manifest.modifiedAt = Self.editDate(after: manifest)
-            return try write(manifest, text: NoteText.appending(text, to: note.text))
+            return try write(manifest, text: NoteText.appending(text, to: note.text), replacing: note)
         }
     }
 
@@ -206,6 +209,36 @@ public final class NoteRepository: Sendable {
         }
     }
 
+    // MARK: - Earlier versions
+
+    /// The earlier texts of a note, the oldest first.
+    public func versions(of id: UUID) throws -> [NoteVersion] {
+        try history(of: id).map(Self.versions(in:)) ?? []
+    }
+
+    /// The same as one piece of data, for iCloud. Nil when there are none.
+    public func history(of id: UUID) throws -> Data? {
+        let url = layout.historyURL(for: id)
+        return FileManager.default.fileExists(atPath: url.path) ? try files.data(at: url) : nil
+    }
+
+    public static func versions(in history: Data) throws -> [NoteVersion] { try NoteHistory.decode(history) }
+
+    /// Puts an earlier text back. The one it replaces is kept as a version, so this can be undone the same way.
+    @discardableResult
+    public func restoreVersion(_ version: NoteVersion, of id: UUID) throws -> StoredNote {
+        try withLock(id) {
+            let note = try undeleted(id)
+            guard note.manifest.isLive else { throw NoteRepositoryError.noteNotLive(id) }
+            guard version.text != note.text else { return note }
+            var manifest = note.manifest
+            manifest.modifiedAt = Self.editDate(after: manifest)
+            return try write(
+                manifest, text: version.text, versions: NoteHistory.adding(note.text, from: note.modifiedAt, to: versions(of: id), at: Date())
+            )
+        }
+    }
+
     // MARK: - Attachments
 
     /// An attached file any app can read: the file itself, or, from a store that seals its files, an opened copy in
@@ -217,9 +250,8 @@ public final class NoteRepository: Sendable {
     /// Copies a file onto a live note. Call off the main thread: it can be large.
     @discardableResult
     public func addAttachment(
-        from source: URL, to noteID: UUID, filename: String, contentType: String, pixelSize: (width: Int, height: Int)? = nil
+        from source: URL, to noteID: UUID, id: UUID = UUID(), filename: String, contentType: String, pixelSize: (width: Int, height: Int)? = nil
     ) throws -> StoredNote {
-        let id = UUID()
         func attachment(_ byteCount: Int64, _ sha256: String) -> NoteAttachment {
             NoteAttachment(
                 id: id, filename: filename, contentType: contentType, byteCount: byteCount, sha256: sha256,
@@ -317,28 +349,39 @@ public final class NoteRepository: Sendable {
 
     /// Puts a note that was moved away here back as another device left it, if that one wrote in it or attached something
     /// before iCloud heard of its deletion. Nothing else undoes one. Nil when it stays deleted. `base` is as in `merge`.
-    public func bringBack(_ remote: NoteManifest, text: String, base: NoteManifest?) throws -> StoredNote? {
+    public func bringBack(_ remote: NoteManifest, text: String, versions: [NoteVersion] = [], base: NoteManifest?) throws -> StoredNote? {
         try withLock(remote.id) {
             guard !remote.isTombstoned, let here = try read(remote.id)?.manifest, here.isTombstoned,
                   remote.textSHA256 != base?.textSHA256 || remote.fields != base?.fields
                   || remote.attachments.contains(where: { !here.removedAttachmentIDs.contains($0.id) }) else { return nil }
-            return try write(remote, text: text)
+            return try write(remote, text: text, versions: versions)
         }
     }
 
-    /// Applies a note from iCloud. `base` is the last copy exchanged with it (`NoteMerge`). A note deleted on either side
-    /// stays deleted, and its files go.
-    public func merge(remote: NoteManifest, text: String, base: NoteManifest?) throws -> NoteMergeOutcome {
+    /// Applies a note from iCloud, with its earlier versions. `base` is the last copy exchanged with it (`NoteMerge`). A note
+    /// deleted on either side stays deleted, and its files go.
+    public func merge(remote: NoteManifest, text: String, versions: [NoteVersion] = [], base: NoteManifest?) throws -> NoteMergeOutcome {
         var remote = remote
         remote.textSHA256 = NoteText.digest(text)
         return try withLock(remote.id) {
             guard let local = try read(remote.id) else {
-                return NoteMergeOutcome(note: try write(remote, text: text), conflictCopy: nil, needsUpload: false)
+                let note = try write(remote, text: text, versions: versions)
+                return NoteMergeOutcome(note: note, conflictCopy: nil, needsUpload: note.manifest != remote)
             }
             let merged = NoteMerge.merge(local: (local.manifest, local.text), remote: (remote, text), base: base)
             let copy = try merged.losing.flatMap { try keep($0.text, from: merged.manifest, modifiedAt: $0.modifiedAt) }
-            let isUnchanged = merged.manifest == local.manifest && merged.text == local.text
-            let note = isUnchanged ? local : try write(merged.manifest, text: merged.text)
+            var manifest = merged.manifest
+            // Only an Afterword from before there were versions leaves them out of a note that has some.
+            let theirs = try NoteHistory.summary(of: versions, encoded: NoteHistory.encode(versions))
+            var history: [NoteVersion]?
+            if !manifest.isTombstoned {
+                manifest.history = local.manifest.history
+                if theirs != nil, theirs != local.manifest.history, theirs != base?.history {
+                    history = local.manifest.history == base?.history ? versions : NoteHistory.merge(try self.versions(of: remote.id), versions)
+                }
+            }
+            let isUnchanged = manifest == local.manifest && merged.text == local.text && history == nil
+            let note = isUnchanged ? local : try write(manifest, text: merged.text, versions: history)
             return NoteMergeOutcome(note: note, conflictCopy: copy, needsUpload: note.manifest != remote || note.text != text)
         }
     }
@@ -384,11 +427,26 @@ public final class NoteRepository: Sendable {
         return note
     }
 
+    /// Writes a text over `note`'s, which stays as a version when that is due.
+    private func write(_ manifest: NoteManifest, text: String, replacing note: StoredNote) throws -> StoredNote {
+        let now = Date()
+        guard text != note.text, NoteHistory.shouldKeep(note, replacedBy: text, at: now) else { return try write(manifest, text: text) }
+        // Earlier versions that can't be read are no reason to refuse what was typed.
+        let versions = (try? versions(of: note.id)).map { NoteHistory.adding(note.text, from: note.modifiedAt, to: $0, at: now) }
+        return try write(manifest, text: text, versions: versions)
+    }
+
     /// The text goes first: a crash in between leaves it newer than its manifest, which reads as an edit, never as a loss.
-    /// For a tombstone the manifest goes first, so its files are never gone from a note that is still there.
-    private func write(_ manifest: NoteManifest, text: String) throws -> StoredNote {
+    /// For a tombstone the manifest goes first, so its files are never gone from a note that is still there. `versions`
+    /// replaces the note's history, before anything else.
+    private func write(_ manifest: NoteManifest, text: String, versions: [NoteVersion]? = nil) throws -> StoredNote {
         var manifest = manifest
         manifest.textSHA256 = NoteText.digest(text)
+        if let versions, !manifest.isTombstoned {
+            let encoded = try NoteHistory.encode(versions)
+            manifest.history = NoteHistory.summary(of: versions, encoded: encoded)
+            if !versions.isEmpty { try files.write(encoded, to: layout.historyURL(for: manifest.id)) }
+        }
         if !manifest.isTombstoned { try files.write(Data(text.utf8), to: layout.textURL(for: manifest.id)) }
         try files.write(manifest, to: layout.manifestURL(for: manifest.id), inTheClear: manifest.isTombstoned)
         if manifest.isTombstoned { removeFiles(of: manifest.id) } else { removeUnlistedAttachments(manifest) }
@@ -397,6 +455,7 @@ public final class NoteRepository: Sendable {
 
     private func removeFiles(of tombstone: UUID) {
         try? FileManager.default.removeItem(at: layout.textURL(for: tombstone))
+        try? FileManager.default.removeItem(at: layout.historyURL(for: tombstone))
         try? FileManager.default.removeItem(at: layout.attachmentsDirectoryURL(for: tombstone))
     }
 

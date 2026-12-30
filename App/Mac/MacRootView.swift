@@ -125,10 +125,8 @@ struct MacRootView: View {
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                // It records into the library, so in Private it shows only to stop that.
-                if !isPrivate || library.capture.isRecording {
-                    MacSidebarFooter(store: library, onImportAudio: { showsAudioImporter = true })
-                }
+                // In Private it records straight into it.
+                MacSidebarFooter(store: store, onImportAudio: { showsAudioImporter = true })
             }
             .navigationSplitViewColumnWidth(min: 300, ideal: 350, max: 520)
         } detail: {
@@ -312,7 +310,7 @@ struct MacRootView: View {
                     ContentUnavailableView(
                         "No Private Recordings",
                         systemImage: "lock",
-                        description: Text("Control-click a recording in your library, then choose Move to Private.")
+                        description: Text("Record one here. To move one from your library, Control-click it there.")
                     )
                 case .all:
                     ContentUnavailableView {
@@ -957,36 +955,38 @@ private struct MacSidebarFooter: View {
                 }
             }
 
-            HStack(spacing: 6) {
-                MacSyncStatusIcon(status: store.syncStatus)
-                Text(store.syncStatus.label)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(store.syncStatus.label)
-                Spacer(minLength: 4)
-                Button(action: onImportAudio) {
-                    if store.isImportingAudio {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: "square.and.arrow.down")
+            if !store.isPrivate {
+                HStack(spacing: 6) {
+                    MacSyncStatusIcon(status: store.syncStatus)
+                    Text(store.syncStatus.label)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(store.syncStatus.label)
+                    Spacer(minLength: 4)
+                    Button(action: onImportAudio) {
+                        if store.isImportingAudio {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "square.and.arrow.down")
+                        }
                     }
-                }
-                .buttonStyle(.borderless)
-                .disabled(store.isImportingAudio)
-                .accessibilityLabel("Import Audio or Video")
-                .help("Import Audio or Video… (⌘I)")
+                    .buttonStyle(.borderless)
+                    .disabled(store.isImportingAudio)
+                    .accessibilityLabel("Import Audio or Video")
+                    .help("Import Audio or Video… (⌘I)")
 
-                Button {
-                    Task { await store.syncNow() }
-                } label: {
-                    Image(systemName: "arrow.triangle.2.circlepath")
+                    Button {
+                        Task { await store.syncNow() }
+                    } label: {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(isSyncing)
+                    .accessibilityLabel("Sync Now")
+                    .help("Sync Now")
                 }
-                .buttonStyle(.borderless)
-                .disabled(isSyncing)
-                .accessibilityLabel("Sync Now")
-                .help("Sync Now")
             }
         }
         .padding(.horizontal, 12)

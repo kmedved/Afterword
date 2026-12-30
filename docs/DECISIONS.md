@@ -107,7 +107,7 @@ iPhone scopes `nextFetchChangesOptions` to `Library` only and fetches individual
   - User custom speaker names persist in `Transcript.speakerNames`, monotonically advancing `completedAt` so CloudKit syncs renames across devices.
 - **Video-to-Audio Import & iOS Share Extension (`AudioImportService`, `Afterword-Share`):**
   - `AVAssetReader` extracts the first enabled audio track from `.mp4`/`.mov`/`.m4v`/etc. into 24 kHz mono ADTS `.aac` (with `AVAudioConverter.downmix = true` so stereo interviews never drop channel 1, and strict `reader.status == .completed` validation). Videos are never archived into CloudKit.
-  - `Afterword-Share` stays lightweight (zero ML dependencies) and copies shared media synchronously inside `loadFileRepresentation` into `group.com.kmedved.afterword/SharedInbox/` with atomic `.ready.json` manifests ingested by `Afterword-iPhone` on launch, foreground, or `afterword://import-shared`.
+  - `Afterword-Share` stays lightweight (zero ML dependencies; since §48 it links `AfterwordCore` and takes notes too) and copies shared media synchronously inside `loadFileRepresentation` into `group.com.kmedved.afterword/SharedInbox/` with atomic `.ready.json` manifests ingested by `Afterword-iPhone` on launch, foreground, or `afterword://import-shared`.
 - **Single-model iOS memory discipline:** `TranscriptionCoordinator` unloads sibling CoreML models (`WhisperKit`, `Parakeet`, `Denoiser`, `Diarizer`) before each stage on iOS, responds to `didReceiveMemoryWarningNotification`, enables `com.apple.developer.kernel.increased-memory-limit`, sets WhisperKit `concurrentWorkerCount = 1` on iOS, and protects active & queued transcription jobs from LRU cache eviction.
 
 ---
@@ -867,6 +867,20 @@ How it works: [PRIVATE.md](PRIVATE.md).
 - **The two transcription queues take turns, one job each,** so an iPhone still has one model in memory. A private one is only started for what has no transcript.
 - **Dictating in Private never leaves the device, also in personal builds.** DEC-101 lets everything else go out, and the section is the one place that is about it not doing so.
 - **Dropped:** `VaultCore`, libsodium and BIP39 (CryptoKit does all of it); one encrypted database (it can't sync piece by piece); locking when the app is only covered by Control Center or the app switcher (the picture there is a lock, and a minute's grace is for exactly that).
+
+---
+
+## 48. Recording and Sharing Straight into Private, and Versions of a Note (CBT-187 / DEC-145 Option 1A, Phase 3, 2026-12-29)
+
+How they work: [PRIVATE.md](PRIVATE.md), [NOTES.md](NOTES.md).
+
+- **Sealed as it is recorded, not recorded and then sealed.** A file moved into Private after Stop has been on the disk in the clear for as long as the recording took, and a crash would leave it there. Chunks that are only ever added to the end also keep invariant 1 without a repair step.
+- **One key per recording, and the chunk's number as its nonce.** Random nonces would need storing and leave a chance of using one twice. A counter under a key that was never used before leaves none, also after a crash, because a draft is never written to again once its writer is gone. A chunk the disk refused is tried again as the same sealed bytes.
+- **The engine tap or nothing.** `AVAudioRecorder` can only write files in the clear, so there is no fallback to it. On a Mac that is a second choice of microphone path for private recordings, and the first for others.
+- **Transcribing still opens a temporary copy.** Every engine reads a file, and hours of sound don't fit in an iPhone's memory. The copy is in the section's own folder, which is deleted as it locks. Rewriting four engines to read from memory wasn't worth what that closes.
+- **The share sheet seals to a public key.** Giving the extension the Private key, or its Keychain group, would let a second program open the section without asking who is there. Leaving shares in the clear until the next unlock would be worse. HPKE is in CryptoKit.
+- **A note's versions are one small file beside it.** Whole texts, thinned by age, instead of a chain of differences: one damaged link would lose everything after it, and 1 MB of prose is a lot of prose. They travel with the note's own record, so there is no fifth zone and no new record to keep in step.
+- **Dropped:** a version per save (thousands, all alike); versions of topics and fields; recording calls into Private (two more plaintext paths to close for a case nobody has asked for).
 
 ---
 

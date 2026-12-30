@@ -140,6 +140,21 @@ public actor FileRecordingRepository {
         }
     }
 
+    #if canImport(AVFoundation)
+    /// Saves a recording that was made straight into the Private section. Its audio is never on the disk in the clear.
+    func saveRecording(from draft: PrivateDraft) throws -> StoredRecording {
+        let manifest = draft.manifest
+        return try withRecordingLock(manifest.id) {
+            if try manifestOnDisk(manifest.id)?.isTombstoned == true {
+                throw RecordingRepositoryError.recordingNotLive(manifest.id)
+            }
+            try placeAudio(for: manifest) { try draft.seal(to: $0, path: files.path($1)) }
+            try writeManifest(manifest)
+            return try loadRecording(id: manifest.id)!
+        }
+    }
+    #endif
+
     private func store(_ manifest: RecordingManifest, audioSourceURL: URL) throws -> StoredRecording {
         try storeAudio(for: manifest, from: audioSourceURL)
         try writeManifest(manifest)
@@ -204,10 +219,14 @@ public actor FileRecordingRepository {
         guard AudioDigest.isValidSHA256Hex(manifest.audioSHA256) else {
             throw RecordingRepositoryError.invalidAudioDigest(manifest.audioSHA256)
         }
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: source.path) else { throw RecordingRepositoryError.sourceAudioMissing(source) }
+        guard FileManager.default.fileExists(atPath: source.path) else { throw RecordingRepositoryError.sourceAudioMissing(source) }
         try Self.verify(source, against: manifest)
+        try placeAudio(for: manifest) { try files.copy(source, to: $0, for: $1) }
+    }
 
+    /// `write` gets the file to write, and where that belongs.
+    private func placeAudio(for manifest: RecordingManifest, _ write: (_ temporary: URL, _ destination: URL) throws -> Void) throws {
+        let fm = FileManager.default
         let destination = layout.audioURL(for: manifest.id, filename: manifest.audioFilename)
         if (try? verifyStored(destination, against: manifest)) != nil { return }
         try fm.createDirectory(at: layout.recordingDirectoryURL(for: manifest.id), withIntermediateDirectories: true)
@@ -215,7 +234,7 @@ public actor FileRecordingRepository {
         let temporary = destination.deletingLastPathComponent()
             .appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
         do {
-            try files.copy(source, to: temporary, for: destination)
+            try write(temporary, destination)
             try verifyStored(temporary, for: destination, against: manifest)
             guard rename(temporary.path, destination.path) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)

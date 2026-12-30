@@ -200,6 +200,8 @@ public struct NoteManifest: Codable, Equatable, Sendable, Identifiable {
     public var removedAttachmentIDs: [UUID] = []
     /// The recording this note was made from.
     public var recordingID: UUID?
+    /// Nil while there are no earlier versions of the text.
+    public var history: NoteHistorySummary?
     public var trashedAt: Date?
     /// Set once, when the note is deleted for good. Nothing clears it.
     public var deletedAt: Date?
@@ -253,7 +255,7 @@ public struct NoteManifest: Codable, Equatable, Sendable, Identifiable {
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, id, createdAt, modifiedAt, textSHA256, topicIDs, parentID, fields, isPinned, attachments
-        case removedAttachmentIDs, recordingID, trashedAt, deletedAt
+        case removedAttachmentIDs, recordingID, history, trashedAt, deletedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -270,6 +272,7 @@ public struct NoteManifest: Codable, Equatable, Sendable, Identifiable {
         attachments = try container.decodeIfPresent([NoteAttachment].self, forKey: .attachments) ?? []
         removedAttachmentIDs = try container.decodeIfPresent([UUID].self, forKey: .removedAttachmentIDs) ?? []
         recordingID = try container.decodeIfPresent(UUID.self, forKey: .recordingID)
+        history = try container.decodeIfPresent(NoteHistorySummary.self, forKey: .history)
         trashedAt = try container.decodeIfPresent(Date.self, forKey: .trashedAt)
         deletedAt = try container.decodeIfPresent(Date.self, forKey: .deletedAt)
     }
