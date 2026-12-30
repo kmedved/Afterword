@@ -955,6 +955,9 @@ struct SegmentSpeakerMenu: View {
 private enum SpeakerChoices {
     /// Me first, then the transcript's speakers in order.
     static func all(in transcript: Transcript) -> [String] {
-        [Transcript.meSpeakerLabel] + transcript.orderedSpeakers.filter { $0 != Transcript.meSpeakerLabel }
+        let speakers = transcript.orderedSpeakers
+        // A speaker who is named Me, by the user or by voice, is that one.
+        let me = speakers.first { transcript.displaySpeakerName(for: $0) == Transcript.meSpeakerLabel } ?? Transcript.meSpeakerLabel
+        return [me] + speakers.filter { $0 != me }
     }
 }

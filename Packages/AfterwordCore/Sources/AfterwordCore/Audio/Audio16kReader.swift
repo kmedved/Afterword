@@ -15,10 +15,11 @@ public final class Audio16kReader {
     private let output: AVAudioPCMBuffer
     private var isAtEnd = false
 
-    /// Reads the mix of every channel, or only `channel` (0 is the left).
-    public init(_ url: URL, chunkFrames: Int = 16_384, channel: Int? = nil) throws {
+    /// Reads the mix of every channel, or only `channel` (0 is the left), from `startSeconds` on.
+    public init(_ url: URL, chunkFrames: Int = 16_384, channel: Int? = nil, startSeconds: Double = 0) throws {
         file = try AVAudioFile(forReading: url)
         let source = file.processingFormat // always deinterleaved Float
+        if startSeconds > 0 { file.framePosition = min(file.length, AVAudioFramePosition(startSeconds * source.sampleRate)) }
         if let channel, channel >= source.channelCount {
             throw TranscriptionError.unreadableAudio(reason: "This audio has no channel \(channel + 1).")
         }

@@ -118,13 +118,19 @@ actor SpeakerDiarizationService {
         loadedModels = nil
     }
 
+    /// Who spoke when, and how each of them sounds.
+    struct Result: Sendable {
+        var turns: [DiarizedTurn] = []
+        var voices: [SpeakerVoice] = []
+    }
+
     /// Identifies speaker turns across `audioURL` using disk-backed streaming audio and returns
     /// deterministically labeled turns (`"Speaker 1"`, `"Speaker 2"`, …) ordered by first appearance.
     func diarize(
         audioURL: URL,
         downloadProgressHandler: (@Sendable (Double) -> Void)? = nil,
         processingProgressHandler: (@Sendable (Double) -> Void)? = nil
-    ) async throws -> [DiarizedTurn] {
+    ) async throws -> Result {
         try Task.checkCancellation()
         activeDiarizeCount += 1
         defer { activeDiarizeCount = max(0, activeDiarizeCount - 1) }
@@ -135,24 +141,23 @@ actor SpeakerDiarizationService {
         let models = try await ensureLoadedModels(downloadProgressHandler: downloadProgressHandler)
         try Task.checkCancellation()
 
-        let rawSegments: [TimedSpeakerSegment]
+        let result: DiarizationResult
         do {
-            let result = try await Self.runOfflineDiarizer(
+            result = try await Self.runOfflineDiarizer(
                 models: models,
                 audioURL: audioURL,
                 progressHandler: processingProgressHandler
             )
-            rawSegments = result.segments
         } catch OfflineDiarizationError.noSpeechDetected {
             log.info("Speaker diarization detected no speech segments in \(audioURL.lastPathComponent)")
-            return []
+            return Result()
         } catch {
             if error is CancellationError || Task.isCancelled { throw CancellationError() }
             throw DiarizerError.unavailable(error.localizedDescription)
         }
 
         try Task.checkCancellation()
-        let turns = rawSegments.compactMap { seg -> DiarizedTurn? in
+        let turns = result.segments.compactMap { seg -> DiarizedTurn? in
             guard seg.startTimeSeconds.isFinite, seg.endTimeSeconds.isFinite else { return nil }
             let startMs = max(0, Int((Double(seg.startTimeSeconds) * 1_000.0).rounded()))
             let endMs = max(startMs, Int((Double(seg.endTimeSeconds) * 1_000.0).rounded()))
@@ -164,7 +169,27 @@ actor SpeakerDiarizationService {
         let uniqueSpeakers = Set(normalized.map(\.speakerId)).count
         let elapsed = Date().timeIntervalSince(startWall)
         log.info("Diarized \(audioURL.lastPathComponent) in \(String(format: "%.2f", elapsed))s (\(uniqueSpeakers) speaker(s), \(normalized.count) turns)")
-        return normalized
+        return Result(turns: normalized, voices: SpeakerAlignment.voices(of: turns, embeddings: result.speakerDatabase ?? [:]))
+    }
+
+    /// How the speaker of each clip sounds, for the owner's voiceprint. Leaves out what can't be read. Never downloads the
+    /// models: without them it is empty.
+    func embeddings(of clips: [OwnerVoiceClip]) async throws -> [[Float]] {
+        guard !clips.isEmpty, isModelInstalled() else { return [] }
+        activeDiarizeCount += 1
+        defer { activeDiarizeCount = max(0, activeDiarizeCount - 1) }
+        await acquireGate()
+        defer { releaseGate() }
+        let manager = OfflineDiarizerManager(config: .default)
+        manager.initialize(models: try await ensureLoadedModels(downloadProgressHandler: nil))
+        var embeddings: [[Float]] = []
+        for clip in clips {
+            try Task.checkCancellation()
+            guard let samples = try? clip.samples(), !samples.isEmpty else { continue }
+            let seconds = Double(samples.count) / Double(Audio16kReader.sampleRate)
+            embeddings += try await manager.embedSpans(audioSource: ArrayAudioSampleSource(samples: samples), spans: [0..<seconds])
+        }
+        return embeddings
     }
 
     private func ensureLoadedModels(

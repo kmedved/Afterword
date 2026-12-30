@@ -62,6 +62,8 @@ final class AfterwordSettings {
     @ObservationIgnored @StoredSetting("denoiseQuality") var denoiseQuality = recommendedDenoiseQuality
     /// Identify speakers (on-device diarization) after each transcription.
     @ObservationIgnored @StoredSetting("diarizeDuringTranscription") var diarizeDuringTranscription = false
+    /// Opt-in: call the owner's voice Me among a recording's speakers (`OwnerVoice`).
+    @ObservationIgnored @StoredSetting("tagMyVoiceAsMe") var tagMyVoiceAsMe = false
     /// Opt-in live transcription while recording on Mac (parallel 16 kHz tap; `.aac` archive untouched).
     @ObservationIgnored @StoredSetting("mac.liveTranscriptionWhileRecording") var liveTranscriptionWhileRecording = false
     /// What to do when a call starts on this Mac, per `CallApp`: a `CallRecordingMode`, Ask for one not in here.

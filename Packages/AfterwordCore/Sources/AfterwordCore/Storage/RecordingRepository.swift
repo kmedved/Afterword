@@ -75,6 +75,8 @@ public enum RecordingRepositoryError: Error, Sendable, Equatable {
 public actor FileRecordingRepository {
     public nonisolated let layout: RecordingStoreLayout
     private nonisolated let files: StoreFiles
+    /// The Private section's store.
+    nonisolated var isSealed: Bool { files.keys != nil }
     /// Each recording as last read, reused until something in its folders changes. Every write here (and in a second
     /// copy of the app) renames a finished file into place, which moves the folder's date.
     private var cache: [UUID: (stamp: FolderStamp, recording: StoredRecording)] = [:]

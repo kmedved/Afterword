@@ -228,6 +228,39 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         return withSpeakerNames(updated, times, completedAt: nextTimestamp)
     }
 
+    // MARK: - Me, by voice
+
+    /// The time on a name the voiceprint gave. Older than any edit, so what the user calls a speaker, or resets, wins on
+    /// every device, whichever was saved first.
+    private static let automaticNameTime = Date(timeIntervalSince1970: 0)
+
+    /// True when the voiceprint called this speaker Me and nobody has changed it.
+    public func isAutomaticName(of rawSpeaker: String) -> Bool {
+        speakerNamesModifiedAt?[rawSpeaker] == Self.automaticNameTime
+    }
+
+    /// Whether the user has named, reset, moved or merged a speaker here.
+    public var hasEditedSpeakers: Bool {
+        speakerFixups != nil || Set((speakerNames ?? [:]).keys).union((speakerNamesModifiedAt ?? [:]).keys).contains { !isAutomaticName(of: $0) }
+    }
+
+    /// Calls `speaker` Me, because their voice is the owner's. It is an ordinary name that can be changed or reset. Nothing
+    /// changes in a call, whose channels tell who is Me, or where the user has already said who this speaker is, who Me
+    /// is, or who said what.
+    public func taggingMe(_ speaker: String?) -> Transcript {
+        let speakers = orderedSpeakers
+        guard let speaker, audioLayout == nil, speakerFixups == nil, speakers.contains(speaker),
+              speakerNames?[speaker] == nil, speakerNamesModifiedAt?[speaker] == nil,
+              !speakers.contains(where: { SpeakerNameMemory.normalized(displaySpeakerName(for: $0)) == Self.meSpeakerLabel }) else {
+            return self
+        }
+        return withSpeakerNames(
+            (speakerNames ?? [:]).merging([speaker: Self.meSpeakerLabel]) { $1 },
+            (speakerNamesModifiedAt ?? [:]).merging([speaker: Self.automaticNameTime]) { $1 },
+            completedAt: completedAt
+        )
+    }
+
     /// Keeps only names (and their timestamps) for speakers that still appear, e.g. after re-diarization.
     public func keepingSpeakerNames(for presentSpeakers: Set<String>) -> Transcript {
         let names = (speakerNames ?? [:]).filter { presentSpeakers.contains($0.key) }
@@ -280,9 +313,14 @@ public struct Transcript: Codable, Sendable, Equatable, Hashable {
         return merged
     }
 
-    /// New segments (re-diarization): fix-ups made against the old labels and segments no longer apply.
+    /// New segments (re-diarization): fix-ups made against the old labels and segments no longer apply, nor does the
+    /// voiceprint's choice among the old speakers.
     public func withSegments(_ newSegments: [TranscriptSegment], updatedAt: Date = Date()) -> Transcript {
-        var copy = self
+        var copy = withSpeakerNames(
+            (speakerNames ?? [:]).filter { !isAutomaticName(of: $0.key) },
+            (speakerNamesModifiedAt ?? [:]).filter { !isAutomaticName(of: $0.key) },
+            completedAt: completedAt
+        )
         copy.segments = Self.numbered(newSegments)
         copy.speakerFixups = nil
         copy.completedAt = max(updatedAt, completedAt.addingTimeInterval(0.001))

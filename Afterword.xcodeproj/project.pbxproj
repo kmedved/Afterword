@@ -59,6 +59,7 @@
 		AF0000000000000000000211 /* ParakeetTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000016 /* ParakeetTranscriptionEngine.swift */; };
 		AF0000000000000000000212 /* AudioDenoiseService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000017 /* AudioDenoiseService.swift */; };
 		AF0000000000000000000213 /* SpeakerDiarizationService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000018 /* SpeakerDiarizationService.swift */; };
+		AF00000000000000CB199002 /* OwnerVoice.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000CB199001 /* OwnerVoice.swift */; };
 		AF0000000000000000000215 /* PhoneDictationSessionService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000031 /* PhoneDictationSessionService.swift */; };
 		AF0000000000000000000216 /* iPhoneKeyboardSettingsView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000032 /* iPhoneKeyboardSettingsView.swift */; };
 		AF00000000000000000007B4 /* iPhoneTrainingCaptureView.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000007A3 /* iPhoneTrainingCaptureView.swift */; };
@@ -129,6 +130,7 @@
 		AF0000000000000000000252 /* ParakeetTranscriptionEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000016 /* ParakeetTranscriptionEngine.swift */; };
 		AF0000000000000000000253 /* AudioDenoiseService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000017 /* AudioDenoiseService.swift */; };
 		AF0000000000000000000254 /* SpeakerDiarizationService.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000018 /* SpeakerDiarizationService.swift */; };
+		AF00000000000000CB199003 /* OwnerVoice.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000CB199001 /* OwnerVoice.swift */; };
 
 		/* Share Extension Sources */
 		AF0000000000000000000261 /* ShareViewController.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000020 /* ShareViewController.swift */; };
@@ -335,6 +337,7 @@
 		AF000000000000000000004F /* CohereMetalKernels.metal */ = { isa = PBXFileReference; explicitFileType = text; path = "CohereMetalKernels.metal"; sourceTree = "<group>"; };
 		AF0000000000000000000017 /* AudioDenoiseService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AudioDenoiseService.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000018 /* SpeakerDiarizationService.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SpeakerDiarizationService.swift"; sourceTree = "<group>"; };
+		AF00000000000000CB199001 /* OwnerVoice.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OwnerVoice.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000020 /* ShareViewController.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ShareViewController.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000028 /* KeyboardViewController.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardViewController.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000029 /* KeyboardInputView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardInputView.swift"; sourceTree = "<group>"; };
@@ -535,6 +538,7 @@
 				AF000000000000000B820F01 /* Notes */,
 				AF0000000000000000000017 /* AudioDenoiseService.swift */,
 				AF0000000000000000000018 /* SpeakerDiarizationService.swift */,
+				AF00000000000000CB199001 /* OwnerVoice.swift */,
 			);
 			path = Shared;
 			sourceTree = "<group>";
@@ -1121,6 +1125,7 @@
 				AF0000000000000000000211 /* ParakeetTranscriptionEngine.swift in Sources */,
 				AF0000000000000000000212 /* AudioDenoiseService.swift in Sources */,
 				AF0000000000000000000213 /* SpeakerDiarizationService.swift in Sources */,
+				AF00000000000000CB199002 /* OwnerVoice.swift in Sources */,
 				AF0000000000000000000215 /* PhoneDictationSessionService.swift in Sources */,
 				AF0000000000000000000216 /* iPhoneKeyboardSettingsView.swift in Sources */,
 				AF00000000000000000C1015 /* PhoneRecordingIntents.swift in Sources */,
@@ -1224,6 +1229,7 @@
 				AF0000000000000000000252 /* ParakeetTranscriptionEngine.swift in Sources */,
 				AF0000000000000000000253 /* AudioDenoiseService.swift in Sources */,
 				AF0000000000000000000254 /* SpeakerDiarizationService.swift in Sources */,
+				AF00000000000000CB199003 /* OwnerVoice.swift in Sources */,
 				AF000000000000000B831001 /* PrivateCloudSync.swift in Sources */,
 				AF000000000000000B831002 /* PrivateKeychain.swift in Sources */,
 				AF000000000000000B831003 /* PrivateSection.swift in Sources */,
