@@ -1465,7 +1465,7 @@ final class KeyboardViewController: UIInputViewController {
               selectionForEdit == nil,
               textDocumentProxy.selectedText?.isEmpty != false,
               !isSearchOrURLTarget,
-              let dir = TabsReleaseContract.directoryURL() else { return }
+              let accessGroup = TabsReleaseContract.accessGroup() else { return }
         if tabsReleaseObserver == nil {
             tabsReleaseObserver = TabsReleaseResponseObserver { [weak self] in
                 Task { @MainActor [weak self] in
@@ -1473,7 +1473,7 @@ final class KeyboardViewController: UIInputViewController {
                 }
             }
         }
-        let op = TabsReleaseOperation(startedDocument: currentDocument, transport: TabsReleaseTransport(directoryURL: dir))
+        let op = TabsReleaseOperation(startedDocument: currentDocument, transport: TabsReleaseTransport(accessGroup: accessGroup))
         if op.beginHold() {
             tabsReleaseOp = op
         }

@@ -5,11 +5,11 @@
 	<key>com.apple.security.application-groups</key>
 	<array>
 		<string>$(AFTERWORD_APP_GROUP)</string>
-		<string>$(AFTERWORD_SHARED_SPEECH_APP_GROUP)</string>
 	</array>
 	<key>keychain-access-groups</key>
 	<array>
 		<string>$(AppIdentifierPrefix)$(AFTERWORD_BUNDLE_ID)</string>
+		<string>$(AppIdentifierPrefix)com.kmedved.afterword.tabs-release</string>
 	</array>
 </dict>
 </plist>
