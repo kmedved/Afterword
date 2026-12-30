@@ -337,8 +337,19 @@ extension MacHandheldDesktop {
             CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
                 > ProcessInfo.processInfo.systemUptime - start + 0.5
         }
+        // A floating launcher can keep receiving the next keystrokes even
+        // after finishing. Return only the focus this hold borrowed.
+        var previous: NSRunningApplication?
+        defer {
+            if let previous, let pid = current.launcherPID, previous.processIdentifier != pid,
+               !previous.isTerminated, !previous.isHidden, unlocked,
+               attribute(AXUIElementCreateApplication(pid), "AXFrontmost") as? Bool == true {
+                previous.activate(options: [])
+            }
+        }
         var typed = false
         if let pid = current.launcherPID, current.send == nil, keyboardIdle(), CGPreflightPostEventAccess() {
+            previous = NSWorkspace.shared.frontmostApplication
             await focusSkydive(pid, field: field)
             let focused = skydive()
             guard focused.state == .ready, focused.launcherPID == pid, let same = focused.field,
