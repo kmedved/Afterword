@@ -248,6 +248,15 @@ struct HandheldMicrophoneTests {
         #expect(HandheldGrok.main.reply(id, in: lines).text == "First.\n\nSecond.")
     }
 
+    @Test func skydiveReportsAnUnsentDraftButNotAnIntentionalStop() {
+        let skydive = HandheldPanel.skydive.rawValue
+        let stopped = HandheldReply.pm(state: "stopped", targets: [])
+        #expect(stopped.failureCode(hold: false, pmKey: skydive) == nil)
+        #expect(stopped.failureCode(hold: false, pmKey: "project") == "pm-stopped")
+        let draft = HandheldReply.pm(state: "drafted", targets: [])
+        #expect(draft.failureCode(hold: false, pmKey: skydive) == "pm-drafted")
+    }
+
     @Test func skydiveReservesStopForAnActiveTaskAndHoldsForAnEmptyEditor() {
         typealias State = HandheldPanel.SkydiveState
         #expect(HandheldPanel.delivery("skydive:studio") == "skydive")

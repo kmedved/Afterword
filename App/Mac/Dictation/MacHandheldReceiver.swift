@@ -740,7 +740,9 @@ final class MacHandheldReceiver {
         defer {
             connection.close()
             if let recording = pairedR1 {
-                let code = connection.lastReply.map { $0.failureCode(hold: recording.sendToT3 == true) } ?? "connectionLost"
+                let code = connection.lastReply.map {
+                    $0.failureCode(hold: recording.sendToT3 == true, pmKey: recording.pmKey)
+                } ?? "connectionLost"
                 if let code {
                     _ = pmDesk.report(recording, code: connection.decline ?? code,
                                       elapsedMs: Int((ProcessInfo.processInfo.systemUptime - opened) * 1_000))

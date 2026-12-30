@@ -146,7 +146,7 @@ public enum HandheldReply: Equatable, Sendable {
 
     /// Only these fixed descriptions can enter a report. Never forward error
     /// details, app names, the PM draft, or any other text from a reply.
-    public func failureCode(hold: Bool) -> String? {
+    public func failureCode(hold: Bool, pmKey: String? = nil) -> String? {
         switch self {
         case .result(.submitted(confirmed: true)), .result(.copied), .result(.saved),
              .result(.pmDraft), .result(.cursorInserted), .t3Ready(true): return nil
@@ -171,6 +171,10 @@ public enum HandheldReply: Equatable, Sendable {
             default: return "notInserted"
             }
         case .speech: return nil
+        // Stop is the requested outcome on Skydive. A draft left in its
+        // editor means the requested automatic start did not take place.
+        case .pm("stopped", _) where pmKey == HandheldPanel.skydive.rawValue: return nil
+        case .pm("drafted", _) where pmKey == HandheldPanel.skydive.rawValue: return "pm-drafted"
         case .pm(let state, _), .pocket(let state, _, _, _):
             switch state {
             case "offline", "unavailable", "unconfirmed", "locked", "expired", "refused", "changed", "stopped":
