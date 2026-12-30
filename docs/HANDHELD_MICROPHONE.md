@@ -113,9 +113,11 @@ For an eligible recording, Training Capture receives the dictated words after T3
 
 ### Personal Grok Bot on the Studio
 
-R1 Mic 1.14 offers **Grok** on the home screen. The existing paired TLS connection carries a separate `grok:main` card, spoken question, touch confirmation and read-back. The Bot receives the reviewed text with a visible R1 reference. The optional first-use greeting is a fixed choice from the displayed card. Only the Studio supplies sendable words. The R1 keeps the last question ID for that host separately from T3's last request. Eligible Training Capture records use `rabbit-r1` and delivery `grok-bot`, with the spoken words alone. The greeting creates no voice sample.
+Tap **Grok** on R1 Mic 1.15 and turn the wheel to choose a Bot. Hold the gray button to ask, release to check the words and the recipient, and confirm by touch. **Say hello** offers a fixed greeting to check the connection without recording. **Last reply** is separate for each Bot on each Studio. On an answer, scroll with the wheel, tap **Listen**, hold for a follow-up or tap **Bots** to choose again. Eligible Training Capture uses `rabbit-r1` and delivery `grok-bot`. The greeting creates no voice sample.
 
-`MacHandheldGrok` uses macOS Accessibility in the owner build. The unlocked Studio needs the signed Grok Bot desktop app with the main Bot chat open. It checks the window, heading and empty prompt, writes through the prompt's own value and rechecks the exact draft before pressing the labeled Send control once. A read looks for the matching question and its following Bot reply. A missing marker stays unconfirmed. No clipboard, Return key, T3 socket or webhook is involved in Grok delivery. A desktop UI change can interrupt it. Open the main Bot on the Studio and refresh the R1 before considering another send.
+The owner build uses the signed desktop Grok Bot app on the unlocked Studio. Leave the sidebar visible. The paired R1 requests `grok:list` over TLS. The Studio lists unique sidebar names, keeping `grok:main` for older handhelds. Wheel movements stay on the R1. Only a confirmed question or an explicit **Last reply** can switch Mac chats. Finish any Mac draft before switching.
+
+The Studio checks the sidebar entry, chat heading, personal Bot settings and empty prompt. It writes through the prompt’s own value, verifies the exact draft and presses the labeled Send control once. A visible R1 reference links the question to the chosen Bot’s reply. Refresh never sends or switches chats. A missing reference stays unconfirmed. Changes to desktop controls or Bot names may require reopening the picker. No clipboard, Return key, T3 socket or webhook is involved.
 
 ### Reading replies, Pocket Hub and speech
 

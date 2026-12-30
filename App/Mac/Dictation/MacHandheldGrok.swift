@@ -4,8 +4,8 @@ import AppKit
 import ApplicationServices
 import Security
 
-/// The signed-in personal desktop Bot. Never redirects keyboard focus, switches
-/// conversations, uses the pasteboard, accepts an approval or starts a voice call.
+/// The signed-in desktop app. Browsing the R1 picker only reads the sidebar.
+/// Only a reviewed send or an explicit Last reply may change the desktop chat.
 /// Accessibility calls run serially off the dictation and UI threads.
 actor MacHandheldGrok {
     private let bundle = "com.anysphere.sand"
@@ -13,36 +13,75 @@ actor MacHandheldGrok {
 
     init(log: AppLog) { self.log = log }
 
+    private struct Row {
+        let bot: HandheldGrok
+        let button: AXUIElement
+    }
+
     private struct Chat {
         let window: AXUIElement
+        let rows: [Row]
+        let heading: String
+        let owner: String?
+        let details: AXUIElement
         let prompt: AXUIElement
         let draft: String
         let send: AXUIElement?
         let lines: [String]
         let occupied: Bool
+
+        func shows(_ bot: HandheldGrok) -> Bool {
+            heading == bot.title && owner == bot.title && rows.contains { $0.bot == bot }
+        }
     }
 
-    func read(replyTo id: UUID?) -> HandheldPMCard {
-        guard let app = signedApp() else {
-            return HandheldGrok.card("offline", "Open Grok Bot", "Open Grok Bot on the Studio and choose the main Bot. Then tap Refresh.")
+    func read(key: String, replyTo id: UUID?, open: Bool) -> [HandheldPMCard] {
+        guard let app = signedApp(), let current = chat(in: app, readMessages: id != nil) else { return [] }
+        if key == HandheldGrok.list {
+            return current.rows.prefix(64).map { $0.bot.invitation }
         }
-        guard let chat = chat(in: app, readMessages: id != nil) else {
-            return HandheldGrok.card("offline", "Check the main chat", "On the Studio, select the main Grok Bot and close any dialogs. Tap Refresh.")
+        guard let row = current.rows.first(where: { $0.bot.key == key }) else { return [] }
+        let bot = row.bot
+        guard let id else { return [bot.invitation] } // Original single-Bot handheld.
+        if current.shows(bot) { return [bot.reply(id, in: current.lines)] }
+        guard open, !current.occupied,
+              let selected = select(row, from: current, in: app, readMessages: true) else {
+            return [bot.card("offline", "Check the chat", "Finish any draft on the Studio. Go back to Bots and tap Last reply to reopen this chat.")]
         }
-        // The first read can arrive while the Electron editor is still clearing.
-        // Delivery belongs to the tagged turn and never depends on the next draft.
-        if let id { return HandheldGrok.reply(id, in: chat.lines) }
-        guard !chat.occupied else {
-            return HandheldGrok.card("offline", "Chat in use", "Finish the draft or pending action in Grok Bot on the Studio. Tap Refresh.")
+        return [bot.reply(id, in: selected.lines)]
+    }
+
+    /// A sidebar click is asynchronous. During the transition the old heading and
+    /// the new prompt can coexist. Require the personal Bot settings to agree too.
+    private func select(_ row: Row, from current: Chat, in app: AXUIElement, readMessages: Bool) -> Chat? {
+        guard unlocked else { return nil }
+        if current.shows(row.bot) { return current }
+        if current.heading != row.bot.title {
+            guard AXUIElementPerformAction(row.button, kAXPressAction as CFString) == .success else { return nil }
         }
-        return HandheldGrok.card("ready", "Main Bot connected",
-            "Hold the gray button and ask a question. Release to review, then tap Send to Grok.", greeting: true)
+        var revealDetails = current.owner == nil
+        let deadline = ContinuousClock.now + .seconds(3)
+        repeat {
+            Thread.sleep(forTimeInterval: 0.08)
+            guard unlocked else { return nil }
+            guard let next = chat(in: app, readMessages: readMessages),
+                  CFEqual(next.window, current.window), next.heading == row.bot.title else { continue }
+            if next.shows(row.bot) { return next }
+            if revealDetails, next.owner == nil, !next.occupied {
+                revealDetails = false
+                AXUIElementPerformAction(next.details, kAXPressAction as CFString)
+            }
+        } while ContinuousClock.now < deadline
+        return nil
     }
 
     /// An AX press can time out after taking effect. The handset checks for the
     /// tagged echo in either case. Only a new, reviewed question may press again.
-    func send(id: UUID, text: String) -> String {
-        guard let app = signedApp(), let before = chat(in: app, readMessages: false) else { return "changed" }
+    func send(key: String, id: UUID, text: String) -> String {
+        guard let app = signedApp(), let current = chat(in: app, readMessages: false),
+              let row = current.rows.first(where: { $0.bot.key == key }) else { return "changed" }
+        guard !current.occupied else { return "draft" }
+        guard let before = select(row, from: current, in: app, readMessages: false) else { return "changed" }
         guard !before.occupied else { return "draft" }
         let words = HandheldGrok.tag(id) + " " + text.replacingOccurrences(of: "\u{00A0}", with: " ")
         guard unlocked, draftText(before.prompt) == "",
@@ -54,7 +93,7 @@ actor MacHandheldGrok {
         repeat {
             Thread.sleep(forTimeInterval: 0.06)
             guard let after = chat(in: app, readMessages: false), CFEqual(after.window, before.window),
-                  CFEqual(after.prompt, before.prompt), unlocked else {
+                  CFEqual(after.prompt, before.prompt), after.shows(row.bot), unlocked else {
                 log.info("R1 Grok: composer changed during review")
                 return "changed"
             }
@@ -113,7 +152,9 @@ actor MacHandheldGrok {
               let window = windows.first, value(window, "AXTitle") == "Grok Bot" else { return nil }
         let deadline = ContinuousClock.now + .seconds(3)
         var count = 0
-        var main = false, heading = false, details = false, composer = false
+        var sidebar = false, composer = false, editableAvatar = false
+        var heading: String?, owner: String?, details: AXUIElement?
+        var rows: [Row] = []
         var blocked = false, voice = false
         var prompts: [AXUIElement] = [], buttons: [AXUIElement] = [], lines: [String] = []
 
@@ -124,11 +165,23 @@ actor MacHandheldGrok {
             switch role {
             case "AXSheet", "AXDialog": return false
             case "AXHeading":
-                if value(node, "AXDescription") == "Grok Bot" { heading = true }
+                if details == nil { heading = value(node, "AXDescription") }
+            case "AXTextField":
+                if value(node, "AXDescription") == "Bot name" { owner = value(node, "AXValue") }
             case "AXButton", "AXPopUpButton":
-                switch value(node, "AXDescription") {
-                case "Grok Bot, Main Bot", "Grok Bot, Main Bot, Unread activity": main = true
-                case "View conversation details": details = true
+                let label = value(node, "AXDescription")
+                // Only the Bot buttons between these controls. Do not use row
+                // previews, account menus or buttons inside message content.
+                if role == "AXButton", let label, details == nil {
+                    if label == "New Bot" { sidebar = true }
+                    else if label == "Connect apps" { sidebar = false }
+                    else if sidebar, let bot = HandheldGrok(sidebarLabel: label) {
+                        rows.append(Row(bot: bot, button: node))
+                    }
+                }
+                switch label {
+                case "View conversation details": details = node
+                case "Edit Bot avatar": editableAvatar = true
                 case "Composer actions": composer = true
                 case "Start voice chat": voice = true
                 case "Send message":
@@ -141,7 +194,7 @@ actor MacHandheldGrok {
                 if value(node, "AXDescription") == "Prompt" { prompts.append(node) }
                 return true
             case "AXStaticText":
-                if readMessages, details, prompts.isEmpty, let line = value(node, "AXValue"), !line.isEmpty {
+                if readMessages, details != nil, prompts.isEmpty, let line = value(node, "AXValue"), !line.isEmpty {
                     lines.append(line.trimmingCharacters(in: .whitespacesAndNewlines))
                 }
                 return true
@@ -154,17 +207,20 @@ actor MacHandheldGrok {
         }
 
         let complete = walk(window, 0)
-        guard complete, main, heading, details, composer, prompts.count == 1, let prompt = prompts.first,
-              let draft = draftText(prompt),
-              !draft.isEmpty || value(prompt, "AXPlaceholderValue") == "Message Grok Bot" else {
-            log.info("R1 Grok: chat unavailable, complete \(complete), main \(main), title \(heading), details \(details), composer \(composer), prompts \(prompts.count)")
+        let names = Dictionary(grouping: rows, by: { $0.bot.title })
+        rows.removeAll { names[$0.bot.title]?.count != 1 }
+        guard complete, !sidebar, !rows.isEmpty, let heading, let details, composer,
+              prompts.count == 1, let prompt = prompts.first, let draft = draftText(prompt),
+              !draft.isEmpty || value(prompt, "AXPlaceholderValue") == "Message \(heading)" else {
+            log.info("R1 Grok: chat unavailable, complete \(complete), rows \(rows.count), title \(heading != nil), details \(details != nil), composer \(composer), prompts \(prompts.count)")
             return nil
         }
         let occupied = blocked || !draft.isEmpty || !buttons.isEmpty || !voice
         if occupied && buttons.count != 1 {
             log.info("R1 Grok: busy, blocked \(blocked), draft \(!draft.isEmpty), voice \(voice), send \(buttons.count)")
         }
-        return Chat(window: window, prompt: prompt, draft: draft,
+        return Chat(window: window, rows: rows, heading: heading, owner: editableAvatar ? owner : nil,
+                    details: details, prompt: prompt, draft: draft,
                     send: !blocked && buttons.count == 1 ? buttons.first : nil, lines: lines, occupied: occupied)
     }
 }

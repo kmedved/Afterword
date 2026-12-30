@@ -212,13 +212,27 @@ struct HandheldMicrophoneTests {
         let id = Self.id
         let old = ["You", "Old question", "2:15 PM", "Grok Bot", "Earlier answer", "2:16 PM"]
         let pending = old + ["You", HandheldGrok.tag(id) + " Same question?", "2:17 PM"]
-        #expect(HandheldGrok.reply(id, in: old).state == "checking")
-        #expect(HandheldGrok.reply(id, in: pending).state == "waiting")
-        #expect(!HandheldGrok.reply(id, in: pending + old).text.contains("Earlier answer"))
+        #expect(HandheldGrok.main.reply(id, in: old).state == "checking")
+        #expect(HandheldGrok.main.reply(id, in: pending).state == "waiting")
+        #expect(!HandheldGrok.main.reply(id, in: pending + old).text.contains("Earlier answer"))
         let answered = pending + ["Grok Bot", "Rabbit", "connected.", "2:18 PM"] + old
-        let card = HandheldGrok.reply(id, in: answered)
+        let card = HandheldGrok.main.reply(id, in: answered)
         #expect(card.state == "ready" && card.text == "Rabbit connected.")
         #expect(card.spokenParts == ["Rabbit connected."])
+    }
+
+    @Test func grokUsesTheChosenBotsNameForBothDeliveryAndReadBack() throws {
+        let bot = try #require(HandheldGrok(sidebarLabel: "Tutor, Unread activity"))
+        #expect(bot == HandheldGrok(sidebarLabel: "Tutor"))
+        #expect(bot != HandheldGrok.main)
+        #expect(HandheldGrok(sidebarLabel: "Grok Bot, Main Bot, Unread activity") == .main)
+        let turn = ["You", HandheldGrok.tag(Self.id) + " Question", "2:15 PM"]
+        let lines = turn + ["Tutor", "One answer.", "2:16 PM", "Tutor", "Another part.", "2:16 PM"]
+        let reply = bot.reply(Self.id, in: lines)
+        #expect(reply.key == bot.invitation.key && reply.title == "Tutor")
+        #expect(reply.text == "One answer.\n\nAnother part.")
+        #expect(HandheldGrok.main.reply(Self.id, in: lines).state == "waiting")
+        #expect(bot.reply(Self.id, in: turn + ["Grok Bot", "Other chat.", "2:16 PM"]).state == "waiting")
     }
 
     @Test func grokKeepsAdjacentPartsOfTheAnswerAndDropsALaterUpdate() {
@@ -226,7 +240,7 @@ struct HandheldMicrophoneTests {
         let lines = ["You", HandheldGrok.tag(id) + " Question", "2:41 PM",
                      "Grok Bot", "First.", "2:42 PM", "Grok Bot", "Second.", "2:42 PM",
                      "Grok Bot", "Unrelated update", "4:10 PM"]
-        #expect(HandheldGrok.reply(id, in: lines).text == "First.\n\nSecond.")
+        #expect(HandheldGrok.main.reply(id, in: lines).text == "First.\n\nSecond.")
     }
 
     @Test func oneNoticeForThreeDifferentFailedPressesUntilFiveQuietMinutes() {
