@@ -286,6 +286,14 @@ extension MacHandheldDesktop {
             guard unlocked else { break }
             let current = skydive()
             if current.state == .ready || current.state == .draft || current.state == .active {
+                // A floating launcher can own the keyboard while the original
+                // app still appears frontmost. Give the launcher normal focus
+                // first so the deferred handoff actually releases the keyboard.
+                if let previous, previous.isActive, !previous.isTerminated,
+                   let pid = current.launcherPID, pid == launcherPID, pid != previous.processIdentifier,
+                   let field = current.field, attribute(field, "AXFocused") as? Bool == true {
+                    await focusSkydive(pid, field: field)
+                }
                 return current.state.card
             }
         } while ContinuousClock.now < deadline
