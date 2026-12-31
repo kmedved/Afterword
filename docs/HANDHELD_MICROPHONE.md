@@ -20,6 +20,12 @@ Open the Afterword keyboard in a text field and turn the wheel on **Mic** to **i
 
 Only an authenticated live hold asks T3 to reserve its composer. Afterword verifies the complete audio and uses its regular transcription, recovery and training path. After a physical release in the original unchanged field, the keyboard inserts the words. Only an armed T3 composer can receive a release request for the exact text inserted. T3 checks the draft and sends once. The R1 shows **Sent to T3** only after a matching confirmation. If it says **Check T3**, check the thread before trying again. The phone never simulates Return.
 
+### Add a picture to T3 on the Studio
+
+On **Mic**, choose **Studio**, tap **Photo** and press the gray button to take a picture. Review the shot on the handheld. Only **Attach to T3** transfers it. Keep the desired chat in front. Once attached, hold and speak to send the question with the photo, or use the normal draft controls.
+
+The paired TLS receiver reserves the foreground composer before accepting the JPEG. It checks the length and digest, passes the picture through a temporary file in the private speech directory, and removes it when the request finishes. The normal T3 attachment rules apply. The photo has no dictation entry, automatic retry or Send action. Check the draft if confirmation is lost.
+
 ## How it fits
 
 ```

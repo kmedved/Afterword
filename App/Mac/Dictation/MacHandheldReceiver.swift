@@ -5,6 +5,7 @@ import AVFoundation
 import CoreGraphics
 import CryptoKit
 import Foundation
+import ImageIO
 import Network
 import Security
 
@@ -277,6 +278,49 @@ private final class HandheldPMDesk {
         guard unlocked, bridge.isConnected, let app = NSWorkspace.shared.frontmostApplication,
               app.bundleIdentifier == "local.t3tabs.desktop" else { return nil }
         return app
+    }
+
+    /// Reserve before accepting any image bytes. Only the paired handheld can get here.
+    /// The socket carries a Mac-generated ID, never a file path supplied by a client.
+    func receivePhoto(over connection: HandheldConnection) async throws {
+        let id = UUID()
+        guard let pid = frontT3?.processIdentifier,
+              await bridge.request("composer", key: "photo", draftId: id)?.state == "ready",
+              frontT3?.processIdentifier == pid else {
+            return await connection.send(.photo(.unavailable))
+        }
+        await connection.send(.ready(received: 0))
+        var jpeg = Data()
+        while let event = try await connection.next(within: .seconds(8)) {
+            switch event {
+            case .begin: throw HandheldStreamParser.Failure.invalidLine
+            case .audio(let chunk):
+                guard jpeg.count + chunk.count <= 4 * 1_024 * 1_024 else {
+                    return await connection.send(.protocolError)
+                }
+                jpeg.append(chunk)
+            case .end(let end):
+                guard jpeg.count == end.bytes, jpeg.starts(with: [0xff, 0xd8, 0xff]),
+                      SHA256.hash(data: jpeg).map({ String(format: "%02x", $0) }).joined() == end.sha256,
+                      let image = CGImageSourceCreateWithData(jpeg as CFData, nil),
+                      CGImageSourceGetStatusAtIndex(image, 0) == .statusComplete else {
+                    return await connection.send(.protocolError)
+                }
+                guard frontT3?.processIdentifier == pid else { return await connection.send(.photo(.changed)) }
+                // Keep large payloads out of the small, latency-sensitive speech control socket.
+                let url = socketFolder.appendingPathComponent("r1-\(id.uuidString).jpg")
+                try jpeg.write(to: url, options: .withoutOverwriting)
+                defer { try? FileManager.default.removeItem(at: url) }
+                let reply = await bridge.request("composer", key: "attach", draftId: id)
+                let result: HandheldReply.Photo = switch reply?.state {
+                case "inserted": .attached
+                case "refused", "changed": .changed
+                default: .unconfirmed
+                }
+                log.info("R1 photo: \(result.rawValue), \(jpeg.count) bytes")
+                return await connection.send(.photo(result))
+            }
+        }
     }
 
     func checkChat(_ id: UUID) async -> Bool {
@@ -776,6 +820,11 @@ final class MacHandheldReceiver {
                 log.info("\(route.logName): \(event), build \(recording.appBuild ?? 0)")
             }
             switch recording.kind {
+            case .photo:
+                guard pairedR1 != nil, recording.sendToT3 != true, recording.offerSend != true else {
+                    return await connection.send(.unauthorized)
+                }
+                return try await pmDesk.receivePhoto(over: connection)
             case .sendDraft:
                 guard route.usesTLS, let draft = typedDraft, draft.id == recording.id,
                       draft.device == device.tokenSHA256, .now < draft.expires else {
@@ -834,7 +883,7 @@ final class MacHandheldReceiver {
                 }
                 log.info("R1 send: no native T3 editor at mode selection")
                 await connection.send(.t3Ready(false))
-            case .incident, .sendDraft, .pmList, .pmSend, .pmStatus, .pmBack, .pmHidden, .pmTimeout,
+            case .incident, .photo, .sendDraft, .pmList, .pmSend, .pmStatus, .pmBack, .pmHidden, .pmTimeout,
                  .pmHub, .pmReply, .pmSpeak: return
             case .dictation, .copy, .pm: try await dictate(recording, from: device, over: connection, route: route)
             case .note: try await receiveNote(recording, from: device, over: connection)

@@ -24,6 +24,8 @@ public struct HandheldRecording: Codable, Equatable, Sendable {
         case copy
         /// A mode tap checks the current composer without opening the microphone or sending audio.
         case checkT3
+        /// A reviewed JPEG for a foreground T3 draft. Never a recording or a submit.
+        case photo
         /// Confirm one just-typed draft by recording ID. No audio and never replayed.
         case sendDraft
         /// A local R1 fault. No command, audio, transcript or free-form error.
@@ -142,6 +144,8 @@ public enum HandheldReply: Equatable, Sendable {
     /// Send from this byte on.
     case ready(received: Int)
     case t3Ready(Bool)
+    public enum Photo: String, Sendable { case attached, unavailable, changed, unconfirmed }
+    case photo(Photo)
     case typedDraft(app: String?)
     case pm(state: String, targets: [HandheldPMTarget])
     case pocket(state: String, cards: [HandheldPMCard], next: String?, partial: Bool)
@@ -188,6 +192,8 @@ public enum HandheldReply: Equatable, Sendable {
                 return "pm-" + state
             default: return nil
             }
+        case .photo(.attached): return nil
+        case .photo(let state): return "photo-" + state.rawValue
         case .t3Ready(false): return "editorCheck"
         case .ready: return "streamInterrupted"
         case .busy: return "busy"
@@ -199,6 +205,7 @@ public enum HandheldReply: Equatable, Sendable {
     public func encodeLine() -> Data {
         let fields: [String: Any] = switch self {
         case .ready(let received): ["ready": received]
+        case .photo(let state): ["result": "photo", "state": state.rawValue]
         case .t3Ready(let ready): ["t3Ready": ready]
         case .typedDraft(let app): ["result": "inserted", "detail": app ?? "", "canSend": true]
         case .pocket(let state, let cards, let next, let partial):
@@ -251,6 +258,7 @@ public struct HandheldStreamParser: Sendable {
 
     private var buffer = Data()
     private var mode = Mode.opening
+    private var photo = false
 
     public init() {}
 
@@ -264,12 +272,13 @@ public struct HandheldStreamParser: Sendable {
                 guard let recording = try? JSONDecoder().decode(HandheldRecording.self, from: line),
                       recording.v == HandheldProtocol.version, recording.ageMs >= 0, recording.startedAt >= 0
                 else { throw Failure.invalidLine }
+                photo = recording.kind == .photo
                 events.append(.begin(recording))
                 mode = .block
             case .block:
                 guard buffer.count >= 4 else { return events }
                 let length = buffer.prefix(4).reduce(0) { $0 << 8 | Int($1) }
-                guard length <= HandheldProtocol.maxAudioBytes, length.isMultiple(of: 2) else {
+                guard length <= HandheldProtocol.maxAudioBytes, photo || length.isMultiple(of: 2) else {
                     throw Failure.invalidAudioLength(length)
                 }
                 if length == 0 {

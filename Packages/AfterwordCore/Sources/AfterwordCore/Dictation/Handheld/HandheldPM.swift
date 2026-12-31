@@ -362,7 +362,8 @@ public final class HandheldPMBridge {
         // editor clear, with no retry if the acknowledgement is lost.
         let editing = action == "composer" && (key == "insert" || key == "submit")
         let foreground = action == "focusComposer" || action == "composer"
-        let expires = Date().addingTimeInterval(editing ? 1.1 : 0.4)
+        let attaching = action == "composer" && key == "attach"
+        let expires = Date().addingTimeInterval(attaching ? 4 : editing ? 1.1 : 0.4)
         let message = Request(
             id: id, action: action, key: key, draftId: draftId, text: text,
             deadline: foreground ? expires.timeIntervalSince1970 * 1_000 : nil
@@ -373,7 +374,8 @@ public final class HandheldPMBridge {
             return nil
         }
         let deadline = Task {
-            try? await Task.sleep(for: foreground ? .milliseconds(editing ? 1_250 : 450) : .seconds(13))
+            let wait = attaching ? 4_250 : editing ? 1_250 : 450
+            try? await Task.sleep(for: foreground ? .milliseconds(wait) : .seconds(13))
             if !Task.isCancelled { pending.removeValue(forKey: id)?.resume(returning: nil) }
         }
         defer { deadline.cancel() }

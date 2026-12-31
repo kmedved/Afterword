@@ -45,6 +45,19 @@ struct HandheldMicrophoneTests {
         #expect(recording.live == false)
     }
 
+    @Test func photoBlocksCanHaveOddLengthsAndCannotSubmit() throws {
+        var parser = HandheldStreamParser()
+        let bytes = Data([0xff, 0xd8, 0xff])
+        let events = try parser.feed(Self.opening(kind: "photo") + Self.block(bytes))
+        guard case .begin(let header)? = events.first else { Issue.record("missing photo"); return }
+        #expect(header.kind == .photo)
+        #expect(events.last == .audio(bytes))
+        #expect(HandheldReply.photo(.attached).failureCode(hold: false) == nil)
+        #expect(HandheldReply.photo(.unconfirmed).failureCode(hold: false) == "photo-unconfirmed")
+        let receipt = try #require(JSONSerialization.jsonObject(with: HandheldReply.photo(.attached).encodeLine()) as? [String: String])
+        #expect(receipt == ["result": "photo", "state": "attached"])
+    }
+
     @Test func copyingIsDistinctFromTyping() throws {
         var parser = HandheldStreamParser()
         guard case .begin(let recording)? = try parser.feed(Self.opening(kind: "copy")).first else {
