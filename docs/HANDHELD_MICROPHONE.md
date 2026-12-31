@@ -16,7 +16,9 @@ On the Studio, the companion tool pairs additional Macs running personal Afterwo
 
 For direct iPhone dictation, use the companion tool to provision the phone through its paired development Mac. The personal keyboard reads its own TLS identity, handheld address and token digest from the App Group. No key is bundled with the app. With Full Access on, the keyboard listens only while visible, only on its tailnet address and only for the paired handheld.
 
-Open the Afterword keyboard in a regular text field, turn the R1 wheel to **iPhone**, hold the gray button, speak and release. The keyboard verifies the complete audio and passes it into the existing transcription, recovery and training path. It types only into the original unchanged field. Late or moved dictations are held for **Paste**. No submit, clipboard or assistant command is accepted by the phone.
+Open the Afterword keyboard in a text field and turn the wheel on **Mic** to **iPhone**. In a focused T3 Tabs chat, hold the gray button, speak and release to send. Tap, speak and tap again to leave a draft. Other apps receive text only. Keep the keyboard visible through delivery. Late or moved dictations are held for **Paste**.
+
+Only an authenticated live hold asks T3 to reserve its composer. Afterword verifies the complete audio and uses its regular transcription, recovery and training path. After a physical release in the original unchanged field, the keyboard inserts the words. Only an armed T3 composer can receive a release request for the exact text inserted. T3 checks the draft and sends once. The R1 shows **Sent to T3** only after a matching confirmation. If it says **Check T3**, check the thread before trying again. The phone never simulates Return.
 
 ## How it fits
 

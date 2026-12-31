@@ -32,7 +32,7 @@ struct TabsReleaseTests {
     }
 
     @Test("Armed hold sends v2 release once with UTF-16 length and SHA-256 digest (no raw text); second release ignored")
-    @MainActor func armedHoldReleasesOnceWithDigest() throws {
+    @MainActor func armedHoldReleasesOnceWithDigest() async throws {
         let slot = Slot()
         let transport = slot.makeTransport()
         let op = TabsReleaseOperation(id: "op-1", startedDocument: UUID(), transport: transport)
@@ -72,6 +72,16 @@ struct TabsReleaseTests {
         #expect(TabsReleaseContract.isValidDigest(try #require(relReq.digest)))
         #expect(slot.notifications.withLock { $0 }.count == 2)
 
+        // A different composer cannot confirm this R1 hold. A changed draft stays unsent.
+        try slot.setResponse(.init(id: "other", phase: .release, at: 1_767_100_000_020, state: .submitted))
+        #expect(op.pollResponse() == nil)
+        try slot.setResponse(.init(id: op.id, phase: .release, at: 1_767_100_000_030, state: .changed))
+        #expect(await op.handheldReceipt() == .cursorInserted(app: "iPhone"))
+        try slot.setResponse(.init(id: op.id, phase: .release, at: 1_767_100_000_040, state: .unconfirmed))
+        #expect(await op.handheldReceipt() == .submitted(confirmed: false))
+        try slot.setResponse(.init(id: op.id, phase: .release, at: 1_767_100_000_050, state: .submitted))
+        #expect(await op.handheldReceipt() == .submitted(confirmed: true))
+
         // Never sends a second release or cancel for the same operation ID.
         #expect(!op.sendRelease(insertedText: inserted))
         #expect(!op.cancelIfArmed())
@@ -79,13 +89,15 @@ struct TabsReleaseTests {
     }
 
     @Test("Unarmed hold never sends release or cancel")
-    @MainActor func unarmedHoldNeverSendsTerminal() throws {
+    @MainActor func unarmedHoldNeverSendsTerminal() async throws {
         let slot = Slot()
         let op = TabsReleaseOperation(id: "op-unarmed", startedDocument: UUID(), transport: slot.makeTransport())
         #expect(op.beginHold())
         try slot.setResponse(TabsReleaseResponse(id: "op-unarmed", phase: .hold, at: 1_767_100_000_010, state: .refused, reason: "background"))
         op.pollResponse()
         #expect(!op.isArmed)
+        #expect(!op.didSendRelease)
+        #expect(await op.handheldReceipt() == .cursorInserted(app: "iPhone"))
         op.markReleasedByFinger()
         #expect(!op.readyToReleaseAfterInsert)
         #expect(!op.sendRelease(insertedText: "hello"))

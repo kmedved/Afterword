@@ -110,7 +110,7 @@ final class KeyboardViewController: UIInputViewController {
     private var captureStart: (traits: KeyboardFieldTraits, document: UUID?, translates: Bool)?
     #if AFTERWORD_OWNER_BUILD
     private var handheld: KeyboardHandheld?
-    private var handheldFieldUnchanged: (() -> Bool)?
+    private var insertHandheld: ((String, DictationStyle) -> String?)?
 
     private var canReceiveHandheld: Bool {
         isShown && Self.activeController === self && hasFullAccess && host != nil && bridge != nil &&
@@ -122,7 +122,7 @@ final class KeyboardViewController: UIInputViewController {
 
     /// Pin the keyboard, document and cursor when the authenticated stream opens.
     /// Any change, including a late upload, leaves the words for Paste.
-    private func prepareHandheld() -> KeyboardHandheld.Accept? {
+    private func prepareHandheld(sendToT3: Bool) -> KeyboardHandheld.Target? {
         guard canReceiveHandheld, let document = currentDocument, let keyboard = handheld else { return nil }
         let before = textDocumentProxy.documentContextBeforeInput
         let after = textDocumentProxy.documentContextAfterInput
@@ -134,11 +134,23 @@ final class KeyboardViewController: UIInputViewController {
                 self.textDocumentProxy.documentContextAfterInput == after &&
                 KeyboardCapturePolicy.allowsCapture(KeyboardFieldTraits(self.textDocumentProxy))
         }
-        return { [weak self] audio, live, receipt in
+        // Keep this operation separate from a hold on the keyboard's own Dictate key.
+        let hold = sendToT3 ? makeTabsReleaseHold() : nil
+        return KeyboardHandheld.Target(hold: hold) { [weak self] audio, live, receipt in
             guard let self, self.canReceiveHandheld else { return false }
             let insert = live && sameField()
+            if insert { hold?.markReleasedByFinger() } else { hold?.cancelIfArmed() }
             let traits = KeyboardFieldTraits(self.textDocumentProxy)
-            self.handheldFieldUnchanged = { insert && sameField() }
+            self.insertHandheld = { [weak self] text, style in
+                guard let self, insert, sameField() else { return nil }
+                hold?.pollResponse()
+                let submit = hold?.readyToReleaseAfterInsert == true &&
+                    self.localDictation?.lastCaptureWasInterrupted != true
+                let words = submit ? DictationPipeline.flattenedToOneLine(text) : text
+                guard let put = self.host?.insertDictation(words, style: style), !put.isEmpty else { return nil }
+                if submit { hold?.sendRelease(insertedText: put) }
+                return put
+            }
             self.localJobDocument = insert ? document : nil
             self.captureStart = (traits, self.localJobDocument, false)
             KeyboardTrainingHooks.skipsCurrentDictation = false
@@ -148,7 +160,7 @@ final class KeyboardViewController: UIInputViewController {
                 around: insert ? self.textAroundCursor : (nil, nil), receipt: receipt
             )
             if !accepted || self.localDictation?.isActive != true {
-                self.handheldFieldUnchanged = nil
+                self.insertHandheld = nil
                 self.localJobDocument = nil
                 self.captureStart = nil
             }
@@ -379,7 +391,7 @@ final class KeyboardViewController: UIInputViewController {
         host?.keyboardDidAppear()
         #if AFTERWORD_OWNER_BUILD
         if hasFullAccess, handheld == nil {
-            handheld = KeyboardHandheld { [weak self] in self?.prepareHandheld() }
+            handheld = KeyboardHandheld { [weak self] send in self?.prepareHandheld(sendToT3: send) }
         }
         #endif
         DispatchQueue.main.async { [weak self] in
@@ -1177,7 +1189,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func cancelTapped() {
         #if AFTERWORD_OWNER_BUILD
-        handheldFieldUnchanged = nil
+        insertHandheld = nil
         cancelTabsReleaseOp()
         #endif
         dictateAwaitsAssetCheck = false
@@ -1296,7 +1308,7 @@ final class KeyboardViewController: UIInputViewController {
         #if AFTERWORD_OWNER_BUILD
         let releaseOp = tabsReleaseOp
         defer {
-            handheldFieldUnchanged = nil
+            insertHandheld = nil
             if tabsReleaseOp === releaseOp {
                 if let releaseOp, !releaseOp.hasSentTerminal, !releaseOp.isRefused {
                     releaseOp.cancelIfArmed()
@@ -1323,10 +1335,9 @@ final class KeyboardViewController: UIInputViewController {
             #if AFTERWORD_OWNER_BUILD
             let inserted: String?
             let audioInterrupted = localDictation?.lastCaptureWasInterrupted == true
-            if let handheldFieldUnchanged {
-                let put = canInsert && handheldFieldUnchanged() ? host?.insertDictation(text, style: style) : nil
-                typed = put?.isEmpty == false
-                inserted = typed ? put : nil
+            if let insertHandheld {
+                inserted = canInsert ? insertHandheld(text, style) : nil
+                typed = inserted != nil
                 localDictation?.holdWithoutAutoInsert = !typed
             } else if let releaseOp, releaseOp.wasEverArmed {
                 let targetOK = canInsert && !KeyboardPrivateField.isOn && !model.translatesNextDictation
@@ -1534,17 +1545,22 @@ final class KeyboardViewController: UIInputViewController {
         tabsReleaseOp = nil
     }
 
-    /// Starts a T3 Tabs release-to-send exchange when the Dictate key itself crosses its hold
-    /// threshold (never on tap, translation, edit mode, search/secure fields, or Private).
-    private func beginTabsReleaseHold() {
-        cancelTabsReleaseOp()
+    /// A hold on the R1 or the Dictate key can ask T3 to reserve its focused composer.
+    /// The two input sources keep separate operations, each with its own request ID.
+    private func makeTabsReleaseHold() -> TabsReleaseOperation? {
         guard hasFullAccess,
               !KeyboardPrivateField.isOn,
               !model.translatesNextDictation,
               selectionForEdit == nil,
               textDocumentProxy.selectedText?.isEmpty != false,
               !isSearchOrURLTarget,
-              let accessGroup = TabsReleaseContract.accessGroup() else { return }
+              let accessGroup = TabsReleaseContract.accessGroup() else { return nil }
+        let op = TabsReleaseOperation(startedDocument: currentDocument, transport: TabsReleaseTransport(accessGroup: accessGroup))
+        return op.beginHold() ? op : nil
+    }
+
+    private func beginTabsReleaseHold() {
+        cancelTabsReleaseOp()
         if tabsReleaseObserver == nil {
             tabsReleaseObserver = TabsReleaseResponseObserver { [weak self] in
                 Task { @MainActor [weak self] in
@@ -1558,10 +1574,7 @@ final class KeyboardViewController: UIInputViewController {
                 }
             }
         }
-        let op = TabsReleaseOperation(startedDocument: currentDocument, transport: TabsReleaseTransport(accessGroup: accessGroup))
-        if op.beginHold() {
-            tabsReleaseOp = op
-        }
+        tabsReleaseOp = makeTabsReleaseHold()
     }
 
     private func validateTabsReleaseTarget() {

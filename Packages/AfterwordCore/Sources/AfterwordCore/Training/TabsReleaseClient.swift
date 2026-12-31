@@ -299,6 +299,7 @@ public final class TabsReleaseOperation {
     public private(set) var isSettled = false
     private var sentTerminal = false
     public var hasSentTerminal: Bool { sentTerminal }
+    public private(set) var didSendRelease = false
     public private(set) var lastState: TabsReleaseState?
     public private(set) var lastReason: String?
 
@@ -346,6 +347,25 @@ public final class TabsReleaseOperation {
         return response
     }
 
+    /// T3 may wait up to 1 s for the inserted text and 1.5 s for Send to clear the draft.
+    /// Only its matching release receipt confirms a send. Never replay a release.
+    public func handheldReceipt() async -> HandheldOutcome {
+        guard didSendRelease else { return .cursorInserted(app: "iPhone") }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while ContinuousClock.now < deadline {
+            if let reply = pollResponse(), reply.phase == .release {
+                switch reply.state {
+                case .submitted: return .submitted(confirmed: true)
+                case .refused, .changed, .cancelled: return .cursorInserted(app: "iPhone")
+                case .unconfirmed: return .submitted(confirmed: false)
+                case .armed: break
+                }
+            }
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { break }
+        }
+        return .submitted(confirmed: false)
+    }
+
     public func markReleasedByFinger() {
         guard !isSettled else { return }
         isReleasedByFinger = true
@@ -378,6 +398,7 @@ public final class TabsReleaseOperation {
             return false
         }
         if transport.send(request) {
+            didSendRelease = true
             isSettled = true
             sentTerminal = true
             return true

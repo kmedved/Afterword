@@ -12,7 +12,11 @@ import Security
 final class KeyboardHandheld {
     typealias Receipt = @MainActor (HandheldOutcome) -> Void
     typealias Accept = @MainActor (Data, Bool, @escaping Receipt) -> Bool
-    typealias Prepare = @MainActor () -> Accept?
+    struct Target {
+        let hold: TabsReleaseOperation?
+        let accept: Accept
+    }
+    typealias Prepare = @MainActor (_ sendToT3: Bool) -> Target?
 
     private struct Pair: Decodable {
         let address: String
@@ -85,7 +89,7 @@ final class KeyboardHandheld {
         let done: () -> Void
         var parser = HandheldStreamParser()
         var stream: HandheldRecording?
-        var target: Accept?
+        var target: Target?
         var audio = Data()
         var readyAt = ContinuousClock.now
         var finishing = false
@@ -105,6 +109,8 @@ final class KeyboardHandheld {
         }
 
         func stop() {
+            target?.hold?.cancelIfArmed()
+            target = nil
             timeout?.cancel()
             connection.cancel()
             done()
@@ -144,15 +150,16 @@ final class KeyboardHandheld {
             switch event {
             case .begin(let recording):
                 guard devices.device(token: recording.token) != nil else { send(.unauthorized); return }
-                if recording.kind == .checkT3 { send(.t3Ready(prepare() != nil)); return }
-                guard recording.kind == .dictation, recording.sendToT3 != true,
-                      recording.offerSend != true else { send(.protocolError); return }
+                if recording.kind == .checkT3 { send(.t3Ready(prepare(false) != nil)); return }
+                guard recording.kind == .dictation, recording.offerSend != true else { send(.protocolError); return }
                 let seen = KeyboardKitStorage.defaults?.stringArray(forKey: Self.receivedKey) ?? []
                 guard !seen.contains(recording.id.uuidString) else {
                     send(.result(.kept(why: "Already received on iPhone")))
                     return
                 }
-                guard let destination = prepare() else { send(.busy); return }
+                // Capture the composer while the button is down. A probe, tap or retry never arms it.
+                let hold = recording.sendToT3 == true && recording.live == true && recording.ageMs <= 1_500
+                guard let destination = prepare(hold) else { send(.busy); return }
                 target = destination
                 stream = recording
                 readyAt = .now
@@ -174,7 +181,7 @@ final class KeyboardHandheld {
                 let id = stream.id.uuidString
                 let defaults = KeyboardKitStorage.defaults
                 var failed = false
-                let accepted = target(audio, live) { [weak self] result in
+                let accepted = target.accept(audio, live) { [weak self, hold = target.hold] result in
                     // If the keyboard couldn't retain the clip, leave the R1's
                     // original eligible for recovery on a future connection.
                     if case .failed = result {
@@ -182,11 +189,19 @@ final class KeyboardHandheld {
                         let seen = defaults?.stringArray(forKey: Self.receivedKey) ?? []
                         defaults?.set(seen.filter { $0 != id }, forKey: Self.receivedKey)
                     }
-                    self?.send(.result(result))
+                    if let hold, hold.didSendRelease {
+                        Task { [weak self] in
+                            let outcome = await hold.handheldReceipt()
+                            self?.send(.result(outcome))
+                        }
+                    } else {
+                        hold?.cancelIfArmed()
+                        self?.send(.result(result))
+                    }
                 }
                 audio = Data()
-                self.target = nil
                 guard accepted else { send(.busy); return }
+                self.target = nil
                 if !failed {
                     let seen = defaults?.stringArray(forKey: Self.receivedKey) ?? []
                     defaults?.set(Array(seen.suffix(31)) + [id], forKey: Self.receivedKey)

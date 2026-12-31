@@ -265,7 +265,7 @@ final class KeyboardLocalDictation {
 
     /// The R1 has already captured and authenticated this entire clip. Use the
     /// keyboard's regular engines, recovery, cleanup, insertion and training
-    /// without arming the iPhone microphone or requesting a T3 submit.
+    /// without arming the iPhone microphone. The controller owns any T3 hold.
     func receiveHandheld(
         _ audio: Data, style: DictationStyle, field: String,
         around: (before: String?, after: String?), receipt: @escaping KeyboardHandheld.Receipt
