@@ -1,14 +1,22 @@
 # Handheld microphone (personal builds)
 
-A paired Rabbit R1 records through its own microphone. Roll up for Dictate or down for Notes. You can tap either mode or choose Copy by touch.
+A paired Rabbit R1 records through its own microphone. In R1 Mic 1.24, tap a tab to open it. The wheel on Mic selects the receiving device. Tap Dictate, Notes or Copy to choose a Mac mode.
 
 - **Dictate** starts and stops a draft with two short clicks. Hold the side button and release to submit in T3 Tabs.
 - **Notes** saves the recording in the library. Click to start and click again to save, or hold and release.
-- **Copy** puts the words on the Studio clipboard so they can be pasted on a nearby Apple device.
+- **Copy** puts the words on the selected Mac’s clipboard so they can be pasted on a nearby Apple device.
 - **T3 PMs** opens a project picker on paired Wi-Fi. Hold to speak, release to review, then click once to confirm.
 
 The R1 app, its button module, the pairing tool and the wire protocol are in the owner's `rabbit-r1-mic` project
 (`docs/PROTOCOL.md` there). Everything here compiles only into personal builds (`AFTERWORD_OWNER_BUILD`).
+
+## Choosing a receiver
+
+On the Studio, the companion tool pairs additional Macs running personal Afterword with Enable Dictation turned on. Each Mac uses its own key and a token digest in its Tailscale receiver configuration. The R1 checks the pinned TLS identity over the tailnet. The Studio remains the destination for the other tabs.
+
+For direct iPhone dictation, use the companion tool to provision the phone through its paired development Mac. The personal keyboard reads its own TLS identity, handheld address and token digest from the App Group. No key is bundled with the app. With Full Access on, the keyboard listens only while visible, only on its tailnet address and only for the paired handheld.
+
+Open the Afterword keyboard in a regular text field, turn the R1 wheel to **iPhone**, hold the gray button, speak and release. The keyboard verifies the complete audio and passes it into the existing transcription, recovery and training path. It types only into the original unchanged field. Late or moved dictations are held for **Paste**. No submit, clipboard or assistant command is accepted by the phone.
 
 ## How it fits
 

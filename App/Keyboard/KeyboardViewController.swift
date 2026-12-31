@@ -109,6 +109,53 @@ final class KeyboardViewController: UIInputViewController {
     /// `translates`: a hold on 中 started it, so it goes in as Mandarin.
     private var captureStart: (traits: KeyboardFieldTraits, document: UUID?, translates: Bool)?
     #if AFTERWORD_OWNER_BUILD
+    private var handheld: KeyboardHandheld?
+    private var handheldFieldUnchanged: (() -> Bool)?
+
+    private var canReceiveHandheld: Bool {
+        isShown && Self.activeController === self && hasFullAccess && host != nil && bridge != nil &&
+            localDictation?.isActive != true && warmJobID == nil && tabsReleaseOp == nil &&
+            !model.translatesNextDictation && !KeyboardPrivateField.isOn &&
+            KeyboardCapturePolicy.allowsCapture(KeyboardFieldTraits(textDocumentProxy)) &&
+            textDocumentProxy.selectedText?.isEmpty != false && currentDocument != nil
+    }
+
+    /// Pin the keyboard, document and cursor when the authenticated stream opens.
+    /// Any change, including a late upload, leaves the words for Paste.
+    private func prepareHandheld() -> KeyboardHandheld.Accept? {
+        guard canReceiveHandheld, let document = currentDocument, let keyboard = handheld else { return nil }
+        let before = textDocumentProxy.documentContextBeforeInput
+        let after = textDocumentProxy.documentContextAfterInput
+        let sameField = { [weak self, weak keyboard] in
+            guard let self, let keyboard, self.handheld === keyboard else { return false }
+            return self.isShown && self.hasFullAccess && self.currentDocument == document &&
+                self.textDocumentProxy.selectedText?.isEmpty != false &&
+                self.textDocumentProxy.documentContextBeforeInput == before &&
+                self.textDocumentProxy.documentContextAfterInput == after &&
+                KeyboardCapturePolicy.allowsCapture(KeyboardFieldTraits(self.textDocumentProxy))
+        }
+        return { [weak self] audio, live, receipt in
+            guard let self, self.canReceiveHandheld else { return false }
+            let insert = live && sameField()
+            let traits = KeyboardFieldTraits(self.textDocumentProxy)
+            self.handheldFieldUnchanged = { insert && sameField() }
+            self.localJobDocument = insert ? document : nil
+            self.captureStart = (traits, self.localJobDocument, false)
+            KeyboardTrainingHooks.skipsCurrentDictation = false
+            self.host?.typingModelYieldsForDictation()
+            let accepted = self.makeLocalDictation().receiveHandheld(
+                audio, style: self.model.style, field: Self.summary(of: traits),
+                around: insert ? self.textAroundCursor : (nil, nil), receipt: receipt
+            )
+            if !accepted || self.localDictation?.isActive != true {
+                self.handheldFieldUnchanged = nil
+                self.localJobDocument = nil
+                self.captureStart = nil
+            }
+            return accepted
+        }
+    }
+
     /// The same for a warm-session dictation, before its clip is kept.
     private var warmCaptureStart: (job: String, traits: KeyboardFieldTraits, document: UUID?, translates: Bool)?
     /// Another keyboard's job whose clip this one settled as its result was first offered.
@@ -330,6 +377,11 @@ final class KeyboardViewController: UIInputViewController {
         // against 26 ms for the other keys, in Training Capture's keystrokes).
         view.window?.gestureRecognizers?.forEach { $0.delaysTouchesBegan = false }
         host?.keyboardDidAppear()
+        #if AFTERWORD_OWNER_BUILD
+        if hasFullAccess, handheld == nil {
+            handheld = KeyboardHandheld { [weak self] in self?.prepareHandheld() }
+        }
+        #endif
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isShown else { return }
             self.syncGlobeKey()
@@ -396,6 +448,8 @@ final class KeyboardViewController: UIInputViewController {
         localDictation?.keyboardWillHide()
         host?.keyboardWillDisappear()
         #if AFTERWORD_OWNER_BUILD
+        handheld?.stop()
+        handheld = nil
         cancelTabsReleaseOp()
         KeyboardTrainingCapture.shared?.keyboardWillDisappear()
         #endif
@@ -1123,6 +1177,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func cancelTapped() {
         #if AFTERWORD_OWNER_BUILD
+        handheldFieldUnchanged = nil
         cancelTabsReleaseOp()
         #endif
         dictateAwaitsAssetCheck = false
@@ -1241,6 +1296,7 @@ final class KeyboardViewController: UIInputViewController {
         #if AFTERWORD_OWNER_BUILD
         let releaseOp = tabsReleaseOp
         defer {
+            handheldFieldUnchanged = nil
             if tabsReleaseOp === releaseOp {
                 if let releaseOp, !releaseOp.hasSentTerminal, !releaseOp.isRefused {
                     releaseOp.cancelIfArmed()
@@ -1267,7 +1323,12 @@ final class KeyboardViewController: UIInputViewController {
             #if AFTERWORD_OWNER_BUILD
             let inserted: String?
             let audioInterrupted = localDictation?.lastCaptureWasInterrupted == true
-            if let releaseOp, releaseOp.wasEverArmed {
+            if let handheldFieldUnchanged {
+                let put = canInsert && handheldFieldUnchanged() ? host?.insertDictation(text, style: style) : nil
+                typed = put?.isEmpty == false
+                inserted = typed ? put : nil
+                localDictation?.holdWithoutAutoInsert = !typed
+            } else if let releaseOp, releaseOp.wasEverArmed {
                 let targetOK = canInsert && !KeyboardPrivateField.isOn && !model.translatesNextDictation
                     && textDocumentProxy.selectedText?.isEmpty != false
                     && !releaseOp.isTargetInvalidated

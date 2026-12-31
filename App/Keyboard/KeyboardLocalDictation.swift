@@ -260,6 +260,73 @@ final class KeyboardLocalDictation {
         isPrivate ? preferences().onThisDeviceOnly : preferences()
     }
 
+    #if AFTERWORD_OWNER_BUILD
+    private var handheldReceipt: KeyboardHandheld.Receipt?
+
+    /// The R1 has already captured and authenticated this entire clip. Use the
+    /// keyboard's regular engines, recovery, cleanup, insertion and training
+    /// without arming the iPhone microphone or requesting a T3 submit.
+    func receiveHandheld(
+        _ audio: Data, style: DictationStyle, field: String,
+        around: (before: String?, after: String?), receipt: @escaping KeyboardHandheld.Receipt
+    ) -> Bool {
+        guard phase == .idle, !KeyboardPrivateField.isOn, isKeyboardShown(), heldDictationBridge() != nil else { return false }
+        let rate = Double(HandheldProtocol.sampleRate)
+        guard Double(audio.count / 2) / rate >= Self.minDuration else { receipt(.empty); return true }
+        let url = KeyboardCaptureFiles.makeURL(isPrivate: false)
+        KeyboardCaptureFiles.protect(url)
+        guard let file = try? KeyboardPCMFile(url: url, sampleRate: rate) else {
+            KeyboardCaptureFiles.discard(url)
+            return false
+        }
+        var peak: Float = 0
+        var ledger = KeyboardCaptureChunkLedger()
+        for offset in stride(from: 0, to: audio.count, by: HandheldProtocol.maxAudioBytes) {
+            let block = audio.subdata(in: offset..<min(offset + HandheldProtocol.maxAudioBytes, audio.count))
+            let volume = HandheldAudio.samples(block).reduce(Float.zero) { max($0, abs($1)) }
+            peak = max(peak, volume)
+            _ = ledger.accept(sequence: nil)
+            ledger.written(peak: volume, seconds: Double(block.count / 2) / rate)
+            file.append(block, checkHeadset: false)
+        }
+        ledger.stopped(lastSequence: nil, dropped: 0)
+        guard file.frames * 2 == audio.count, file.writeErrors == 0 else {
+            file.close()
+            KeyboardCaptureFiles.discard(url)
+            return false
+        }
+        pcm = file
+        chunks = ledger
+        capturePeak = peak
+        captureEndedEarly = false
+        captureSampleRate = rate
+        captureDeviceName = "Rabbit R1"
+        microphone = KeyboardMicrophoneSetting.choose(headset: nil)
+        inputInterrupted = false
+        linkStalled = false
+        startRoute = nil
+        armedAt = nil
+        firstAudioAt = nil
+        calibration = nil
+        checkpointRecord = nil
+        isCommitted = true
+        isFinishing = false
+        isPrivate = false
+        self.style = style
+        isSearchOrURLField = false
+        blocksCapture = false
+        fieldTraits = field
+        textAround = around
+        selectedText = nil
+        jobDocument = nil // Recovery may offer Paste, never type into a later keyboard.
+        stopped = KeyboardDictationStop(preferences: dictationPreferences)
+        handheldReceipt = receipt
+        phase = .transcribing
+        finishCapture(stop: "rabbit-r1")
+        return true
+    }
+    #endif
+
     // MARK: - Starting
 
     /// Opens the microphone ahead of a tap. Returns false where memory is short. `pressedAt`: the
@@ -839,6 +906,10 @@ final class KeyboardLocalDictation {
         // the first finishes the dictation.
         guard phase == .transcribing, !isFinishing, let stopped else { return }
         isFinishing = true
+        #if AFTERWORD_OWNER_BUILD
+        let handheld = handheldReceipt
+        handheldReceipt = nil
+        #endif
         // The transcription task (or the outcome below) owns the dictation from here.
         defer { retainedThroughFlush = nil }
         // Taken now (falling back to the bridge captured at Stop if the controller already went away).
@@ -945,6 +1016,9 @@ final class KeyboardLocalDictation {
             )
             finishIdle()
             deliver(.blocked(.memory))
+            #if AFTERWORD_OWNER_BUILD
+            handheld?(isKept ? .kept(why: "Saved for retry on iPhone") : .failed(why: "iPhone memory low"))
+            #endif
             if !isKept { _ = onOutcome?(Self.notKept) }
             return
         }
@@ -974,6 +1048,9 @@ final class KeyboardLocalDictation {
             // Cancelled: nothing is transcribed and the audio is deleted.
             guard let finished, !Task.isCancelled else {
                 KeyboardPendingRecordingStore.end(record, bridge: bridge, keep: false)
+                #if AFTERWORD_OWNER_BUILD
+                handheld?(.kept(why: "Cancelled on iPhone"))
+                #endif
                 return
             }
             let outcome = finished.outcome
@@ -1130,6 +1207,7 @@ final class KeyboardLocalDictation {
                             sampleRate: sampleRate, delivery: trainingDelivery,
                             sound: sound, microphone: mic, route: route
                         )
+                        if handheld != nil { keptRecord.micReason = "rabbit-r1" }
                         keptRecord.calibration = calibration?.trainingTag(calibrationResult)
                         let kept = training.keepDictation(keptRecord, audio: wavURL)
                         if trainingDelivery.followsOutcome { keptForTraining = kept }
@@ -1185,6 +1263,17 @@ final class KeyboardLocalDictation {
                     )
                 )
             }
+            #if AFTERWORD_OWNER_BUILD
+            if let handheld {
+                switch settlement {
+                case .typed: handheld(.cursorInserted(app: "iPhone"))
+                case .held: handheld(.kept(why: "Tap Paste on iPhone"))
+                case .kept, .holdFailed: handheld(.kept(why: "Saved for retry on iPhone"))
+                case .discarded:
+                    handheld(outcome == .nothingHeard ? .empty : .failed(why: "iPhone did not save audio"))
+                }
+            }
+            #endif
             let expectedPersistence: Bool
             if case .text = outcome {
                 expectedPersistence = true

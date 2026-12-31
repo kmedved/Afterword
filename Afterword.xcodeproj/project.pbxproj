@@ -142,6 +142,7 @@
 		AF0000000000000000000274 /* KeyboardWebCapture.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000002B /* KeyboardWebCapture.swift */; };
 		AF0000000000000000000275 /* KeyboardSpeechEngine.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000002C /* KeyboardSpeechEngine.swift */; };
 		AF0000000000000000000276 /* KeyboardLocalDictation.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF000000000000000000002D /* KeyboardLocalDictation.swift */; };
+		AF0000000000000000000E53 /* KeyboardHandheld.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000E54 /* KeyboardHandheld.swift */; };
 		AF00000000000000000007B0 /* KeyboardTrainingCapture.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF00000000000000000007A0 /* KeyboardTrainingCapture.swift */; };
 		AF0000000000000000000C11 /* KeyboardParakeet.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000C01 /* KeyboardParakeet.swift */; };
 		AF0000000000000000000C12 /* SharedSpeechModels.swift in Sources */ = { isa = PBXBuildFile; fileRef = AF0000000000000000000C02 /* SharedSpeechModels.swift */; };
@@ -345,6 +346,7 @@
 		AF000000000000000000002B /* KeyboardWebCapture.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardWebCapture.swift"; sourceTree = "<group>"; };
 		AF000000000000000000002C /* KeyboardSpeechEngine.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardSpeechEngine.swift"; sourceTree = "<group>"; };
 		AF000000000000000000002D /* KeyboardLocalDictation.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardLocalDictation.swift"; sourceTree = "<group>"; };
+		AF0000000000000000000E54 /* KeyboardHandheld.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardHandheld.swift"; sourceTree = "<group>"; };
 		AF00000000000000000007A0 /* KeyboardTrainingCapture.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardTrainingCapture.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000C01 /* KeyboardParakeet.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KeyboardParakeet.swift"; sourceTree = "<group>"; };
 		AF0000000000000000000C02 /* SharedSpeechModels.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SharedSpeechModels.swift"; sourceTree = "<group>"; };
@@ -719,6 +721,7 @@
 				AF000000000000000000002B /* KeyboardWebCapture.swift */,
 				AF000000000000000000002C /* KeyboardSpeechEngine.swift */,
 				AF000000000000000000002D /* KeyboardLocalDictation.swift */,
+				AF0000000000000000000E54 /* KeyboardHandheld.swift */,
 				AF00000000000000000007A0 /* KeyboardTrainingCapture.swift */,
 				AF0000000000000000000C01 /* KeyboardParakeet.swift */,
 				AF0000000000000000000D05 /* KeyboardCohereNano.swift */,
@@ -1269,6 +1272,7 @@
 				AF0000000000000000000274 /* KeyboardWebCapture.swift in Sources */,
 				AF0000000000000000000275 /* KeyboardSpeechEngine.swift in Sources */,
 				AF0000000000000000000276 /* KeyboardLocalDictation.swift in Sources */,
+				AF0000000000000000000E53 /* KeyboardHandheld.swift in Sources */,
 				AF0000000000000000000C11 /* KeyboardParakeet.swift in Sources */,
 				AF0000000000000000000C12 /* SharedSpeechModels.swift in Sources */,
 				AF0000000000000000000C13 /* AppLog.swift in Sources */,
