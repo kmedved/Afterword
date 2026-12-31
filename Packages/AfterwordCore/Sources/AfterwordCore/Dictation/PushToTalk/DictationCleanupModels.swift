@@ -591,6 +591,18 @@ public enum DictationCleanupGuard {
         if !hasSelfCorrection, swapsSingleName(original, trimmed, heard: origWords, reply: candWords) {
             return .reject("name_dropped")
         }
+        if introducesUnspokenTermOrName(
+            original: original,
+            candidate: trimmed,
+            origWords: origWords,
+            candWords: candWords,
+            glossaryTerms: glossaryTerms,
+            topicPhrases: topicPhrases,
+            knownEmailLocals: knownEmailLocals,
+            isCommonWord: isCommonWord
+        ) {
+            return .reject("not_said")
+        }
         if !droppedNames(settled, candWords: candWords, terms: glossaryTerms).isEmpty { return .reject("name_dropped") }
         if !keepsBluntWords(settled, candWords: candWords) { return .reject("wording_softened") }
         if origContent.count >= 6, addsUnspokenWord(origWords: origWords, candWords: candWords, knownEmailLocals: knownEmailLocals) { return .reject("not_said") }
@@ -920,8 +932,201 @@ public enum DictationCleanupGuard {
                 $0.first?.isUppercase == true && nameStem($0) == nameStem(word)
             }
         }
+        func isAcronym(_ text: String, _ word: String) -> Bool {
+            text.split { !$0.isLetter && !$0.isNumber && $0 != "'" && $0 != "’" }.contains {
+                let letters = $0.filter(\.isLetter)
+                return letters.count >= 3 && letters.allSatisfy(\.isUppercase) && nameStem($0) == nameStem(word)
+            }
+        }
+        if isAcronym(original, old), isAcronym(candidate, new),
+           old.count == new.count, old.first == new.first,
+           SoundAlikeSpelling.editDistance(old, new, limit: 1) != nil {
+            return false
+        }
         return names(original, old) && names(candidate, new)
             && !tokenMatches(old, in: [new]) && !soundsLike([old], [new])
+    }
+
+    /// Rejects cleanup replies that introduce an unspoken personal-dictionary term, distinctive
+    /// topic term, or proper name (`"Select Base"` / `"Sift"` / `"Baruda"` / `"CFS Plus"` / `"Kashi"`
+    /// → `"CatBoost"`, `"Dive"` → `"DuckDB"`, `"Skydrive"` → `"CloudKit"`) unless the replaced span
+    /// in `original` phonetically sounds like it (`"cat boost"` → `"CatBoost"`, `"DK kit"` →
+    /// `"DecayKit"`, `"PPP stats"` → `"pbpstats"`, `"our APM kit"` → `"our RapmKit"`).
+    private static func introducesUnspokenTermOrName(
+        original: String,
+        candidate: String,
+        origWords: [String],
+        candWords: [String],
+        glossaryTerms: [String],
+        topicPhrases: [String],
+        knownEmailLocals: Set<String>,
+        isCommonWord: (@Sendable (String) -> Bool)?
+    ) -> Bool {
+        let listedGlossary = Set(glossaryTerms.map(normalizedTokens).filter { $0.count == 1 }.joined())
+        let listedTopics = Set(topicPhrases.map(normalizedTokens).filter { $0.count == 1 }.joined()).filter { token in
+            token.count >= 3 && !fillerWords.contains(token)
+                && !SoundAlikeSpelling.commonSentenceOpeners.contains(token)
+                && isCommonWord?(token) != true
+        }
+        let properNames = properNameTokens(in: candidate, isCommonWord: isCommonWord)
+        let watched = listedGlossary.union(listedTopics).union(properNames)
+        guard !watched.isEmpty else { return false }
+
+        // Exact token / possessive / plural stem / spelled letters / digit-word match in `original`.
+        // Deliberately avoids `tokenMatches`'s 4-char prefix match so `"dark"` never excuses `"darkoglm"`
+        // and `"Whisper"` never excuses `"WhisperKit"`.
+        var saidExact = withDigits(origWords)
+        for w in origWords {
+            let s = nameStem(w)
+            saidExact.insert(s)
+            if s.hasSuffix("s"), s.count >= 4 { saidExact.insert(String(s.dropLast())) }
+        }
+        for range in spelledRuns(original) {
+            let spelled = letterRuns(original[range]).joined()
+            saidExact.insert(spelled)
+            let before = letterRuns(original[..<range.lowerBound]).last ?? ""
+            let after = letterRuns(original[range.upperBound...]).first ?? ""
+            if !before.isEmpty { saidExact.insert(before + spelled) }
+            if !after.isEmpty { saidExact.insert(spelled + after) }
+        }
+        func wasSpokenVerbatim(_ word: String) -> Bool {
+            let stem = nameStem(word)
+            if saidExact.contains(word) || saidExact.contains(stem) { return true }
+            if stem.hasSuffix("s"), stem.count >= 4, saidExact.contains(String(stem.dropLast())) { return true }
+            return false
+        }
+
+        let candidateWatched = Set(candWords.filter { word in
+            guard word.count >= 2, !isFunctionWord(word), !interjections.contains(word) else { return false }
+            let stem = nameStem(word)
+            let isWatched = watched.contains(word) || watched.contains(stem)
+                || (stem.hasSuffix("s") && stem.count >= 4 && watched.contains(String(stem.dropLast())))
+            guard isWatched else { return false }
+            return !wasSpokenVerbatim(word)
+        })
+        guard !candidateWatched.isEmpty else { return false }
+
+        // Map spoken number words to digits so `"T three"` → `"T3"` and `"DS four agent"` → `"ds4agent"` match.
+        func expandedWithDigits(_ words: [String]) -> [String] {
+            words.map { numberWords[$0] ?? $0 }
+        }
+
+        func singularStem(_ word: String) -> String {
+            let s = nameStem(word)
+            return s.hasSuffix("s") && s.count >= 4 ? String(s.dropLast()) : s
+        }
+
+        let anchors = tokenLCSAnchors(
+            origWords: origWords, candWords: candWords, terms: watched, exactTerms: candidateWatched
+        )
+        let bounds = [(-1, -1)] + anchors + [(origWords.count, candWords.count)]
+        for (start, end) in zip(bounds, bounds.dropFirst()) {
+            let reply = (start.1 + 1)..<end.1
+            guard reply.contains(where: { candidateWatched.contains(candWords[$0]) }) else { continue }
+            let heard = (start.0 + 1)..<end.0
+            func spans(_ words: [String], _ range: Range<Int>, maxLen: Int) -> [(words: [String], range: Range<Int>)] {
+                range.flatMap { first in
+                    (1...maxLen).filter { first + $0 <= range.upperBound }.map {
+                        (Array(words[first..<(first + $0)]), first..<(first + $0))
+                    }
+                }
+            }
+            let heardWindow = max(0, start.0)..<min(origWords.count, end.0 + 1)
+            let replyWindow = max(0, start.1)..<min(candWords.count, end.1 + 1)
+            let heardSpans = spans(origWords, heardWindow, maxLen: 4)
+            let replySpans = spans(candWords, replyWindow, maxLen: 3)
+
+            for index in reply where candidateWatched.contains(candWords[index]) {
+                let word = candWords[index]
+                let stem = singularStem(word)
+                let grounded = replySpans.contains { candSpan in
+                    guard candSpan.range.contains(index) else { return false }
+                    let candJoined = expandedWithDigits(candSpan.words).joined()
+                    let candStems = candSpan.words.map(singularStem)
+                    return heardSpans.contains { origSpan in
+                        let origExpanded = expandedWithDigits(origSpan.words)
+                        let origJoined = origExpanded.joined()
+                        if origJoined == candJoined { return true }
+                        if reply.contains(candSpan.range) && heard.contains(origSpan.range) {
+                            if soundsLike(origSpan.words, candSpan.words) || soundsLike(origExpanded, candSpan.words) {
+                                return true
+                            }
+                            if SoundAlikeSpelling.spokenCleanupTermMatches(origExpanded, term: candJoined) {
+                                return true
+                            }
+                            if candSpan.words.count == 1, origSpan.words.count == 1,
+                               SoundAlikeSpelling.spokenCleanupTermMatches([singularStem(origSpan.words[0])], term: stem) {
+                                return true
+                            }
+                            // 1-letter spoken-acronym slip (`GPG` → `GPT`, `PBP` → `PPP`).
+                            if candSpan.words.count == 1, origSpan.words.count == 1,
+                               candSpan.words[0].count == origSpan.words[0].count,
+                               candSpan.words[0].count >= 3,
+                               candSpan.words[0].first == origSpan.words[0].first,
+                               isAllCapsToken(origSpan.words[0], in: original),
+                               isAllCapsToken(candSpan.words[0], in: candidate),
+                               SoundAlikeSpelling.editDistance(origSpan.words[0], candSpan.words[0], limit: 1) != nil {
+                                return true
+                            }
+                        } else {
+                            // Crosses an anchor (e.g. `"our APM kit"` → `"our RapmKit"`): compare whole joined spans.
+                            if SoundAlikeSpelling.spokenCleanupTermMatches(origExpanded, term: candJoined)
+                                || SoundAlikeSpelling.spokenSpanMatches(origSpan.words, term: candStems.joined()) {
+                                return true
+                            }
+                        }
+                        if candSpan.words.count == 1, knownEmailLocals.contains(word),
+                           SoundAlikeSpelling.emailLocalPartMatches(origSpan.words, target: word) {
+                            return true
+                        }
+                        return false
+                    }
+                }
+                if !grounded { return true }
+            }
+        }
+        return false
+    }
+
+    private static func isAllCapsToken(_ normalized: String, in text: String) -> Bool {
+        text.split { !$0.isLetter && !$0.isNumber && $0 != "'" && $0 != "’" }.contains {
+            let letters = $0.filter(\.isLetter)
+            return letters.count >= 3 && letters.allSatisfy(\.isUppercase) && nameStem($0) == normalized
+        }
+    }
+
+    /// Lowercased normalized tokens in `text` that look like proper names or technical identifiers:
+    /// mid-sentence capitalized non-common words, CamelCase identifiers (`CatBoost`, `SelectBayes`),
+    /// or all-caps acronyms of ≥3 letters (`DARKO`, `SIFT`).
+    private static func properNameTokens(in text: String, isCommonWord: (@Sendable (String) -> Bool)?) -> Set<String> {
+        var names = Set<String>()
+        for line in text.split(whereSeparator: \.isNewline) {
+            var opensSentence = true
+            for raw in line.split(whereSeparator: \.isWhitespace) {
+                opensSentence = opensSentence || (raw.first?.isLetter == false && raw.first?.isNumber == false)
+                for part in raw.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" && $0 != "’" }) {
+                    let word = nameStem(part)
+                    let letters = part.filter(\.isLetter)
+                    let startsUpper = part.first?.isUppercase == true
+                    let hasInternalUpper = part.dropFirst().contains(where: \.isUppercase)
+                    let isAcronym = letters.count >= 3 && letters.allSatisfy(\.isUppercase)
+                    let wasOpening = opensSentence
+                    opensSentence = false
+                    guard word.count >= 3, word.contains(where: \.isLetter),
+                          !isFunctionWord(word), !interjections.contains(word),
+                          !SoundAlikeSpelling.calendarWords.contains(word) else { continue }
+                    if hasInternalUpper || isAcronym {
+                        names.insert(word)
+                    } else if startsUpper, !wasOpening,
+                              !SoundAlikeSpelling.commonSentenceOpeners.contains(word),
+                              isCommonWord?(word) != true {
+                        names.insert(word)
+                    }
+                }
+                opensSentence = raw.last.map { !$0.isLetter && !$0.isNumber && $0 != "," } ?? true
+            }
+        }
+        return names
     }
 
     /// The names said more than once ("the Fable review … the Fable review") that aren't there even once, nor a word that
@@ -1457,11 +1662,18 @@ public enum DictationCleanupGuard {
     }
 
     /// `terms`: dictionary words. One heard as two ("base camp" for "Basecamp") takes both, so its first half is no anchor.
-    private static func tokenLCSAnchors(origWords: [String], candWords: [String], terms: Set<String> = []) -> [(Int, Int)] {
+    /// `exactTerms`: unspoken watched words that must never align via a 4-char prefix ("whisper" != "whisperkit").
+    private static func tokenLCSAnchors(
+        origWords: [String],
+        candWords: [String],
+        terms: Set<String> = [],
+        exactTerms: Set<String> = []
+    ) -> [(Int, Int)] {
         let m = origWords.count
         let n = candWords.count
         guard m > 0, n > 0 else { return [] }
         func aligns(_ i: Int, _ j: Int) -> Bool {
+            if exactTerms.contains(candWords[j]), origWords[i] != candWords[j] { return false }
             guard tokensAlign(origWords[i], candWords[j]) else { return false }
             guard origWords[i] != candWords[j], i + 1 < m, terms.contains(candWords[j]) else { return true }
             return !soundsLike([origWords[i], origWords[i + 1]], [candWords[j]])
