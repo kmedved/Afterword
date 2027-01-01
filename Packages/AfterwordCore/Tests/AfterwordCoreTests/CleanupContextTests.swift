@@ -1145,4 +1145,76 @@ struct CleanupContextTests {
         ).reason == "clause_dropped")
     }
     #endif
+
+    @Test("Cleanup guard blocks non-phonetic glossary/name swaps (CBT-215) while keeping valid sound-alike repairs")
+    func blocksNonPhoneticGlossaryAndNameSwaps() {
+        let terms = [
+            "Afterword", "AfterwordCore", "bibigon", "CatBoost", "CloudKit", "DARKO",
+            "darkoboost", "darkoglm", "DecayKit", "ds4agent", "DuckDB", "FutureSearch",
+            "LightGBM", "pbpstats", "RapmKit", "WhisperKit",
+        ]
+
+        // All 6 confirmed non-phonetic CatBoost swaps + double swap + other real glossary hallucinations.
+        let blocked: [(String, String)] = [
+            ("The lead is has already started working on this. Inspect their plan, and pass them the suggestion to use Select Base along with how to use it",
+             "The lead is already started working on this. Inspect their plan, and pass them the suggestion to use CatBoost along with how to use it"),
+            ("Look at the tools available in darkoboost, in Sift. If you want a Ridge model like darkoglm, these toolkits are great.",
+             "Look at the tools available in darkoboost, in CatBoost. If you want a Ridge model like darkoglm, these toolkits are great."),
+            ("Send this same feedback to all my other modeling repos. So that'd be DecayKit, darkoglm, Sift. I think that's all of them.",
+             "Send this same feedback to all my other modeling repos. So that'd be DecayKit, darkoglm, CatBoost. I think that's all of them."),
+            ("And, we'll use this like this model we found as, one of our baselines along, along with Baruda and whatever else performs well",
+             "And we'll use this model we found as one of our baselines along with CatBoost and whatever else performs well"),
+            ("Can we fix the speed? 25 times slower than CFS Plus seems not ideal",
+             "Can we fix the speed? 25 times slower than CatBoost seems not ideal"),
+            ("What's the current status of this project? Do we have we basically, it seems like we're just getting crushed by Kashi, is that right?",
+             "What's the current status of this project? Do we basically, it seems like we're just getting crushed by CatBoost, is that right?"),
+            ("We use select base to select the number of true features, and then we use CFS plus or something.",
+             "We use CatBoost to select the number of true features, and then we use LightGBM or something."),
+            ("And then, yeah, try, dark auto research.", "And then, yeah, try darkoglm research."),
+            ("Should I integrate this anywhere into like DS4?", "Should I integrate this anywhere into like ds4agent?"),
+            ("Alright, if I want to set up Dive, should it be part of the DS4 project?",
+             "Alright, if I want to set up DuckDB, should it be part of the ds4agent project?"),
+            ("Whisper", "WhisperKit"),
+            ("Also, why rapmkit is working on this, all of that", "Also, why AfterwordCore is working on this, all of that"),
+            ("It's really like Noah Essingay, Caruso. It's the ridiculous ones",
+             "It's really like Naji Marshall, Caruso. It's the ridiculous ones"),
+        ]
+        for (heard, reply) in blocked {
+            #expect(!verdict(heard, reply, terms: terms).accepted, "Expected rejection for: \(heard) -> \(reply)")
+        }
+
+        // Sentence-level recovery keeps unaffected sentences while reverting only the hallucinated swap.
+        let nbaOrig = "The lead is has already started working on this. Inspect their plan, and pass them the suggestion to use Select Base along with how to use it"
+        let nbaCand = "The lead has already started working on this. Inspect their plan, and pass them the suggestion to use CatBoost along with how to use it"
+        let nbaVerdict = verdict(nbaOrig, nbaCand, terms: terms)
+        #expect(!nbaVerdict.accepted)
+        let recovered = DictationCleanupGuard.recover(
+            original: nbaOrig, candidate: nbaCand, refusedFor: nbaVerdict.reason, style: .clean, glossaryTerms: terms
+        )
+        #expect(recovered == "The lead has already started working on this. Inspect their plan, and pass them the suggestion to use Select Base along with how to use it")
+
+        // Valid sound-alike glossary repairs and 1-letter spoken-acronym fixes stay accepted.
+        let accepted: [(String, String)] = [
+            ("Pass them the suggestion to use cat boost along with how to use it.",
+             "Pass them the suggestion to use CatBoost along with how to use it."),
+            ("Is it possible to do this in DK kit efficiently?", "Is it possible to do this in DecayKit efficiently?"),
+            ("On my BB Gone account, the main account, I had to turn on persistent.",
+             "On my bibigon account, the main account, I had to turn on persistent."),
+            ("Why is it a ridge regression rather than darker boost?", "Why is it a ridge regression rather than darkoboost?"),
+            ("Go through every workflow in our APM kit to see if we missed anything.",
+             "Go through every workflow in our RapmKit to see if we missed anything."),
+            ("Moving off of PPP stats onto our own PVV stats parsing.",
+             "Moving off of pbpstats onto our own pbpstats parsing."),
+            ("This afterwards talking into this works well.", "This Afterword talking into this works well."),
+            ("Do the future search thing for item number one.", "Do the FutureSearch thing for item number one."),
+            ("Let's go ahead and set it up in DS4 agent.", "Let's go ahead and set it up in ds4agent."),
+            ("We need a separate workflow for multivariate common filtering.",
+             "We need a separate workflow for multivariate Kalman filtering."),
+            ("I don't currently use my DGI stuff right now.", "I don't currently use my DJI stuff right now."),
+            ("Ask GPG 6 Pro to summarize the meeting notes tonight", "Ask GPT-6 Pro to summarize the meeting notes tonight."),
+        ]
+        for (heard, reply) in accepted {
+            #expect(verdict(heard, reply, terms: terms) == .ok, "Expected acceptance for: \(heard) -> \(reply)")
+        }
+    }
 }

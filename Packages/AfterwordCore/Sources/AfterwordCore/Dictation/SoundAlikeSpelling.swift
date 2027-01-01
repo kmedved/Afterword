@@ -278,6 +278,50 @@ public enum SoundAlikeSpelling {
         return editDistance(joined, target, limit: max(2, target.count / 3)) != nil
     }
 
+    /// Phonetic check used by `DictationCleanupGuard` when cleanup introduces an unspoken glossary
+    /// term or proper name (`"DK kit"` → `"DecayKit"`, `"BB Gone"` → `"bibigon"`, `"darker boost"`
+    /// → `"darkoboost"`, `"our APM kit"` → `"our RapmKit"`). Requires either a `spokenSpanMatches`
+    /// match, an exact consonant-skeleton match of ≥3 consonants with bounded letter edits (vowel
+    /// elision in spoken letter names like `DK`/`BB`), or a close long-compound edit (≤2 edits on
+    /// ≥6-letter strings sharing first and last consonants). Never matches unrelated terms such as
+    /// `"Select Base"`/`"Sift"`/`"Baruda"`/`"CFS Plus"`/`"Kashi"` → `"CatBoost"`.
+    static func spokenCleanupTermMatches(_ heard: [String], term: String) -> Bool {
+        if spokenSpanMatches(heard, term: term) { return true }
+        let rawHeard = heard.joined().lowercased()
+        let rawTarget = term.lowercased()
+        // Digits distinguish identifiers (`DS4` vs `DS3`, `T3` vs `T1`): never fold away differing digits.
+        if rawHeard.filter(\.isNumber) != rawTarget.filter(\.isNumber) { return false }
+        let joined = letters(rawHeard)
+        let target = letters(rawTarget)
+        guard joined.count >= 3, target.count >= 3 else { return false }
+        if joined == target { return true }
+        func phonetic(_ s: String) -> String {
+            s.replacingOccurrences(of: "qu", with: "kw")
+                .replacingOccurrences(of: "mh", with: "v")
+                .replacingOccurrences(of: "lm", with: "m")
+        }
+        let phJoined = phonetic(joined)
+        let phTarget = phonetic(target)
+        if phJoined != joined || phTarget != target {
+            if spokenSpanMatches([phJoined], term: phTarget) { return true }
+        }
+        let heardSkel = withoutRepeats(consonantSkeleton(phJoined))
+        let targetSkel = withoutRepeats(consonantSkeleton(phTarget))
+        if targetSkel.count >= 3, heardSkel == targetSkel,
+           editDistance(phJoined, phTarget, limit: max(3, phTarget.count / 2)) != nil {
+            return true
+        }
+        // Long compound words with a minor consonant slip (`"darker boost"` → `"darkoboost"`,
+        // `"our APM kit"` → `"our RapmKit"`): require same first & last consonant and ≤2 edits.
+        if min(phJoined.count, phTarget.count) >= 6,
+           heardSkel.count >= 3, targetSkel.count >= 3,
+           heardSkel.first == targetSkel.first, heardSkel.last == targetSkel.last,
+           editDistance(phJoined, phTarget, limit: 2) != nil {
+            return true
+        }
+        return false
+    }
+
     /// The same for a phrase of several words, whose words needn't break where the heard ones did: `"shockwalk"` or
     /// `"shock walk"` for `"shot clock"`. It matches as one word would, or when both have as many syllables, start and
     /// end on the same consonant and differ in at most two of five consonants.
